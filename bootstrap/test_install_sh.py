@@ -893,6 +893,21 @@ ensure_swap
         self.assertIn("Swap already configured", again.stdout)
         self.assertEqual(self.fstab.read_text(encoding="utf-8").count("swap sw"), 1)
 
+    def test_fstab_without_trailing_newline_is_not_corrupted(self) -> None:
+        self.fstab.write_text(
+            "UUID=abc / ext4 defaults 0 1\nUUID=def /boot ext4 defaults 0 2", encoding="utf-8"
+        )
+        proc = self._run(1 * 1024 * 1024)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(
+            self.fstab.read_text(encoding="utf-8").splitlines(),
+            [
+                "UUID=abc / ext4 defaults 0 1",
+                "UUID=def /boot ext4 defaults 0 2",
+                f"{self.swapfile} none swap sw 0 0",
+            ],
+        )
+
     def test_skips_large_servers_low_disk_and_opt_out(self) -> None:
         big = self._run(8 * 1024 * 1024)
         self.assertIn("swap not needed", big.stdout)

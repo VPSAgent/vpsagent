@@ -231,7 +231,11 @@ ensure_swap() {
     return 0
   fi
 
-  if ! grep -qsE "^[[:space:]]*${SWAPFILE_PATH}[[:space:]]" "${FSTAB_PATH}"; then
+  if ! awk -v p="${SWAPFILE_PATH}" '$1 == p { found = 1 } END { exit !found }' "${FSTAB_PATH}" 2>/dev/null; then
+    # Never glue our entry onto an existing last line that lacks a trailing newline.
+    if [[ -s "${FSTAB_PATH}" && -n "$(tail -c 1 "${FSTAB_PATH}")" ]]; then
+      printf '\n' >> "${FSTAB_PATH}"
+    fi
     printf '%s none swap sw 0 0\n' "${SWAPFILE_PATH}" >> "${FSTAB_PATH}"
   fi
   printf 'vm.swappiness=10\n' > "${SWAP_SYSCTL_PATH}"

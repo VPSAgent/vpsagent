@@ -6,6 +6,7 @@ import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { z } from "zod";
 import {
+  ApprovalExpiredError,
   type ApprovalRequest,
   CreateMcpTokenInputSchema,
   type HostLookupFn,
@@ -271,6 +272,9 @@ function handleError(err: unknown): {
 } {
   if (err instanceof RuntimeBridgeError) {
     return { status: toStatusCode(err.statusCode), error: err.message };
+  }
+  if (err instanceof ApprovalExpiredError) {
+    return { status: 409, error: err.message };
   }
   if (err instanceof z.ZodError) {
     const first = err.issues[0];

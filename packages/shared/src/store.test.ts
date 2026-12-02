@@ -8,7 +8,7 @@ import {
   isSlugAllowedForToken,
   requiresApprovalForScope,
 } from "./mcp.js";
-import { RegistryStore } from "./store.js";
+import { ApprovalExpiredError, RegistryStore } from "./store.js";
 
 describe("RegistryStore (SQLite WAL)", () => {
   let store: RegistryStore;
@@ -177,7 +177,7 @@ describe("RegistryStore (SQLite WAL)", () => {
     expect(expired?.expiresAt).toBeNull();
     expect(store.consumeApprovalExecutionPayload(req.id)).toBeNull();
     expect(() => store.decideApproval(req.id, "approved", "admin")).toThrow(
-      /expired/,
+      ApprovalExpiredError,
     );
     expect(store.listApprovals({ status: "pending" })).toHaveLength(0);
   });
