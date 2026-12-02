@@ -830,5 +830,88 @@ print_ready_banner
             self.assertNotIn(secret_part, proc.stderr)
 
 
+class TestInstallScriptSwap(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="vpsagent-swap-test-"))
+        self.bin_dir = self.tmp / "bin"
+        self.bin_dir.mkdir()
+        self.swap_state = self.tmp / "swap-active"
+        self.swapfile = self.tmp / "swapfile"
+        self.fstab = self.tmp / "fstab"
+        self.fstab.write_text("UUID=abc / ext4 defaults 0 1\n", encoding="utf-8")
+        self.sysctl = self.tmp / "99-vpsagent-swap.conf"
+        self.meminfo = self.tmp / "meminfo"
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _stub(self, name: str, body: str) -> None:
+        path = self.bin_dir / name
+        path.write_text(f"#!/usr/bin/env bash\n{body}\n", encoding="utf-8")
+        os.chmod(path, 0o755)
+
+    def _run(self, mem_kb: int, *, free_mb: int = 20000, swapon_fails: bool = False,
+             extra_env: str = "") -> subprocess.CompletedProcess[str]:
+        self.meminfo.write_text(f"MemTotal:       {mem_kb} kB\n", encoding="utf-8")
+        self._stub(
+            "swapon",
+            f"""if [[ "$1" == "--show" ]]; then cat "{self.swap_state}" 2>/dev/null; exit 0; fi
+{"exit 1" if swapon_fails else f'echo "$1 file 2G 0B -2" > "{self.swap_state}"'}""",
+        )
+        self._stub("mkswap", "exit 0")
+        self._stub("fallocate", 'touch "$3"')
+        self._stub("sysctl", "exit 0")
+        self._stub(
+            "df",
+            f'printf "Filesystem 1M-blocks Used Available Capacity Mounted\\n/dev/vda1 25000 5000 {free_mb} 20% /\\n"',
+        )
+        script = f"""
+set -euo pipefail
+export PATH="{self.bin_dir}:$PATH"
+export VPSAGENT_INSTALL_LIBRARY_ONLY=true
+export VPSAGENT_SWAPFILE="{self.swapfile}"
+export VPSAGENT_MEMINFO_PATH="{self.meminfo}"
+export VPSAGENT_FSTAB_PATH="{self.fstab}"
+export VPSAGENT_SWAP_SYSCTL_PATH="{self.sysctl}"
+{extra_env}
+source "{INSTALL_SH}"
+ensure_swap
+"""
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+
+    def test_small_server_gets_swap_once_and_persisted(self) -> None:
+        proc = self._run(1 * 1024 * 1024)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("Adding 2048 MB swap file", proc.stdout)
+        self.assertTrue(self.swapfile.exists())
+        self.assertEqual(stat.S_IMODE(os.stat(self.swapfile).st_mode), 0o600)
+        self.assertIn(f"{self.swapfile} none swap sw 0 0", self.fstab.read_text(encoding="utf-8"))
+        self.assertEqual(self.sysctl.read_text(encoding="utf-8"), "vm.swappiness=10\n")
+
+        again = self._run(1 * 1024 * 1024)
+        self.assertEqual(again.returncode, 0, msg=again.stderr)
+        self.assertIn("Swap already configured", again.stdout)
+        self.assertEqual(self.fstab.read_text(encoding="utf-8").count("swap sw"), 1)
+
+    def test_skips_large_servers_low_disk_and_opt_out(self) -> None:
+        big = self._run(8 * 1024 * 1024)
+        self.assertIn("swap not needed", big.stdout)
+        low_disk = self._run(3 * 1024 * 1024, free_mb=1500)
+        self.assertIn("not enough free disk space", low_disk.stdout)
+        opt_out = self._run(1 * 1024 * 1024, extra_env="export VPSAGENT_SKIP_SWAP=true")
+        self.assertIn("Skipping swap setup", opt_out.stdout)
+        for proc in (big, low_disk, opt_out):
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertFalse(self.swapfile.exists())
+        self.assertFalse(self.sysctl.exists())
+
+    def test_container_vps_without_swap_support_continues_cleanly(self) -> None:
+        proc = self._run(1 * 1024 * 1024, swapon_fails=True)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("does not allow swap files", proc.stdout)
+        self.assertFalse(self.swapfile.exists())
+        self.assertNotIn("swap sw", self.fstab.read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

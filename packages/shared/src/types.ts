@@ -226,6 +226,8 @@ export const ApprovalRequestSchema = z.object({
   createdAt: z.string(),
   decidedAt: z.string().nullable(),
   executedAt: z.string().nullable(),
+  /** When a pending request auto-expires; null once decided. */
+  expiresAt: z.string().nullable().default(null),
 });
 export type ApprovalRequest = z.infer<typeof ApprovalRequestSchema>;
 

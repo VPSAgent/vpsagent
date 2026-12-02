@@ -173,7 +173,13 @@ interface McpTokenRow {
 export interface RegistryStoreOptions {
   /** Optional secret used to derive an AES-256-GCM key for encrypting app `.env` values at rest. */
   encryptionSecret?: string;
+  /** How long a pending approval stays decidable before it auto-expires (default 24 hours). */
+  approvalTtlMs?: number;
 }
+
+export const DEFAULT_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
+export const APPROVAL_EXPIRED_NOTE =
+  "Expired automatically: no decision was made in time. Ask the agent to request it again.";
 
 const DEFAULT_SETUP_STATE: SetupState = {
   claimed: false,
@@ -252,6 +258,7 @@ function maskEnvValue(plaintext: string, isSecret: boolean): string {
 export class RegistryStore {
   private readonly db: DatabaseSync;
   private readonly encryptionKey: Buffer | null;
+  private readonly approvalTtlMs: number;
 
   constructor(dbPath: string, options?: RegistryStoreOptions) {
     if (dbPath !== ":memory:") {
@@ -260,6 +267,10 @@ export class RegistryStore {
     this.encryptionKey = options?.encryptionSecret
       ? deriveEncryptionKey(options.encryptionSecret)
       : null;
+    this.approvalTtlMs = Math.max(
+      options?.approvalTtlMs ?? DEFAULT_APPROVAL_TTL_MS,
+      1000,
+    );
     this.db = new DatabaseSync(dbPath);
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA busy_timeout = 5000;");
@@ -1437,7 +1448,35 @@ export class RegistryStore {
     ) as Record<string, unknown>;
   }
 
+  /** Rejects pending approvals older than the TTL so stale requests can never be approved and run. */
+  expireStaleApprovals(now: Date = new Date()): number {
+    const cutoff = new Date(now.getTime() - this.approvalTtlMs).toISOString();
+    const stale = this.db
+      .prepare(
+        "SELECT id FROM approval_requests WHERE status = 'pending' AND created_at <= ?",
+      )
+      .all(cutoff) as Array<{ id: string }>;
+    if (stale.length === 0) {
+      return 0;
+    }
+    const decidedAt = now.toISOString();
+    const expire = this.db.prepare(
+      `UPDATE approval_requests
+       SET status = 'rejected', decided_by = 'system', decision_note = ?, decided_at = ?
+       WHERE id = ? AND status = 'pending'`,
+    );
+    const dropPayload = this.db.prepare(
+      "DELETE FROM approval_execution_payloads WHERE approval_id = ?",
+    );
+    for (const { id } of stale) {
+      expire.run(APPROVAL_EXPIRED_NOTE, decidedAt, id);
+      dropPayload.run(id);
+    }
+    return stale.length;
+  }
+
   getApproval(id: string): ApprovalRequest | null {
+    this.expireStaleApprovals();
     const row = this.db
       .prepare("SELECT * FROM approval_requests WHERE id = ?")
       .get(id) as ApprovalRow | undefined;
@@ -1449,6 +1488,7 @@ export class RegistryStore {
     limit?: number;
   }): ApprovalRequest[] {
     const limit = Math.min(Math.max(options?.limit ?? 50, 1), 200);
+    this.expireStaleApprovals();
     const rows = options?.status
       ? (this.db
           .prepare(
@@ -1476,6 +1516,14 @@ export class RegistryStore {
     if (!canScopeMutate(existing.tokenScope)) {
       throw new Error(
         "Read-only approval records cannot be approved or executed.",
+      );
+    }
+    if (
+      existing.status === "rejected" &&
+      existing.decisionNote === APPROVAL_EXPIRED_NOTE
+    ) {
+      throw new Error(
+        `Approval "${id}" expired before a decision was made. Ask the agent to request it again.`,
       );
     }
     if (existing.status !== "pending") {
@@ -1560,6 +1608,12 @@ export class RegistryStore {
       createdAt: row.created_at,
       decidedAt: row.decided_at,
       executedAt: row.executed_at,
+      expiresAt:
+        row.status === "pending"
+          ? new Date(
+              new Date(row.created_at).getTime() + this.approvalTtlMs,
+            ).toISOString()
+          : null,
     });
   }
 

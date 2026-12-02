@@ -154,6 +154,34 @@ describe("RegistryStore (SQLite WAL)", () => {
     expect(completed?.status).toBe("executed");
   });
 
+  it("auto-expires stale pending approvals so they can never be approved later", () => {
+    const req = store.createApproval({
+      action: "delete_app",
+      targetSlug: "demo",
+      summary: "Delete demo",
+      payload: {},
+      executionPayload: { slug: "demo" },
+      requestedBy: "Cursor",
+      tokenScope: "approval-required",
+    });
+    expect(req.expiresAt).not.toBeNull();
+    expect(new Date(req.expiresAt!).getTime()).toBeGreaterThan(Date.now());
+
+    expect(store.expireStaleApprovals()).toBe(0);
+    const later = new Date(Date.now() + 25 * 60 * 60 * 1000);
+    expect(store.expireStaleApprovals(later)).toBe(1);
+
+    const expired = store.getApproval(req.id);
+    expect(expired?.status).toBe("rejected");
+    expect(expired?.decidedBy).toBe("system");
+    expect(expired?.expiresAt).toBeNull();
+    expect(store.consumeApprovalExecutionPayload(req.id)).toBeNull();
+    expect(() => store.decideApproval(req.id, "approved", "admin")).toThrow(
+      /expired/,
+    );
+    expect(store.listApprovals({ status: "pending" })).toHaveLength(0);
+  });
+
   it("redacts secrets in audit logs", () => {
     const ev = store.recordAudit({
       actor: "agent",

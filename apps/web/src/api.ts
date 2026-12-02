@@ -249,6 +249,7 @@ export interface ApprovalRequest {
   createdAt: string;
   decidedAt: string | null;
   executedAt: string | null;
+  expiresAt?: string | null;
 }
 
 export interface AuditEvent {

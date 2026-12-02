@@ -142,10 +142,27 @@ function toDbIdentifier(slug: string): string {
  * - `cap_drop: [ALL]` (no root Linux capabilities)
  * - `security_opt: [no-new-privileges:true]`
  * - Strict CPU & memory caps (`cpus`, `mem_limit`)
+ * - Process cap (`pids_limit`) so a runaway app cannot fork-bomb the host
+ * - Rotated, size-capped container logs so a chatty app cannot fill the disk
  * - Isolated per-app bridge network (`app_net`), zero host port bindings
  * - Zero Docker socket mounts (`/var/run/docker.sock` is never mounted)
  * - All user and companion environment variables serialized with literal quoting
  */
+export const APP_PIDS_LIMIT = 512;
+export const POSTGRES_PIDS_LIMIT = 256;
+export const REDIS_PIDS_LIMIT = 64;
+
+function serviceGuardLines(pidsLimit: number): string[] {
+  return [
+    `    pids_limit: ${pidsLimit}`,
+    "    logging:",
+    '      driver: "json-file"',
+    "      options:",
+    '        max-size: "10m"',
+    '        max-file: "3"',
+  ];
+}
+
 export function generateApartmentBlueprint(
   rawInput: ApartmentBlueprintInput,
 ): ApartmentBlueprint {
@@ -273,6 +290,7 @@ export function generateApartmentBlueprint(
   lines.push(
     `    cpus: ${yamlQuote(cpuLimit)}`,
     `    mem_limit: ${yamlQuote(`${input.memoryLimitMb}m`)}`,
+    ...serviceGuardLines(APP_PIDS_LIMIT),
     "    cap_drop:",
     "      - ALL",
     "    security_opt:",
@@ -336,6 +354,7 @@ export function generateApartmentBlueprint(
       "      - ./data/postgres:/var/lib/postgresql/data:rw",
       '    cpus: "0.5"',
       '    mem_limit: "256m"',
+      ...serviceGuardLines(POSTGRES_PIDS_LIMIT),
       "    cap_drop:",
       "      - ALL",
       "    security_opt:",
@@ -381,6 +400,7 @@ export function generateApartmentBlueprint(
       "      - ./data/redis:/data:rw",
       '    cpus: "0.25"',
       '    mem_limit: "128m"',
+      ...serviceGuardLines(REDIS_PIDS_LIMIT),
       "    cap_drop:",
       "      - ALL",
       "    security_opt:",

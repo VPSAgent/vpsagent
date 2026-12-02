@@ -229,6 +229,8 @@ ALLOWED_SERVICE_KEYS = frozenset(
         "volumes",
         "cpus",
         "mem_limit",
+        "pids_limit",
+        "logging",
         "cap_drop",
         "security_opt",
         "networks",
@@ -236,6 +238,15 @@ ALLOWED_SERVICE_KEYS = frozenset(
         "depends_on",
     }
 )
+DEFAULT_PIDS_LIMIT = 512
+MIN_PIDS_LIMIT = 16
+MAX_PIDS_LIMIT = 4096
+ALLOWED_LOGGING_DRIVERS = frozenset({"json-file", "local"})
+DEFAULT_LOG_MAX_SIZE = "10m"
+DEFAULT_LOG_MAX_FILE = "3"
+LOG_MAX_SIZE_PATTERN = re.compile(r"^(\d+)([kmKM])$")
+MAX_LOG_SIZE_MB = 100
+MAX_LOG_FILES = 10
 ALLOWED_HEALTHCHECK_KEYS = frozenset(
     {"test", "interval", "timeout", "retries", "start_period"}
 )
@@ -1957,6 +1968,69 @@ def _validate_mem_limit(raw: Any, slug: str, svc_name: str) -> str:
     return text
 
 
+def _validate_pids_limit(raw: Any, svc_name: str) -> int:
+    """Caps how many processes a service may start (fork-bomb protection)."""
+    if raw is None:
+        return DEFAULT_PIDS_LIMIT
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise BridgeRequestError(
+            400, f'pids_limit for service "{svc_name}" must be an integer.'
+        )
+    if raw < MIN_PIDS_LIMIT or raw > MAX_PIDS_LIMIT:
+        raise BridgeRequestError(
+            400,
+            f'pids_limit for service "{svc_name}" must be between {MIN_PIDS_LIMIT} and {MAX_PIDS_LIMIT}.',
+        )
+    return raw
+
+
+def _validate_logging(raw: Any, svc_name: str) -> dict[str, Any]:
+    """Forces bounded, rotated container logs so a chatty app cannot fill the disk."""
+    if raw is None:
+        return {
+            "driver": "json-file",
+            "options": {
+                "max-size": DEFAULT_LOG_MAX_SIZE,
+                "max-file": DEFAULT_LOG_MAX_FILE,
+            },
+        }
+    if not isinstance(raw, dict) or set(raw.keys()) - {"driver", "options"}:
+        raise BridgeRequestError(
+            400, f'Invalid logging configuration for service "{svc_name}".'
+        )
+    driver = raw.get("driver", "json-file")
+    if driver not in ALLOWED_LOGGING_DRIVERS:
+        raise BridgeRequestError(
+            400,
+            f'Service "{svc_name}" logging driver must be one of: {", ".join(sorted(ALLOWED_LOGGING_DRIVERS))}.',
+        )
+    options = raw.get("options") or {}
+    if not isinstance(options, dict) or set(options.keys()) - {"max-size", "max-file"}:
+        raise BridgeRequestError(
+            400,
+            f'Service "{svc_name}" logging options may only set max-size and max-file.',
+        )
+    max_size = str(options.get("max-size", DEFAULT_LOG_MAX_SIZE)).strip()
+    m_size = LOG_MAX_SIZE_PATTERN.match(max_size)
+    if not m_size:
+        raise BridgeRequestError(
+            400, f'Invalid logging max-size "{max_size}" for service "{svc_name}".'
+        )
+    size_mb = int(m_size.group(1)) / (1024.0 if m_size.group(2).lower() == "k" else 1.0)
+    if size_mb <= 0 or size_mb > MAX_LOG_SIZE_MB:
+        raise BridgeRequestError(
+            400,
+            f'logging max-size for service "{svc_name}" must be at most {MAX_LOG_SIZE_MB}m.',
+        )
+    max_file = str(options.get("max-file", DEFAULT_LOG_MAX_FILE)).strip()
+    if not max_file.isdigit() or not (1 <= int(max_file) <= MAX_LOG_FILES):
+        raise BridgeRequestError(
+            400,
+            f'logging max-file for service "{svc_name}" must be between 1 and {MAX_LOG_FILES}.',
+        )
+    return {"driver": driver, "options": {"max-size": max_size, "max-file": max_file}}
+
+
 def _validate_no_symlink_volume_source(app_dir: str, rel_path: str, slug: str) -> str:
     real_app_dir = os.path.realpath(app_dir)
     current = real_app_dir
@@ -2152,6 +2226,8 @@ def validate_and_render_compose(
         out_svc["mem_limit"] = _validate_mem_limit(
             svc_cfg.get("mem_limit"), slug, svc_key
         )
+        out_svc["pids_limit"] = _validate_pids_limit(svc_cfg.get("pids_limit"), svc_key)
+        out_svc["logging"] = _validate_logging(svc_cfg.get("logging"), svc_key)
 
         cap_drop = svc_cfg.get("cap_drop")
         if not isinstance(cap_drop, list) or "ALL" not in [
