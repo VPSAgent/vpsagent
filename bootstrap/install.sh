@@ -21,6 +21,12 @@ FORCE_OVERWRITE="false"
 ARG_DOMAIN=""
 ARG_EMAIL=""
 ARG_TAILSCALE="false"
+ARG_NO_SWAP="${VPSAGENT_SKIP_SWAP:-false}"
+
+SWAPFILE_PATH="${VPSAGENT_SWAPFILE:-/swapfile}"
+MEMINFO_PATH="${VPSAGENT_MEMINFO_PATH:-/proc/meminfo}"
+FSTAB_PATH="${VPSAGENT_FSTAB_PATH:-/etc/fstab}"
+SWAP_SYSCTL_PATH="${VPSAGENT_SWAP_SYSCTL_PATH:-/etc/sysctl.d/99-vpsagent-swap.conf}"
 
 TAILSCALE_BACKEND_STATE=""
 TAILSCALE_IP=""
@@ -61,6 +67,10 @@ parse_args() {
         FORCE_OVERWRITE="true"
         shift
         ;;
+      --no-swap)
+        ARG_NO_SWAP="true"
+        shift
+        ;;
       --help|-h)
         cat <<'EOF'
 VPSAgent v2 — One-Command Ubuntu Installer
@@ -71,6 +81,7 @@ Options:
   --tailscale       Install Tailscale and configure private HTTPS without needing a domain
                     (optional env var VPSAGENT_TAILSCALE_AUTHKEY for headless sign-in)
   --force           Overwrite existing config and systemd unit files
+  --no-swap         Do not add a swap file on small (<4 GB RAM) servers
   --help, -h        Show this help text
 EOF
         exit 0
@@ -168,6 +179,67 @@ ensure_repo_checkout() {
   fi
   REPO_ROOT="${VPSAGENT_REPO_DIR}"
   SCRIPT_DIR="${REPO_ROOT}/bootstrap"
+}
+
+# Small VPS plans (1-2 GB RAM) often run out of memory while building apps.
+# Adds a modest swap file once, only when no swap exists and the disk has room.
+ensure_swap() {
+  if [[ "${ARG_NO_SWAP}" == "true" ]]; then
+    log "Skipping swap setup (--no-swap)."
+    return 0
+  fi
+  if [[ -n "$(swapon --show --noheadings 2>/dev/null || true)" ]]; then
+    log "Swap already configured; leaving it unchanged."
+    return 0
+  fi
+  if [[ -e "${SWAPFILE_PATH}" ]]; then
+    log "Warning: ${SWAPFILE_PATH} already exists but is not active swap; leaving it untouched."
+    return 0
+  fi
+
+  local mem_kb
+  mem_kb="$(awk '/^MemTotal:/ {print $2}' "${MEMINFO_PATH}" 2>/dev/null || true)"
+  if [[ -z "${mem_kb}" || ! "${mem_kb}" =~ ^[0-9]+$ ]]; then
+    log "Warning: could not read total memory; skipping swap setup."
+    return 0
+  fi
+  if (( mem_kb >= 4 * 1024 * 1024 )); then
+    log "Server has 4 GB+ RAM; swap not needed."
+    return 0
+  fi
+
+  local swap_mb=1024
+  if (( mem_kb < 2 * 1024 * 1024 )); then
+    swap_mb=2048
+  fi
+
+  local free_mb
+  free_mb="$(df -Pm "$(dirname "${SWAPFILE_PATH}")" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+  if [[ -z "${free_mb}" || ! "${free_mb}" =~ ^[0-9]+$ ]] || (( free_mb < swap_mb + 2048 )); then
+    log "Warning: not enough free disk space for a ${swap_mb} MB swap file; skipping."
+    return 0
+  fi
+
+  log "Adding ${swap_mb} MB swap file at ${SWAPFILE_PATH} (helps app builds on small servers)..."
+  if ! { fallocate -l "${swap_mb}M" "${SWAPFILE_PATH}" 2>/dev/null \
+      || dd if=/dev/zero of="${SWAPFILE_PATH}" bs=1M count="${swap_mb}" status=none; } \
+    || ! chmod 600 "${SWAPFILE_PATH}" \
+    || ! mkswap "${SWAPFILE_PATH}" >/dev/null \
+    || ! swapon "${SWAPFILE_PATH}"; then
+    log "Warning: this server does not allow swap files (common on container-based VPS); continuing without swap."
+    rm -f "${SWAPFILE_PATH}"
+    return 0
+  fi
+
+  if ! awk -v p="${SWAPFILE_PATH}" '$1 == p { found = 1 } END { exit !found }' "${FSTAB_PATH}" 2>/dev/null; then
+    # Never glue our entry onto an existing last line that lacks a trailing newline.
+    if [[ -s "${FSTAB_PATH}" && -n "$(tail -c 1 "${FSTAB_PATH}")" ]]; then
+      printf '\n' >> "${FSTAB_PATH}"
+    fi
+    printf '%s none swap sw 0 0\n' "${SWAPFILE_PATH}" >> "${FSTAB_PATH}"
+  fi
+  printf 'vm.swappiness=10\n' > "${SWAP_SYSCTL_PATH}"
+  sysctl -q -p "${SWAP_SYSCTL_PATH}" >/dev/null 2>&1 || true
 }
 
 detect_public_ip() {
@@ -729,6 +801,7 @@ main() {
   ensure_docker
   ensure_tailscale
   ensure_repo_checkout
+  ensure_swap
   configure_firewall
   prepare_state_and_secrets
   configure_runtime_bridge_service

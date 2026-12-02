@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api, type ApprovalRequest, type AuditEvent } from "../api";
-import { formatFullTime, formatRelativeTime } from "../format";
+import { formatFullTime, formatRelativeTime, formatTimeLeft } from "../format";
 import { PageHeader } from "./PageHeader";
 
 type Risk = ApprovalRequest["riskLevel"];
@@ -155,6 +155,14 @@ export function ApprovalsTab({
                         <span title={formatFullTime(req.createdAt)}>
                           {formatRelativeTime(req.createdAt)}
                         </span>
+                        {req.expiresAt && (
+                          <>
+                            <span className="text-faint">·</span>
+                            <span title={formatFullTime(req.expiresAt)}>
+                              {formatTimeLeft(req.expiresAt)}
+                            </span>
+                          </>
+                        )}
                       </p>
                     </div>
 

@@ -263,6 +263,53 @@ networks:
         with self.assertRaises(rb.BridgeRequestError):
             rb.validate_and_render_compose(sock_compose, "shop-api", app_dir, env_map, None)
 
+    def test_compose_validator_injects_and_bounds_pids_and_log_caps(self) -> None:
+        app_dir = os.path.join(self.apps_root, "caps-app")
+        os.makedirs(app_dir, exist_ok=True)
+        base = """services:
+  app:
+    image: "nginx:alpine"
+    cpus: "0.5"
+    mem_limit: "128m"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - app_net
+networks:
+  app_net:
+    driver: bridge
+"""
+        # Legacy recipes without caps get safe defaults injected.
+        rendered = rb.validate_and_render_compose(base, "caps-app", app_dir, {}, None)
+        app = rendered["services"]["app"]
+        self.assertEqual(app["pids_limit"], rb.DEFAULT_PIDS_LIMIT)
+        self.assertEqual(
+            app["logging"],
+            {"driver": "json-file", "options": {"max-size": "10m", "max-file": "3"}},
+        )
+
+        explicit = base.replace(
+            '    mem_limit: "128m"\n',
+            '    mem_limit: "128m"\n    pids_limit: 64\n    logging:\n      driver: "local"\n      options:\n        max-size: "5m"\n        max-file: "2"\n',
+        )
+        rendered = rb.validate_and_render_compose(explicit, "caps-app", app_dir, {}, None)
+        self.assertEqual(rendered["services"]["app"]["pids_limit"], 64)
+        self.assertEqual(rendered["services"]["app"]["logging"]["driver"], "local")
+
+        bad_variants = [
+            base.replace('    mem_limit: "128m"\n', '    mem_limit: "128m"\n    pids_limit: -1\n'),
+            base.replace('    mem_limit: "128m"\n', '    mem_limit: "128m"\n    pids_limit: 100000\n'),
+            base.replace('    mem_limit: "128m"\n', '    mem_limit: "128m"\n    logging:\n      driver: "syslog"\n'),
+            base.replace('    mem_limit: "128m"\n', '    mem_limit: "128m"\n    logging:\n      driver: "json-file"\n      options:\n        max-size: "5g"\n'),
+            base.replace('    mem_limit: "128m"\n', '    mem_limit: "128m"\n    logging:\n      driver: "json-file"\n      options:\n        max-file: "500"\n'),
+            base.replace('    mem_limit: "128m"\n', '    mem_limit: "128m"\n    logging:\n      driver: "json-file"\n      options:\n        syslog-address: "tcp://1.2.3.4:514"\n'),
+        ]
+        for variant in bad_variants:
+            with self.assertRaises(rb.BridgeRequestError):
+                rb.validate_and_render_compose(variant, "caps-app", app_dir, {}, None)
+
     def test_build_git_succeeds_redacts_logs_and_enforces_timeout_and_missing_dockerfile(self) -> None:
         git_sh, docker_sh = _write_fake_git_and_docker(self.tmp)
         svc = rb.RuntimeService(
