@@ -325,4 +325,61 @@ describe("Fix 2: read-only & app-locked scope boundaries", () => {
       fs.rmSync(h.tmp, { recursive: true, force: true });
     }
   });
+
+  it("blocks stop/disable on critical services at the MCP gateway before queueing approval while allowing restart/status", async () => {
+    const h = createTestHarness();
+    try {
+      const { rawToken } = h.store.createMcpToken({
+        name: "Approval Pass",
+        scope: "approval-required",
+      });
+
+      for (const unit of [
+        "ssh",
+        "SSH.SERVICE",
+        "sshd.socket",
+        "docker.socket",
+        "containerd",
+        "tailscaled",
+        "ufw",
+        "systemd-journald",
+        "systemd-networkd",
+        "systemd-resolved",
+        "networking",
+        "vpsagent-runtime",
+      ]) {
+        for (const action of ["stop", "disable"]) {
+          const res = await mcpCall(h.app, rawToken, "manage_service", {
+            service: unit,
+            action,
+          });
+          expect(res.isError, `expected ${action} ${unit} to be blocked`).toBe(
+            true,
+          );
+          expect(res.text).toMatch(/protected system service/i);
+        }
+      }
+
+      // None of those blocked attempts were queued for approval or executed
+      expect(h.store.listApprovals()).toHaveLength(0);
+      expect(h.getHostOpsCalled()).toBe(0);
+
+      // status and restart remain allowed
+      const statusRes = await mcpCall(h.app, rawToken, "manage_service", {
+        service: "ssh",
+        action: "status",
+      });
+      expect(statusRes.isError).toBe(false);
+
+      const restartRes = await mcpCall(h.app, rawToken, "manage_service", {
+        service: "ssh",
+        action: "restart",
+      });
+      expect(restartRes.isError).toBe(false);
+      expect(JSON.parse(restartRes.text).status).toBe("pending_approval");
+    } finally {
+      h.store.close();
+      fs.rmSync(h.tmp, { recursive: true, force: true });
+    }
+  });
 });

@@ -5310,6 +5310,60 @@ sys.exit(0)
                     svc.read_file({"path": bad_path, "restrictToAppsRoot": True})
                 self.assertEqual(ctx.exception.status_code, 403)
 
+    def test_manage_service_protects_critical_services_from_stop_and_disable(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vpsagent-svc-protect-") as tmp:
+            svc = rb.RuntimeService(
+                apps_root=os.path.join(tmp, "apps"),
+                caddy_apps_dir=os.path.join(tmp, "caddy"),
+                caddy_container="vpsagent-caddy",
+                runtime_token="secret-token-for-unit-test-1234",
+            )
+            ran_cmds: list[list[str]] = []
+
+            def fake_run_cmd(cmd, **_kwargs):
+                ran_cmds.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout="active\n", stderr="")
+
+            svc._run_cmd = fake_run_cmd  # type: ignore[method-assign]
+
+            protected = [
+                "ssh",
+                "SSH.service",
+                "ssh.socket",
+                "sshd",
+                "sshd.service",
+                "sshd.socket",
+                "docker",
+                "DOCKER.SERVICE",
+                "docker.socket",
+                "containerd",
+                "containerd.service",
+                "tailscaled",
+                "ufw",
+                "systemd-journald",
+                "systemd-journald.socket",
+                "systemd-networkd",
+                "systemd-networkd.socket",
+                "systemd-resolved",
+                "networking",
+                "vpsagent-runtime",
+                "vpsagent-runtime.service",
+            ]
+            for unit in protected:
+                for action in ("stop", "disable"):
+                    with self.assertRaises(rb.BridgeRequestError) as ctx:
+                        svc.manage_service({"service": unit, "action": action})
+                    self.assertEqual(ctx.exception.status_code, 403)
+            self.assertEqual(ran_cmds, [])
+
+            # restart, reload, and status stay allowed on protected services
+            for action in ("restart", "reload", "status"):
+                res = svc.manage_service({"service": "ssh.service", "action": action})
+                self.assertTrue(res["ok"])
+            # stopping a non-protected service stays allowed
+            res_nginx = svc.manage_service({"service": "nginx.service", "action": "stop"})
+            self.assertTrue(res_nginx["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

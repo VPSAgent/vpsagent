@@ -73,7 +73,33 @@ SERVICE_UNIT_PATTERN = re.compile(r"^[A-Za-z0-9@._-]{1,128}$")
 ALLOWED_SERVICE_ACTIONS = frozenset(
     {"start", "stop", "restart", "reload", "enable", "disable", "status"}
 )
-PROTECTED_SERVICES = frozenset({"vpsagent-runtime", "vpsagent-runtime.service"})
+PROTECTED_SERVICES = frozenset(
+    {
+        "vpsagent-runtime",
+        "ssh",
+        "sshd",
+        "docker",
+        "containerd",
+        "tailscaled",
+        "ufw",
+        "systemd-journald",
+        "systemd-networkd",
+        "systemd-resolved",
+        "networking",
+        "ssh.socket",
+        "sshd.socket",
+        "docker.socket",
+        "systemd-journald.socket",
+        "systemd-networkd.socket",
+    }
+)
+
+
+def is_protected_service(service: str) -> bool:
+    normalized = service.strip().lower()
+    if normalized.endswith(".service"):
+        normalized = normalized[: -len(".service")]
+    return normalized in PROTECTED_SERVICES
 PROTECTED_DELETE_PATHS = frozenset(
     {
         "/",
@@ -6336,10 +6362,10 @@ class RuntimeService:
                 400,
                 "Field 'action' must be one of: start, stop, restart, reload, enable, disable, status.",
             )
-        if service in PROTECTED_SERVICES and action in ("stop", "disable"):
+        if is_protected_service(service) and action in ("stop", "disable"):
             raise BridgeRequestError(
                 403,
-                f"Cannot {action} protected service '{service}' because it would disconnect VPSAgent.",
+                f"Cannot {action} protected system service '{service}' because it could lock you out or break VPSAgent.",
             )
 
         cmd = ["systemctl", action, service]

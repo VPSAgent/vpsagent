@@ -58,6 +58,37 @@ const BLOCKED_METADATA_HOSTS = new Set([
 const SENSITIVE_FIELD_KEY_PATTERN =
   /^(?:.*(?:secret|password|passwd|passphrase|credential|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|bearer[_-]?token|session[_-]?token|git[_-]?token|github[_-]?token|authorization|database_url|redis_url)|token)$/i;
 
+const PROTECTED_HOST_SERVICES = new Set([
+  "vpsagent-runtime",
+  "ssh",
+  "sshd",
+  "docker",
+  "containerd",
+  "tailscaled",
+  "ufw",
+  "systemd-journald",
+  "systemd-networkd",
+  "systemd-resolved",
+  "networking",
+  "ssh.socket",
+  "sshd.socket",
+  "docker.socket",
+  "systemd-journald.socket",
+  "systemd-networkd.socket",
+]);
+
+/**
+ * Returns true if the given systemd unit name refers to a critical host service
+ * that must never be stopped or disabled by AI tools.
+ */
+export function isProtectedHostService(service: string): boolean {
+  let normalized = service.trim().toLowerCase();
+  if (normalized.endsWith(".service")) {
+    normalized = normalized.slice(0, -".service".length);
+  }
+  return PROTECTED_HOST_SERVICES.has(normalized);
+}
+
 /**
  * Validates that an application slug is safe for folder names,
  * Docker Compose project names, and internal DNS labels.

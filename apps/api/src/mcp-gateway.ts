@@ -12,6 +12,7 @@ import {
   canScopeMutate,
   isBuildTimePublicEnvKey,
   isHostAdminAction,
+  isProtectedHostService,
   isSlugAllowedForToken,
   redactSecrets,
   redactStructuredValue,
@@ -1244,7 +1245,7 @@ function buildServerInstructions(
     `You are connected to VPSAgent as AI pass "${token.name}".`,
     `Permission level: ${scopeDesc}`,
     MCP_SERVER_INSTRUCTIONS,
-    "Tool boundaries: structured file tools (list_files/read_file/write_file/delete_file) are restricted to explicitly allowed directories and block secret files (.env, private keys, VPSAgent DB); manage_service protects vpsagent-runtime. Note: run_host_command executes directly on the host with full shell privileges (gated by approval unless this pass has explicit host-admin scope).",
+    "Tool boundaries: structured file tools (list_files/read_file/write_file/delete_file) are restricted to explicitly allowed directories and block secret files (.env, private keys, VPSAgent DB); manage_service blocks stop/disable on critical host services (ssh/sshd, docker, containerd, tailscaled, ufw, networking, systemd-journald/networkd/resolved, vpsagent-runtime). Note: run_host_command executes directly on the host with full shell privileges (gated by approval unless this pass has explicit host-admin scope).",
   ].join("\n");
 }
 
@@ -2722,6 +2723,23 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
             break;
           }
           const input = ManageHostServiceInputSchema.parse(args);
+          if (
+            (input.action === "stop" || input.action === "disable") &&
+            isProtectedHostService(input.service)
+          ) {
+            store.recordAudit({
+              actor: "agent",
+              actorTokenId: token.id,
+              action: "mcp.blocked_protected_service",
+              targetSlug: null,
+              summary: `Blocked AI pass "${token.name}" from running systemctl ${input.action} on protected service "${input.service}"`,
+              riskLevel: "high",
+            });
+            callResult = toolErr(
+              `Blocked: cannot ${input.action} protected system service "${input.service}" because it could lock you out or break VPSAgent. Restart, reload, and status remain allowed.`,
+            );
+            break;
+          }
           if (input.action === "status") {
             const res = await bridge.manageHostService(input);
             if (!res.ok) {
