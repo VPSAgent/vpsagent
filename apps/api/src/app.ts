@@ -10,6 +10,7 @@ import {
   ApprovalExpiredError,
   ApprovalPayloadMismatchError,
   type ApprovalRequest,
+  ApprovalTokenRevokedError,
   CreateMcpTokenInputSchema,
   type HostLookupFn,
   NotificationChannelSchema,
@@ -361,7 +362,8 @@ function handleError(err: unknown): {
   }
   if (
     err instanceof ApprovalExpiredError ||
-    err instanceof ApprovalPayloadMismatchError
+    err instanceof ApprovalPayloadMismatchError ||
+    err instanceof ApprovalTokenRevokedError
   ) {
     return { status: 409, error: err.message };
   }
@@ -1887,7 +1889,10 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         actorTokenId: record.id,
         action: "mcp.token_created",
         summary: `Created ${record.scope} AI pass "${record.name}" (${record.tokenPrefix}...)`,
-        riskLevel: record.scope === "auto-approve" ? "high" : "medium",
+        riskLevel:
+          record.scope === "host-admin" || record.scope === "auto-approve"
+            ? "high"
+            : "medium",
       });
       return c.json({ token: record, rawToken }, 201);
     } catch (err) {

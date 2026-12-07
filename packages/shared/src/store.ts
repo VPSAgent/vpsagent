@@ -202,9 +202,21 @@ function hashExecutionPayload(serializedJson: string): string {
   return crypto.createHash("sha256").update(serializedJson, "utf8").digest("hex");
 }
 
+/** Thrown when someone tries to decide or execute an approval whose AI pass was revoked or removed. */
+export class ApprovalTokenRevokedError extends Error {
+  constructor(readonly approvalId: string) {
+    super(
+      `Approval "${approvalId}" was cancelled because the AI pass that requested it has been revoked.`,
+    );
+    this.name = "ApprovalTokenRevokedError";
+  }
+}
+
 export const DEFAULT_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
 export const APPROVAL_EXPIRED_NOTE =
   "Expired automatically: no decision was made in time. Ask the agent to request it again.";
+export const APPROVAL_TOKEN_REVOKED_NOTE =
+  "Cancelled: AI pass was revoked.";
 
 const DEFAULT_SETUP_STATE: SetupState = {
   claimed: false,
@@ -1653,10 +1665,34 @@ export class RegistryStore {
     ) {
       throw new ApprovalExpiredError(id);
     }
+    if (
+      existing.status === "rejected" &&
+      existing.decisionNote === APPROVAL_TOKEN_REVOKED_NOTE
+    ) {
+      throw new ApprovalTokenRevokedError(id);
+    }
     if (existing.status !== "pending") {
       throw new Error(
         `Approval "${id}" is already "${existing.status}" and cannot be decided again.`,
       );
+    }
+    if (
+      decision === "approved" &&
+      existing.tokenId &&
+      !this.isMcpTokenActive(existing.tokenId)
+    ) {
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE approval_requests
+           SET status = 'rejected', decided_by = 'system', decision_note = ?, decided_at = ?
+           WHERE id = ? AND status = 'pending'`,
+        )
+        .run(APPROVAL_TOKEN_REVOKED_NOTE, now, id);
+      this.db
+        .prepare("DELETE FROM approval_execution_payloads WHERE approval_id = ?")
+        .run(id);
+      throw new ApprovalTokenRevokedError(id);
     }
     if (decision === "approved" && options?.expectedPayloadSha256) {
       const recordedSha = this.getApprovalExecutionPayloadSha256(id);
@@ -1692,6 +1728,13 @@ export class RegistryStore {
     }
     if (!canScopeMutate(existing.tokenScope)) {
       throw new Error("Read-only approval records cannot be executed.");
+    }
+    if (existing.tokenId && !this.isMcpTokenActive(existing.tokenId)) {
+      this.db
+        .prepare("DELETE FROM approval_execution_payloads WHERE approval_id = ?")
+        .run(id);
+      this.completeApprovalExecution(id, "failed", APPROVAL_TOKEN_REVOKED_NOTE);
+      throw new ApprovalTokenRevokedError(id);
     }
     const res = this.db
       .prepare(
@@ -1954,6 +1997,13 @@ export class RegistryStore {
     });
   }
 
+  isMcpTokenActive(id: string): boolean {
+    const row = this.db
+      .prepare("SELECT revoked_at FROM mcp_tokens WHERE id = ?")
+      .get(id) as { revoked_at: string | null } | undefined;
+    return Boolean(row && row.revoked_at === null);
+  }
+
   revokeMcpToken(id: string): boolean {
     const now = new Date().toISOString();
     const res = this.db
@@ -1961,7 +2011,44 @@ export class RegistryStore {
         "UPDATE mcp_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
       )
       .run(now, id);
-    return Number(res.changes) > 0;
+    if (Number(res.changes) === 0) {
+      return false;
+    }
+
+    const pendingRows = this.db
+      .prepare(
+        "SELECT id, action, target_slug FROM approval_requests WHERE token_id = ? AND status = 'pending'",
+      )
+      .all(id) as Array<{
+      id: string;
+      action: ApprovalActionType;
+      target_slug: string | null;
+    }>;
+
+    if (pendingRows.length > 0) {
+      const rejectStmt = this.db.prepare(
+        `UPDATE approval_requests
+         SET status = 'rejected', decided_by = 'system', decision_note = ?, decided_at = ?
+         WHERE id = ? AND status = 'pending'`,
+      );
+      const dropPayloadStmt = this.db.prepare(
+        "DELETE FROM approval_execution_payloads WHERE approval_id = ?",
+      );
+      for (const row of pendingRows) {
+        rejectStmt.run(APPROVAL_TOKEN_REVOKED_NOTE, now, row.id);
+        dropPayloadStmt.run(row.id);
+        this.recordAudit({
+          actor: "system",
+          actorTokenId: id,
+          action: "approval.cancelled_token_revoked",
+          targetSlug: row.target_slug,
+          summary: `Cancelled pending ${row.action} (${row.id}): AI pass was revoked`,
+          riskLevel: "medium",
+        });
+      }
+    }
+
+    return true;
   }
 
   // ---------------------------------------------------------------------------
