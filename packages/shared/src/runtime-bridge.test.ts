@@ -470,7 +470,11 @@ describe("RuntimeBridge Unix-socket client + bootstrap/runtime-bridge.py", () =>
 
       // Health + Host stats
       const health = await client.health();
-      expect(health).toEqual({ ok: true, service: "vpsagent-runtime" });
+      expect(health).toEqual({
+        ok: true,
+        service: "vpsagent-runtime",
+        hostAdminEnabled: false,
+      });
 
       const stats = await client.getHostStats();
       expect(stats.metrics.cpuCount).toBeGreaterThanOrEqual(1);
