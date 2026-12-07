@@ -635,4 +635,122 @@ describe("Fix 1: exact owner approval review & SHA-256 execution binding", () =>
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("migrates valid legacy plain SHA-256 pending approvals on upgrade while keeping tampered rows rejected", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-legacy-sha-"));
+    const dbPath = path.join(tmp, "registry.sqlite");
+    const secret = "upgrade-migration-encryption-secret";
+    const { DatabaseSync } = await import("node:sqlite");
+    try {
+      const store1 = new RegistryStore(dbPath, { encryptionSecret: secret });
+      const validPayload = { command: "echo upgraded-safely" };
+      const validReq = store1.createApproval({
+        action: "run_host_command",
+        summary: "Run host command",
+        payload: { command: "echo upgraded-safely" },
+        executionPayload: validPayload,
+        requestedBy: "Cursor",
+        tokenScope: "approval-required",
+      });
+      const tamperedReq = store1.createApproval({
+        action: "run_host_command",
+        summary: "Run host command",
+        payload: { command: "echo tampered" },
+        executionPayload: { command: "echo tampered" },
+        requestedBy: "Cursor",
+        tokenScope: "approval-required",
+      });
+      store1.close();
+
+      // Simulate a pre-HMAC database where validReq stored plain SHA-256 and
+      // tamperedReq has a mismatched checksum.
+      const legacyPlainSha = crypto
+        .createHash("sha256")
+        .update(JSON.stringify(validPayload), "utf8")
+        .digest("hex");
+      const rawDb = new DatabaseSync(dbPath);
+      rawDb
+        .prepare(
+          "UPDATE approval_requests SET execution_payload_sha256 = ? WHERE id = ?",
+        )
+        .run(legacyPlainSha, validReq.id);
+      rawDb
+        .prepare(
+          "UPDATE approval_requests SET execution_payload_sha256 = ? WHERE id = ?",
+        )
+        .run("f".repeat(64), tamperedReq.id);
+      rawDb.close();
+
+      // Reopen with the same encryption key (simulating server upgrade).
+      const store2 = new RegistryStore(dbPath, { encryptionSecret: secret });
+      try {
+        const migratedSha = store2.getApprovalExecutionPayloadSha256(validReq.id);
+        expect(migratedSha).toMatch(/^[a-f0-9]{64}$/);
+        expect(migratedSha).not.toBe(legacyPlainSha);
+
+        const peeked = store2.peekApprovalExecutionPayload(validReq.id);
+        expect(peeked?.payload).toEqual(validPayload);
+        expect(peeked?.sha256).toBe(migratedSha);
+
+        const decided = store2.decideApproval(
+          validReq.id,
+          "approved",
+          "owner",
+          undefined,
+          { expectedPayloadSha256: migratedSha! },
+        );
+        expect(decided?.status).toBe("approved");
+        const consumed = store2.consumeApprovalExecutionPayload(validReq.id, {
+          expectedSha256: migratedSha!,
+        });
+        expect(consumed).toEqual(validPayload);
+
+        // Tampered row MUST stay invalid after migration.
+        expect(() => store2.peekApprovalExecutionPayload(tamperedReq.id)).toThrow(
+          /checksum mismatch/i,
+        );
+        expect(() =>
+          store2.consumeApprovalExecutionPayload(tamperedReq.id),
+        ).toThrow(/checksum mismatch/i);
+      } finally {
+        store2.close();
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects malformed expectedPayloadSha256 instead of silently approving without verification", async () => {
+    const { tmp, store, app, claimToken } = createTestHarness();
+    try {
+      const cookie = await claimOwnerSession(app, store, claimToken);
+      const req = store.createApproval({
+        action: "run_host_command",
+        summary: "Run host command",
+        payload: { command: "echo hi" },
+        executionPayload: { command: "echo hi" },
+        requestedBy: "Cursor",
+        tokenScope: "approval-required",
+      });
+
+      const res = await app.request(
+        `https://vps.example.com/api/approvals/${req.id}/approve`,
+        {
+          method: "POST",
+          headers: {
+            cookie,
+            host: "vps.example.com",
+            "x-forwarded-proto": "https",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ expectedPayloadSha256: "not-a-valid-sha" }),
+        },
+      );
+      expect(res.status).toBe(400);
+      expect(store.getApproval(req.id)?.status).toBe("pending");
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

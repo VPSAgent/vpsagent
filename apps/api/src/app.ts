@@ -1881,15 +1881,20 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       let note: string | undefined;
       let asyncDeploy = c.req.query("async") === "true";
       let expectedPayloadSha256: string | undefined;
-      try {
-        const parsed = DecisionBodySchema.parse(await c.req.json());
+      const rawBody = await c.req.text();
+      if (rawBody.trim().length > 0) {
+        let jsonBody: unknown;
+        try {
+          jsonBody = JSON.parse(rawBody);
+        } catch {
+          return c.json({ error: "Invalid JSON body." }, 400);
+        }
+        const parsed = DecisionBodySchema.parse(jsonBody);
         note = parsed.note;
         if (parsed.async) {
           asyncDeploy = true;
         }
         expectedPayloadSha256 = parsed.expectedPayloadSha256;
-      } catch {
-        // Optional body
       }
 
       const decided = store.decideApproval(

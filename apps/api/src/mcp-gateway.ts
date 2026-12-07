@@ -1551,14 +1551,51 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
     | { ok: true; restrictToSlugs?: string[]; restrictToAppsRoot?: boolean }
     | { ok: false; error: ReturnType<typeof toolErr> }
   > {
+    const canReadHostRoots =
+      token.scope === "auto-approve" || token.scope === "host-admin";
+    if (token.allowedSlugs.length === 0 && canReadHostRoots) {
+      return { ok: true };
+    }
+
     const bridgeAppsRoot = await getBridgeHostAppsRoot(bridge);
-    const effectiveAppsRoot = bridgeAppsRoot ?? hostAppsRoot ?? appsRoot;
+    // Re-verify pass status after awaiting bridge health so a pass revoked
+    // mid-request cannot proceed to read or list host files.
+    if (!store.isMcpTokenActive(token.id)) {
+      store.recordAudit({
+        actor: "agent",
+        actorTokenId: token.id,
+        action: "mcp.blocked_revoked_token",
+        targetSlug: null,
+        summary: `Blocked revoked AI pass "${token.name}" from running ${toolName}`,
+        riskLevel: "high",
+      });
+      return {
+        ok: false,
+        error: toolErr(
+          `Permission denied: AI pass "${token.name}" has been revoked.`,
+        ),
+      };
+    }
+
+    // Recognize both the canonical apps root reported by the bridge and the
+    // configured host apps root (in case an ancestor directory is a symlink,
+    // e.g. /var/lib/vpsagent -> /mnt/vpsagent). Pass restrictions are still
+    // forwarded to the bridge so it enforces the real filesystem boundaries.
+    const configuredAppsRoot = hostAppsRoot ?? appsRoot;
+    const recognizedAppsRoots = Array.from(
+      new Set(
+        [bridgeAppsRoot, configuredAppsRoot]
+          .filter((root): root is string => Boolean(root))
+          .map((root) => path.resolve(root)),
+      ),
+    );
 
     if (token.allowedSlugs.length > 0) {
-      if (effectiveAppsRoot) {
-        const resolvedAppsRoot = path.resolve(effectiveAppsRoot);
-        const withinAllowedApp = token.allowedSlugs.some((slug) =>
-          isPathWithinDir(targetPath, path.join(resolvedAppsRoot, slug)),
+      if (recognizedAppsRoots.length > 0) {
+        const withinAllowedApp = recognizedAppsRoots.some((resolvedAppsRoot) =>
+          token.allowedSlugs.some((slug) =>
+            isPathWithinDir(targetPath, path.join(resolvedAppsRoot, slug)),
+          ),
         );
         if (!withinAllowedApp) {
           store.recordAudit({
@@ -1580,29 +1617,26 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
       return { ok: true, restrictToSlugs: token.allowedSlugs };
     }
 
-    const canReadHostRoots =
-      token.scope === "auto-approve" || token.scope === "host-admin";
-    if (!canReadHostRoots) {
-      if (effectiveAppsRoot && !isPathWithinDir(targetPath, effectiveAppsRoot)) {
-        store.recordAudit({
-          actor: "agent",
-          actorTokenId: token.id,
-          action: "mcp.blocked_host_scope",
-          targetSlug: null,
-          summary: `Blocked ${token.scope} AI pass "${token.name}" from running ${toolName} outside apps root`,
-          riskLevel: "high",
-        });
-        return {
-          ok: false,
-          error: toolErr(
-            `Permission denied: "${token.scope}" passes can only read or list files inside the apps directory. Reading host folders (/srv, /opt/apps, /tmp/vpsagent-work) requires an "auto-approve" or "host-admin" pass.`,
-          ),
-        };
-      }
-      return { ok: true, restrictToAppsRoot: true };
+    if (
+      recognizedAppsRoots.length > 0 &&
+      !recognizedAppsRoots.some((root) => isPathWithinDir(targetPath, root))
+    ) {
+      store.recordAudit({
+        actor: "agent",
+        actorTokenId: token.id,
+        action: "mcp.blocked_host_scope",
+        targetSlug: null,
+        summary: `Blocked ${token.scope} AI pass "${token.name}" from running ${toolName} outside apps root`,
+        riskLevel: "high",
+      });
+      return {
+        ok: false,
+        error: toolErr(
+          `Permission denied: "${token.scope}" passes can only read or list files inside the apps directory. Reading host folders (/srv, /opt/apps, /tmp/vpsagent-work) requires an "auto-approve" or "host-admin" pass.`,
+        ),
+      };
     }
-
-    return { ok: true };
+    return { ok: true, restrictToAppsRoot: true };
   }
 
   async function handleMutation(
@@ -1816,6 +1850,12 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
         : DEFAULT_MCP_PROTOCOL_VERSION;
       const dashboardUrl = buildActiveHttpsDashboardUrl(store);
       const hostAdminEnabled = await isHostAdminEnabled(bridge);
+      if (!store.isMcpTokenActive(token.id)) {
+        return c.json(
+          jsonRpcError(id, -32001, "AI pass has been revoked."),
+          401,
+        );
+      }
       c.header("MCP-Protocol-Version", negotiatedVersion);
       if (sessionStore) {
         c.header("Mcp-Session-Id", sessionStore.create(token.id));

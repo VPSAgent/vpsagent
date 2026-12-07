@@ -962,4 +962,104 @@ describe("Fix 2: read-only & app-locked scope boundaries", () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("recognizes both configured symlinked host apps root and canonical bridge apps root", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-symlink-root-"));
+    const configuredHostAppsRoot = "/var/lib/vpsagent/apps";
+    const canonicalBridgeAppsRoot = "/mnt/storage/vpsagent/apps";
+    const store = new RegistryStore(":memory:", {
+      encryptionSecret: "symlink-root-encryption-secret",
+    });
+    try {
+      const listCalls: RuntimeListFilesInput[] = [];
+      const readCalls: RuntimeReadFileInput[] = [];
+      const bridge = {
+        async health() {
+          return {
+            ok: true,
+            service: "mock-bridge",
+            hostAdminEnabled: false,
+            appsRoot: canonicalBridgeAppsRoot,
+          };
+        },
+        async listHostFiles(input: RuntimeListFilesInput) {
+          listCalls.push(input);
+          return { path: input.path, entries: [], truncated: false };
+        },
+        async readHostFile(input: RuntimeReadFileInput) {
+          readCalls.push(input);
+          return {
+            path: input.path,
+            content: "hello from symlinked root\n",
+            sizeBytes: 26,
+            totalLines: 1,
+            startLine: 1,
+            endLine: 1,
+            truncated: false,
+          };
+        },
+      } as unknown as RuntimeBridge;
+
+      const { app } = createVpsAgentApp({
+        store,
+        bridge,
+        appsRoot: "/var/lib/vpsagent/apps",
+        hostAppsRoot: configuredHostAppsRoot,
+        sessionSecret: "symlink-root-session-secret-32-ok",
+        claimToken: "symlink-root-claim",
+        trustProxy: true,
+        isLocalListener: false,
+        defaultPeerIp: "172.18.0.2",
+      });
+      store.updateSetupState({
+        claimed: true,
+        domain: "vps.example.com",
+        httpsActive: true,
+        tlsStatus: "active",
+      });
+
+      const locked = store.createMcpToken({
+        name: "Blog Symlink Pass",
+        scope: "read-only",
+        allowedSlugs: ["blog"],
+      });
+      const unlockedRo = store.createMcpToken({
+        name: "Unlocked RO Symlink Pass",
+        scope: "read-only",
+      });
+
+      // Both configured alias path and canonical realpath work, and restrictions are still forwarded
+      const aliasRead = await mcpCall(app, locked.rawToken, "read_file", {
+        path: `${configuredHostAppsRoot}/blog/index.html`,
+      });
+      expect(aliasRead.isError).toBe(false);
+      expect(readCalls.at(-1)?.restrictToSlugs).toEqual(["blog"]);
+
+      const canonicalRead = await mcpCall(app, locked.rawToken, "read_file", {
+        path: `${canonicalBridgeAppsRoot}/blog/index.html`,
+      });
+      expect(canonicalRead.isError).toBe(false);
+      expect(readCalls.at(-1)?.restrictToSlugs).toEqual(["blog"]);
+
+      const aliasList = await mcpCall(app, unlockedRo.rawToken, "list_files", {
+        path: `${configuredHostAppsRoot}/blog`,
+      });
+      expect(aliasList.isError).toBe(false);
+      expect(listCalls.at(-1)?.restrictToAppsRoot).toBe(true);
+
+      // Other apps remain blocked via both paths
+      const deniedAliasOther = await mcpCall(app, locked.rawToken, "read_file", {
+        path: `${configuredHostAppsRoot}/billing/secret.txt`,
+      });
+      expect(deniedAliasOther.isError).toBe(true);
+
+      const deniedCanonicalOther = await mcpCall(app, locked.rawToken, "read_file", {
+        path: `${canonicalBridgeAppsRoot}/billing/secret.txt`,
+      });
+      expect(deniedCanonicalOther.isError).toBe(true);
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

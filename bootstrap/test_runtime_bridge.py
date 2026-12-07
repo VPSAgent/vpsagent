@@ -5636,6 +5636,68 @@ sys.exit(0)
             rc_link = rb.main(["--set-host-admin", "on", "--env-file", env_link])
             self.assertEqual(rc_link, 1)
 
+    def test_fifo_nonblocking_and_narrow_file_allowlist(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vpsagent-fifo-narrow-") as tmp:
+            apps_root = os.path.join(tmp, "apps")
+            caddy_dir = os.path.join(tmp, "caddy", "apps.d")
+            blog_public = os.path.join(apps_root, "blog", "public")
+            blog_private = os.path.join(apps_root, "blog", "private.txt")
+            outside_file = os.path.join(tmp, "outside.txt")
+            os.makedirs(blog_public, exist_ok=True)
+            os.makedirs(caddy_dir, exist_ok=True)
+            index_file = os.path.join(blog_public, "index.html")
+            Path(index_file).write_text("<h1>hello</h1>\n", encoding="utf-8")
+            Path(blog_private).write_text("private\n", encoding="utf-8")
+            Path(outside_file).write_text("outside\n", encoding="utf-8")
+
+            # Create a named pipe (FIFO) with no writer inside blog/public
+            fifo_path = os.path.join(blog_public, "stall.pipe")
+            os.mkfifo(fifo_path)
+
+            # Configure an allowlist narrower than the app folder itself
+            svc = rb.RuntimeService(
+                apps_root=apps_root,
+                caddy_apps_dir=caddy_dir,
+                caddy_container="vpsagent-caddy",
+                runtime_token="fifo-narrow-runtime-token-123456",
+                allowed_file_roots=[blog_public],
+            )
+
+            # Reading a named pipe must fail fast with 400 rather than blocking
+            t0 = time.monotonic()
+            with self.assertRaises(rb.BridgeRequestError) as cm_fifo:
+                svc.read_file({"path": fifo_path, "restrictToSlugs": ["blog"]})
+            elapsed = time.monotonic() - t0
+            self.assertEqual(cm_fifo.exception.status_code, 400)
+            self.assertLess(elapsed, 2.0)
+
+            # Scoped list_files and read_file inside the narrower allowlist succeed
+            listed = svc.list_files({"path": blog_public, "restrictToSlugs": ["blog"]})
+            names = [entry["name"] for entry in listed["entries"]]
+            self.assertIn("index.html", names)
+
+            read_slug = svc.read_file(
+                {"path": index_file, "restrictToSlugs": ["blog"]}
+            )
+            self.assertEqual(read_slug["content"], "<h1>hello</h1>")
+
+            read_apps = svc.read_file(
+                {"path": index_file, "restrictToAppsRoot": True}
+            )
+            self.assertEqual(read_apps["content"], "<h1>hello</h1>")
+
+            # Files inside blog but outside the narrower host allowlist stay blocked
+            with self.assertRaises(rb.BridgeRequestError) as cm_priv:
+                svc.read_file({"path": blog_private, "restrictToSlugs": ["blog"]})
+            self.assertEqual(cm_priv.exception.status_code, 403)
+
+            # Symlinks inside blog/public escaping outside stay blocked
+            escape_link = os.path.join(blog_public, "escape.txt")
+            os.symlink(outside_file, escape_link)
+            with self.assertRaises(rb.BridgeRequestError) as cm_esc:
+                svc.read_file({"path": escape_link, "restrictToSlugs": ["blog"]})
+            self.assertEqual(cm_esc.exception.status_code, 403)
+
 
 if __name__ == "__main__":
     unittest.main()

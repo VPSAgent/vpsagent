@@ -200,6 +200,10 @@ export class ApprovalPayloadMismatchError extends Error {
   }
 }
 
+function hashLegacyExecutionPayload(serializedJson: string): string {
+  return crypto.createHash("sha256").update(serializedJson, "utf8").digest("hex");
+}
+
 function hashExecutionPayload(
   serializedJson: string,
   encryptionKey: Buffer | null,
@@ -211,7 +215,7 @@ function hashExecutionPayload(
       .update(serializedJson, "utf8")
       .digest("hex");
   }
-  return crypto.createHash("sha256").update(serializedJson, "utf8").digest("hex");
+  return hashLegacyExecutionPayload(serializedJson);
 }
 
 function timingSafeHexMatch(a: string, b: string): boolean {
@@ -537,26 +541,44 @@ export class RegistryStore {
   }
 
   private backfillApprovalPayloadChecksums(): void {
-    const missing = this.db
+    const rows = this.db
       .prepare(
-        `SELECT a.id, p.payload_enc
+        `SELECT a.id, a.execution_payload_sha256, p.payload_enc
          FROM approval_requests a
-         JOIN approval_execution_payloads p ON p.approval_id = a.id
-         WHERE a.execution_payload_sha256 IS NULL`,
+         JOIN approval_execution_payloads p ON p.approval_id = a.id`,
       )
-      .all() as Array<{ id: string; payload_enc: string }>;
-    if (missing.length === 0) {
+      .all() as Array<{
+      id: string;
+      execution_payload_sha256: string | null;
+      payload_enc: string;
+    }>;
+    if (rows.length === 0) {
       return;
     }
     const update = this.db.prepare(
       "UPDATE approval_requests SET execution_payload_sha256 = ? WHERE id = ?",
     );
-    for (const row of missing) {
+    for (const row of rows) {
       try {
         const serialized = decryptValue(row.payload_enc, this.encryptionKey);
-        update.run(hashExecutionPayload(serialized, this.encryptionKey), row.id);
+        const currentMac = hashExecutionPayload(serialized, this.encryptionKey);
+        if (row.execution_payload_sha256 === null) {
+          update.run(currentMac, row.id);
+        } else if (
+          this.encryptionKey &&
+          !timingSafeHexMatch(row.execution_payload_sha256, currentMac) &&
+          timingSafeHexMatch(
+            row.execution_payload_sha256,
+            hashLegacyExecutionPayload(serialized),
+          )
+        ) {
+          // One-time migration from legacy unkeyed SHA-256 checksums to keyed
+          // HMAC-SHA256 only after verifying the legacy checksum matches the
+          // decrypted payload. Tampered/mismatched rows stay invalid.
+          update.run(currentMac, row.id);
+        }
       } catch {
-        // Leave NULL so execution refuses to run an undecryptable legacy payload.
+        // Leave row untouched so undecryptable/tampered payloads remain rejected.
       }
     }
   }

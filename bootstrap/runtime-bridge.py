@@ -5900,25 +5900,43 @@ class RuntimeService:
         resolved = self._assert_allowed_file_path(
             target_path, restricted_roots=restricted_roots
         )
-        candidate_roots = (
-            restricted_roots if restricted_roots is not None else self.allowed_file_roots
-        )
-        base_root: str | None = None
-        for root in candidate_roots:
-            if self._is_within_roots(resolved, [root]) and self._is_within_allowed_roots(
-                root
-            ):
-                base_root = root
-                break
-        if base_root is None:
+        matching_allowed = [
+            root
+            for root in self.allowed_file_roots
+            if self._is_within_roots(resolved, [root])
+        ]
+        if not matching_allowed:
             raise BridgeRequestError(
                 403,
                 f"Path '{target_path}' is outside the allowed file scope.",
             )
+        allowed_root = max(matching_allowed, key=len)
 
-        # If base_root is an app folder inside apps_root, anchor at real_apps_root and
-        # traverse into the app slug directory with O_NOFOLLOW so an app-directory symlink
-        # swap cannot redirect the anchor itself.
+        if restricted_roots is not None:
+            matching_restricted = [
+                root
+                for root in restricted_roots
+                if self._is_within_roots(resolved, [root])
+            ]
+            if not matching_restricted:
+                raise BridgeRequestError(
+                    403,
+                    f"Path '{target_path}' is outside the allowed file scope.",
+                )
+            pass_root = max(matching_restricted, key=len)
+            # Both allowed_root and pass_root are canonical ancestors of resolved;
+            # pick the deeper one as their intersection.
+            base_root = (
+                pass_root if len(pass_root) >= len(allowed_root) else allowed_root
+            )
+        else:
+            base_root = allowed_root
+
+        # When restricted_roots is active and base_root lies inside real_apps_root
+        # (either an app folder or a narrower allowlisted subfolder inside it),
+        # anchor at real_apps_root and traverse through the app slug and all
+        # intermediate components with O_NOFOLLOW so symlink swaps cannot redirect
+        # the anchor itself.
         real_apps_root = os.path.realpath(self.apps_root)
         anchor_dir = base_root
         prefix_parts: list[str] = []
@@ -5946,6 +5964,7 @@ class RuntimeService:
         base_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
         dir_flags = base_flags | getattr(os, "O_DIRECTORY", 0)
         nofollow_flag = getattr(os, "O_NOFOLLOW", 0)
+        nonblock_flag = getattr(os, "O_NONBLOCK", 0)
 
         try:
             cur_fd = os.open(anchor_dir, dir_flags)
@@ -5977,7 +5996,7 @@ class RuntimeService:
                 if not is_last or expect_dir:
                     flags = dir_flags | nofollow_flag
                 else:
-                    flags = base_flags | nofollow_flag
+                    flags = base_flags | nofollow_flag | nonblock_flag
                 try:
                     next_fd = os.open(part, flags, dir_fd=cur_fd)
                 except OSError as exc:
@@ -5995,6 +6014,11 @@ class RuntimeService:
                         raise BridgeRequestError(
                             400,
                             f"Path is not a directory: {target_path}",
+                        ) from exc
+                    if exc.errno == errno.ENXIO:
+                        raise BridgeRequestError(
+                            400,
+                            f"Path is not a regular file: {target_path}",
                         ) from exc
                     if exc.errno in (errno.EACCES, errno.EPERM):
                         raise BridgeRequestError(
@@ -6045,6 +6069,7 @@ class RuntimeService:
                 403, f"Refusing to delete an allowed root directory: {abs_path}"
             )
         self._assert_not_secret_file(abs_path)
+        self._assert_not_secret_file(resolved)
         return resolved
 
     def _run_cmd_bounded(

@@ -355,4 +355,129 @@ describe("Fix 3: pass revocation cancels pending approvals & risk levels", () =>
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("blocks in-flight read_file and list_files if the AI pass is revoked while awaiting bridge health", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-file-revoke-race-"));
+    const store = new RegistryStore(":memory:", {
+      encryptionSecret: "file-revoke-race-secret",
+    });
+    try {
+      let readCalls = 0;
+      let listCalls = 0;
+      let tokenIdToRevoke: string | null = null;
+      const bridge = {
+        async health() {
+          if (tokenIdToRevoke) {
+            store.revokeMcpToken(tokenIdToRevoke);
+          }
+          return {
+            ok: true,
+            service: "mock-bridge",
+            hostAdminEnabled: false,
+            appsRoot: tmp,
+          };
+        },
+        async readHostFile() {
+          readCalls += 1;
+          return {
+            path: `${tmp}/blog/index.html`,
+            content: "secret",
+            sizeBytes: 6,
+            totalLines: 1,
+            startLine: 1,
+            endLine: 1,
+            truncated: false,
+          };
+        },
+        async listHostFiles() {
+          listCalls += 1;
+          return { path: `${tmp}/blog`, entries: [], truncated: false };
+        },
+      } as unknown as RuntimeBridge;
+
+      const { app } = createVpsAgentApp({
+        store,
+        bridge,
+        appsRoot: tmp,
+        sessionSecret: "file-revoke-session-secret-32-ok",
+        claimToken: "file-revoke-claim",
+        trustProxy: true,
+        isLocalListener: false,
+        defaultPeerIp: "172.18.0.2",
+      });
+      store.updateSetupState({
+        claimed: true,
+        domain: "vps.example.com",
+        httpsActive: true,
+        tlsStatus: "active",
+      });
+
+      const passRead = store.createMcpToken({
+        name: "Revoked During Read",
+        scope: "read-only",
+        allowedSlugs: ["blog"],
+      });
+      tokenIdToRevoke = passRead.record.id;
+
+      const readRes = await app.request("https://vps.example.com/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${passRead.rawToken}`,
+          host: "vps.example.com",
+          "x-forwarded-proto": "https",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "read_file",
+            arguments: { path: `${tmp}/blog/index.html` },
+          },
+        }),
+      });
+      const readRpc = (await readRes.json()) as {
+        result: { isError?: boolean; content: Array<{ text: string }> };
+      };
+      expect(readRpc.result.isError).toBe(true);
+      expect(readRpc.result.content[0]?.text).toMatch(/revoked/i);
+      expect(readCalls).toBe(0);
+
+      const passList = store.createMcpToken({
+        name: "Revoked During List",
+        scope: "read-only",
+        allowedSlugs: ["blog"],
+      });
+      tokenIdToRevoke = passList.record.id;
+
+      const listRes = await app.request("https://vps.example.com/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${passList.rawToken}`,
+          host: "vps.example.com",
+          "x-forwarded-proto": "https",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "list_files",
+            arguments: { path: `${tmp}/blog` },
+          },
+        }),
+      });
+      const listRpc = (await listRes.json()) as {
+        result: { isError?: boolean; content: Array<{ text: string }> };
+      };
+      expect(listRpc.result.isError).toBe(true);
+      expect(listRpc.result.content[0]?.text).toMatch(/revoked/i);
+      expect(listCalls).toBe(0);
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
