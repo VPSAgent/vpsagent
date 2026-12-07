@@ -14,10 +14,12 @@
 | Permission Level | Best For |
 | :--- | :--- |
 | **`read-only`** | Auditing, checking logs, reading server health, or inspecting repos without changing anything. |
-| **`approval-required`** *(Recommended)* | Everyday use — your AI can inspect everything, and any change waits for your **Approve** click. |
-| **`safe-auto-deploy`** | Fast iteration — your AI can deploy, rebuild, restart, and set domains/env right away, while `delete_app` and host-level commands still wait for your approval. |
-| **`auto-approve`** | Trusted app automation — all isolated app actions (including `delete_app`) run immediately; host-level commands still require approval. |
-| **`host-admin`** | Full server administration — allows immediate execution of host-level tools (`run_host_command`, `write_file`, `delete_file`, `manage_service`, `docker_cleanup`). |
+| **`approval-required`** *(Recommended)* | Everyday use — your AI can inspect everything, and any app change waits for your **Approve** click. |
+| **`safe-auto-deploy`** | Fast iteration — your AI can deploy, rebuild, restart, and set domains/env right away, while `delete_app` still waits for your approval. |
+| **`auto-approve`** | Trusted app automation — all isolated app actions (including `delete_app`) run immediately; host-level admin actions are blocked while host administration is off (and require approval if you turn host administration on). |
+| **`host-admin`** *(Off by default)* | Full server administration — unavailable until you explicitly enable host administration over SSH (`sudo python3 /var/lib/vpsagent/runtime-bridge.py --set-host-admin on && sudo systemctl restart vpsagent-runtime`, or `install.sh --enable-host-admin`). When enabled, allows immediate execution of host-level tools (`run_host_command`, `write_file`, `delete_file`, `manage_service`, `docker_cleanup`). |
+
+> **Note on Host Administration:** Host administration is **turned off by default** inside the host Runtime Bridge so AI tools can manage apps safely without root host access. While it is off, host-admin tool calls return a clear error instead of queueing an approval, and **Full admin** cannot be selected in the dashboard. See [Operations Guide → Turning Host Administration On or Off](06-api-and-operations.md#turning-host-administration-on-or-off) if you want to enable it.
 
 5. *(Optional)* Enter **Allowed Apps** (comma-separated slugs like `my-blog, api-v2`) to lock the pass to only those apps.
 6. Copy the generated `vpsmcp_...` token immediately — **for your security, it is shown only once.**

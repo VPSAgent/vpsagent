@@ -20,7 +20,14 @@ Think of your server like an apartment building:
 
 ## 2. System Architecture
 
-Notice that **`vpsagent-core` never mounts `/var/run/docker.sock`**. Even if an app or the web container were ever compromised, it cannot directly control Docker or the host. All host operations pass through the Runtime Bridge over a Unix socket (`runtime.sock`) authenticated with `VPSAGENT_RUNTIME_TOKEN`.
+`vpsagent-core` **never mounts `/var/run/docker.sock`** and **never mounts `/var/lib/vpsagent/.env`**. All Docker, Caddy, and host operations pass through the host `vpsagent-runtime` daemon (`runtime-bridge.py`) over a Unix socket (`runtime.sock`) authenticated with `VPSAGENT_RUNTIME_TOKEN`.
+
+**Important boundary (what happens if `vpsagent-core` is compromised):**
+AI Visitor Pass scopes (`read-only`, `approval-required`, etc.) and the approval queue are enforced inside `vpsagent-core` to constrain *external AI agents*. If an attacker compromised the `vpsagent-core` container itself, they would hold `runtime.sock` and `VPSAGENT_RUNTIME_TOKEN`. To limit that blast radius, **host administration is turned OFF by default inside the host `vpsagent-runtime` service** (`VPSAGENT_ENABLE_HOST_ADMIN=false` in `/var/lib/vpsagent/.env`, which `vpsagent-core` cannot read or edit) and can only be turned on from the server itself over SSH.
+
+With host administration off (the default):
+- **Blocked by the host Runtime Bridge:** running host shell commands (`/v1/host/exec`), writing or deleting host files (`/v1/host/files/write`, `/v1/host/files/delete`), changing systemd services (`/v1/host/services/manage` for anything other than `status`), and pruning host Docker resources (`/v1/host/docker/cleanup`). `vpsagent-core` also has no route or mount that can flip `VPSAGENT_ENABLE_HOST_ADMIN` or edit `/etc/systemd/system/vpsagent-runtime.service`.
+- **What a compromised `vpsagent-core` CAN still do:** use the remaining Runtime Bridge routes to build, start, stop, remove, roll back, and run commands inside Locked Apartment app containers (still subject to the bridge's Compose validator — no Docker socket, `cap_drop: ALL`, `no-new-privileges`, no arbitrary host bind mounts); change Caddy web routes for apps and the dashboard; read non-secret files in allowed host directories (`/var/lib/vpsagent/apps`, `/srv`, `/opt/apps`, `/tmp/vpsagent-work` — `.env`, keys, and DB files stay blocked) and view host metrics/service status; start a VPSAgent self-update from the configured release/Git source; download app/core backups (which exclude `.env` files); manage Tailscale connection/Serve routing; and read or modify the SQLite registry, app data, and encrypted app secrets inside its own mounted volumes (`./data`, `./config`, `./apps`).
 
 ```mermaid
 flowchart TB
@@ -95,13 +102,20 @@ Every app deployed through VPSAgent (whether from a Docker image or a GitHub rep
 
 Every AI key you create is a **Visitor Pass** with one of five permission levels, plus an optional list of **allowed app slugs** (`allowedSlugs`) so you can restrict an AI to specific apps only.
 
-| Visitor Pass Level | Read / Inspect | App Deploy / Restart / Env / Domain | Delete App | Host Admin (`run_host_command`, `write_file`, `manage_service`, `docker_cleanup`, `delete_file`) |
-| :--- | :---: | :---: | :---: | :---: |
-| **`read-only`** | Allowed | Blocked | Blocked | Blocked |
-| **`approval-required`** *(Recommended)* | Allowed | Queued for 1-click Approval | Queued for 1-click Approval | Queued for 1-click Approval |
-| **`safe-auto-deploy`** | Allowed | Runs immediately | Queued for 1-click Approval | Queued for 1-click Approval |
-| **`auto-approve`** | Allowed | Runs immediately | Runs immediately | Queued for 1-click Approval |
-| **`host-admin`** | Allowed | Runs immediately | Runs immediately | Runs immediately |
+**Host administration is OFF by default** on the server (`VPSAGENT_ENABLE_HOST_ADMIN=false`). While it is off, all five host-admin actions (`run_host_command`, `write_file`, `delete_file`, non-status `manage_service`, and `docker_cleanup`) are refused by both the gateway and the host Runtime Bridge (never queued for approval), and creating new `host-admin` passes is disabled. Existing `host-admin` passes keep working for isolated app actions. Read-only host tools (`list_files`, `read_file`, `list_services`, and `manage_service` with `action: "status"`) continue working within pass boundaries. See [Operations Guide → Host Administration Switch](06-api-and-operations.md#turning-host-administration-on-or-off) to enable it over SSH.
+
+| Visitor Pass Level | Read / Inspect (Apps Root) | Read Host Folders (`/srv`, `/opt/apps`, `/tmp/vpsagent-work`) | App Deploy / Restart / Env / Domain | Delete App | Host Admin (`run_host_command`, `write_file`, `delete_file`, non-status `manage_service`, `docker_cleanup`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`read-only`** | Allowed | Blocked | Blocked | Blocked | Blocked |
+| **`approval-required`** *(Recommended)* | Allowed | Blocked | Queued for 1-click Approval | Queued for 1-click Approval | Blocked while host admin is off; queued for Approval when enabled |
+| **`safe-auto-deploy`** | Allowed | Blocked | Runs immediately | Queued for 1-click Approval | Blocked while host admin is off; queued for Approval when enabled |
+| **`auto-approve`** | Allowed | Allowed | Runs immediately | Runs immediately | Blocked while host admin is off; queued for Approval when enabled |
+| **`host-admin`** *(Only creatable when host admin is enabled)* | Allowed | Allowed | Runs immediately | Runs immediately | Blocked while host admin is off; runs immediately when enabled |
+
+**App-Locked Passes (`allowedSlugs` non-empty):**
+- Denied **all** host-level tools (`run_host_command`, `write_file`, `delete_file`, `manage_service`, `docker_cleanup`, and `list_services`), even if created with `host-admin` scope.
+- `read_file` and `list_files` are restricted strictly to the allowed apps' own directories (enforced with symlink-resolving `realpath` checks in the Host Runtime Bridge).
+- `get_audit_history`, `list_approvals`, `list_apps`, `list_deployments`, `get_host_health`, `get_server_info`, and all three MCP resources (`vpsagent://apps/list`, `vpsagent://audit/recent`, `vpsagent://server/overview`) only return records and counts belonging to the pass's allowed apps (excluding global host events, other apps, and private owner setup details).
 
 ```mermaid
 flowchart TD

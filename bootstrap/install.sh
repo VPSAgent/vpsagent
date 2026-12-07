@@ -22,6 +22,7 @@ ARG_DOMAIN=""
 ARG_EMAIL=""
 ARG_TAILSCALE="false"
 ARG_NO_SWAP="${VPSAGENT_SKIP_SWAP:-false}"
+ARG_HOST_ADMIN=""
 
 SWAPFILE_PATH="${VPSAGENT_SWAPFILE:-/swapfile}"
 MEMINFO_PATH="${VPSAGENT_MEMINFO_PATH:-/proc/meminfo}"
@@ -71,18 +72,38 @@ parse_args() {
         ARG_NO_SWAP="true"
         shift
         ;;
+      --enable-host-admin)
+        if [[ "${ARG_HOST_ADMIN}" == "false" ]]; then
+          echo "Error: cannot use --enable-host-admin and --disable-host-admin together." >&2
+          exit 1
+        fi
+        ARG_HOST_ADMIN="true"
+        shift
+        ;;
+      --disable-host-admin)
+        if [[ "${ARG_HOST_ADMIN}" == "true" ]]; then
+          echo "Error: cannot use --enable-host-admin and --disable-host-admin together." >&2
+          exit 1
+        fi
+        ARG_HOST_ADMIN="false"
+        shift
+        ;;
       --help|-h)
         cat <<'EOF'
 VPSAgent v2 — One-Command Ubuntu Installer
 
 Options:
-  --domain <host>   Optional dashboard domain for automatic HTTPS (e.g. vps.yourdomain.com)
-  --email <email>   Optional Let's Encrypt notice email
-  --tailscale       Install Tailscale and configure private HTTPS without needing a domain
-                    (optional env var VPSAGENT_TAILSCALE_AUTHKEY for headless sign-in)
-  --force           Overwrite existing config and systemd unit files
-  --no-swap         Do not add a swap file on small (<4 GB RAM) servers
-  --help, -h        Show this help text
+  --domain <host>       Optional dashboard domain for automatic HTTPS (e.g. vps.yourdomain.com)
+  --email <email>       Optional Let's Encrypt notice email
+  --tailscale           Install Tailscale and configure private HTTPS without needing a domain
+                        (optional env var VPSAGENT_TAILSCALE_AUTHKEY for headless sign-in)
+  --enable-host-admin   Allow host-level admin actions (host shell commands, file writes/deletes,
+                        service changes, Docker cleanup). Off by default.
+  --disable-host-admin  Turn off host-level admin actions (default). Re-running without either
+                        flag keeps your previous choice.
+  --force               Overwrite existing config and systemd unit files
+  --no-swap             Do not add a swap file on small (<4 GB RAM) servers
+  --help, -h            Show this help text
 EOF
         exit 0
         ;;
@@ -282,6 +303,9 @@ write_core_caddy_route() {
 # Managed by VPSAgent Installer / Host Runtime Bridge (Core Dashboard & MCP)
 ${ARG_DOMAIN} {
 ${tls_line}	encode zstd gzip
+	request_body {
+		max_size 2MB
+	}
 	handle /mcp {
 		reverse_proxy vpsagent-core:3001
 	}
@@ -336,6 +360,10 @@ prepare_state_and_secrets() {
 
   PUBLIC_IP="$(detect_public_ip || true)"
   ENV_FILE="${VPSAGENT_ROOT}/.env"
+  local existing_host_admin=""
+  if [[ -f "${ENV_FILE}" ]]; then
+    existing_host_admin="$(awk -F= '/^VPSAGENT_ENABLE_HOST_ADMIN=/{print $2; exit}' "${ENV_FILE}" || true)"
+  fi
 
   if [[ ! -f "${ENV_FILE}" || "${FORCE_OVERWRITE}" == "true" ]]; then
     RUNTIME_TOKEN="$(openssl rand -hex 32)"
@@ -344,6 +372,7 @@ prepare_state_and_secrets() {
     CLAIM_TOKEN="$(openssl rand -hex 18)"
     DOMAIN_VAL="${ARG_DOMAIN:-localhost}"
     EMAIL_VAL="${ARG_EMAIL:-admin@example.com}"
+    HOST_ADMIN_VAL="${ARG_HOST_ADMIN:-${existing_host_admin:-false}}"
 
     cat > "${ENV_FILE}" <<EOF
 VPSAGENT_REPO_DIR=${REPO_ROOT}
@@ -359,6 +388,7 @@ VPSAGENT_APPS_ROOT=${VPSAGENT_ROOT}/apps
 VPSAGENT_CADDY_CORE_DIR=${VPSAGENT_ROOT}/caddy/core.d
 VPSAGENT_CADDY_APPS_DIR=${VPSAGENT_ROOT}/caddy/apps.d
 VPSAGENT_CADDY_CONTAINER=vpsagent-caddy
+VPSAGENT_ENABLE_HOST_ADMIN=${HOST_ADMIN_VAL}
 EOF
     chmod 600 "${ENV_FILE}"
   else
@@ -369,6 +399,11 @@ EOF
     upsert_env_var "${ENV_FILE}" "VPSAGENT_REPO_DIR" "${REPO_ROOT}"
     if ! grep -q '^VPSAGENT_CADDY_CORE_DIR=' "${ENV_FILE}"; then
       upsert_env_var "${ENV_FILE}" "VPSAGENT_CADDY_CORE_DIR" "${VPSAGENT_ROOT}/caddy/core.d"
+    fi
+    if [[ -n "${ARG_HOST_ADMIN}" ]]; then
+      upsert_env_var "${ENV_FILE}" "VPSAGENT_ENABLE_HOST_ADMIN" "${ARG_HOST_ADMIN}"
+    elif ! grep -q '^VPSAGENT_ENABLE_HOST_ADMIN=' "${ENV_FILE}"; then
+      upsert_env_var "${ENV_FILE}" "VPSAGENT_ENABLE_HOST_ADMIN" "false"
     fi
   fi
 

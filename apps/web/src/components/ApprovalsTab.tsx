@@ -1,5 +1,10 @@
 import { useState } from "react";
-import { api, type ApprovalRequest, type AuditEvent } from "../api";
+import {
+  api,
+  type ApprovalExecutionReview,
+  type ApprovalRequest,
+  type AuditEvent,
+} from "../api";
 import { formatFullTime, formatRelativeTime, formatTimeLeft } from "../format";
 import { PageHeader } from "./PageHeader";
 
@@ -35,18 +40,75 @@ function formatValue(value: unknown): string {
 }
 
 /** The exact request, as a readable list instead of raw JSON. */
-function RequestDetails({ payload }: { payload: Record<string, unknown> }) {
-  const entries = Object.entries(payload ?? {});
-  if (entries.length === 0) return null;
+function RequestDetails({
+  payload,
+  executionReview,
+}: {
+  payload: Record<string, unknown>;
+  executionReview?: ApprovalExecutionReview;
+}) {
+  const hiddenKeys = new Set<string>();
+  if (executionReview) {
+    if (
+      executionReview.kind === "host_command" ||
+      executionReview.kind === "app_command" ||
+      executionReview.kind === "container_command"
+    ) {
+      hiddenKeys.add("command");
+    } else if (executionReview.kind === "file_write") {
+      hiddenKeys.add("contentPreview");
+      hiddenKeys.add("content");
+    }
+  }
+  const entries = Object.entries(payload ?? {}).filter(
+    ([key]) => !hiddenKeys.has(key),
+  );
+  if (entries.length === 0 && !executionReview) return null;
+
   return (
-    <dl className="grid grid-cols-[max-content_1fr] gap-x-6 gap-y-1.5 rounded-md bg-well border border-line px-4 py-3 text-xs">
-      {entries.map(([key, value]) => (
-        <div key={key} className="contents">
-          <dt className="font-mono text-subtle">{key}</dt>
-          <dd className="font-mono text-fg-2 break-all">{formatValue(value)}</dd>
+    <div className="space-y-2.5">
+      {executionReview && (
+        <div className="space-y-2">
+          {executionReview.containsPossibleSecrets && (
+            <div className="rounded-md border border-warn-line bg-warn-soft px-3.5 py-2.5 text-xs text-warn">
+              This request contains text that looks like a password, API key, or
+              secret value. Review every character below carefully before
+              approving — the exact unedited text shown here will run on your
+              server.
+            </div>
+          )}
+          <div className="rounded-md bg-well border border-line overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3.5 py-2 text-[11px] text-subtle">
+              <span className="font-medium text-fg-2">
+                {executionReview.label}
+              </span>
+              <span
+                className="font-mono text-[10px] text-subtle"
+                title={`SHA-256: ${executionReview.payloadSha256}`}
+              >
+                sha256:{executionReview.payloadSha256.slice(0, 12)}
+              </span>
+            </div>
+            <pre className="max-h-96 overflow-y-auto px-3.5 py-3 font-mono text-xs text-fg-2 whitespace-pre-wrap break-all select-text">
+              {executionReview.text}
+            </pre>
+          </div>
         </div>
-      ))}
-    </dl>
+      )}
+
+      {entries.length > 0 && (
+        <dl className="grid grid-cols-[max-content_1fr] gap-x-6 gap-y-1.5 rounded-md bg-well border border-line px-4 py-3 text-xs">
+          {entries.map(([key, value]) => (
+            <div key={key} className="contents">
+              <dt className="font-mono text-subtle">{key}</dt>
+              <dd className="font-mono text-fg-2 break-all">
+                {formatValue(value)}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
+    </div>
   );
 }
 
@@ -73,20 +135,28 @@ export function ApprovalsTab({
     .sort((a, b) => (RISK_ORDER[a.riskLevel] ?? 1) - (RISK_ORDER[b.riskLevel] ?? 1));
   const resolved = approvals.filter((a) => a.status !== "pending");
 
-  const handleDecision = async (id: string, approve: boolean) => {
-    setBusyId(id);
+  const handleDecision = async (
+    req: ApprovalRequest,
+    approve: boolean,
+  ) => {
+    setBusyId(req.id);
     setError(null);
     setNotice(null);
     try {
       if (approve) {
-        const res = await api.approveRequest(id, undefined, true);
+        const res = await api.approveRequest(
+          req.id,
+          undefined,
+          true,
+          req.executionReview?.payloadSha256,
+        );
         if (res.deployment && onWatchDeployment) {
           onWatchDeployment(res.deployment.slug, res.deployment.id);
           return;
         }
         setNotice(`Approved and done: ${res.summary}`);
       } else {
-        await api.rejectRequest(id);
+        await api.rejectRequest(req.id);
         setNotice("Request rejected.");
       }
     } catch (err) {
@@ -170,7 +240,7 @@ export function ApprovalsTab({
                       <button
                         type="button"
                         disabled={busy}
-                        onClick={() => handleDecision(req.id, false)}
+                        onClick={() => handleDecision(req, false)}
                         className="btn-press rounded-md border border-line-strong px-3.5 py-1.5 text-xs text-fg-2 hover:bg-fill disabled:opacity-50 cursor-pointer"
                       >
                         Reject
@@ -178,7 +248,7 @@ export function ApprovalsTab({
                       <button
                         type="button"
                         disabled={busy}
-                        onClick={() => handleDecision(req.id, true)}
+                        onClick={() => handleDecision(req, true)}
                         className="btn-press rounded-md bg-primary px-3.5 py-1.5 text-xs font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
                       >
                         {busy ? "Running…" : "Approve"}
@@ -186,7 +256,10 @@ export function ApprovalsTab({
                     </div>
                   </div>
 
-                  <RequestDetails payload={req.payload} />
+                  <RequestDetails
+                    payload={req.payload}
+                    executionReview={req.executionReview}
+                  />
                 </article>
               );
             })}

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   assertHttpsForRemoteHost,
+  collectScrubbableSecretValues,
   extractBuildTimePublicEnvVars,
   formatEnvFile,
   formatGitTokenHint,
@@ -12,6 +13,7 @@ import {
   quoteEnvValue,
   redactSecrets,
   redactStructuredValue,
+  scrubSecretValuesFromText,
   scrubTokenFromText,
   validateAppSlug,
   validateDomain,
@@ -271,5 +273,86 @@ describe("safety validators and secret redaction", () => {
     ]);
     expect(parsed.errors).toHaveLength(1);
     expect(parsed.errors[0]?.line).toBe(9);
+  });
+
+  it("redacts DB/Redis URLs, Stripe keys, AWS access keys, Slack/Discord webhooks, and JWTs", () => {
+    const samples = [
+      {
+        raw: "DATABASE_URL=postgresql://appuser:fakeDbPass123@postgres:5432/appdb",
+        leaked: "fakeDbPass123",
+        expectedContains: "postgresql://appuser:[REDACTED]@postgres:5432/appdb",
+      },
+      {
+        raw: "REDIS_URL=redis://:fakeRedisPass99@redis:6379/0",
+        leaked: "fakeRedisPass99",
+        expectedContains: "redis://:[REDACTED]@redis:6379/0",
+      },
+      {
+        raw: "mongodb+srv://mongo:fakeMongoSecret88@cluster.example.net/db",
+        leaked: "fakeMongoSecret88",
+        expectedContains: "mongodb+srv://mongo:[REDACTED]@cluster.example.net/db",
+      },
+      {
+        raw: "stripe live sk_live_FakeStripeKey1234567890 test sk_test_FakeStripeTest123456 restricted rk_live_FakeRestricted123456",
+        leaked: "FakeStripeKey1234567890",
+        expectedContains: "[REDACTED]",
+      },
+      {
+        raw: "aws id AKIAIOSFODNN7EXAMPLE and temp ASIAIOSFODNN7EXAMPLE",
+        leaked: "AKIAIOSFODNN7EXAMPLE",
+        expectedContains: "[REDACTED]",
+      },
+      {
+        raw: "notify https://hooks.slack.com/services/T00000000/B00000000/FakeSlackToken123456789",
+        leaked: "FakeSlackToken123456789",
+        expectedContains: "https://hooks.slack.com/services/[REDACTED]",
+      },
+      {
+        raw: "notify https://discord.com/api/webhooks/123456789012345678/FakeDiscordWebhookToken_abc123",
+        leaked: "FakeDiscordWebhookToken_abc123",
+        expectedContains: "https://discord.com/api/webhooks/[REDACTED]",
+      },
+      {
+        raw: "session=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.FakeJwtSignature123456789",
+        leaked: "FakeJwtSignature123456789",
+        expectedContains: "[REDACTED]",
+      },
+    ];
+
+    for (const s of samples) {
+      const out = redactSecrets(s.raw);
+      expect(out).not.toContain(s.leaked);
+      expect(out).toContain(s.expectedContains);
+    }
+
+    // Verify all Stripe & AWS variants in the combined lines are gone
+    const stripeOut = redactSecrets(samples[3]!.raw);
+    expect(stripeOut).not.toContain("FakeStripeTest123456");
+    expect(stripeOut).not.toContain("FakeRestricted123456");
+    const awsOut = redactSecrets(samples[4]!.raw);
+    expect(awsOut).not.toContain("ASIAIOSFODNN7EXAMPLE");
+  });
+
+  it("scrubs app secret values >= 6 chars plus URL-encoded and companion DB/Redis passwords while preserving short/public values", () => {
+    const secrets = collectScrubbableSecretValues([
+      { key: "CUSTOM_FIELD", value: "plainOpaqueSecret!@#", isSecret: true },
+      { key: "TINY_SECRET", value: "12345", isSecret: true },
+      { key: "PUBLIC_NAME", value: "PublicAppValue", isSecret: false },
+      { key: "POSTGRES_PASSWORD", value: "pgPass+with/slash", isSecret: true },
+      { key: "REDIS_PASSWORD", value: "rdPass&special=1", isSecret: false },
+    ]);
+
+    const encodedPg = encodeURIComponent("pgPass+with/slash");
+    const encodedRd = encodeURIComponent("rdPass&special=1");
+    const rawLine = `custom=plainOpaqueSecret!@# pg=pgPass+with/slash pgEnc=${encodedPg} rdEnc=${encodedRd} tiny=12345 pub=PublicAppValue`;
+    const scrubbed = scrubSecretValuesFromText(rawLine, secrets);
+
+    expect(scrubbed).not.toContain("plainOpaqueSecret!@#");
+    expect(scrubbed).not.toContain("pgPass+with/slash");
+    expect(scrubbed).not.toContain(encodedPg);
+    expect(scrubbed).not.toContain(encodedRd);
+    // Short (<6 chars) and public non-secret values stay untouched
+    expect(scrubbed).toContain("tiny=12345");
+    expect(scrubbed).toContain("pub=PublicAppValue");
   });
 });

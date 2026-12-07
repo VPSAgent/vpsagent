@@ -3,6 +3,9 @@
 # local tunnel printed by install.sh to complete first-time setup safely.
 127.0.0.1:80, localhost:80 {
 	encode zstd gzip
+	request_body {
+		max_size 2MB
+	}
 	handle /mcp {
 		reverse_proxy vpsagent-core:3001
 	}

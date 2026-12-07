@@ -3,11 +3,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { z } from "zod";
 import {
+  type ApprovalExecutionReview,
   ApprovalExpiredError,
+  ApprovalPayloadMismatchError,
   type ApprovalRequest,
+  ApprovalTokenRevokedError,
   CreateMcpTokenInputSchema,
   type HostLookupFn,
   NotificationChannelSchema,
@@ -16,8 +20,13 @@ import {
   RuntimeBridgeError,
   type RuntimeTailscaleStatus,
   type SetupState,
+  buildHostAdminDisabledError,
   isBuildTimePublicEnvKey,
+  isHostAdminEnabled,
   redactSecrets,
+  scrubAppDeploymentRecord,
+  scrubAppInspectResult,
+  scrubAppLogLines,
   scrubTokenFromText,
   syncAppStatuses,
   validateAppSlug,
@@ -54,6 +63,8 @@ export interface VpsAgentAppOptions {
   store: RegistryStore;
   bridge: RuntimeBridge;
   appsRoot: string;
+  /** Host-side apps directory when different from container mount `appsRoot`. */
+  hostAppsRoot?: string | undefined;
   sessionSecret: string;
   claimToken?: string | undefined;
   webDistDir?: string | undefined;
@@ -105,6 +116,10 @@ const SetAppDomainBodySchema = z.object({
 const DecisionBodySchema = z.object({
   note: z.string().max(400).optional(),
   async: z.boolean().optional(),
+  expectedPayloadSha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/i, "Invalid payload checksum.")
+    .optional(),
 });
 
 const CreateGitCredentialBodySchema = z.object({
@@ -266,6 +281,96 @@ function listApprovalsWithPending(store: RegistryStore): {
   };
 }
 
+function buildOwnerApprovalExecutionReview(
+  store: RegistryStore,
+  approval: ApprovalRequest,
+): ApprovalExecutionReview | undefined {
+  if (approval.status !== "pending") {
+    return undefined;
+  }
+  let peeked: { payload: Record<string, unknown>; sha256: string } | null = null;
+  try {
+    peeked = store.peekApprovalExecutionPayload(approval.id);
+  } catch {
+    return undefined;
+  }
+  if (!peeked) {
+    return undefined;
+  }
+  const raw = peeked.payload;
+
+  if (approval.action === "run_host_command") {
+    const text = typeof raw.command === "string" ? raw.command : "";
+    return {
+      kind: "host_command",
+      label: "Exact host command that will run",
+      text,
+      cwd: typeof raw.cwd === "string" ? raw.cwd : null,
+      containsPossibleSecrets: redactSecrets(text) !== text,
+      payloadSha256: peeked.sha256,
+    };
+  }
+
+  if (approval.action === "exec_in_app") {
+    const text = typeof raw.command === "string" ? raw.command : "";
+    return {
+      kind: "app_command",
+      label: "Exact container command that will run",
+      text,
+      service: typeof raw.service === "string" ? raw.service : "app",
+      containsPossibleSecrets: redactSecrets(text) !== text,
+      payloadSha256: peeked.sha256,
+    };
+  }
+
+  if (approval.action === "write_file") {
+    const text = typeof raw.content === "string" ? raw.content : "";
+    return {
+      kind: "file_write",
+      label: raw.append
+        ? "Exact content that will be appended"
+        : "Exact file content that will be written",
+      text,
+      path: typeof raw.path === "string" ? raw.path : "",
+      append: Boolean(raw.append),
+      createDirs: Boolean(raw.createDirs),
+      bytes: Buffer.byteLength(text, "utf8"),
+      containsPossibleSecrets: redactSecrets(text) !== text,
+      payloadSha256: peeked.sha256,
+    };
+  }
+
+  if (approval.action === "deploy_app" && raw.command !== undefined) {
+    const text =
+      typeof raw.command === "string"
+        ? raw.command
+        : Array.isArray(raw.command) && raw.command.length > 0
+          ? JSON.stringify(raw.command)
+          : "";
+    if (text) {
+      return {
+        kind: "container_command",
+        label: "Exact container command that will run",
+        text,
+        containsPossibleSecrets: redactSecrets(text) !== text,
+        payloadSha256: peeked.sha256,
+      };
+    }
+  }
+
+  return undefined;
+}
+
+function attachOwnerApprovalExecutionReviews(
+  store: RegistryStore,
+  approvals: ApprovalRequest[],
+) {
+  return approvals.map((approval) => {
+    const executionReview = buildOwnerApprovalExecutionReview(store, approval);
+    return executionReview ? { ...approval, executionReview } : approval;
+  });
+}
+
 function handleError(err: unknown): {
   status: ContentfulStatusCode;
   error: string;
@@ -273,7 +378,11 @@ function handleError(err: unknown): {
   if (err instanceof RuntimeBridgeError) {
     return { status: toStatusCode(err.statusCode), error: err.message };
   }
-  if (err instanceof ApprovalExpiredError) {
+  if (
+    err instanceof ApprovalExpiredError ||
+    err instanceof ApprovalPayloadMismatchError ||
+    err instanceof ApprovalTokenRevokedError
+  ) {
     return { status: 409, error: err.message };
   }
   if (err instanceof z.ZodError) {
@@ -449,6 +558,35 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     await next();
   });
 
+  // Request body size limits (auth endpoints: 16 KB; general API & MCP: 1 MB; webhooks keep their own bounded reader)
+  const authBodyLimit = bodyLimit({
+    maxSize: 16 * 1024,
+    onError: (c) =>
+      c.json(
+        { error: "Request body too large (maximum 16 KB for authentication requests)." },
+        413,
+      ),
+  });
+  const defaultBodyLimit = bodyLimit({
+    maxSize: 1024 * 1024,
+    onError: (c) =>
+      c.json({ error: "Request body too large (maximum 1 MB)." }, 413),
+  });
+  app.use("/api/auth/*", authBodyLimit);
+  app.use("/api/setup/claim", authBodyLimit);
+  app.use("/mcp", defaultBodyLimit);
+  app.use("/api/*", async (c, next) => {
+    if (
+      c.req.path.startsWith("/api/webhooks/") ||
+      c.req.path.startsWith("/api/auth/") ||
+      c.req.path === "/api/setup/claim"
+    ) {
+      await next();
+      return;
+    }
+    return defaultBodyLimit(c, next);
+  });
+
   // ---------------------------------------------------------------------------
   // Public Health & Session State
   // ---------------------------------------------------------------------------
@@ -483,6 +621,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   // 2-Step First-Boot Setup + Login / Logout (HTTPS or genuine local loopback)
   // ---------------------------------------------------------------------------
 
+  let claimInProgress = false;
+  let passwordChangeInProgress = false;
+
   app.post("/api/setup/claim", async (c) => {
     let transport: { isHttps: boolean; isLocalLoopback: boolean };
     try {
@@ -494,14 +635,21 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       );
     }
 
-    if (store.getSetupState().claimed) {
+    if (store.getSetupState().claimed || claimInProgress) {
       return c.json(
         { error: "This VPSAgent server has already been claimed." },
         409,
       );
     }
+    let acquiredClaimLock = false;
     try {
       const body = ClaimInputSchema.parse(await c.req.json());
+      if (store.getSetupState().claimed || claimInProgress) {
+        return c.json(
+          { error: "This VPSAgent server has already been claimed." },
+          409,
+        );
+      }
       if (!sessions.verifyClaimToken(body.claimToken)) {
         return c.json(
           {
@@ -511,7 +659,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           401,
         );
       }
-      store.setAdminPassphrase(body.passphrase);
+      claimInProgress = true;
+      acquiredClaimLock = true;
+      await store.setAdminPassphraseAsync(body.passphrase);
       sessions.clearStoredClaimToken();
       const setup = store.updateSetupState({
         claimed: true,
@@ -533,6 +683,10 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     } catch (err) {
       const { status, error } = handleError(err);
       return c.json({ error }, status);
+    } finally {
+      if (acquiredClaimLock) {
+        claimInProgress = false;
+      }
     }
   });
 
@@ -555,7 +709,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     }
     const clientKey =
       c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || "local";
-    if (!sessions.checkLoginRateLimit(clientKey)) {
+    if (!sessions.tryAcquireLoginSlot(clientKey)) {
       return c.json(
         { error: "Too many failed login attempts. Please wait 5 minutes." },
         429,
@@ -563,12 +717,19 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     }
     try {
       const body = LoginInputSchema.parse(await c.req.json());
-      if (!store.verifyAdminPassphrase(body.passphrase)) {
+      const sessionVersionBefore = store.getSessionVersion();
+      if (!(await store.verifyAdminPassphraseAsync(body.passphrase))) {
         sessions.recordLoginFailure(clientKey);
         return c.json({ error: "Incorrect password." }, 401);
       }
+      if (store.getSessionVersion() !== sessionVersionBefore) {
+        return c.json(
+          { error: "Password or session state changed. Please sign in again." },
+          401,
+        );
+      }
       sessions.clearLoginFailures(clientKey);
-      const token = sessions.createSessionToken();
+      const token = sessions.createSessionToken(sessionVersionBefore);
       c.header(
         "Set-Cookie",
         sessions.buildSetSessionCookie(token, transport.isHttps),
@@ -577,6 +738,8 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     } catch (err) {
       const { status, error } = handleError(err);
       return c.json({ error }, status);
+    } finally {
+      sessions.releaseLoginSlot(clientKey);
     }
   });
 
@@ -599,6 +762,8 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       bridge,
       executor,
       transportOptions,
+      appsRoot: options.appsRoot,
+      hostAppsRoot: options.hostAppsRoot,
       mcpDeployGraceMs: options.mcpDeployGraceMs,
       sessions: mcpSessions,
       notifier,
@@ -870,12 +1035,28 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     if (csrfBlocked) {
       return csrfBlocked;
     }
+    let acquiredPwLock = false;
     try {
       const body = ChangePasswordBodySchema.parse(await c.req.json());
-      if (!store.verifyAdminPassphrase(body.currentPassword)) {
+      if (passwordChangeInProgress) {
+        return c.json(
+          { error: "Another password change is already in progress." },
+          409,
+        );
+      }
+      passwordChangeInProgress = true;
+      acquiredPwLock = true;
+      const sessionVersionBefore = store.getSessionVersion();
+      if (!(await store.verifyAdminPassphraseAsync(body.currentPassword))) {
         return c.json({ error: "Current password is incorrect." }, 401);
       }
-      store.setAdminPassphrase(body.newPassword);
+      if (
+        store.getSessionVersion() !== sessionVersionBefore ||
+        !sessions.isAuthenticatedRequest(c)
+      ) {
+        return c.json({ error: "Authentication required." }, 401);
+      }
+      await store.setAdminPassphraseAsync(body.newPassword);
       store.bumpSessionVersion();
       const freshToken = sessions.createSessionToken();
       c.header(
@@ -892,6 +1073,10 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     } catch (err) {
       const { status, error } = handleError(err);
       return c.json({ error }, status);
+    } finally {
+      if (acquiredPwLock) {
+        passwordChangeInProgress = false;
+      }
     }
   });
 
@@ -1186,10 +1371,20 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     const limit = Number.isFinite(rawLimit)
       ? Math.min(Math.max(rawLimit, 1), 100)
       : 20;
-    const deployments = store.listDeployments({
-      ...(slug ? { slug } : {}),
-      limit,
-    });
+    const secretCache = new Map<string, string[]>();
+    const deployments = store
+      .listDeployments({
+        ...(slug ? { slug } : {}),
+        limit,
+      })
+      .map((d) => {
+        let secrets = secretCache.get(d.slug);
+        if (!secrets) {
+          secrets = store.getAppSecretValuesForScrubbing(d.slug);
+          secretCache.set(d.slug, secrets);
+        }
+        return scrubAppDeploymentRecord(d, secrets);
+      });
     return c.json({ deployments });
   });
 
@@ -1199,8 +1394,12 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       return c.json({ error: "Deployment not found." }, 404);
     }
     const appRecord = store.getApp(deployment.slug);
-    return c.json({
+    const scrubbedDeployment = scrubAppDeploymentRecord(
       deployment,
+      store.getAppSecretValuesForScrubbing(deployment.slug),
+    );
+    return c.json({
+      deployment: scrubbedDeployment,
       app: appRecord,
       missingEnvKeys: executor.getMissingEnvKeys(deployment.slug),
     });
@@ -1236,7 +1435,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     try {
       const hostStats = await bridge.getHostStats();
       const apps = store.listApps();
-      const { approvals, pendingApprovals } = listApprovalsWithPending(store);
+      const { approvals: rawApprovals, pendingApprovals } =
+        listApprovalsWithPending(store);
+      const approvals = attachOwnerApprovalExecutionReviews(store, rawApprovals);
       return c.json({
         ...hostStats,
         apps,
@@ -1505,7 +1706,11 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       const detailed = bridge.getLogsDetailed
         ? await bridge.getLogsDetailed(slug, tail)
         : { slug, lines: await bridge.getLogs(slug, tail), truncated: false };
-      return c.json(detailed);
+      const appSecrets = store.getAppSecretValuesForScrubbing(slug);
+      return c.json({
+        ...detailed,
+        lines: scrubAppLogLines(detailed.lines, appSecrets),
+      });
     } catch (err) {
       const { status, error } = handleError(err);
       return c.json({ error }, status);
@@ -1516,7 +1721,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     try {
       const slug = c.req.param("slug");
       const appRecord = store.getApp(slug);
-      const inspect = await bridge.inspectWorkload(slug, {
+      const rawInspect = await bridge.inspectWorkload(slug, {
         probeHttp:
           c.req.query("probe") === "false"
             ? false
@@ -1524,6 +1729,10 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         internalPort: appRecord?.internalPort ?? 8080,
         probePath: appRecord?.probePath ?? "/",
       });
+      const inspect = scrubAppInspectResult(
+        rawInspect,
+        store.getAppSecretValuesForScrubbing(slug),
+      );
       return c.json({ inspect });
     } catch (err) {
       const { status, error } = handleError(err);
@@ -1659,9 +1868,10 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
             | "executed"
             | "failed")
         : undefined;
-    const approvals = status
+    const rawApprovals = status
       ? store.listApprovals({ status, limit: 100 })
       : listApprovalsWithPending(store).approvals;
+    const approvals = attachOwnerApprovalExecutionReviews(store, rawApprovals);
     return c.json({ approvals });
   });
 
@@ -1670,17 +1880,30 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       const id = c.req.param("id");
       let note: string | undefined;
       let asyncDeploy = c.req.query("async") === "true";
-      try {
-        const parsed = DecisionBodySchema.parse(await c.req.json());
+      let expectedPayloadSha256: string | undefined;
+      const rawBody = await c.req.text();
+      if (rawBody.trim().length > 0) {
+        let jsonBody: unknown;
+        try {
+          jsonBody = JSON.parse(rawBody);
+        } catch {
+          return c.json({ error: "Invalid JSON body." }, 400);
+        }
+        const parsed = DecisionBodySchema.parse(jsonBody);
         note = parsed.note;
         if (parsed.async) {
           asyncDeploy = true;
         }
-      } catch {
-        // Optional body
+        expectedPayloadSha256 = parsed.expectedPayloadSha256;
       }
 
-      const decided = store.decideApproval(id, "approved", "owner", note);
+      const decided = store.decideApproval(
+        id,
+        "approved",
+        "owner",
+        note,
+        expectedPayloadSha256 ? { expectedPayloadSha256 } : undefined,
+      );
       if (!decided) {
         return c.json({ error: "Approval request not found." }, 404);
       }
@@ -1696,6 +1919,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
 
       const execution = await executor.executeApprovedRequest(id, {
         asyncDeploy,
+        ...(expectedPayloadSha256 ? { expectedPayloadSha256 } : {}),
       });
       const finalRecord = store.getApproval(id);
       return c.json(
@@ -1760,8 +1984,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   });
 
   // Tab 4 — AI Keys & Settings (creating raw keys requires HTTPS or genuine local loopback)
-  app.get("/api/mcp/tokens", (c) => {
-    return c.json({ tokens: store.listMcpTokens() });
+  app.get("/api/mcp/tokens", async (c) => {
+    const hostAdminEnabled = await isHostAdminEnabled(bridge);
+    return c.json({ tokens: store.listMcpTokens(), hostAdminEnabled });
   });
 
   app.post("/api/mcp/tokens", async (c) => {
@@ -1775,13 +2000,24 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     }
     try {
       const input = CreateMcpTokenInputSchema.parse(await c.req.json());
+      if (input.scope === "host-admin" && !(await isHostAdminEnabled(bridge))) {
+        return c.json(
+          {
+            error: `Cannot create a "Full admin (root)" access key because ${buildHostAdminDisabledError()}`,
+          },
+          403,
+        );
+      }
       const { record, rawToken } = store.createMcpToken(input);
       store.recordAudit({
         actor: "user",
         actorTokenId: record.id,
         action: "mcp.token_created",
         summary: `Created ${record.scope} AI pass "${record.name}" (${record.tokenPrefix}...)`,
-        riskLevel: record.scope === "auto-approve" ? "high" : "medium",
+        riskLevel:
+          record.scope === "host-admin" || record.scope === "auto-approve"
+            ? "high"
+            : "medium",
       });
       return c.json({ token: record, rawToken }, 201);
     } catch (err) {

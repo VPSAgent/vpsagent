@@ -6,6 +6,7 @@ import {
   isBuildTimePublicEnvKey,
   isGithubHttpsRepoUrl,
   redactSecrets,
+  scrubSecretValuesFromText,
   scrubTokenFromText,
   validateAppSlug,
   validateDockerfilePath,
@@ -20,6 +21,7 @@ import {
   type AppRecord,
   type AppStatus,
   AppStatusSchema,
+  type DeploymentRecord,
   DiskMetricsSchema,
   SystemMetricsSchema,
   TlsStatusSchema,
@@ -95,8 +97,40 @@ export type RuntimeStatusesResult = z.infer<typeof RuntimeStatusesResultSchema>;
 export const RuntimeHealthResultSchema = z.object({
   ok: z.boolean(),
   service: z.string().optional(),
+  hostAdminEnabled: z.boolean().optional(),
+  appsRoot: z.string().optional(),
 });
 export type RuntimeHealthResult = z.infer<typeof RuntimeHealthResultSchema>;
+
+/**
+ * Checks whether the host Runtime Bridge has host-level administration enabled.
+ * Fails closed (`false`) if the bridge omits the flag or cannot be reached.
+ */
+export async function isHostAdminEnabled(
+  bridge: Pick<RuntimeBridge, "health">,
+): Promise<boolean> {
+  try {
+    const res = await bridge.health();
+    return res.ok === true && res.hostAdminEnabled === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Returns the authoritative host apps directory reported by the Runtime Bridge, if available.
+ */
+export async function getBridgeHostAppsRoot(
+  bridge: Pick<RuntimeBridge, "health">,
+): Promise<string | undefined> {
+  try {
+    const res = await bridge.health();
+    const trimmed = res.appsRoot?.trim();
+    return trimmed ? trimmed : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export const RuntimeHostStatsResultSchema = z.object({
   metrics: SystemMetricsSchema,
@@ -522,6 +556,8 @@ export interface RuntimeListFilesInput {
   path: string;
   showHidden?: boolean | undefined;
   maxEntries?: number | undefined;
+  restrictToAppsRoot?: boolean | undefined;
+  restrictToSlugs?: string[] | undefined;
 }
 
 export interface RuntimeReadFileInput {
@@ -529,6 +565,8 @@ export interface RuntimeReadFileInput {
   startLine?: number | undefined;
   endLine?: number | undefined;
   maxBytes?: number | undefined;
+  restrictToAppsRoot?: boolean | undefined;
+  restrictToSlugs?: string[] | undefined;
 }
 
 export interface RuntimeWriteFileInput {
@@ -1210,6 +1248,18 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       input.maxEntries !== undefined
         ? z.number().int().min(1).max(500).parse(input.maxEntries)
         : undefined;
+    if (
+      input.restrictToSlugs !== undefined &&
+      input.restrictToSlugs.length === 0
+    ) {
+      throw new Error(
+        "Field 'restrictToSlugs' must be a non-empty list of app slugs when provided.",
+      );
+    }
+    const restrictToSlugs =
+      input.restrictToSlugs !== undefined
+        ? input.restrictToSlugs.map((slug) => validateAppSlug(slug))
+        : undefined;
     const raw = await this.requestJson(
       "POST",
       "/v1/host/files/list",
@@ -1219,6 +1269,8 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
           ? { showHidden: Boolean(input.showHidden) }
           : {}),
         ...(maxEntries !== undefined ? { maxEntries } : {}),
+        ...(input.restrictToAppsRoot ? { restrictToAppsRoot: true } : {}),
+        ...(restrictToSlugs ? { restrictToSlugs } : {}),
       },
       SHORT_TIMEOUT_MS,
     );
@@ -1241,6 +1293,18 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       input.maxBytes !== undefined
         ? z.number().int().min(256).max(131072).parse(input.maxBytes)
         : undefined;
+    if (
+      input.restrictToSlugs !== undefined &&
+      input.restrictToSlugs.length === 0
+    ) {
+      throw new Error(
+        "Field 'restrictToSlugs' must be a non-empty list of app slugs when provided.",
+      );
+    }
+    const restrictToSlugs =
+      input.restrictToSlugs !== undefined
+        ? input.restrictToSlugs.map((slug) => validateAppSlug(slug))
+        : undefined;
     const raw = await this.requestJson(
       "POST",
       "/v1/host/files/read",
@@ -1249,6 +1313,8 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
         ...(startLine !== undefined ? { startLine } : {}),
         ...(endLine !== undefined ? { endLine } : {}),
         ...(maxBytes !== undefined ? { maxBytes } : {}),
+        ...(input.restrictToAppsRoot ? { restrictToAppsRoot: true } : {}),
+        ...(restrictToSlugs ? { restrictToSlugs } : {}),
       },
       SHORT_TIMEOUT_MS,
     );
@@ -1957,4 +2023,87 @@ export async function syncAppStatuses(
   } catch {
     return existingApps;
   }
+}
+
+/** Scrubs both regex-matched secrets and an app's known secret env values from log lines. */
+export function scrubAppLogLines(
+  lines: readonly string[],
+  secretValues: readonly string[],
+): string[] {
+  return lines.map((line) => scrubSecretValuesFromText(line, secretValues));
+}
+
+/** Scrubs both regex-matched secrets and an app's known secret env values from command stdout/stderr. */
+export function scrubAppCommandResult(
+  result: RuntimeCommandResult,
+  secretValues: readonly string[],
+): RuntimeCommandResult {
+  return {
+    ...result,
+    stdout: scrubSecretValuesFromText(result.stdout, secretValues),
+    stderr: scrubSecretValuesFromText(result.stderr, secretValues),
+  };
+}
+
+/** Scrubs both regex-matched secrets and an app's known secret env values from container inspect outputs. */
+export function scrubAppInspectResult(
+  inspect: RuntimeInspectResult,
+  secretValues: readonly string[],
+): RuntimeInspectResult {
+  return {
+    ...inspect,
+    containers: inspect.containers.map((c) => ({
+      ...c,
+      lastHealthOutput:
+        c.lastHealthOutput !== null
+          ? scrubSecretValuesFromText(c.lastHealthOutput, secretValues)
+          : null,
+    })),
+    httpProbe: inspect.httpProbe
+      ? {
+          ...inspect.httpProbe,
+          error:
+            inspect.httpProbe.error !== null
+              ? scrubSecretValuesFromText(inspect.httpProbe.error, secretValues)
+              : null,
+        }
+      : null,
+    ...(inspect.hostHttpHealth !== undefined
+      ? {
+          hostHttpHealth: inspect.hostHttpHealth
+            ? {
+                ...inspect.hostHttpHealth,
+                lastOutput:
+                  inspect.hostHttpHealth.lastOutput !== null
+                    ? scrubSecretValuesFromText(
+                        inspect.hostHttpHealth.lastOutput,
+                        secretValues,
+                      )
+                    : null,
+              }
+            : null,
+        }
+      : {}),
+  };
+}
+
+/** Scrubs both regex-matched secrets and an app's known secret env values from a deployment record. */
+export function scrubAppDeploymentRecord(
+  deployment: DeploymentRecord,
+  secretValues: readonly string[],
+): DeploymentRecord {
+  return {
+    ...deployment,
+    phaseDetail:
+      deployment.phaseDetail !== null
+        ? scrubSecretValuesFromText(deployment.phaseDetail, secretValues)
+        : null,
+    buildLogs: deployment.buildLogs.map((line) =>
+      scrubSecretValuesFromText(line, secretValues),
+    ),
+    error:
+      deployment.error !== null
+        ? scrubSecretValuesFromText(deployment.error, secretValues)
+        : null,
+  };
 }

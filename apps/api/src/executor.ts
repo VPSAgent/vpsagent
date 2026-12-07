@@ -27,6 +27,7 @@ import {
   parseGithubRepoOwnerAndName,
   redactSecrets,
   resolveScopedAppDir,
+  scrubAppCommandResult,
   scrubTokenFromText,
   validateAppSlug,
   validateDockerfilePath,
@@ -2379,12 +2380,14 @@ export class AppExecutor {
       throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
     }
 
-    const result = await this.bridge.execInApp({
+    const rawResult = await this.bridge.execInApp({
       slug,
       command: input.command,
       service: input.service,
       timeoutSeconds: input.timeoutSeconds,
     });
+    const appSecrets = this.store.getAppSecretValuesForScrubbing(slug);
+    const result = scrubAppCommandResult(rawResult, appSecrets);
     const cmdPreview = redactSecrets(input.command).slice(0, 120);
     this.store.recordAudit({
       actor,
@@ -2498,7 +2501,7 @@ export class AppExecutor {
    */
   async executeApprovedRequest(
     approvalId: string,
-    options?: { asyncDeploy?: boolean },
+    options?: { asyncDeploy?: boolean; expectedPayloadSha256?: string },
   ): Promise<{
     ok: boolean;
     summary: string;
@@ -2518,10 +2521,14 @@ export class AppExecutor {
 
     let execPayload: Record<string, unknown> | null = null;
     try {
-      execPayload = this.store.consumeApprovalExecutionPayload(approvalId);
+      execPayload = this.store.consumeApprovalExecutionPayload(approvalId, {
+        expectedSha256: options?.expectedPayloadSha256 ?? null,
+      });
     } catch (err) {
       const msg = redactSecrets(
-        `Sealed execution payload could not be decrypted; refusing to execute from redacted preview (${err instanceof Error ? err.message : String(err)}).`,
+        err instanceof Error && err.name === "ApprovalPayloadMismatchError"
+          ? err.message
+          : `Sealed execution payload could not be decrypted; refusing to execute from redacted preview (${err instanceof Error ? err.message : String(err)}).`,
       );
       this.store.completeApprovalExecution(approvalId, "failed", msg);
       return { ok: false, summary: msg };

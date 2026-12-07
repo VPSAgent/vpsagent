@@ -11,11 +11,13 @@ import {
   hashMcpToken,
 } from "./mcp.js";
 import {
+  collectScrubbableSecretValues,
   formatGitTokenHint,
   isBuildTimePublicEnvKey,
   isForbiddenAppEnvKey,
   redactSecrets,
   redactStructuredValue,
+  scrubSecretValuesFromText,
   validateAppSlug,
   validateDomain,
   validateEnvKey,
@@ -145,6 +147,7 @@ interface ApprovalRow {
   created_at: string;
   decided_at: string | null;
   executed_at: string | null;
+  execution_payload_sha256: string | null;
 }
 
 interface AuditRow {
@@ -187,9 +190,71 @@ export class ApprovalExpiredError extends Error {
   }
 }
 
+/** Thrown when an approval's sealed execution payload does not match its recorded SHA-256 checksum. */
+export class ApprovalPayloadMismatchError extends Error {
+  constructor(readonly approvalId: string) {
+    super(
+      `Approval "${approvalId}" payload checksum mismatch — refusing to execute because the request does not match what was reviewed.`,
+    );
+    this.name = "ApprovalPayloadMismatchError";
+  }
+}
+
+function hashLegacyExecutionPayload(serializedJson: string): string {
+  return crypto.createHash("sha256").update(serializedJson, "utf8").digest("hex");
+}
+
+function hashExecutionPayload(
+  serializedJson: string,
+  encryptionKey: Buffer | null,
+): string {
+  if (encryptionKey) {
+    return crypto
+      .createHmac("sha256", encryptionKey)
+      .update("vpsagent-approval-mac-v1:", "utf8")
+      .update(serializedJson, "utf8")
+      .digest("hex");
+  }
+  return hashLegacyExecutionPayload(serializedJson);
+}
+
+function timingSafeHexMatch(a: string, b: string): boolean {
+  const bufA = Buffer.from(a.toLowerCase(), "utf8");
+  const bufB = Buffer.from(b.toLowerCase(), "utf8");
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
+
+function scryptAsync(
+  passphrase: string,
+  salt: string,
+  keylen: number,
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(passphrase, salt, keylen, (err, derivedKey) => {
+      if (err) {
+        reject(err);
+      } else {
+        resolve(derivedKey);
+      }
+    });
+  });
+}
+
+/** Thrown when someone tries to decide or execute an approval whose AI pass was revoked or removed. */
+export class ApprovalTokenRevokedError extends Error {
+  constructor(readonly approvalId: string) {
+    super(
+      `Approval "${approvalId}" was cancelled because the AI pass that requested it has been revoked.`,
+    );
+    this.name = "ApprovalTokenRevokedError";
+  }
+}
+
 export const DEFAULT_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
 export const APPROVAL_EXPIRED_NOTE =
   "Expired automatically: no decision was made in time. Ask the agent to request it again.";
+export const APPROVAL_TOKEN_REVOKED_NOTE =
+  "Cancelled: AI pass was revoked.";
 
 const DEFAULT_SETUP_STATE: SetupState = {
   claimed: false,
@@ -384,7 +449,8 @@ export class RegistryStore {
         created_at TEXT NOT NULL,
         decided_at TEXT,
         executed_at TEXT,
-        execution_owner TEXT
+        execution_owner TEXT,
+        execution_payload_sha256 TEXT
       );
 
       CREATE TABLE IF NOT EXISTS approval_execution_payloads (
@@ -465,7 +531,119 @@ export class RegistryStore {
       "TEXT NOT NULL DEFAULT '[]'",
     );
     this.migrateScopeCheckConstraints();
+    this.ensureColumn(
+      "approval_requests",
+      "execution_payload_sha256",
+      "TEXT",
+    );
+    this.backfillApprovalPayloadChecksums();
     this.migrateDeploymentActionConstraint();
+  }
+
+  private static readonly APPROVAL_HMAC_MIGRATION_KEY =
+    "migration.approval_payload_hmac_v1";
+
+  private backfillApprovalPayloadChecksums(): void {
+    const BATCH_SIZE = 16;
+    const update = this.db.prepare(
+      "UPDATE approval_requests SET execution_payload_sha256 = ? WHERE id = ?",
+    );
+
+    // 1. Backfill any rows missing a checksum in bounded cursor batches so
+    //    startup memory stays bounded regardless of queue size.
+    const selectMissing = this.db.prepare(
+      `SELECT a.id, p.payload_enc
+       FROM approval_requests a
+       JOIN approval_execution_payloads p ON p.approval_id = a.id
+       WHERE a.execution_payload_sha256 IS NULL AND a.id > ?
+       ORDER BY a.id ASC
+       LIMIT ?`,
+    );
+    let lastMissingId = "";
+    for (;;) {
+      const batch = selectMissing.all(lastMissingId, BATCH_SIZE) as Array<{
+        id: string;
+        payload_enc: string;
+      }>;
+      if (batch.length === 0) {
+        break;
+      }
+      for (const row of batch) {
+        lastMissingId = row.id;
+        try {
+          const serialized = decryptValue(row.payload_enc, this.encryptionKey);
+          update.run(hashExecutionPayload(serialized, this.encryptionKey), row.id);
+        } catch {
+          // Leave NULL so execution refuses to run an undecryptable legacy payload.
+        }
+      }
+    }
+
+    // 2. One-time upgrade from legacy unkeyed SHA-256 to keyed HMAC-SHA256
+    //    when an encryption key is configured. Processes rows in bounded cursor
+    //    batches and records completion so later startups never reload payloads
+    //    that already use keyed checksums.
+    if (!this.encryptionKey) {
+      return;
+    }
+    const migrationDone = this.db
+      .prepare("SELECT value_json FROM system_settings WHERE key = ?")
+      .get(RegistryStore.APPROVAL_HMAC_MIGRATION_KEY) as
+      | { value_json: string }
+      | undefined;
+    if (migrationDone) {
+      return;
+    }
+
+    const selectLegacy = this.db.prepare(
+      `SELECT a.id, a.execution_payload_sha256, p.payload_enc
+       FROM approval_requests a
+       JOIN approval_execution_payloads p ON p.approval_id = a.id
+       WHERE a.execution_payload_sha256 IS NOT NULL AND a.id > ?
+       ORDER BY a.id ASC
+       LIMIT ?`,
+    );
+    let lastLegacyId = "";
+    for (;;) {
+      const batch = selectLegacy.all(lastLegacyId, BATCH_SIZE) as Array<{
+        id: string;
+        execution_payload_sha256: string;
+        payload_enc: string;
+      }>;
+      if (batch.length === 0) {
+        break;
+      }
+      for (const row of batch) {
+        lastLegacyId = row.id;
+        try {
+          const serialized = decryptValue(row.payload_enc, this.encryptionKey);
+          const currentMac = hashExecutionPayload(serialized, this.encryptionKey);
+          if (
+            !timingSafeHexMatch(row.execution_payload_sha256, currentMac) &&
+            timingSafeHexMatch(
+              row.execution_payload_sha256,
+              hashLegacyExecutionPayload(serialized),
+            )
+          ) {
+            update.run(currentMac, row.id);
+          }
+        } catch {
+          // Leave row untouched so undecryptable/tampered payloads remain rejected.
+        }
+      }
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO system_settings (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      )
+      .run(
+        RegistryStore.APPROVAL_HMAC_MIGRATION_KEY,
+        JSON.stringify({ completed: true }),
+        new Date().toISOString(),
+      );
   }
 
   private migrateDeploymentActionConstraint(): void {
@@ -1000,11 +1178,14 @@ export class RegistryStore {
       return null;
     }
     const now = new Date().toISOString();
+    const appSecrets = this.getAppSecretValuesForScrubbing(existing.slug);
     const nextLogs =
       patch.buildLogs !== undefined
         ? patch.buildLogs
             .slice(-120)
-            .map((line) => redactSecrets(line).slice(0, 1000))
+            .map((line) =>
+              scrubSecretValuesFromText(line, appSecrets).slice(0, 1000),
+            )
         : existing.buildLogs;
     const nextStatus = patch.status ?? existing.status;
     const nextFinishedAt =
@@ -1033,13 +1214,16 @@ export class RegistryStore {
         patch.domain !== undefined ? patch.domain : existing.domain,
         patch.phaseDetail !== undefined
           ? patch.phaseDetail
-            ? redactSecrets(patch.phaseDetail).slice(0, 500)
+            ? scrubSecretValuesFromText(patch.phaseDetail, appSecrets).slice(
+                0,
+                500,
+              )
             : null
           : existing.phaseDetail,
         JSON.stringify(nextLogs),
         patch.error !== undefined
           ? patch.error
-            ? redactSecrets(patch.error).slice(0, 1000)
+            ? scrubSecretValuesFromText(patch.error, appSecrets).slice(0, 1000)
             : null
           : existing.error,
         now,
@@ -1194,6 +1378,47 @@ export class RegistryStore {
       out[row.key] = decryptValue(row.value_enc, this.encryptionKey);
     }
     return out;
+  }
+
+  /**
+   * Internal output-scrubbing helper: returns an app's secret env values (>= 6 chars,
+   * plus companion DB/Redis passwords and their URL-encoded forms) sorted longest-first
+   * so logs, exec output, inspect output, and build logs never leak app secrets.
+   */
+  getAppSecretValuesForScrubbing(slug: string): string[] {
+    const rows = this.db
+      .prepare(
+        "SELECT key, value_enc, is_secret FROM app_env_vars WHERE app_slug = ?",
+      )
+      .all(slug) as unknown as Array<{
+      key: string;
+      value_enc: string;
+      is_secret: number;
+    }>;
+    if (rows.length === 0) {
+      return [];
+    }
+    const entries: Array<{ key: string; value: string; isSecret: boolean }> = [];
+    for (const row of rows) {
+      const isSecret = row.is_secret === 1;
+      if (
+        !isSecret &&
+        row.key !== "POSTGRES_PASSWORD" &&
+        row.key !== "REDIS_PASSWORD"
+      ) {
+        continue;
+      }
+      try {
+        entries.push({
+          key: row.key,
+          value: decryptValue(row.value_enc, this.encryptionKey),
+          isSecret,
+        });
+      } catch {
+        // Skip undecryptable rows gracefully
+      }
+    }
+    return collectScrubbableSecretValues(entries);
   }
 
   /**
@@ -1402,14 +1627,20 @@ export class RegistryStore {
       unknown
     >;
     const riskLevel = input.riskLevel ?? "medium";
+    const serializedExecPayload = input.executionPayload
+      ? JSON.stringify(input.executionPayload)
+      : null;
+    const executionPayloadSha256 = serializedExecPayload
+      ? hashExecutionPayload(serializedExecPayload, this.encryptionKey)
+      : null;
 
     this.db
       .prepare(
         `INSERT INTO approval_requests (
           id, action, target_slug, summary, payload_json, requested_by, token_id, token_scope,
           status, risk_level, decided_by, decision_note, result_summary,
-          created_at, decided_at, executed_at, execution_owner
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, ?, NULL, NULL, NULL)`,
+          created_at, decided_at, executed_at, execution_owner, execution_payload_sha256
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, ?, NULL, NULL, NULL, ?)`,
       )
       .run(
         id,
@@ -1422,11 +1653,12 @@ export class RegistryStore {
         input.tokenScope,
         riskLevel,
         now,
+        executionPayloadSha256,
       );
 
-    if (input.executionPayload) {
+    if (serializedExecPayload) {
       const encrypted = encryptValue(
-        JSON.stringify(input.executionPayload),
+        serializedExecPayload,
         this.encryptionKey,
       );
       this.db
@@ -1440,8 +1672,66 @@ export class RegistryStore {
     return this.getApproval(id)!;
   }
 
-  /** Internal executor helper: retrieves and consumes the encrypted execution payload for an approved request. */
-  consumeApprovalExecutionPayload(id: string): Record<string, unknown> | null {
+  /** Returns the recorded SHA-256 checksum of a request's sealed execution payload, if any. */
+  getApprovalExecutionPayloadSha256(id: string): string | null {
+    const row = this.db
+      .prepare(
+        "SELECT execution_payload_sha256 FROM approval_requests WHERE id = ?",
+      )
+      .get(id) as { execution_payload_sha256: string | null } | undefined;
+    return row?.execution_payload_sha256 ?? null;
+  }
+
+  /**
+   * Non-consuming owner-review helper: decrypts a PENDING approval's sealed execution payload
+   * and verifies it against the recorded SHA-256 checksum. Never expose this to AI agents.
+   */
+  peekApprovalExecutionPayload(
+    id: string,
+  ): { payload: Record<string, unknown>; sha256: string } | null {
+    this.expireStaleApprovals();
+    const meta = this.db
+      .prepare(
+        "SELECT status, execution_payload_sha256 FROM approval_requests WHERE id = ?",
+      )
+      .get(id) as
+      | { status: ApprovalStatus; execution_payload_sha256: string | null }
+      | undefined;
+    if (!meta || meta.status !== "pending") {
+      return null;
+    }
+    const row = this.db
+      .prepare(
+        "SELECT payload_enc FROM approval_execution_payloads WHERE approval_id = ?",
+      )
+      .get(id) as { payload_enc: string } | undefined;
+    if (!row) {
+      return null;
+    }
+    const serialized = decryptValue(row.payload_enc, this.encryptionKey);
+    const actualSha = hashExecutionPayload(serialized, this.encryptionKey);
+    if (
+      !meta.execution_payload_sha256 ||
+      !timingSafeHexMatch(meta.execution_payload_sha256, actualSha)
+    ) {
+      throw new ApprovalPayloadMismatchError(id);
+    }
+    return {
+      payload: JSON.parse(serialized) as Record<string, unknown>,
+      sha256: actualSha,
+    };
+  }
+
+  /** Internal executor helper: retrieves, verifies SHA-256 integrity, and consumes the encrypted execution payload for an approved request. */
+  consumeApprovalExecutionPayload(
+    id: string,
+    options?: { expectedSha256?: string | null },
+  ): Record<string, unknown> | null {
+    const meta = this.db
+      .prepare(
+        "SELECT execution_payload_sha256 FROM approval_requests WHERE id = ?",
+      )
+      .get(id) as { execution_payload_sha256: string | null } | undefined;
     const row = this.db
       .prepare(
         "SELECT payload_enc FROM approval_execution_payloads WHERE approval_id = ?",
@@ -1453,9 +1743,21 @@ export class RegistryStore {
     this.db
       .prepare("DELETE FROM approval_execution_payloads WHERE approval_id = ?")
       .run(id);
-    return JSON.parse(
-      decryptValue(row.payload_enc, this.encryptionKey),
-    ) as Record<string, unknown>;
+    const serialized = decryptValue(row.payload_enc, this.encryptionKey);
+    const actualSha = hashExecutionPayload(serialized, this.encryptionKey);
+    if (
+      !meta?.execution_payload_sha256 ||
+      !timingSafeHexMatch(meta.execution_payload_sha256, actualSha)
+    ) {
+      throw new ApprovalPayloadMismatchError(id);
+    }
+    if (
+      options?.expectedSha256 &&
+      !timingSafeHexMatch(options.expectedSha256, actualSha)
+    ) {
+      throw new ApprovalPayloadMismatchError(id);
+    }
+    return JSON.parse(serialized) as Record<string, unknown>;
   }
 
   /** Rejects pending approvals older than the TTL so stale requests can never be approved and run. */
@@ -1518,6 +1820,7 @@ export class RegistryStore {
     decision: "approved" | "rejected",
     decidedBy: string,
     note?: string,
+    options?: { expectedPayloadSha256?: string },
   ): ApprovalRequest | null {
     const existing = this.getApproval(id);
     if (!existing) {
@@ -1534,10 +1837,43 @@ export class RegistryStore {
     ) {
       throw new ApprovalExpiredError(id);
     }
+    if (
+      existing.status === "rejected" &&
+      existing.decisionNote === APPROVAL_TOKEN_REVOKED_NOTE
+    ) {
+      throw new ApprovalTokenRevokedError(id);
+    }
     if (existing.status !== "pending") {
       throw new Error(
         `Approval "${id}" is already "${existing.status}" and cannot be decided again.`,
       );
+    }
+    if (
+      decision === "approved" &&
+      existing.tokenId &&
+      !this.isMcpTokenActive(existing.tokenId)
+    ) {
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE approval_requests
+           SET status = 'rejected', decided_by = 'system', decision_note = ?, decided_at = ?
+           WHERE id = ? AND status = 'pending'`,
+        )
+        .run(APPROVAL_TOKEN_REVOKED_NOTE, now, id);
+      this.db
+        .prepare("DELETE FROM approval_execution_payloads WHERE approval_id = ?")
+        .run(id);
+      throw new ApprovalTokenRevokedError(id);
+    }
+    if (decision === "approved" && options?.expectedPayloadSha256) {
+      const recordedSha = this.getApprovalExecutionPayloadSha256(id);
+      if (
+        !recordedSha ||
+        !timingSafeHexMatch(recordedSha, options.expectedPayloadSha256)
+      ) {
+        throw new ApprovalPayloadMismatchError(id);
+      }
     }
     const now = new Date().toISOString();
     const safeNote = note ? redactSecrets(note).slice(0, 500) : null;
@@ -1564,6 +1900,13 @@ export class RegistryStore {
     }
     if (!canScopeMutate(existing.tokenScope)) {
       throw new Error("Read-only approval records cannot be executed.");
+    }
+    if (existing.tokenId && !this.isMcpTokenActive(existing.tokenId)) {
+      this.db
+        .prepare("DELETE FROM approval_execution_payloads WHERE approval_id = ?")
+        .run(id);
+      this.completeApprovalExecution(id, "failed", APPROVAL_TOKEN_REVOKED_NOTE);
+      throw new ApprovalTokenRevokedError(id);
     }
     const res = this.db
       .prepare(
@@ -1673,20 +2016,38 @@ export class RegistryStore {
   listAuditEvents(options?: {
     limit?: number;
     targetSlug?: string;
+    allowedSlugs?: string[];
     query?: string;
   }): AuditEvent[] {
     const limit = Math.min(Math.max(options?.limit ?? 100, 1), 500);
-    const rows = options?.targetSlug
-      ? (this.db
-          .prepare(
-            "SELECT * FROM audit_events WHERE target_slug = ? ORDER BY created_at DESC LIMIT ?",
-          )
-          .all(options.targetSlug, limit) as unknown as AuditRow[])
-      : (this.db
-          .prepare(
-            "SELECT * FROM audit_events ORDER BY created_at DESC LIMIT ?",
-          )
-          .all(limit) as unknown as AuditRow[]);
+    let rows: AuditRow[];
+    if (options?.targetSlug) {
+      if (
+        options.allowedSlugs &&
+        options.allowedSlugs.length > 0 &&
+        !options.allowedSlugs.includes(options.targetSlug)
+      ) {
+        return [];
+      }
+      rows = this.db
+        .prepare(
+          "SELECT * FROM audit_events WHERE target_slug = ? ORDER BY created_at DESC LIMIT ?",
+        )
+        .all(options.targetSlug, limit) as unknown as AuditRow[];
+    } else if (options?.allowedSlugs && options.allowedSlugs.length > 0) {
+      const placeholders = options.allowedSlugs.map(() => "?").join(", ");
+      rows = this.db
+        .prepare(
+          `SELECT * FROM audit_events WHERE target_slug IN (${placeholders}) ORDER BY created_at DESC LIMIT ?`,
+        )
+        .all(...options.allowedSlugs, limit) as unknown as AuditRow[];
+    } else {
+      rows = this.db
+        .prepare(
+          "SELECT * FROM audit_events ORDER BY created_at DESC LIMIT ?",
+        )
+        .all(limit) as unknown as AuditRow[];
+    }
 
     const events = rows.map((row) =>
       AuditEventSchema.parse({
@@ -1808,6 +2169,13 @@ export class RegistryStore {
     });
   }
 
+  isMcpTokenActive(id: string): boolean {
+    const row = this.db
+      .prepare("SELECT revoked_at FROM mcp_tokens WHERE id = ?")
+      .get(id) as { revoked_at: string | null } | undefined;
+    return Boolean(row && row.revoked_at === null);
+  }
+
   revokeMcpToken(id: string): boolean {
     const now = new Date().toISOString();
     const res = this.db
@@ -1815,7 +2183,44 @@ export class RegistryStore {
         "UPDATE mcp_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
       )
       .run(now, id);
-    return Number(res.changes) > 0;
+    if (Number(res.changes) === 0) {
+      return false;
+    }
+
+    const pendingRows = this.db
+      .prepare(
+        "SELECT id, action, target_slug FROM approval_requests WHERE token_id = ? AND status = 'pending'",
+      )
+      .all(id) as Array<{
+      id: string;
+      action: ApprovalActionType;
+      target_slug: string | null;
+    }>;
+
+    if (pendingRows.length > 0) {
+      const rejectStmt = this.db.prepare(
+        `UPDATE approval_requests
+         SET status = 'rejected', decided_by = 'system', decision_note = ?, decided_at = ?
+         WHERE id = ? AND status = 'pending'`,
+      );
+      const dropPayloadStmt = this.db.prepare(
+        "DELETE FROM approval_execution_payloads WHERE approval_id = ?",
+      );
+      for (const row of pendingRows) {
+        rejectStmt.run(APPROVAL_TOKEN_REVOKED_NOTE, now, row.id);
+        dropPayloadStmt.run(row.id);
+        this.recordAudit({
+          actor: "system",
+          actorTokenId: id,
+          action: "approval.cancelled_token_revoked",
+          targetSlug: row.target_slug,
+          summary: `Cancelled pending ${row.action} (${row.id}): AI pass was revoked`,
+          riskLevel: "medium",
+        });
+      }
+    }
+
+    return true;
   }
 
   // ---------------------------------------------------------------------------
@@ -1897,6 +2302,19 @@ export class RegistryStore {
     }
     const salt = crypto.randomBytes(16).toString("hex");
     const derived = crypto.scryptSync(passphrase, salt, 64).toString("hex");
+    this.saveAdminPassphraseHash(salt, derived);
+  }
+
+  async setAdminPassphraseAsync(passphrase: string): Promise<void> {
+    if (passphrase.length < 8) {
+      throw new Error("Admin passphrase must be at least 8 characters.");
+    }
+    const salt = crypto.randomBytes(16).toString("hex");
+    const derived = (await scryptAsync(passphrase, salt, 64)).toString("hex");
+    this.saveAdminPassphraseHash(salt, derived);
+  }
+
+  private saveAdminPassphraseHash(salt: string, hash: string): void {
     const now = new Date().toISOString();
     this.db
       .prepare(
@@ -1904,21 +2322,49 @@ export class RegistryStore {
          VALUES ('admin_passphrase', ?, ?)
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
       )
-      .run(JSON.stringify({ salt, hash: derived }), now);
+      .run(JSON.stringify({ salt, hash }), now);
   }
 
-  verifyAdminPassphrase(passphrase: string): boolean {
+  private getStoredAdminPassphrase(): { salt: string; hash: string } | null {
     const row = this.db
       .prepare(
         "SELECT value_json FROM system_settings WHERE key = 'admin_passphrase'",
       )
       .get() as { value_json: string } | undefined;
     if (!row) {
+      return null;
+    }
+    return JSON.parse(row.value_json) as { salt: string; hash: string };
+  }
+
+  verifyAdminPassphrase(passphrase: string): boolean {
+    const parsed = this.getStoredAdminPassphrase();
+    if (!parsed) {
       return false;
     }
-    const parsed = JSON.parse(row.value_json) as { salt: string; hash: string };
     const candidate = crypto.scryptSync(passphrase, parsed.salt, 64);
     const stored = Buffer.from(parsed.hash, "hex");
+    if (candidate.length !== stored.length) {
+      return false;
+    }
+    return crypto.timingSafeEqual(candidate, stored);
+  }
+
+  async verifyAdminPassphraseAsync(passphrase: string): Promise<boolean> {
+    const parsed = this.getStoredAdminPassphrase();
+    if (!parsed) {
+      return false;
+    }
+    const candidate = await scryptAsync(passphrase, parsed.salt, 64);
+    const current = this.getStoredAdminPassphrase();
+    if (
+      !current ||
+      current.salt !== parsed.salt ||
+      current.hash !== parsed.hash
+    ) {
+      return false;
+    }
+    const stored = Buffer.from(current.hash, "hex");
     if (candidate.length !== stored.length) {
       return false;
     }

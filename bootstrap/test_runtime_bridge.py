@@ -474,6 +474,8 @@ sys.exit(0)
         content = Path(dash_caddy).read_text(encoding="utf-8")
         self.assertIn("vps.example.com {", content)
         self.assertIn("tls ops@example.com", content)
+        self.assertIn("request_body {", content)
+        self.assertIn("max_size 2MB", content)
 
         # Failed TLS issuance reports httpsActive=False and tlsStatus="failed" even though Caddy reloaded
         tls_state["result"] = (False, "failed", "TLS handshake failed: unknown ca")
@@ -1142,6 +1144,7 @@ sys.exit(1)
             caddy_apps_dir=self.caddy_dir,
             caddy_container="vpsagent-caddy",
             allow_unauthenticated=True,
+            enable_host_admin=True,
             allowed_file_roots=[self.apps_root],
         )
 
@@ -4714,6 +4717,7 @@ sys.exit(0)
             git_bin=self.git_sh,
             vpsagent_root=self.vpsagent_root,
             runtime_token="alpha2-python-bridge-secret-token",
+            enable_host_admin=True,
             dns_resolver=lambda _host, _port: ["140.82.121.4"],
         )
 
@@ -5229,6 +5233,492 @@ sys.exit(0)
                 vite_df.index("ARG VITE_API_URL"),
                 vite_df.index("RUN npm run build"),
             )
+
+    def test_file_scope_restrictions_and_symlink_realpath_enforcement(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vpsagent-file-scope-") as tmp:
+            apps_root = os.path.join(tmp, "apps")
+            extra_root = os.path.join(tmp, "srv")
+            caddy_dir = os.path.join(tmp, "caddy")
+            os.makedirs(os.path.join(apps_root, "app-a"), exist_ok=True)
+            os.makedirs(os.path.join(apps_root, "app-b"), exist_ok=True)
+            os.makedirs(extra_root, exist_ok=True)
+            os.makedirs(caddy_dir, exist_ok=True)
+
+            Path(os.path.join(apps_root, "app-a", "ok.txt")).write_text(
+                "app-a content\n", encoding="utf-8"
+            )
+            Path(os.path.join(apps_root, "app-b", "data.db")).write_text(
+                "app-b private data\n", encoding="utf-8"
+            )
+            Path(os.path.join(extra_root, "host.txt")).write_text(
+                "host srv data\n", encoding="utf-8"
+            )
+            # Symlink inside app-a pointing to app-b and to extra_root
+            symlink_to_b = os.path.join(apps_root, "app-a", "escape-b")
+            os.symlink(os.path.join(apps_root, "app-b", "data.db"), symlink_to_b)
+            symlink_to_srv = os.path.join(apps_root, "app-a", "escape-srv")
+            os.symlink(os.path.join(extra_root, "host.txt"), symlink_to_srv)
+            symlink_dir_to_b = os.path.join(apps_root, "app-a", "dir-b")
+            os.symlink(os.path.join(apps_root, "app-b"), symlink_dir_to_b)
+
+            svc = rb.RuntimeService(
+                apps_root=apps_root,
+                caddy_apps_dir=caddy_dir,
+                caddy_container="vpsagent-caddy",
+                runtime_token="secret-token-for-unit-test-1234",
+                allowed_file_roots=[apps_root, extra_root],
+            )
+
+            # restrictToSlugs allows own file and directory
+            res = svc.read_file(
+                {
+                    "path": os.path.join(apps_root, "app-a", "ok.txt"),
+                    "restrictToSlugs": ["app-a"],
+                }
+            )
+            self.assertIn("app-a content", res["content"])
+            listed = svc.list_files(
+                {
+                    "path": os.path.join(apps_root, "app-a"),
+                    "restrictToSlugs": ["app-a"],
+                }
+            )
+            self.assertEqual(listed["path"], os.path.join(apps_root, "app-a"))
+
+            # restrictToSlugs blocks other app, host root, and symlink escapes
+            for bad_path in (
+                os.path.join(apps_root, "app-b", "data.db"),
+                os.path.join(extra_root, "host.txt"),
+                symlink_to_b,
+                symlink_to_srv,
+            ):
+                with self.assertRaises(rb.BridgeRequestError) as ctx:
+                    svc.read_file({"path": bad_path, "restrictToSlugs": ["app-a"]})
+                self.assertEqual(ctx.exception.status_code, 403)
+
+            with self.assertRaises(rb.BridgeRequestError) as ctx:
+                svc.list_files({"path": symlink_dir_to_b, "restrictToSlugs": ["app-a"]})
+            self.assertEqual(ctx.exception.status_code, 403)
+
+            # restrictToAppsRoot allows apps_root but blocks extra_root and symlink into extra_root
+            ok_any_app = svc.read_file(
+                {
+                    "path": os.path.join(apps_root, "app-b", "data.db"),
+                    "restrictToAppsRoot": True,
+                }
+            )
+            self.assertIn("app-b private data", ok_any_app["content"])
+
+            for bad_path in (os.path.join(extra_root, "host.txt"), symlink_to_srv):
+                with self.assertRaises(rb.BridgeRequestError) as ctx:
+                    svc.read_file({"path": bad_path, "restrictToAppsRoot": True})
+                self.assertEqual(ctx.exception.status_code, 403)
+
+    def test_manage_service_protects_critical_services_from_stop_and_disable(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vpsagent-svc-protect-") as tmp:
+            svc = rb.RuntimeService(
+                apps_root=os.path.join(tmp, "apps"),
+                caddy_apps_dir=os.path.join(tmp, "caddy"),
+                caddy_container="vpsagent-caddy",
+                runtime_token="secret-token-for-unit-test-1234",
+                enable_host_admin=True,
+            )
+            ran_cmds: list[list[str]] = []
+
+            def fake_run_cmd(cmd, **_kwargs):
+                ran_cmds.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout="active\n", stderr="")
+
+            svc._run_cmd = fake_run_cmd  # type: ignore[method-assign]
+
+            protected = [
+                "ssh",
+                "SSH.service",
+                "ssh.socket",
+                "sshd",
+                "sshd.service",
+                "sshd.socket",
+                "docker",
+                "DOCKER.SERVICE",
+                "docker.socket",
+                "containerd",
+                "containerd.service",
+                "tailscaled",
+                "ufw",
+                "systemd-journald",
+                "systemd-journald.socket",
+                "systemd-networkd",
+                "systemd-networkd.socket",
+                "systemd-resolved",
+                "networking",
+                "vpsagent-runtime",
+                "vpsagent-runtime.service",
+            ]
+            for unit in protected:
+                for action in ("stop", "disable"):
+                    with self.assertRaises(rb.BridgeRequestError) as ctx:
+                        svc.manage_service({"service": unit, "action": action})
+                    self.assertEqual(ctx.exception.status_code, 403)
+            self.assertEqual(ran_cmds, [])
+
+            # restart, reload, and status stay allowed on protected services
+            for action in ("restart", "reload", "status"):
+                res = svc.manage_service({"service": "ssh.service", "action": action})
+                self.assertTrue(res["ok"])
+            # stopping a non-protected service stays allowed
+            res_nginx = svc.manage_service({"service": "nginx.service", "action": "stop"})
+            self.assertTrue(res_nginx["ok"])
+
+    def test_redact_secrets_closes_db_stripe_aws_webhook_and_jwt_gaps(self) -> None:
+        samples = [
+            (
+                "DATABASE_URL=postgresql://appuser:fakeDbPass123@postgres:5432/appdb",
+                "fakeDbPass123",
+                "postgresql://appuser:[REDACTED]@postgres:5432/appdb",
+            ),
+            (
+                "REDIS_URL=redis://:fakeRedisPass99@redis:6379/0",
+                "fakeRedisPass99",
+                "redis://:[REDACTED]@redis:6379/0",
+            ),
+            (
+                "mongodb+srv://mongo:fakeMongoSecret88@cluster.example.net/db",
+                "fakeMongoSecret88",
+                "mongodb+srv://mongo:[REDACTED]@cluster.example.net/db",
+            ),
+            (
+                "sk_live_FakeStripeKey1234567890 sk_test_FakeStripeTest123456 rk_live_FakeRestricted123456",
+                "FakeStripeKey1234567890",
+                "[REDACTED]",
+            ),
+            (
+                "AKIAIOSFODNN7EXAMPLE ASIAIOSFODNN7EXAMPLE",
+                "AKIAIOSFODNN7EXAMPLE",
+                "[REDACTED]",
+            ),
+            (
+                "https://hooks.slack.com/services/T00000000/B00000000/FakeSlackToken123456789",
+                "FakeSlackToken123456789",
+                "https://hooks.slack.com/services/[REDACTED]",
+            ),
+            (
+                "https://discord.com/api/webhooks/123456789012345678/FakeDiscordWebhookToken_abc123",
+                "FakeDiscordWebhookToken_abc123",
+                "https://discord.com/api/webhooks/[REDACTED]",
+            ),
+            (
+                "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.FakeJwtSignature123456789",
+                "FakeJwtSignature123456789",
+                "[REDACTED]",
+            ),
+        ]
+        for raw, leaked, expected_contains in samples:
+            out = rb.redact_secrets(raw)
+            self.assertNotIn(leaked, out)
+            self.assertIn(expected_contains, out)
+
+        stripe_out = rb.redact_secrets(samples[3][0])
+        self.assertNotIn("FakeStripeTest123456", stripe_out)
+        self.assertNotIn("FakeRestricted123456", stripe_out)
+        aws_out = rb.redact_secrets(samples[4][0])
+        self.assertNotIn("ASIAIOSFODNN7EXAMPLE", aws_out)
+
+    def test_host_admin_disabled_by_default_blocks_all_five_actions_and_keeps_readonly_working(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory(prefix="vpsagent-host-admin-off-") as tmp:
+            apps_root = os.path.join(tmp, "apps")
+            caddy_dir = os.path.join(tmp, "caddy", "apps.d")
+            blog_dir = os.path.join(apps_root, "blog")
+            os.makedirs(blog_dir, exist_ok=True)
+            os.makedirs(caddy_dir, exist_ok=True)
+            existing_file = os.path.join(blog_dir, "hello.txt")
+            Path(existing_file).write_text("safe content\n", encoding="utf-8")
+
+            token = "host-admin-off-test-token-123456"
+            svc = rb.RuntimeService(
+                apps_root=apps_root,
+                caddy_apps_dir=caddy_dir,
+                caddy_container="vpsagent-caddy",
+                runtime_token=token,
+                allowed_file_roots=[apps_root],
+            )
+            self.assertFalse(svc.enable_host_admin)
+
+            ran_cmds: list[list[str]] = []
+
+            def fake_run_cmd(cmd, **_kwargs):
+                ran_cmds.append(cmd)
+                if cmd[:2] == ["systemctl", "list-units"]:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout="nginx.service loaded active running A high performance web server\n",
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(cmd, 0, stdout="active\n", stderr="")
+
+            def fake_run_docker(args, **_kwargs):
+                ran_cmds.append(["docker", *args])
+                return subprocess.CompletedProcess(["docker", *args], 0, stdout="Total reclaimed space: 0B\n", stderr="")
+
+            svc._run_cmd = fake_run_cmd  # type: ignore[method-assign]
+            svc._run_docker = fake_run_docker  # type: ignore[method-assign]
+
+            handler_cls = rb.make_handler(svc)
+            server = rb.ThreadingTcpHttpServer(("127.0.0.1", 0), handler_cls)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def req(method: str, path: str, body: dict | None = None):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    headers = {"X-VPSAgent-Runtime-Token": token}
+                    payload = None
+                    if body is not None:
+                        payload = json.dumps(body).encode("utf-8")
+                        headers["Content-Type"] = "application/json"
+                        headers["Content-Length"] = str(len(payload))
+                    conn.request(method, path, body=payload, headers=headers)
+                    resp = conn.getresponse()
+                    raw = resp.read().decode("utf-8")
+                    conn.close()
+                    return resp.status, json.loads(raw)
+
+                # /health reports hostAdminEnabled: False
+                st_health, health_body = req("GET", "/health")
+                self.assertEqual(st_health, 200)
+                self.assertEqual(health_body["ok"], True)
+                self.assertIs(health_body["hostAdminEnabled"], False)
+
+                # All 5 host-admin actions return 403 with plain-English instructions
+                blocked_calls = [
+                    ("/v1/host/exec", {"command": "echo should-not-run"}),
+                    (
+                        "/v1/host/files/write",
+                        {"path": os.path.join(blog_dir, "new.txt"), "content": "nope"},
+                    ),
+                    ("/v1/host/files/delete", {"path": existing_file}),
+                    ("/v1/host/services/manage", {"service": "nginx", "action": "restart"}),
+                    ("/v1/host/services/manage", {"service": "nginx", "action": "stop"}),
+                    ("/v1/host/services/manage", {"service": "nginx", "action": "start"}),
+                    ("/v1/host/services/manage", {"service": "nginx", "action": "reload"}),
+                    ("/v1/host/services/manage", {"service": "nginx", "action": "enable"}),
+                    ("/v1/host/services/manage", {"service": "nginx", "action": "disable"}),
+                    ("/v1/host/docker/cleanup", {"pruneImages": True}),
+                ]
+                for route, payload in blocked_calls:
+                    status, data = req("POST", route, payload)
+                    self.assertEqual(status, 403, msg=f"expected 403 for {route} {payload}")
+                    self.assertIn("Host administration is turned off", data["error"])
+                    self.assertIn("--enable-host-admin", data["error"])
+                    self.assertIn("VPSAGENT_ENABLE_HOST_ADMIN=true", data["error"])
+
+                # No side effects happened
+                self.assertFalse(os.path.exists(os.path.join(blog_dir, "new.txt")))
+                self.assertTrue(os.path.exists(existing_file))
+                self.assertEqual(ran_cmds, [])
+
+                # Read-only host endpoints KEEP WORKING while host admin is off
+                st_stats, _ = req("GET", "/v1/host/stats")
+                self.assertEqual(st_stats, 200)
+
+                st_list, list_data = req("POST", "/v1/host/files/list", {"path": blog_dir})
+                self.assertEqual(st_list, 200)
+                self.assertEqual([e["name"] for e in list_data["entries"]], ["hello.txt"])
+
+                st_read, read_data = req("POST", "/v1/host/files/read", {"path": existing_file})
+                self.assertEqual(st_read, 200)
+                self.assertIn("safe content", read_data["content"])
+
+                st_svcs, svcs_data = req("POST", "/v1/host/services/list", {})
+                self.assertEqual(st_svcs, 200)
+                self.assertEqual(svcs_data["services"][0]["name"], "nginx.service")
+
+                st_status, status_data = req(
+                    "POST",
+                    "/v1/host/services/manage",
+                    {"service": "nginx", "action": "status"},
+                )
+                self.assertEqual(st_status, 200)
+                self.assertTrue(status_data["ok"])
+                self.assertEqual(status_data["action"], "status")
+            finally:
+                server.shutdown()
+                server.server_close()
+
+        # Verify CLI / env parsing for --enable-host-admin and VPSAGENT_ENABLE_HOST_ADMIN
+        old_env = os.environ.get("VPSAGENT_ENABLE_HOST_ADMIN")
+        try:
+            os.environ.pop("VPSAGENT_ENABLE_HOST_ADMIN", None)
+            self.assertFalse(rb.parse_args([]).enable_host_admin)
+            self.assertTrue(rb.parse_args(["--enable-host-admin"]).enable_host_admin)
+
+            for falsy in ("", "false", "0", "no", "maybe"):
+                os.environ["VPSAGENT_ENABLE_HOST_ADMIN"] = falsy
+                self.assertFalse(rb.parse_args([]).enable_host_admin)
+
+            for truthy in ("true", "TRUE", "1", "yes"):
+                os.environ["VPSAGENT_ENABLE_HOST_ADMIN"] = truthy
+                self.assertTrue(rb.parse_args([]).enable_host_admin)
+                self.assertFalse(
+                    rb.parse_args(["--no-enable-host-admin"]).enable_host_admin
+                )
+        finally:
+            if old_env is None:
+                os.environ.pop("VPSAGENT_ENABLE_HOST_ADMIN", None)
+            else:
+                os.environ["VPSAGENT_ENABLE_HOST_ADMIN"] = old_env
+
+    def test_app_directory_symlink_alias_and_cli_set_host_admin(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vpsagent-alias-cli-") as tmp:
+            apps_root = os.path.join(tmp, "apps")
+            caddy_dir = os.path.join(tmp, "caddy", "apps.d")
+            billing_dir = os.path.join(apps_root, "billing")
+            os.makedirs(os.path.join(billing_dir, "data"), exist_ok=True)
+            os.makedirs(caddy_dir, exist_ok=True)
+            billing_file = os.path.join(billing_dir, "data", "customers.csv")
+            Path(billing_file).write_text("alice@billing.example,4242\n", encoding="utf-8")
+
+            # Make apps/blog a symlink alias pointing directly to apps/billing
+            blog_alias = os.path.join(apps_root, "blog")
+            os.symlink(billing_dir, blog_alias)
+
+            svc = rb.RuntimeService(
+                apps_root=apps_root,
+                caddy_apps_dir=caddy_dir,
+                caddy_container="vpsagent-caddy",
+                runtime_token="alias-test-runtime-token-123456",
+                allowed_file_roots=[apps_root],
+            )
+            with self.assertRaises(rb.BridgeRequestError) as cm_read:
+                svc.read_file(
+                    {
+                        "path": os.path.join(blog_alias, "data", "customers.csv"),
+                        "restrictToSlugs": ["blog"],
+                    }
+                )
+            self.assertEqual(cm_read.exception.status_code, 403)
+
+            with self.assertRaises(rb.BridgeRequestError) as cm_list:
+                svc.list_files(
+                    {
+                        "path": os.path.join(blog_alias, "data"),
+                        "restrictToSlugs": ["blog"],
+                    }
+                )
+            self.assertEqual(cm_list.exception.status_code, 403)
+
+            # Verify CLI --set-host-admin on / off atomically updates .env with mode 0600 and refuses symlinks
+            env_file = os.path.join(tmp, ".env")
+            Path(env_file).write_text(
+                "VPSAGENT_RUNTIME_TOKEN=fake_token_keep_me\nVPSAGENT_ENABLE_HOST_ADMIN=false\n",
+                encoding="utf-8",
+            )
+            os.chmod(env_file, 0o600)
+
+            rc_on = rb.main(["--set-host-admin", "on", "--env-file", env_file])
+            self.assertEqual(rc_on, 0)
+            self.assertEqual(stat.S_IMODE(os.stat(env_file).st_mode), 0o600)
+            env_text_on = Path(env_file).read_text(encoding="utf-8")
+            self.assertIn("VPSAGENT_ENABLE_HOST_ADMIN=true\n", env_text_on)
+            self.assertIn("VPSAGENT_RUNTIME_TOKEN=fake_token_keep_me\n", env_text_on)
+
+            rc_off = rb.main(["--set-host-admin", "off", "--env-file", env_file])
+            self.assertEqual(rc_off, 0)
+            self.assertIn(
+                "VPSAGENT_ENABLE_HOST_ADMIN=false\n",
+                Path(env_file).read_text(encoding="utf-8"),
+            )
+
+            env_link = os.path.join(tmp, ".env.link")
+            os.symlink(env_file, env_link)
+            rc_link = rb.main(["--set-host-admin", "on", "--env-file", env_link])
+            self.assertEqual(rc_link, 1)
+
+    def test_fifo_nonblocking_and_narrow_file_allowlist(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vpsagent-fifo-narrow-") as tmp:
+            apps_root = os.path.join(tmp, "apps")
+            caddy_dir = os.path.join(tmp, "caddy", "apps.d")
+            blog_public = os.path.join(apps_root, "blog", "public")
+            blog_private = os.path.join(apps_root, "blog", "private.txt")
+            outside_file = os.path.join(tmp, "outside.txt")
+            os.makedirs(blog_public, exist_ok=True)
+            os.makedirs(caddy_dir, exist_ok=True)
+            index_file = os.path.join(blog_public, "index.html")
+            Path(index_file).write_text("<h1>hello</h1>\n", encoding="utf-8")
+            Path(blog_private).write_text("private\n", encoding="utf-8")
+            Path(outside_file).write_text("outside\n", encoding="utf-8")
+
+            # Create a named pipe (FIFO) with no writer inside blog/public
+            fifo_path = os.path.join(blog_public, "stall.pipe")
+            os.mkfifo(fifo_path)
+
+            # Configure an allowlist narrower than the app folder itself
+            svc = rb.RuntimeService(
+                apps_root=apps_root,
+                caddy_apps_dir=caddy_dir,
+                caddy_container="vpsagent-caddy",
+                runtime_token="fifo-narrow-runtime-token-123456",
+                allowed_file_roots=[blog_public],
+            )
+
+            # Reading a named pipe must fail fast with 400 rather than blocking
+            t0 = time.monotonic()
+            with self.assertRaises(rb.BridgeRequestError) as cm_fifo:
+                svc.read_file({"path": fifo_path, "restrictToSlugs": ["blog"]})
+            elapsed = time.monotonic() - t0
+            self.assertEqual(cm_fifo.exception.status_code, 400)
+            self.assertLess(elapsed, 2.0)
+
+            # Scoped list_files and read_file inside the narrower allowlist succeed
+            listed = svc.list_files({"path": blog_public, "restrictToSlugs": ["blog"]})
+            names = [entry["name"] for entry in listed["entries"]]
+            self.assertIn("index.html", names)
+
+            read_slug = svc.read_file(
+                {"path": index_file, "restrictToSlugs": ["blog"]}
+            )
+            self.assertEqual(read_slug["content"], "<h1>hello</h1>")
+
+            read_apps = svc.read_file(
+                {"path": index_file, "restrictToAppsRoot": True}
+            )
+            self.assertEqual(read_apps["content"], "<h1>hello</h1>")
+
+            # Files inside blog but outside the narrower host allowlist stay blocked
+            with self.assertRaises(rb.BridgeRequestError) as cm_priv:
+                svc.read_file({"path": blog_private, "restrictToSlugs": ["blog"]})
+            self.assertEqual(cm_priv.exception.status_code, 403)
+
+            # Symlinks inside blog/public escaping outside stay blocked
+            escape_link = os.path.join(blog_public, "escape.txt")
+            os.symlink(outside_file, escape_link)
+            with self.assertRaises(rb.BridgeRequestError) as cm_esc:
+                svc.read_file({"path": escape_link, "restrictToSlugs": ["blog"]})
+            self.assertEqual(cm_esc.exception.status_code, 403)
+
+            # Nested allowlist inside a protected directory (.env.d) must still be blocked
+            srv_root = os.path.join(tmp, "srv")
+            nested_protected = os.path.join(srv_root, ".env.d", "public")
+            os.makedirs(nested_protected, exist_ok=True)
+            nested_file = os.path.join(nested_protected, "notes.txt")
+            Path(nested_file).write_text("hidden\n", encoding="utf-8")
+
+            svc_nested = rb.RuntimeService(
+                apps_root=apps_root,
+                caddy_apps_dir=caddy_dir,
+                caddy_container="vpsagent-caddy",
+                runtime_token="nested-protected-token-123456",
+                allowed_file_roots=[srv_root, nested_protected],
+            )
+            with self.assertRaises(rb.BridgeRequestError) as cm_nested_read:
+                svc_nested.read_file({"path": nested_file})
+            self.assertEqual(cm_nested_read.exception.status_code, 403)
+
+            with self.assertRaises(rb.BridgeRequestError) as cm_nested_list:
+                svc_nested.list_files({"path": nested_protected})
+            self.assertEqual(cm_nested_list.exception.status_code, 403)
 
 
 if __name__ == "__main__":

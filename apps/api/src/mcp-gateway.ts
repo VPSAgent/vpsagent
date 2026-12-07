@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import path from "node:path";
 import type { Context } from "hono";
 import { z } from "zod";
 import {
@@ -8,12 +9,20 @@ import {
   type RiskLevel,
   type RuntimeBridge,
   RuntimeBridgeError,
+  buildHostAdminDisabledError,
   canScopeMutate,
+  getBridgeHostAppsRoot,
   isBuildTimePublicEnvKey,
+  isHostAdminAction,
+  isHostAdminEnabled,
+  isProtectedHostService,
   isSlugAllowedForToken,
   redactSecrets,
   redactStructuredValue,
   requiresApprovalForScope,
+  scrubAppDeploymentRecord,
+  scrubAppInspectResult,
+  scrubAppLogLines,
   syncAppStatuses,
   validateAppSlug,
 } from "@vpsagent/shared";
@@ -1226,23 +1235,33 @@ export class McpSessionStore {
 function buildServerInstructions(
   token: McpTokenRecord,
   dashboardUrl: string | null,
+  hostAdminEnabled: boolean,
 ): string {
+  const hostSuffix = hostAdminEnabled
+    ? `host-level admin tools (run_host_command, write_file, delete_file, manage_service changes, docker_cleanup) queue for human approval${dashboardUrl ? ` (${dashboardUrl})` : ""}.`
+    : "host-level admin tools (run_host_command, write_file, delete_file, manage_service changes, docker_cleanup) are turned OFF on this server and will be refused.";
   const scopeDesc =
     token.scope === "read-only"
       ? "LOOK-ONLY (read-only): you can inspect server health, apps, logs, allowed files, services, and history, but you cannot make changes or run commands."
       : token.scope === "approval-required"
-        ? `ASK-FIRST (approval-required): read-only tools run immediately; mutating tools queue an approval request in the owner's dashboard${dashboardUrl ? ` (${dashboardUrl})` : ""}. When a tool returns status "pending_approval", share the dashboard link with the owner and call wait_for_approval with the approvalId if you want to wait for their decision.`
+        ? `ASK-FIRST (approval-required): read-only tools run immediately; app mutating tools queue an approval request in the owner's dashboard${dashboardUrl ? ` (${dashboardUrl})` : ""}; ${hostSuffix} When a tool returns status "pending_approval", share the dashboard link with the owner and call wait_for_approval with the approvalId if you want to wait for their decision.`
         : token.scope === "safe-auto-deploy"
-          ? `SAFE AUTO-DEPLOY (safe-auto-deploy): app deploys, rebuilds, restarts, env updates, and domains run right away; deleting apps and host-level admin actions queue for human approval${dashboardUrl ? ` (${dashboardUrl})` : ""}.`
+          ? `SAFE AUTO-DEPLOY (safe-auto-deploy): app deploys, rebuilds, restarts, env updates, and domains run right away; deleting apps queues for human approval${dashboardUrl ? ` (${dashboardUrl})` : ""}; ${hostSuffix}`
           : token.scope === "auto-approve"
-            ? `TRUSTED AUTO-PASS (auto-approve): all isolated app actions run right away; host-level admin tools (run_host_command, write_file, delete_file, manage_service, docker_cleanup) still queue for human approval${dashboardUrl ? ` (${dashboardUrl})` : ""}.`
-            : "FULL SERVER ADMIN (host-admin): explicit root-level host administration access; both app and host tools run immediately and are logged in History.";
+            ? `TRUSTED AUTO-PASS (auto-approve): all isolated app actions run right away; ${hostSuffix}`
+            : hostAdminEnabled
+              ? "FULL SERVER ADMIN (host-admin): explicit root-level host administration access; both app and host tools run immediately and are logged in History."
+              : "FULL SERVER ADMIN (host-admin) — host administration is currently TURNED OFF on this server: all isolated app actions run immediately, while host-admin tools (run_host_command, write_file, delete_file, manage_service changes, docker_cleanup) are blocked by the host Runtime Bridge until the owner enables host administration over SSH.";
+
+  const hostBoundaryLine = hostAdminEnabled
+    ? "Tool boundaries: structured file tools (list_files/read_file/write_file/delete_file) are restricted to explicitly allowed directories and block secret files (.env, private keys, VPSAgent DB); manage_service blocks stop/disable on critical host services (ssh/sshd, docker, containerd, tailscaled, ufw, networking, systemd-journald/networkd/resolved, vpsagent-runtime). Host administration is ENABLED on this server (run_host_command executes directly on the host with full shell privileges, gated by approval unless this pass has explicit host-admin scope)."
+    : "Tool boundaries: host administration is TURNED OFF on this server by default, so run_host_command, write_file, delete_file, docker_cleanup, and non-status manage_service actions are blocked by the host Runtime Bridge (read-only host inspection — list_files, read_file, list_services, and manage_service with action=\"status\" — remain available within your pass boundaries). Structured file tools are restricted to allowed directories and block secret files (.env, private keys, VPSAgent DB).";
 
   return [
     `You are connected to VPSAgent as AI pass "${token.name}".`,
     `Permission level: ${scopeDesc}`,
     MCP_SERVER_INSTRUCTIONS,
-    "Tool boundaries: structured file tools (list_files/read_file/write_file/delete_file) are restricted to explicitly allowed directories and block secret files (.env, private keys, VPSAgent DB); manage_service protects vpsagent-runtime. Note: run_host_command executes directly on the host with full shell privileges (gated by approval unless this pass has explicit host-admin scope).",
+    hostBoundaryLine,
   ].join("\n");
 }
 
@@ -1251,9 +1270,19 @@ export interface McpGatewayDeps {
   bridge: RuntimeBridge;
   executor: AppExecutor;
   transportOptions: TransportContextOptions;
+  appsRoot?: string | undefined;
+  /** Host-side apps directory when different from container mount `appsRoot`. */
+  hostAppsRoot?: string | undefined;
   mcpDeployGraceMs?: number | undefined;
   sessions?: McpSessionStore | undefined;
   notifier?: NotificationService | undefined;
+}
+
+function isPathWithinDir(candidatePath: string, baseDir: string): boolean {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedCandidate = path.resolve(candidatePath);
+  const rel = path.relative(resolvedBase, resolvedCandidate);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
 function buildActiveHttpsDashboardUrl(store: RegistryStore): string | null {
@@ -1403,8 +1432,75 @@ export async function enforceMcpBoundary(
 }
 
 export function createMcpPostHandler(deps: McpGatewayDeps) {
-  const { store, bridge, executor, transportOptions } = deps;
+  const { store, bridge, executor, transportOptions, appsRoot, hostAppsRoot } =
+    deps;
   const deployGraceMs = deps.mcpDeployGraceMs ?? DEFAULT_MCP_DEPLOY_GRACE_MS;
+
+  async function listVisibleApps(token: McpTokenRecord) {
+    const allApps = await syncAppStatuses(store, bridge);
+    return allApps.filter((a) => isSlugAllowedForToken(token, a.slug));
+  }
+
+  function listVisibleApprovals(
+    token: McpTokenRecord,
+    options: {
+      status?: "pending" | "approved" | "rejected" | "executed" | "failed";
+      limit?: number;
+    } = {},
+  ) {
+    const limit = options.limit ?? 50;
+    return store
+      .listApprovals(
+        options.status ? { status: options.status, limit } : { limit },
+      )
+      .filter((a) =>
+        token.allowedSlugs.length > 0
+          ? Boolean(a.targetSlug && isSlugAllowedForToken(token, a.targetSlug))
+          : true,
+      );
+  }
+
+  function listVisibleAuditEvents(
+    token: McpTokenRecord,
+    options: {
+      limit: number;
+      query?: string;
+      targetSlug?: string;
+    },
+  ) {
+    return store.listAuditEvents({
+      limit: options.limit,
+      ...(options.query ? { query: options.query } : {}),
+      ...(options.targetSlug ? { targetSlug: options.targetSlug } : {}),
+      ...(token.allowedSlugs.length > 0
+        ? { allowedSlugs: token.allowedSlugs }
+        : {}),
+    });
+  }
+
+  async function buildHostHealthSummary(token: McpTokenRecord) {
+    const [stats, apps] = await Promise.all([
+      bridge.getHostStats(),
+      listVisibleApps(token),
+    ]);
+    return {
+      ...stats,
+      appCount: apps.length,
+      runningApps: apps.filter((a) => a.status === "running").length,
+    };
+  }
+
+  function buildScopedSetupView(token: McpTokenRecord) {
+    const setup = store.getSetupState();
+    if (token.allowedSlugs.length > 0) {
+      return {
+        appsBaseDomain: setup.appsBaseDomain,
+        httpsActive: setup.httpsActive,
+        tlsStatus: setup.tlsStatus,
+      };
+    }
+    return setup;
+  }
 
   function checkSlugAccess(
     token: McpTokenRecord,
@@ -1427,6 +1523,122 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
     );
   }
 
+  function checkHostToolAccess(
+    token: McpTokenRecord,
+    toolName: string,
+  ): ReturnType<typeof toolErr> | null {
+    if (token.allowedSlugs.length === 0) {
+      return null;
+    }
+    store.recordAudit({
+      actor: "agent",
+      actorTokenId: token.id,
+      action: "mcp.blocked_app_scope",
+      targetSlug: null,
+      summary: `Blocked app-locked AI pass "${token.name}" from running host tool ${toolName} (allowed apps: ${token.allowedSlugs.join(", ")})`,
+      riskLevel: "high",
+    });
+    return toolErr(
+      `Permission denied: visitor pass "${token.name}" is locked to [${token.allowedSlugs.join(", ")}] and cannot run host-level tool "${toolName}".`,
+    );
+  }
+
+  async function resolveFileReadRestrictions(
+    token: McpTokenRecord,
+    targetPath: string,
+    toolName: "list_files" | "read_file",
+  ): Promise<
+    | { ok: true; restrictToSlugs?: string[]; restrictToAppsRoot?: boolean }
+    | { ok: false; error: ReturnType<typeof toolErr> }
+  > {
+    const canReadHostRoots =
+      token.scope === "auto-approve" || token.scope === "host-admin";
+    if (token.allowedSlugs.length === 0 && canReadHostRoots) {
+      return { ok: true };
+    }
+
+    const bridgeAppsRoot = await getBridgeHostAppsRoot(bridge);
+    // Re-verify pass status after awaiting bridge health so a pass revoked
+    // mid-request cannot proceed to read or list host files.
+    if (!store.isMcpTokenActive(token.id)) {
+      store.recordAudit({
+        actor: "agent",
+        actorTokenId: token.id,
+        action: "mcp.blocked_revoked_token",
+        targetSlug: null,
+        summary: `Blocked revoked AI pass "${token.name}" from running ${toolName}`,
+        riskLevel: "high",
+      });
+      return {
+        ok: false,
+        error: toolErr(
+          `Permission denied: AI pass "${token.name}" has been revoked.`,
+        ),
+      };
+    }
+
+    // Recognize both the canonical apps root reported by the bridge and the
+    // configured host apps root (in case an ancestor directory is a symlink,
+    // e.g. /var/lib/vpsagent -> /mnt/vpsagent). Pass restrictions are still
+    // forwarded to the bridge so it enforces the real filesystem boundaries.
+    const configuredAppsRoot = hostAppsRoot ?? appsRoot;
+    const recognizedAppsRoots = Array.from(
+      new Set(
+        [bridgeAppsRoot, configuredAppsRoot]
+          .filter((root): root is string => Boolean(root))
+          .map((root) => path.resolve(root)),
+      ),
+    );
+
+    if (token.allowedSlugs.length > 0) {
+      if (recognizedAppsRoots.length > 0) {
+        const withinAllowedApp = recognizedAppsRoots.some((resolvedAppsRoot) =>
+          token.allowedSlugs.some((slug) =>
+            isPathWithinDir(targetPath, path.join(resolvedAppsRoot, slug)),
+          ),
+        );
+        if (!withinAllowedApp) {
+          store.recordAudit({
+            actor: "agent",
+            actorTokenId: token.id,
+            action: "mcp.blocked_app_scope",
+            targetSlug: null,
+            summary: `Blocked app-locked AI pass "${token.name}" from running ${toolName} outside allowed app folders (${token.allowedSlugs.join(", ")})`,
+            riskLevel: "high",
+          });
+          return {
+            ok: false,
+            error: toolErr(
+              `Permission denied: visitor pass "${token.name}" is locked to [${token.allowedSlugs.join(", ")}] and can only access files inside those app folders.`,
+            ),
+          };
+        }
+      }
+      return { ok: true, restrictToSlugs: token.allowedSlugs };
+    }
+
+    if (
+      recognizedAppsRoots.length > 0 &&
+      !recognizedAppsRoots.some((root) => isPathWithinDir(targetPath, root))
+    ) {
+      store.recordAudit({
+        actor: "agent",
+        actorTokenId: token.id,
+        action: "mcp.blocked_host_scope",
+        targetSlug: null,
+        summary: `Blocked ${token.scope} AI pass "${token.name}" from running ${toolName} outside apps root`,
+        riskLevel: "high",
+      });
+      return {
+        ok: false,
+        error: toolErr(
+          `Permission denied: "${token.scope}" passes can only read or list files inside the apps directory. Reading host folders (/srv, /opt/apps, /tmp/vpsagent-work) requires an "auto-approve" or "host-admin" pass.`,
+        ),
+      };
+    }
+    return { ok: true, restrictToAppsRoot: true };
+  }
+
   async function handleMutation(
     token: McpTokenRecord,
     input: {
@@ -1438,6 +1650,12 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
       run: () => Promise<unknown>;
     },
   ) {
+    if (isHostAdminAction(input.action) || !input.targetSlug) {
+      const hostDenied = checkHostToolAccess(token, input.action);
+      if (hostDenied) {
+        return hostDenied;
+      }
+    }
     if (input.targetSlug) {
       const denied = checkSlugAccess(token, input.targetSlug, input.action);
       if (denied) {
@@ -1456,6 +1674,26 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
       });
       return toolErr(
         `Permission denied: key "${token.name}" is read-only and cannot perform or queue "${input.action}".`,
+      );
+    }
+
+    if (isHostAdminAction(input.action) && !(await isHostAdminEnabled(bridge))) {
+      store.recordAudit({
+        actor: "agent",
+        actorTokenId: token.id,
+        action: "mcp.blocked_host_admin_disabled",
+        targetSlug: null,
+        summary: `Blocked AI pass "${token.name}" from running ${input.action} because host administration is turned off on this server`,
+        riskLevel: "medium",
+      });
+      return toolErr(buildHostAdminDisabledError(input.action));
+    }
+
+    // Re-verify pass status after any async check (such as isHostAdminEnabled)
+    // so a pass revoked mid-request cannot queue approvals or run mutations.
+    if (!store.isMcpTokenActive(token.id)) {
+      return toolErr(
+        `Permission denied: AI pass "${token.name}" has been revoked.`,
       );
     }
 
@@ -1611,6 +1849,13 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
         ? requestedVersion
         : DEFAULT_MCP_PROTOCOL_VERSION;
       const dashboardUrl = buildActiveHttpsDashboardUrl(store);
+      const hostAdminEnabled = await isHostAdminEnabled(bridge);
+      if (!store.isMcpTokenActive(token.id)) {
+        return c.json(
+          jsonRpcError(id, -32001, "AI pass has been revoked."),
+          401,
+        );
+      }
       c.header("MCP-Protocol-Version", negotiatedVersion);
       if (sessionStore) {
         c.header("Mcp-Session-Id", sessionStore.create(token.id));
@@ -1626,7 +1871,11 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
             tools: {},
             resources: {},
           },
-          instructions: buildServerInstructions(token, dashboardUrl),
+          instructions: buildServerInstructions(
+            token,
+            dashboardUrl,
+            hostAdminEnabled,
+          ),
         }),
       );
     }
@@ -1644,25 +1893,24 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
       try {
         let data: unknown;
         if (uri === "vpsagent://server/overview") {
-          const [stats, apps] = await Promise.all([
-            bridge.getHostStats(),
-            syncAppStatuses(store, bridge),
+          const [healthSummary, hostAdminEnabled] = await Promise.all([
+            buildHostHealthSummary(token),
+            isHostAdminEnabled(bridge),
           ]);
           data = {
-            ...stats,
-            setup: store.getSetupState(),
-            appCount: apps.length,
-            runningApps: apps.filter((a) => a.status === "running").length,
-            pendingApprovals: store.listApprovals({
+            ...healthSummary,
+            hostAdminEnabled,
+            setup: buildScopedSetupView(token),
+            pendingApprovals: listVisibleApprovals(token, {
               status: "pending",
               limit: 50,
             }).length,
           };
         } else if (uri === "vpsagent://apps/list") {
-          const apps = await syncAppStatuses(store, bridge);
+          const apps = await listVisibleApps(token);
           data = { apps };
         } else if (uri === "vpsagent://audit/recent") {
-          const events = store.listAuditEvents({ limit: 30 });
+          const events = listVisibleAuditEvents(token, { limit: 30 });
           data = { events };
         } else {
           return c.json(
@@ -1711,16 +1959,16 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
 
       switch (toolName) {
         case "get_server_info": {
-          const [stats, allApps] = await Promise.all([
+          const [stats, visibleApps, hostAdminEnabled] = await Promise.all([
             bridge.getHostStats(),
-            syncAppStatuses(store, bridge),
+            listVisibleApps(token),
+            isHostAdminEnabled(bridge),
           ]);
-          const visibleApps = allApps.filter((a) =>
-            isSlugAllowedForToken(token, a.slug),
-          );
           const setup = store.getSetupState();
           const gitCredentials = store.listGitCredentials();
           const isAppLocked = token.allowedSlugs.length > 0;
+          const canRunHostAdminActions =
+            hostAdminEnabled && !isAppLocked && canScopeMutate(token.scope);
           callResult = toolOk({
             server: {
               dashboardUrl: buildDashboardBaseUrl(store),
@@ -1733,6 +1981,10 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
                 setup.tailscaleServeEnabled && setup.tailscaleDomain
                   ? `https://${setup.tailscaleDomain}`
                   : null,
+              hostAdminEnabled,
+              hostAdminStatus: hostAdminEnabled
+                ? "enabled"
+                : "disabled_by_default",
               publicReposSupported: true,
               privateReposSupported: true,
               githubConnected: gitCredentials.length > 0,
@@ -1764,6 +2016,9 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
               deleteRequiresApproval:
                 token.scope === "approval-required" ||
                 token.scope === "safe-auto-deploy",
+              canRunHostAdminActions,
+              hostAdminRequiresApproval:
+                canRunHostAdminActions && token.scope !== "host-admin",
             },
             host: stats,
             apps: {
@@ -1775,18 +2030,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
         }
 
         case "get_host_health": {
-          const [stats, allApps] = await Promise.all([
-            bridge.getHostStats(),
-            syncAppStatuses(store, bridge),
-          ]);
-          const apps = allApps.filter((a) =>
-            isSlugAllowedForToken(token, a.slug),
-          );
-          callResult = toolOk({
-            ...stats,
-            appCount: apps.length,
-            runningApps: apps.filter((a) => a.status === "running").length,
-          });
+          callResult = toolOk(await buildHostHealthSummary(token));
           break;
         }
 
@@ -1895,10 +2139,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
         }
 
         case "list_apps": {
-          const allApps = await syncAppStatuses(store, bridge);
-          const apps = allApps.filter((a) =>
-            isSlugAllowedForToken(token, a.slug),
-          );
+          const apps = await listVisibleApps(token);
           callResult = toolOk({ apps });
           break;
         }
@@ -1921,8 +2162,12 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
           }
           const app = store.getApp(deployment.slug);
           const missingEnvKeys = executor.getMissingEnvKeys(deployment.slug);
-          callResult = toolOk({
+          const scrubbedDeployment = scrubAppDeploymentRecord(
             deployment,
+            store.getAppSecretValuesForScrubbing(deployment.slug),
+          );
+          callResult = toolOk({
+            deployment: scrubbedDeployment,
             app,
             liveUrl: app?.domain ? `https://${app.domain}` : null,
             missingEnvKeys,
@@ -1951,12 +2196,21 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
             typeof args.limit === "number"
               ? Math.min(Math.max(Math.trunc(args.limit), 1), 50)
               : 10;
+          const secretCache = new Map<string, string[]>();
           const deployments = store
             .listDeployments({
               ...(rawSlug ? { slug: rawSlug } : {}),
               limit: rawLimit,
             })
-            .filter((d) => isSlugAllowedForToken(token, d.slug));
+            .filter((d) => isSlugAllowedForToken(token, d.slug))
+            .map((d) => {
+              let secrets = secretCache.get(d.slug);
+              if (!secrets) {
+                secrets = store.getAppSecretValuesForScrubbing(d.slug);
+                secretCache.set(d.slug, secrets);
+              }
+              return scrubAppDeploymentRecord(d, secrets);
+            });
           callResult = toolOk({ deployments });
           break;
         }
@@ -1975,10 +2229,12 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
           const detailed = bridge.getLogsDetailed
             ? await bridge.getLogsDetailed(slug, tail)
             : { slug, lines: await bridge.getLogs(slug, tail), truncated: false };
+          const appSecrets = store.getAppSecretValuesForScrubbing(slug);
+          const scrubbedLines = scrubAppLogLines(detailed.lines, appSecrets);
           const budgeted = budgetWireLogsResponse(
             id,
             slug,
-            detailed.lines,
+            scrubbedLines,
             Boolean(detailed.truncated),
           );
           callResult = toolOk(budgeted);
@@ -1993,7 +2249,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
             break;
           }
           const app = store.getApp(slug);
-          const inspect = await bridge.inspectWorkload(slug, {
+          const rawInspect = await bridge.inspectWorkload(slug, {
             probeHttp:
               typeof args.probeHttp === "boolean"
                 ? args.probeHttp
@@ -2004,9 +2260,14 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
                 ? args.probePath
                 : (app?.probePath ?? "/"),
           });
+          const appSecrets = store.getAppSecretValuesForScrubbing(slug);
+          const inspect = scrubAppInspectResult(rawInspect, appSecrets);
           const envVars = store.listAppEnvVars(slug);
           const missingEnvKeys = executor.getMissingEnvKeys(slug);
           const envRequest = store.getAppEnvRequest(slug);
+          const recentDeployments = store
+            .listDeployments({ slug, limit: 5 })
+            .map((d) => scrubAppDeploymentRecord(d, appSecrets));
           callResult = toolOk({
             app,
             inspect,
@@ -2018,7 +2279,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
               missingEnvKeys.length > 0 || envRequest !== null
                 ? buildEnvSettingsUrl(store, slug)
                 : null,
-            recentDeployments: store.listDeployments({ slug, limit: 5 }),
+            recentDeployments,
           });
           break;
         }
@@ -2033,12 +2294,10 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
                   | "executed"
                   | "failed")
               : undefined;
-          const approvals = store
-            .listApprovals(status ? { status, limit: 50 } : { limit: 50 })
-            .filter(
-              (a) =>
-                !a.targetSlug || isSlugAllowedForToken(token, a.targetSlug),
-            );
+          const approvals = listVisibleApprovals(token, {
+            ...(status ? { status } : {}),
+            limit: 50,
+          });
           callResult = toolOk({ approvals });
           break;
         }
@@ -2406,11 +2665,22 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
             typeof args.targetSlug === "string" && args.targetSlug.trim()
               ? validateAppSlug(args.targetSlug.trim())
               : undefined;
+          if (targetSlug) {
+            const denied = checkSlugAccess(
+              token,
+              targetSlug,
+              "get_audit_history",
+            );
+            if (denied) {
+              callResult = denied;
+              break;
+            }
+          }
           const limit =
             typeof args.limit === "number"
               ? Math.min(Math.max(Math.trunc(args.limit), 1), 200)
               : 50;
-          const events = store.listAuditEvents({
+          const events = listVisibleAuditEvents(token, {
             limit,
             ...(query ? { query } : {}),
             ...(targetSlug ? { targetSlug } : {}),
@@ -2489,6 +2759,15 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
 
         case "list_files": {
           const targetPath = z.string().trim().min(1).max(1024).parse(args.path);
+          const restriction = await resolveFileReadRestrictions(
+            token,
+            targetPath,
+            "list_files",
+          );
+          if (!restriction.ok) {
+            callResult = restriction.error;
+            break;
+          }
           const res = await bridge.listHostFiles({
             path: targetPath,
             showHidden:
@@ -2499,6 +2778,12 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
               typeof args.maxEntries === "number"
                 ? Math.min(Math.max(Math.trunc(args.maxEntries), 1), 500)
                 : undefined,
+            ...(restriction.restrictToAppsRoot
+              ? { restrictToAppsRoot: true }
+              : {}),
+            ...(restriction.restrictToSlugs
+              ? { restrictToSlugs: restriction.restrictToSlugs }
+              : {}),
           });
           callResult = toolOk(res);
           break;
@@ -2506,6 +2791,15 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
 
         case "read_file": {
           const targetPath = z.string().trim().min(1).max(1024).parse(args.path);
+          const restriction = await resolveFileReadRestrictions(
+            token,
+            targetPath,
+            "read_file",
+          );
+          if (!restriction.ok) {
+            callResult = restriction.error;
+            break;
+          }
           const res = await bridge.readHostFile({
             path: targetPath,
             startLine:
@@ -2520,6 +2814,12 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
               typeof args.maxBytes === "number"
                 ? Math.min(Math.max(Math.trunc(args.maxBytes), 256), 131072)
                 : undefined,
+            ...(restriction.restrictToAppsRoot
+              ? { restrictToAppsRoot: true }
+              : {}),
+            ...(restriction.restrictToSlugs
+              ? { restrictToSlugs: restriction.restrictToSlugs }
+              : {}),
           });
           callResult = toolOk(res);
           break;
@@ -2552,6 +2852,11 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
         }
 
         case "list_services": {
+          const hostDenied = checkHostToolAccess(token, "list_services");
+          if (hostDenied) {
+            callResult = hostDenied;
+            break;
+          }
           const res = await bridge.listHostServices({
             filter: typeof args.filter === "string" ? args.filter : undefined,
             state:
@@ -2570,7 +2875,29 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
         }
 
         case "manage_service": {
+          const hostDenied = checkHostToolAccess(token, "manage_service");
+          if (hostDenied) {
+            callResult = hostDenied;
+            break;
+          }
           const input = ManageHostServiceInputSchema.parse(args);
+          if (
+            (input.action === "stop" || input.action === "disable") &&
+            isProtectedHostService(input.service)
+          ) {
+            store.recordAudit({
+              actor: "agent",
+              actorTokenId: token.id,
+              action: "mcp.blocked_protected_service",
+              targetSlug: null,
+              summary: `Blocked AI pass "${token.name}" from running systemctl ${input.action} on protected service "${input.service}"`,
+              riskLevel: "high",
+            });
+            callResult = toolErr(
+              `Blocked: cannot ${input.action} protected system service "${input.service}" because it could lock you out or break VPSAgent. Restart, reload, and status remain allowed.`,
+            );
+            break;
+          }
           if (input.action === "status") {
             const res = await bridge.manageHostService(input);
             if (!res.ok) {

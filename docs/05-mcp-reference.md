@@ -8,19 +8,19 @@ VPSAgent exposes **32 MCP tools** and **3 MCP resources** over Streamable HTTP a
 
 | Resource URI | Name | Description |
 | :--- | :--- | :--- |
-| `vpsagent://server/overview` | Server Overview | Live VPS CPU, memory, disk space, uptime, domain/HTTPS status, and running app counts. |
-| `vpsagent://apps/list` | Managed Apps | Live list of all apps managed by VPSAgent (scoped to `allowedSlugs` if restricted). |
-| `vpsagent://audit/recent` | Recent Activity History | Latest audit events recorded on the VPS. |
+| `vpsagent://server/overview` | Server Overview | Live VPS CPU, memory, disk space, uptime, `hostAdminEnabled`, domain/HTTPS status, and running app / pending approval counts (all counts and setup details are scoped to `allowedSlugs` for app-locked passes). |
+| `vpsagent://apps/list` | Managed Apps | Live list of apps managed by VPSAgent (filtered to `allowedSlugs` for app-locked passes). |
+| `vpsagent://audit/recent` | Recent Activity History | Latest 30 audit events recorded on the VPS (filtered to `allowedSlugs` for app-locked passes, excluding global host events and other apps). |
 
 ---
 
-## 2. Read-Only Inspection Tools (14 Tools)
+## 2. Read-Only Inspection Tools (16 Tools)
 
-All 14 tools below are available to **every** Visitor Pass scope, including `read-only`.
+All 16 tools below are available to **every** Visitor Pass scope, including `read-only` (subject to `allowedSlugs` restrictions where noted).
 
 | Tool | Description | Parameters |
 | :--- | :--- | :--- |
-| `get_server_info` | Server capabilities, CPU/RAM/disk headroom, `appsBaseDomain`, dashboard URL, `githubConnected`, and your pass permissions. | *(none)* |
+| `get_server_info` | Server capabilities, CPU/RAM/disk headroom, `appsBaseDomain`, dashboard URL, `hostAdminEnabled`, `githubConnected`, and your pass permissions (`canRunHostAdminActions`, `allowedSlugs`). | *(none)* |
 | `get_host_health` | Live server CPU, memory, uptime, disk space, and running app counts. | *(none)* |
 | `get_setup_status` | Configured domain, HTTPS/TLS certificate status, and Tailscale status. | `recheckTls?: boolean` (default `false`) |
 | `list_github_repos` | List public and private GitHub repos accessible via saved GitHub tokens (never exposes raw tokens). | `query?: string`, `credentialId?: string`, `limit?: integer` (`1..100`, default `30`) |
@@ -32,10 +32,10 @@ All 14 tools below are available to **every** Visitor Pass scope, including `rea
 | `inspect_app` | Inspect live container health, Locked Apartment security compliance, masked env variable names, missing `.env.example` keys, and `envSettingsUrl`. | `slug: string` *(required)*, `probeHttp?: boolean` (default `false`), `probePath?: string` (default `"/"`) |
 | `list_approvals` | List pending and recent approval requests in the dashboard queue. | `status?: "pending" \| "approved" \| "rejected" \| "executed" \| "failed"` |
 | `wait_for_approval` | Wait up to 60s for a queued human approval request to be decided and executed. | `approvalId: string` *(required)*, `timeoutSeconds?: integer` (`1..60`, default `30`) |
-| `get_audit_history` | Search and read recent activity and audit history. | `query?: string`, `targetSlug?: string`, `limit?: integer` (`1..200`, default `50`) |
-| `list_files` | List files and folders inside a directory on the VPS host. | `path: string` *(required)*, `showHidden?: boolean` (default `false`), `maxEntries?: integer` (`1..500`, default `200`) |
-| `read_file` | Read a text file on the VPS host (`.env`, private keys, and DB files are blocked; embedded secrets are redacted). | `path: string` *(required)*, `startLine?: integer` (default `1`), `endLine?: integer`, `maxBytes?: integer` (`256..131072`, default `65536`) |
-| `list_services` | List systemd background services on the VPS host. | `filter?: string`, `state?: "all" \| "running" \| "failed"` (default `"all"`), `limit?: integer` (`1..300`, default `100`) |
+| `get_audit_history` | Search and read recent activity and audit history (app-locked passes only see events for their `allowedSlugs` and cannot query other apps or global events). | `query?: string`, `targetSlug?: string`, `limit?: integer` (`1..200`, default `50`) |
+| `list_files` | List files and folders inside allowed directories on the VPS host (app-locked passes are restricted to their own app folders; unlocked `read-only` / `approval-required` / `safe-auto-deploy` passes are restricted to the apps root; `/srv`, `/opt/apps`, and `/tmp/vpsagent-work` require `auto-approve` or `host-admin`; enforced with `realpath` symlink checks in the Runtime Bridge). | `path: string` *(required)*, `showHidden?: boolean` (default `false`), `maxEntries?: integer` (`1..500`, default `200`) |
+| `read_file` | Read a text file inside allowed directories on the VPS host (`.env`, private keys, and DB files are blocked; embedded secrets are redacted; same app-lock and scope directory rules as `list_files`, enforced with `realpath` symlink checks). | `path: string` *(required)*, `startLine?: integer` (default `1`), `endLine?: integer`, `maxBytes?: integer` (`256..131072`, default `65536`) |
+| `list_services` | List systemd background services on the VPS host (blocked for app-locked passes). | `filter?: string`, `state?: "all" \| "running" \| "failed"` (default `"all"`), `limit?: integer` (`1..300`, default `100`) |
 
 *(Note: There are 16 read-only tools above; 16 mutating tools follow below — 32 tools total.)*
 
@@ -63,12 +63,14 @@ Blocked for `read-only`. Queued for approval under `approval-required`. Run imme
 
 ## 4. Host Administration Tools (5 Tools)
 
-These tools operate directly on the VPS host. They are blocked for `read-only`, **require human approval** for `approval-required`, `safe-auto-deploy`, and `auto-approve`, and run immediately **only** with a `host-admin` Visitor Pass.
+These tools operate directly on the VPS host. **Host administration is OFF by default** in the host Runtime Bridge (`VPSAGENT_ENABLE_HOST_ADMIN=false`), so all five mutating host actions below — including `docker_cleanup` and any `manage_service` action other than `"status"` — are **refused with a clear error** (never queued for approval) until the owner turns host administration on from the server itself over SSH (`sudo python3 /var/lib/vpsagent/runtime-bridge.py --set-host-admin on && sudo systemctl restart vpsagent-runtime`, or `install.sh --enable-host-admin`). Read-only host inspection (`list_files`, `read_file`, `list_services`, and `manage_service` with `action: "status"`) keeps working when host administration is off.
+
+When host administration is **enabled** on the server, these tools are still **always blocked for app-locked passes** (`allowedSlugs` non-empty) regardless of scope, blocked for `read-only`, **require human approval** for `approval-required`, `safe-auto-deploy`, and `auto-approve`, and run immediately **only** with an unlocked `host-admin` Visitor Pass.
 
 | Tool | Description | Parameters |
 | :--- | :--- | :--- |
-| `run_host_command` | Run a shell command on the VPS host (output is secret-redacted and logged). | `command: string` *(required)*, `cwd?: string`, `timeoutSeconds?: integer` (`1..180`, default `30`) |
-| `write_file` | Create, overwrite, or append to a text file on the host (up to 256 KB; secret files blocked). | `path: string` *(required)*, `content: string` *(required)*, `append?: boolean` (default `false`), `createDirs?: boolean` (default `false`) |
-| `delete_file` | Delete a file or directory on the host (critical system directories and secret files protected). | `path: string` *(required)*, `recursive?: boolean` (default `false`) |
-| `manage_service` | Control a systemd service on the host. | `service: string` *(required)*, `action: "start" \| "stop" \| "restart" \| "reload" \| "enable" \| "disable" \| "status"` *(required)* |
-| `docker_cleanup` | Prune stopped containers and unused Docker images, build cache, or volumes. | `pruneImages?: boolean` (default `true`), `pruneBuildCache?: boolean` (default `true`), `pruneVolumes?: boolean` (default `false`) |
+| `run_host_command` | Run a shell command on the VPS host (blocked while host admin is off; output is secret-redacted and logged). | `command: string` *(required)*, `cwd?: string`, `timeoutSeconds?: integer` (`1..180`, default `30`) |
+| `write_file` | Create, overwrite, or append to a text file on the host (blocked while host admin is off; up to 256 KB; secret files blocked). | `path: string` *(required)*, `content: string` *(required)*, `append?: boolean` (default `false`), `createDirs?: boolean` (default `false`) |
+| `delete_file` | Delete a file or directory on the host (blocked while host admin is off; critical system directories and secret files protected). | `path: string` *(required)*, `recursive?: boolean` (default `false`) |
+| `manage_service` | Control a systemd service on the host (`action: "status"` stays available while host admin is off; all other actions require host admin to be enabled; `stop`/`disable` on critical services like `ssh`, `docker`, `tailscaled`, `ufw`, and `vpsagent-runtime` are always blocked). | `service: string` *(required)*, `action: "start" \| "stop" \| "restart" \| "reload" \| "enable" \| "disable" \| "status"` *(required)* |
+| `docker_cleanup` | Prune stopped containers and unused Docker images, build cache, or volumes (blocked while host admin is off). | `pruneImages?: boolean` (default `true`), `pruneBuildCache?: boolean` (default `true`), `pruneVolumes?: boolean` (default `false`) |

@@ -31,6 +31,26 @@ git -C "$HOME/vpsagent" pull --ff-only
 sudo bash "$HOME/vpsagent/bootstrap/install.sh"
 ```
 
+### Turning Host Administration On or Off
+
+For safety, host-level administration (`run_host_command`, `write_file`, `delete_file`, changing systemd services with `manage_service`, and `docker_cleanup`) is **turned off by default** inside the host Runtime Bridge (`vpsagent-runtime.service`). The web container cannot flip this switch — only you can change it from the server itself over SSH.
+
+- **Turn host administration ON (works on every install — one-line, Git clone, or one-click release):**
+  ```bash
+  sudo python3 /var/lib/vpsagent/runtime-bridge.py --set-host-admin on && sudo systemctl restart vpsagent-runtime
+  ```
+- **Turn host administration OFF:**
+  ```bash
+  sudo python3 /var/lib/vpsagent/runtime-bridge.py --set-host-admin off && sudo systemctl restart vpsagent-runtime
+  ```
+- **Or pass flags to the installer directly** (during fresh install or manual shell upgrade):
+  ```bash
+  sudo bash /opt/vpsagent/bootstrap/install.sh --enable-host-admin   # or ~/vpsagent/bootstrap/install.sh
+  sudo bash /opt/vpsagent/bootstrap/install.sh --disable-host-admin
+  ```
+
+**Upgrade behavior:** Re-running `install.sh` without either flag, or running a one-click update in **Settings → Updates**, keeps whatever you previously chose. A server that has never chosen defaults to **off**. If you already created a **Full admin (`host-admin`)** pass before updating, it continues working immediately for all isolated app actions, while host-level actions (including Docker clean-up) stay blocked until you turn host administration on. Read-only host inspection (`list_files`, `read_file`, `list_services`, and `manage_service` with `action: "status"`) continues working while host administration is off.
+
 ---
 
 ## 2. Backups, Restore & Password Recovery
@@ -109,6 +129,7 @@ sudo rm -rf "$TMP_BAK_DIR"
 | `VPSAGENT_RUNTIME_SOCKET` | Path to the Runtime Bridge Unix socket (`/var/lib/vpsagent/run/runtime.sock`). |
 | `VPSAGENT_APPS_ROOT` | Root folder for isolated app directories (`/var/lib/vpsagent/apps`). |
 | `VPSAGENT_CADDY_APPS_DIR` | Directory where per-app Caddy route files are written (`/var/lib/vpsagent/caddy/apps.d`). |
+| `VPSAGENT_ENABLE_HOST_ADMIN` | Host administration switch read by `vpsagent-runtime` (`false` by default). Set to `true` only from the server itself via `install.sh --enable-host-admin` or by editing `/var/lib/vpsagent/.env` and restarting `vpsagent-runtime`. |
 
 ---
 

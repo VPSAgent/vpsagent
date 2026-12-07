@@ -26,6 +26,7 @@ import base64
 from concurrent.futures import ALL_COMPLETED, ThreadPoolExecutor, wait as wait_futures
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import errno
 import getpass
 import hashlib
 import hmac
@@ -73,7 +74,44 @@ SERVICE_UNIT_PATTERN = re.compile(r"^[A-Za-z0-9@._-]{1,128}$")
 ALLOWED_SERVICE_ACTIONS = frozenset(
     {"start", "stop", "restart", "reload", "enable", "disable", "status"}
 )
-PROTECTED_SERVICES = frozenset({"vpsagent-runtime", "vpsagent-runtime.service"})
+ENABLE_HOST_ADMIN_CMD_HINT = (
+    "sudo python3 /var/lib/vpsagent/runtime-bridge.py --set-host-admin on && sudo systemctl restart vpsagent-runtime"
+)
+
+
+def parse_bool_env(raw: str | None) -> bool:
+    if not isinstance(raw, str):
+        return False
+    return raw.strip().lower() in ("1", "true", "yes")
+
+
+PROTECTED_SERVICES = frozenset(
+    {
+        "vpsagent-runtime",
+        "ssh",
+        "sshd",
+        "docker",
+        "containerd",
+        "tailscaled",
+        "ufw",
+        "systemd-journald",
+        "systemd-networkd",
+        "systemd-resolved",
+        "networking",
+        "ssh.socket",
+        "sshd.socket",
+        "docker.socket",
+        "systemd-journald.socket",
+        "systemd-networkd.socket",
+    }
+)
+
+
+def is_protected_service(service: str) -> bool:
+    normalized = service.strip().lower()
+    if normalized.endswith(".service"):
+        normalized = normalized[: -len(".service")]
+    return normalized in PROTECTED_SERVICES
 PROTECTED_DELETE_PATHS = frozenset(
     {
         "/",
@@ -286,7 +324,16 @@ MAX_BUILD_ARGS_BYTES = 16 * 1024
 PEM_KEY_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
 )
-URL_CREDS_RE = re.compile(r"\b(https?://)([^:@\s/]+):([^@\s/]+)@", re.IGNORECASE)
+URL_CREDS_RE = re.compile(
+    r"\b([A-Za-z][A-Za-z0-9+.-]*://)([^:@\s/]*):([^@\s/]+)@", re.IGNORECASE
+)
+SLACK_WEBHOOK_RE = re.compile(
+    r"https?://hooks\.slack\.com/services/[A-Za-z0-9_/-]{10,}", re.IGNORECASE
+)
+DISCORD_WEBHOOK_RE = re.compile(
+    r"https?://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]{10,}",
+    re.IGNORECASE,
+)
 AUTH_HEADER_RE = re.compile(
     r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}", re.IGNORECASE
 )
@@ -298,8 +345,11 @@ ENV_OR_YAML_SECRET_RE = re.compile(
     r'\b([A-Za-z0-9_]*(?:key|token|secret|password|passwd|pass|passphrase|credential|auth)[A-Za-z0-9_]*)\s*([:=])\s*(?!\[REDACTED\]@)("[^"]*"|\'[^\']*\'|[^\s,;]+)',
     re.IGNORECASE,
 )
+JWT_RE = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{6,}(?![A-Za-z0-9_-])"
+)
 KNOWN_TOKEN_RE = re.compile(
-    r"\b(sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|vpsmcp_[A-Za-z0-9_-]{16,}|tskey-[a-z]+-[A-Za-z0-9_-]{8,}|\d{6,12}:AA[A-Za-z0-9_-]{25,})\b"
+    r"\b(sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|vpsmcp_[A-Za-z0-9_-]{16,}|tskey-[a-z]+-[A-Za-z0-9_-]{8,}|\d{6,12}:AA[A-Za-z0-9_-]{25,})\b"
 )
 GIT_AUTH_ERROR_RE = re.compile(
     r"(?:authentication failed|could not read username|terminal prompts disabled|repository not found|returned error:\s*40[134]|access denied|invalid username or (?:password|token))",
@@ -449,12 +499,17 @@ def redact_secrets(text: str) -> str:
         return ""
     result = PEM_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", text)
     result = URL_CREDS_RE.sub(r"\1\2:[REDACTED]@", result)
+    result = SLACK_WEBHOOK_RE.sub("https://hooks.slack.com/services/[REDACTED]", result)
+    result = DISCORD_WEBHOOK_RE.sub(
+        "https://discord.com/api/webhooks/[REDACTED]", result
+    )
     result = AUTH_HEADER_RE.sub(r"\1 [REDACTED]", result)
     result = JSON_SECRET_RE.sub(r'"\1":"[REDACTED]"', result)
     result = ENV_OR_YAML_SECRET_RE.sub(
         lambda m: f"{m.group(1)}{m.group(2)}{' ' if m.group(2) == ':' else ''}[REDACTED]",
         result,
     )
+    result = JWT_RE.sub("[REDACTED]", result)
     return KNOWN_TOKEN_RE.sub("[REDACTED]", result)
 
 
@@ -3138,6 +3193,7 @@ class RuntimeService:
         release_github_token: str | None = None,
         runtime_token: str | None = None,
         allow_unauthenticated: bool = False,
+        enable_host_admin: bool = False,
         status_deadline_s: float = DEFAULT_STATUS_DEADLINE_S,
         health_interval_s: float = DEFAULT_HEALTH_INTERVAL_S,
         health_retries: int = DEFAULT_HEALTH_RETRIES,
@@ -3260,6 +3316,7 @@ class RuntimeService:
         self.release_github_token: str | None = raw_gh_token or None
         self.runtime_token = cleaned_token
         self.allow_unauthenticated = allow_unauthenticated
+        self.enable_host_admin = bool(enable_host_admin)
         self.status_deadline_s = max(0.2, float(status_deadline_s))
         self.health_interval_s = max(0.2, float(health_interval_s))
         self.health_retries = max(1, int(health_retries))
@@ -4290,6 +4347,9 @@ class RuntimeService:
                     f"{domain} {{\n"
                     f"{tls_line}"
                     "\tencode zstd gzip\n"
+                    "\trequest_body {\n"
+                    "\t\tmax_size 2MB\n"
+                    "\t}\n"
                     "\thandle /mcp {\n"
                     "\t\treverse_proxy vpsagent-core:3001\n"
                     "\t}\n"
@@ -4303,6 +4363,9 @@ class RuntimeService:
                     "# Managed by VPSAgent Host Runtime Bridge (Local-only fallback)\n"
                     "127.0.0.1:80, localhost:80 {\n"
                     "\tencode zstd gzip\n"
+                    "\trequest_body {\n"
+                    "\t\tmax_size 2MB\n"
+                    "\t}\n"
                     "\thandle /mcp {\n"
                     "\t\treverse_proxy vpsagent-core:3001\n"
                     "\t}\n"
@@ -5750,21 +5813,6 @@ class RuntimeService:
     @staticmethod
     def _is_secret_path(target_path: str) -> bool:
         for candidate in (target_path, os.path.realpath(target_path)):
-            base = os.path.basename(candidate)
-            lower_base = base.lower()
-            if (
-                base in SECRET_FILE_BASENAMES
-                or lower_base == ".env"
-                or lower_base.startswith(".env.")
-                or lower_base.endswith(".pem")
-                or lower_base.endswith(".key")
-                or lower_base.endswith(".sqlite")
-                or lower_base.endswith(".sqlite-wal")
-                or lower_base.endswith(".sqlite-shm")
-                or lower_base == "registry.db"
-                or lower_base.startswith("registry.db-")
-            ):
-                return True
             if (
                 candidate in ("/etc/shadow", "/etc/gshadow")
                 or candidate.startswith("/var/lib/vpsagent/run/")
@@ -5773,6 +5821,23 @@ class RuntimeService:
                 or candidate == "/var/lib/vpsagent/data"
             ):
                 return True
+            for part in candidate.split(os.sep):
+                if not part:
+                    continue
+                lower_part = part.lower()
+                if (
+                    part in SECRET_FILE_BASENAMES
+                    or lower_part == ".env"
+                    or lower_part.startswith(".env.")
+                    or lower_part.endswith(".pem")
+                    or lower_part.endswith(".key")
+                    or lower_part.endswith(".sqlite")
+                    or lower_part.endswith(".sqlite-wal")
+                    or lower_part.endswith(".sqlite-shm")
+                    or lower_part == "registry.db"
+                    or lower_part.startswith("registry.db-")
+                ):
+                    return True
         return False
 
     def _assert_not_secret_file(self, abs_path: str) -> None:
@@ -5782,8 +5847,9 @@ class RuntimeService:
                 "Access to sensitive secret or credential files is blocked for safety.",
             )
 
-    def _is_within_allowed_roots(self, resolved_path: str) -> bool:
-        for root in self.allowed_file_roots:
+    @staticmethod
+    def _is_within_roots(resolved_path: str, roots: list[str]) -> bool:
+        for root in roots:
             try:
                 if os.path.commonpath([resolved_path, root]) == root:
                     return True
@@ -5791,8 +5857,206 @@ class RuntimeService:
                 continue
         return False
 
+    def _is_within_allowed_roots(self, resolved_path: str) -> bool:
+        return self._is_within_roots(resolved_path, self.allowed_file_roots)
+
+    def _resolve_restricted_file_roots(self, payload: dict[str, Any]) -> list[str] | None:
+        raw_slugs = payload.get("restrictToSlugs")
+        if raw_slugs is not None:
+            if not isinstance(raw_slugs, list) or len(raw_slugs) == 0:
+                raise BridgeRequestError(
+                    400, "Field 'restrictToSlugs' must be a non-empty list of app slugs."
+                )
+            real_apps_root = os.path.realpath(self.apps_root)
+            roots: list[str] = []
+            for raw_slug in raw_slugs:
+                slug = validate_slug(raw_slug)
+                candidate = os.path.normpath(os.path.join(real_apps_root, slug))
+                if os.path.islink(candidate):
+                    raise BridgeRequestError(
+                        403, f"App folder for '{slug}' cannot be a symbolic link."
+                    )
+                real_candidate = os.path.realpath(candidate)
+                if real_candidate != candidate:
+                    raise BridgeRequestError(
+                        403, f"App folder for '{slug}' escapes its assigned directory."
+                    )
+                roots.append(real_candidate)
+            return roots
+        if payload.get("restrictToAppsRoot") is True:
+            return [os.path.realpath(self.apps_root)]
+        return None
+
+    def _open_scoped_fd(
+        self,
+        target_path: str,
+        *,
+        expect_dir: bool,
+        restricted_roots: list[str] | None = None,
+    ) -> tuple[int, str]:
+        """
+        Validates `target_path` against allowed/restricted roots and opens it via
+        directory-fd traversal with O_NOFOLLOW at every component so concurrent
+        symlink swaps cannot escape the permitted directory between check and open.
+        """
+        resolved = self._assert_allowed_file_path(
+            target_path, restricted_roots=restricted_roots
+        )
+        matching_allowed = [
+            root
+            for root in self.allowed_file_roots
+            if self._is_within_roots(resolved, [root])
+        ]
+        if not matching_allowed:
+            raise BridgeRequestError(
+                403,
+                f"Path '{target_path}' is outside the allowed file scope.",
+            )
+        # Start from the shallowest matching allowed root so nested allowlists
+        # never skip ancestor secret-directory or symlink checks.
+        allowed_root = min(matching_allowed, key=len)
+
+        if restricted_roots is not None:
+            matching_restricted = [
+                root
+                for root in restricted_roots
+                if self._is_within_roots(resolved, [root])
+            ]
+            if not matching_restricted:
+                raise BridgeRequestError(
+                    403,
+                    f"Path '{target_path}' is outside the allowed file scope.",
+                )
+            pass_root = min(matching_restricted, key=len)
+            # Both allowed_root and pass_root are canonical ancestors of resolved;
+            # pick the deeper one as their intersection.
+            base_root = (
+                pass_root if len(pass_root) >= len(allowed_root) else allowed_root
+            )
+        else:
+            base_root = allowed_root
+
+        # Ensure the anchor itself (and all of its ancestors) are not protected.
+        self._assert_not_secret_file(base_root)
+
+        # When restricted_roots is active and base_root lies inside real_apps_root
+        # (either an app folder or a narrower allowlisted subfolder inside it),
+        # anchor at real_apps_root and traverse through the app slug and all
+        # intermediate components with O_NOFOLLOW so symlink swaps cannot redirect
+        # the anchor itself.
+        real_apps_root = os.path.realpath(self.apps_root)
+        anchor_dir = base_root
+        prefix_parts: list[str] = []
+        if (
+            restricted_roots is not None
+            and base_root != real_apps_root
+            and self._is_within_roots(base_root, [real_apps_root])
+        ):
+            anchor_dir = real_apps_root
+            rel_base = os.path.relpath(base_root, real_apps_root)
+            prefix_parts = [p for p in rel_base.split(os.sep) if p and p != "."]
+
+        rel_target = os.path.relpath(resolved, base_root)
+        target_parts = (
+            []
+            if rel_target in ("", ".")
+            else [p for p in rel_target.split(os.sep) if p and p != "."]
+        )
+        all_parts = [*prefix_parts, *target_parts]
+        if any(p == ".." for p in all_parts):
+            raise BridgeRequestError(
+                403, f"Path '{target_path}' escapes the allowed directory."
+            )
+
+        base_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+        dir_flags = base_flags | getattr(os, "O_DIRECTORY", 0)
+        nofollow_flag = getattr(os, "O_NOFOLLOW", 0)
+        nonblock_flag = getattr(os, "O_NONBLOCK", 0)
+
+        try:
+            cur_fd = os.open(anchor_dir, dir_flags)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                raise BridgeRequestError(
+                    404,
+                    f"{'Directory' if expect_dir else 'File'} not found: {target_path}",
+                ) from exc
+            if exc.errno == errno.ENOTDIR:
+                raise BridgeRequestError(
+                    400, f"Path is not a directory: {target_path}"
+                ) from exc
+            raise BridgeRequestError(500, redact_secrets(str(exc))) from exc
+
+        cur_logical = anchor_dir
+        try:
+            if not all_parts:
+                if not expect_dir:
+                    raise BridgeRequestError(
+                        400, f"Path is not a regular file: {target_path}"
+                    )
+                return cur_fd, resolved
+
+            for idx, part in enumerate(all_parts):
+                cur_logical = os.path.join(cur_logical, part)
+                self._assert_not_secret_file(cur_logical)
+                is_last = idx == len(all_parts) - 1
+                if not is_last or expect_dir:
+                    flags = dir_flags | nofollow_flag
+                else:
+                    flags = base_flags | nofollow_flag | nonblock_flag
+                try:
+                    next_fd = os.open(part, flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno == errno.ENOENT:
+                        raise BridgeRequestError(
+                            404,
+                            f"{'Directory' if expect_dir else 'File'} not found: {target_path}",
+                        ) from exc
+                    if exc.errno == errno.ELOOP:
+                        raise BridgeRequestError(
+                            403,
+                            f"Refusing to follow symlink during scoped file access: {target_path}",
+                        ) from exc
+                    if exc.errno == errno.ENOTDIR:
+                        raise BridgeRequestError(
+                            400,
+                            f"Path is not a directory: {target_path}",
+                        ) from exc
+                    if exc.errno == errno.ENXIO:
+                        raise BridgeRequestError(
+                            400,
+                            f"Path is not a regular file: {target_path}",
+                        ) from exc
+                    if exc.errno in (errno.EACCES, errno.EPERM):
+                        raise BridgeRequestError(
+                            403, redact_secrets(str(exc))
+                        ) from exc
+                    raise BridgeRequestError(500, redact_secrets(str(exc))) from exc
+                os.close(cur_fd)
+                cur_fd = next_fd
+
+            st = os.fstat(cur_fd)
+            if expect_dir:
+                if not stat.S_ISDIR(st.st_mode):
+                    raise BridgeRequestError(
+                        400, f"Path is not a directory: {target_path}"
+                    )
+            else:
+                if not stat.S_ISREG(st.st_mode):
+                    raise BridgeRequestError(
+                        400, f"Path is not a regular file: {target_path}"
+                    )
+            return cur_fd, resolved
+        except Exception:
+            os.close(cur_fd)
+            raise
+
     def _assert_allowed_file_path(
-        self, abs_path: str, *, allow_root_self: bool = True
+        self,
+        abs_path: str,
+        *,
+        allow_root_self: bool = True,
+        restricted_roots: list[str] | None = None,
     ) -> str:
         resolved = os.path.realpath(abs_path)
         if not self._is_within_allowed_roots(resolved):
@@ -5800,11 +6064,19 @@ class RuntimeService:
                 403,
                 f"Path '{abs_path}' is outside the allowed file directories ({', '.join(self.allowed_file_roots)}).",
             )
+        if restricted_roots is not None and not self._is_within_roots(
+            resolved, restricted_roots
+        ):
+            raise BridgeRequestError(
+                403,
+                f"Path '{abs_path}' is outside the allowed file scope for this AI pass.",
+            )
         if not allow_root_self and resolved in self.allowed_file_roots:
             raise BridgeRequestError(
                 403, f"Refusing to delete an allowed root directory: {abs_path}"
             )
         self._assert_not_secret_file(abs_path)
+        self._assert_not_secret_file(resolved)
         return resolved
 
     def _run_cmd_bounded(
@@ -5972,7 +6244,19 @@ class RuntimeService:
                     "truncated": truncated,
                 }
 
+    def _require_host_admin(self, action_label: str) -> None:
+        if not self.enable_host_admin:
+            raise BridgeRequestError(
+                403,
+                f"Host administration is turned off on this server, so '{action_label}' is blocked. "
+                "To turn it on, connect to your server over SSH and run "
+                f"`{ENABLE_HOST_ADMIN_CMD_HINT}` "
+                "(or re-run install.sh with `--enable-host-admin`, or set "
+                "VPSAGENT_ENABLE_HOST_ADMIN=true in /var/lib/vpsagent/.env and restart vpsagent-runtime).",
+            )
+
     def host_exec(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_host_admin("run_host_command")
         command = payload.get("command")
         if not isinstance(command, str) or not command.strip() or len(command) > 8000:
             raise BridgeRequestError(
@@ -6010,55 +6294,56 @@ class RuntimeService:
 
     def list_files(self, payload: dict[str, Any]) -> dict[str, Any]:
         target_path = self._validate_abs_path(payload.get("path"))
-        self._assert_allowed_file_path(target_path)
+        restricted_roots = self._resolve_restricted_file_roots(payload)
         show_hidden = bool(payload.get("showHidden", False))
         raw_max = payload.get("maxEntries", 200)
         if not isinstance(raw_max, int) or isinstance(raw_max, bool):
             raise BridgeRequestError(400, "Field 'maxEntries' must be an integer.")
         max_entries = max(1, min(raw_max, 500))
 
-        if not os.path.exists(target_path):
-            raise BridgeRequestError(404, f"Directory not found: {target_path}")
-        if not os.path.isdir(target_path):
-            raise BridgeRequestError(400, f"Path is not a directory: {target_path}")
-
+        dir_fd, _resolved = self._open_scoped_fd(
+            target_path, expect_dir=True, restricted_roots=restricted_roots
+        )
         try:
-            with os.scandir(target_path) as it:
-                raw_entries = list(it)
-        except OSError as exc:
-            raise BridgeRequestError(500, redact_secrets(str(exc))) from exc
-
-        entries: list[dict[str, Any]] = []
-        for item in raw_entries:
-            if not show_hidden and item.name.startswith("."):
-                continue
             try:
-                st = item.stat(follow_symlinks=False)
-                if stat.S_ISLNK(st.st_mode):
-                    entry_type = "symlink"
-                elif stat.S_ISDIR(st.st_mode):
-                    entry_type = "dir"
-                elif stat.S_ISREG(st.st_mode):
-                    entry_type = "file"
-                else:
+                with os.scandir(dir_fd) as it:
+                    raw_entries = list(it)
+            except OSError as exc:
+                raise BridgeRequestError(500, redact_secrets(str(exc))) from exc
+
+            entries: list[dict[str, Any]] = []
+            for item in raw_entries:
+                if not show_hidden and item.name.startswith("."):
+                    continue
+                try:
+                    st = item.stat(follow_symlinks=False)
+                    if stat.S_ISLNK(st.st_mode):
+                        entry_type = "symlink"
+                    elif stat.S_ISDIR(st.st_mode):
+                        entry_type = "dir"
+                    elif stat.S_ISREG(st.st_mode):
+                        entry_type = "file"
+                    else:
+                        entry_type = "other"
+                    size_bytes = int(st.st_size) if entry_type == "file" else 0
+                    mod_at = datetime.fromtimestamp(
+                        st.st_mtime, tz=timezone.utc
+                    ).isoformat()
+                except OSError:
                     entry_type = "other"
-                size_bytes = int(st.st_size) if entry_type == "file" else 0
-                mod_at = datetime.fromtimestamp(
-                    st.st_mtime, tz=timezone.utc
-                ).isoformat()
-            except OSError:
-                entry_type = "other"
-                size_bytes = 0
-                mod_at = None
-            entries.append(
-                {
-                    "name": item.name,
-                    "path": os.path.join(target_path, item.name),
-                    "type": entry_type,
-                    "sizeBytes": size_bytes,
-                    "modifiedAt": mod_at,
-                }
-            )
+                    size_bytes = 0
+                    mod_at = None
+                entries.append(
+                    {
+                        "name": item.name,
+                        "path": os.path.join(target_path, item.name),
+                        "type": entry_type,
+                        "sizeBytes": size_bytes,
+                        "modifiedAt": mod_at,
+                    }
+                )
+        finally:
+            os.close(dir_fd)
 
         entries.sort(key=lambda e: (0 if e["type"] == "dir" else 1, e["name"].lower()))
         truncated = len(entries) > max_entries
@@ -6070,12 +6355,7 @@ class RuntimeService:
 
     def read_file(self, payload: dict[str, Any]) -> dict[str, Any]:
         target_path = self._validate_abs_path(payload.get("path"))
-        self._assert_allowed_file_path(target_path)
-
-        if not os.path.exists(target_path):
-            raise BridgeRequestError(404, f"File not found: {target_path}")
-        if not os.path.isfile(target_path):
-            raise BridgeRequestError(400, f"Path is not a regular file: {target_path}")
+        restricted_roots = self._resolve_restricted_file_roots(payload)
 
         raw_start = payload.get("startLine", 1)
         raw_end = payload.get("endLine")
@@ -6094,9 +6374,12 @@ class RuntimeService:
             raise BridgeRequestError(400, "Field 'maxBytes' must be an integer.")
         max_bytes = max(256, min(raw_max_bytes, MAX_READ_FILE_BYTES))
 
+        file_fd, _resolved = self._open_scoped_fd(
+            target_path, expect_dir=False, restricted_roots=restricted_roots
+        )
         try:
-            size_bytes = os.path.getsize(target_path)
-            with open(target_path, "rb") as fh:
+            with os.fdopen(file_fd, "rb") as fh:
+                size_bytes = os.fstat(fh.fileno()).st_size
                 raw_chunk = fh.read(MAX_READ_SCAN_BYTES + 1)
         except OSError as exc:
             raise BridgeRequestError(500, redact_secrets(str(exc))) from exc
@@ -6125,6 +6408,7 @@ class RuntimeService:
         }
 
     def write_file(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_host_admin("write_file")
         target_path = self._validate_abs_path(payload.get("path"))
         self._assert_allowed_file_path(target_path)
 
@@ -6166,6 +6450,7 @@ class RuntimeService:
         }
 
     def delete_file(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_host_admin("delete_file")
         target_path = self._validate_abs_path(payload.get("path"))
         if target_path in PROTECTED_DELETE_PATHS or os.path.realpath(
             target_path
@@ -6290,10 +6575,12 @@ class RuntimeService:
                 400,
                 "Field 'action' must be one of: start, stop, restart, reload, enable, disable, status.",
             )
-        if service in PROTECTED_SERVICES and action in ("stop", "disable"):
+        if action != "status":
+            self._require_host_admin("manage_service")
+        if is_protected_service(service) and action in ("stop", "disable"):
             raise BridgeRequestError(
                 403,
-                f"Cannot {action} protected service '{service}' because it would disconnect VPSAgent.",
+                f"Cannot {action} protected system service '{service}' because it could lock you out or break VPSAgent.",
             )
 
         cmd = ["systemctl", action, service]
@@ -6319,6 +6606,7 @@ class RuntimeService:
         }
 
     def docker_cleanup(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_host_admin("docker_cleanup")
         prune_images = payload.get("pruneImages", True) is not False
         prune_build_cache = payload.get("pruneBuildCache", True) is not False
         prune_volumes = bool(payload.get("pruneVolumes", False))
@@ -9767,7 +10055,15 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:
             if self.path == "/health":
-                self._send_json(200, {"ok": True, "service": "vpsagent-runtime"})
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "service": "vpsagent-runtime",
+                        "hostAdminEnabled": service.enable_host_admin,
+                        "appsRoot": os.path.realpath(service.apps_root),
+                    },
+                )
                 return
             if self.path == "/v1/host/stats":
                 if not self._require_auth():
@@ -9995,6 +10291,51 @@ def reset_admin_password_in_db(db_path: str, new_password: str) -> dict[str, Any
         conn.close()
 
 
+def set_host_admin_in_env(env_path: str, enabled: bool) -> dict[str, Any]:
+    """
+    CLI-only helper (never exposed over HTTP/Unix socket) that updates
+    VPSAGENT_ENABLE_HOST_ADMIN in /var/lib/vpsagent/.env atomically with mode 0600.
+    """
+    resolved = os.path.abspath(env_path)
+    if os.path.islink(resolved):
+        raise ValueError(f"Refusing to modify symlinked env file: {resolved}")
+    if not os.path.isfile(resolved):
+        raise ValueError(f"VPSAgent env file not found at {resolved}.")
+
+    with open(resolved, "r", encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+
+    val = "true" if enabled else "false"
+    updated = False
+    out_lines: list[str] = []
+    for line in lines:
+        if line.startswith("VPSAGENT_ENABLE_HOST_ADMIN="):
+            if not updated:
+                out_lines.append(f"VPSAGENT_ENABLE_HOST_ADMIN={val}")
+                updated = True
+        else:
+            out_lines.append(line)
+    if not updated:
+        out_lines.append(f"VPSAGENT_ENABLE_HOST_ADMIN={val}")
+
+    parent = os.path.dirname(resolved)
+    tmp_path = os.path.join(parent, f".env.tmp.{os.getpid()}.{os.urandom(4).hex()}")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(out_lines) + "\n")
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, resolved)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+    return {"ok": True, "envPath": resolved, "hostAdminEnabled": enabled}
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="VPSAgent v2 Host Runtime Bridge")
     parser.add_argument(
@@ -10091,6 +10432,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Read the new password from stdin when running --reset-password.",
     )
     parser.add_argument(
+        "--set-host-admin",
+        choices=("on", "off"),
+        default=None,
+        help="CLI-only: set VPSAGENT_ENABLE_HOST_ADMIN in <vpsagent-root>/.env to true (on) or false (off) and exit.",
+    )
+    parser.add_argument(
+        "--env-file",
+        default="",
+        help="Path to .env for --set-host-admin (defaults to <vpsagent-root>/.env).",
+    )
+    parser.add_argument(
         "--runtime-token",
         default=os.environ.get("VPSAGENT_RUNTIME_TOKEN", ""),
     )
@@ -10098,6 +10450,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--allow-unauthenticated",
         action="store_true",
         help="Allow starting without VPSAGENT_RUNTIME_TOKEN (tests only).",
+    )
+    parser.add_argument(
+        "--enable-host-admin",
+        action=argparse.BooleanOptionalAction,
+        default=parse_bool_env(os.environ.get("VPSAGENT_ENABLE_HOST_ADMIN")),
+        help="Allow host-level administration endpoints (run_host_command, write_file, delete_file, manage_service mutations, docker_cleanup). Off by default.",
     )
     parser.add_argument(
         "--status-deadline",
@@ -10120,6 +10478,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.set_host_admin is not None:
+        root_dir = (
+            args.vpsagent_root
+            or os.environ.get("VPSAGENT_ROOT", "").strip()
+            or (
+                os.path.dirname(os.path.abspath(args.apps_root))
+                if os.path.basename(os.path.abspath(args.apps_root)) == "apps"
+                else "/var/lib/vpsagent"
+            )
+        )
+        env_path = args.env_file.strip() or os.path.join(root_dir, ".env")
+        enabled = args.set_host_admin == "on"
+        try:
+            set_host_admin_in_env(env_path, enabled)
+        except (ValueError, OSError) as exc:
+            sys.stderr.write(f"Failed to update host administration setting: {exc}\n")
+            return 1
+        state_word = "ENABLED" if enabled else "DISABLED"
+        sys.stdout.write(
+            f"Host administration set to {state_word} in {env_path}. "
+            "Run `sudo systemctl restart vpsagent-runtime` to apply.\n"
+        )
+        return 0
+
     if args.reset_password:
         root_dir = (
             args.vpsagent_root
@@ -10219,6 +10601,7 @@ def main(argv: list[str] | None = None) -> int:
         release_api_base=args.release_api_base or None,
         runtime_token=token or None,
         allow_unauthenticated=bool(args.allow_unauthenticated),
+        enable_host_admin=bool(args.enable_host_admin),
         status_deadline_s=args.status_deadline,
         health_interval_s=args.health_interval,
     )

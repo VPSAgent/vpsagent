@@ -33,6 +33,7 @@ const TAILSCALE_INSTALL_CMD =
 
 interface KeysSettingsTabProps {
   tokens: McpTokenRecord[];
+  hostAdminEnabled?: boolean;
   apps: AppRecord[];
   gitCredentials: GitCredentialRecord[];
   snippets: McpSnippets | null;
@@ -123,6 +124,8 @@ const SETTINGS_PANES: Array<{ id: SettingsPane; label: string }> = [
 
 const RESET_PASSWORD_CMD =
   "sudo python3 /var/lib/vpsagent/runtime-bridge.py --reset-password";
+const ENABLE_HOST_ADMIN_CMD =
+  "sudo python3 /var/lib/vpsagent/runtime-bridge.py --set-host-admin on && sudo systemctl restart vpsagent-runtime";
 
 const SCOPE_LABELS: Record<
   McpTokenScope,
@@ -162,6 +165,7 @@ const SCOPE_LABELS: Record<
 
 export function KeysSettingsTab({
   tokens,
+  hostAdminEnabled = false,
   apps,
   gitCredentials,
   snippets,
@@ -178,6 +182,12 @@ export function KeysSettingsTab({
 }: KeysSettingsTabProps) {
   const [name, setName] = useState("");
   const [scope, setScope] = useState<McpTokenScope>("safe-auto-deploy");
+
+  useEffect(() => {
+    if (!hostAdminEnabled && scope === "host-admin") {
+      setScope("safe-auto-deploy");
+    }
+  }, [hostAdminEnabled, scope]);
   const [restrictApps, setRestrictApps] = useState(false);
   const [selectedSlugs, setSelectedSlugs] = useState<string[]>([]);
   const [customSlugsText, setCustomSlugsText] = useState("");
@@ -1360,6 +1370,13 @@ export function KeysSettingsTab({
                                 {tok.allowedSlugs.join(", ")}
                               </span>
                             )}
+                            {!isRevoked &&
+                              tok.scope === "host-admin" &&
+                              !hostAdminEnabled && (
+                                <span className="text-xs text-warn">
+                                  App actions only (host admin is off)
+                                </span>
+                              )}
                             {isRevoked && (
                               <span className="text-xs text-bad">Turned off</span>
                             )}
@@ -1427,14 +1444,52 @@ export function KeysSettingsTab({
                       <option value="auto-approve">
                         Trusted — apps freely, server commands ask
                       </option>
-                      <option value="host-admin">
-                        Full admin — unrestricted root access
+                      <option value="host-admin" disabled={!hostAdminEnabled}>
+                        {hostAdminEnabled
+                          ? "Full admin — unrestricted root access"
+                          : "Full admin — unavailable (host administration is off)"}
                       </option>
                     </select>
                   </div>
                 </div>
 
                 <p className="text-xs text-muted">{SCOPE_LABELS[scope].desc}</p>
+                {!hostAdminEnabled && (
+                  <div className="surface-well rounded-lg px-4 py-3 text-xs text-muted space-y-2">
+                    <p className="text-fg font-medium">
+                      Host administration is off by default on this server
+                    </p>
+                    <p className="leading-relaxed">
+                      AI keys can deploy and manage apps safely, while{" "}
+                      <strong className="font-medium text-fg">
+                        Full admin (root)
+                      </strong>{" "}
+                      keys and server-wide host actions (shell commands, writing
+                      or deleting host files, changing system services, and
+                      Docker clean-up) are blocked. To turn host administration
+                      on, connect to your server over SSH and run:
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <code className="flex-1 overflow-x-auto rounded-md border border-line bg-canvas px-2.5 py-1.5 font-mono text-[11px] text-fg">
+                        {ENABLE_HOST_ADMIN_CMD}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          copyText("enable-host-admin-cmd", ENABLE_HOST_ADMIN_CMD)
+                        }
+                        className="btn-press inline-flex items-center gap-1 rounded-md border border-line-strong bg-surface px-2.5 py-1.5 text-[11px] font-medium text-fg hover:bg-surface-2 cursor-pointer"
+                      >
+                        {copiedId === "enable-host-admin-cmd" ? (
+                          <Check className="h-3 w-3 text-ok" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        {copiedId === "enable-host-admin-cmd" ? "Copied" : "Copy"}
+                      </button>
+                    </div>
+                  </div>
+                )}
                 <div className="surface-well rounded-lg p-4 space-y-3">
                   <label className="inline-flex items-center gap-2 text-xs font-medium text-fg cursor-pointer">
                     <input
