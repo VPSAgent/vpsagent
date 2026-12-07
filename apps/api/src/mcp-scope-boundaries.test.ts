@@ -30,6 +30,31 @@ function createTestHarness() {
     async health() {
       return { ok: true, service: "mock-bridge", hostAdminEnabled: true };
     },
+    async getHostStats() {
+      return {
+        metrics: {
+          hostname: "test-vps",
+          platform: "linux",
+          uptimeSeconds: 1200,
+          cpuCount: 2,
+          loadAverage1m: 0.1,
+          memoryTotalMb: 2048,
+          memoryUsedMb: 512,
+          memoryUsagePercent: 25,
+          collectedAt: new Date().toISOString(),
+        },
+        disk: {
+          totalGb: 40,
+          usedGb: 10,
+          freeGb: 30,
+          usedPercent: 25,
+          mount: "/",
+        },
+      };
+    },
+    async getStatuses(slugs: string[]) {
+      return Object.fromEntries(slugs.map((s) => [s, "running"]));
+    },
     async listHostFiles(input: RuntimeListFilesInput) {
       listCalls.push(input);
       return {
@@ -377,6 +402,212 @@ describe("Fix 2: read-only & app-locked scope boundaries", () => {
       });
       expect(restartRes.isError).toBe(false);
       expect(JSON.parse(restartRes.text).status).toBe("pending_approval");
+    } finally {
+      h.store.close();
+      fs.rmSync(h.tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("applies the same app-lock filtering to MCP resources/read as to the matching tools", async () => {
+    const h = createTestHarness();
+    try {
+      h.store.updateSetupState({
+        claimed: true,
+        domain: "vps.example.com",
+        appsBaseDomain: "apps.example.com",
+        acmeEmail: "owner-private@example.com",
+        httpsActive: true,
+        tlsStatus: "active",
+        tailscaleDomain: "vps.tail123.ts.net",
+        tailscaleServeEnabled: true,
+      });
+
+      h.store.upsertApp({
+        slug: "blog",
+        name: "Blog",
+        sourceType: "image",
+        image: "nginx:alpine",
+        gitRepoUrl: null,
+        gitBranch: null,
+        dockerfilePath: "Dockerfile",
+        domain: "blog.example.com",
+        folderPath: path.join(h.appsRoot, "blog"),
+        internalPort: 80,
+        status: "running",
+        cpuLimit: "0.5",
+        memoryLimitMb: 256,
+      });
+      h.store.upsertApp({
+        slug: "billing",
+        name: "Billing",
+        sourceType: "image",
+        image: "nginx:alpine",
+        gitRepoUrl: null,
+        gitBranch: null,
+        dockerfilePath: "Dockerfile",
+        domain: "billing.example.com",
+        folderPath: path.join(h.appsRoot, "billing"),
+        internalPort: 80,
+        status: "running",
+        cpuLimit: "0.5",
+        memoryLimitMb: 256,
+      });
+
+      h.store.createApproval({
+        action: "restart_app",
+        targetSlug: "blog",
+        summary: "Restart blog",
+        payload: { slug: "blog" },
+        requestedBy: "Cursor",
+        tokenScope: "approval-required",
+        riskLevel: "low",
+      });
+      h.store.createApproval({
+        action: "restart_app",
+        targetSlug: "billing",
+        summary: "Restart billing",
+        payload: { slug: "billing" },
+        requestedBy: "Cursor",
+        tokenScope: "approval-required",
+        riskLevel: "low",
+      });
+      h.store.createApproval({
+        action: "run_host_command",
+        targetSlug: null,
+        summary: "Host command",
+        payload: { command: "uptime" },
+        requestedBy: "Cursor",
+        tokenScope: "approval-required",
+        riskLevel: "high",
+      });
+
+      h.store.recordAudit({
+        actor: "user",
+        action: "app.deploy",
+        targetSlug: "blog",
+        summary: "Deployed blog",
+        riskLevel: "low",
+      });
+      h.store.recordAudit({
+        actor: "user",
+        action: "app.deploy",
+        targetSlug: "billing",
+        summary: "Deployed billing secret",
+        riskLevel: "low",
+      });
+      h.store.recordAudit({
+        actor: "user",
+        action: "host.exec",
+        targetSlug: null,
+        summary: "Global server maintenance",
+        riskLevel: "high",
+      });
+
+      const locked = h.store.createMcpToken({
+        name: "Blog Only",
+        scope: "read-only",
+        allowedSlugs: ["blog"],
+      });
+      const unlocked = h.store.createMcpToken({
+        name: "Full Viewer",
+        scope: "read-only",
+      });
+
+      async function readResource(rawToken: string, uri: string) {
+        const res = await h.app.request("https://vps.example.com/mcp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${rawToken}`,
+            host: "vps.example.com",
+            "x-forwarded-proto": "https",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "resources/read",
+            params: { uri },
+          }),
+        });
+        expect(res.status).toBe(200);
+        const rpc = (await res.json()) as {
+          result: { contents: Array<{ uri: string; text: string }> };
+        };
+        return JSON.parse(rpc.result.contents[0]!.text) as Record<string, unknown>;
+      }
+
+      // 1. vpsagent://apps/list only returns blog for the app-locked pass
+      const lockedAppsRes = await readResource(
+        locked.rawToken,
+        "vpsagent://apps/list",
+      );
+      const lockedAppSlugs = (
+        lockedAppsRes.apps as Array<{ slug: string }>
+      ).map((a) => a.slug);
+      expect(lockedAppSlugs).toEqual(["blog"]);
+      expect(JSON.stringify(lockedAppsRes)).not.toContain("billing");
+
+      // 2. vpsagent://audit/recent only returns blog events for the app-locked pass
+      const lockedAuditRes = await readResource(
+        locked.rawToken,
+        "vpsagent://audit/recent",
+      );
+      const lockedEvents = lockedAuditRes.events as Array<{
+        targetSlug: string | null;
+        summary: string;
+      }>;
+      expect(lockedEvents.length).toBeGreaterThan(0);
+      expect(lockedEvents.every((e) => e.targetSlug === "blog")).toBe(true);
+      expect(JSON.stringify(lockedAuditRes)).not.toContain("billing");
+      expect(JSON.stringify(lockedAuditRes)).not.toContain(
+        "Global server maintenance",
+      );
+
+      // 3. vpsagent://server/overview counts only blog apps & pending approvals, and omits private owner setup fields
+      const lockedOverview = await readResource(
+        locked.rawToken,
+        "vpsagent://server/overview",
+      );
+      expect(lockedOverview.appCount).toBe(1);
+      expect(lockedOverview.runningApps).toBe(1);
+      expect(lockedOverview.pendingApprovals).toBe(1);
+      expect(JSON.stringify(lockedOverview)).not.toContain(
+        "owner-private@example.com",
+      );
+      expect(JSON.stringify(lockedOverview)).not.toContain("vps.tail123.ts.net");
+      expect(JSON.stringify(lockedOverview)).not.toContain("billing");
+
+      // 4. Unlocked pass still sees all apps, all approvals, all audit events, and full setup
+      const unlockedAppsRes = await readResource(
+        unlocked.rawToken,
+        "vpsagent://apps/list",
+      );
+      expect(
+        (unlockedAppsRes.apps as Array<{ slug: string }>)
+          .map((a) => a.slug)
+          .sort(),
+      ).toEqual(["billing", "blog"]);
+
+      const unlockedOverview = await readResource(
+        unlocked.rawToken,
+        "vpsagent://server/overview",
+      );
+      expect(unlockedOverview.appCount).toBe(2);
+      expect(unlockedOverview.runningApps).toBe(2);
+      expect(unlockedOverview.pendingApprovals).toBe(3);
+
+      const unlockedAudit = await readResource(
+        unlocked.rawToken,
+        "vpsagent://audit/recent",
+      );
+      const unlockedSlugs = new Set(
+        (unlockedAudit.events as Array<{ targetSlug: string | null }>).map(
+          (e) => e.targetSlug,
+        ),
+      );
+      expect(unlockedSlugs.has("blog")).toBe(true);
+      expect(unlockedSlugs.has("billing")).toBe(true);
+      expect(unlockedSlugs.has(null)).toBe(true);
     } finally {
       h.store.close();
       fs.rmSync(h.tmp, { recursive: true, force: true });

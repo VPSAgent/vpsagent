@@ -1432,6 +1432,72 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
   const { store, bridge, executor, transportOptions, appsRoot } = deps;
   const deployGraceMs = deps.mcpDeployGraceMs ?? DEFAULT_MCP_DEPLOY_GRACE_MS;
 
+  async function listVisibleApps(token: McpTokenRecord) {
+    const allApps = await syncAppStatuses(store, bridge);
+    return allApps.filter((a) => isSlugAllowedForToken(token, a.slug));
+  }
+
+  function listVisibleApprovals(
+    token: McpTokenRecord,
+    options: {
+      status?: "pending" | "approved" | "rejected" | "executed" | "failed";
+      limit?: number;
+    } = {},
+  ) {
+    const limit = options.limit ?? 50;
+    return store
+      .listApprovals(
+        options.status ? { status: options.status, limit } : { limit },
+      )
+      .filter((a) =>
+        token.allowedSlugs.length > 0
+          ? Boolean(a.targetSlug && isSlugAllowedForToken(token, a.targetSlug))
+          : true,
+      );
+  }
+
+  function listVisibleAuditEvents(
+    token: McpTokenRecord,
+    options: {
+      limit: number;
+      query?: string;
+      targetSlug?: string;
+    },
+  ) {
+    return store.listAuditEvents({
+      limit: options.limit,
+      ...(options.query ? { query: options.query } : {}),
+      ...(options.targetSlug ? { targetSlug: options.targetSlug } : {}),
+      ...(token.allowedSlugs.length > 0
+        ? { allowedSlugs: token.allowedSlugs }
+        : {}),
+    });
+  }
+
+  async function buildHostHealthSummary(token: McpTokenRecord) {
+    const [stats, apps] = await Promise.all([
+      bridge.getHostStats(),
+      listVisibleApps(token),
+    ]);
+    return {
+      ...stats,
+      appCount: apps.length,
+      runningApps: apps.filter((a) => a.status === "running").length,
+    };
+  }
+
+  function buildScopedSetupView(token: McpTokenRecord) {
+    const setup = store.getSetupState();
+    if (token.allowedSlugs.length > 0) {
+      return {
+        appsBaseDomain: setup.appsBaseDomain,
+        httpsActive: setup.httpsActive,
+        tlsStatus: setup.tlsStatus,
+      };
+    }
+    return setup;
+  }
+
   function checkSlugAccess(
     token: McpTokenRecord,
     slug: string,
@@ -1771,25 +1837,24 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
       try {
         let data: unknown;
         if (uri === "vpsagent://server/overview") {
-          const [stats, apps] = await Promise.all([
-            bridge.getHostStats(),
-            syncAppStatuses(store, bridge),
+          const [healthSummary, hostAdminEnabled] = await Promise.all([
+            buildHostHealthSummary(token),
+            isHostAdminEnabled(bridge),
           ]);
           data = {
-            ...stats,
-            setup: store.getSetupState(),
-            appCount: apps.length,
-            runningApps: apps.filter((a) => a.status === "running").length,
-            pendingApprovals: store.listApprovals({
+            ...healthSummary,
+            hostAdminEnabled,
+            setup: buildScopedSetupView(token),
+            pendingApprovals: listVisibleApprovals(token, {
               status: "pending",
               limit: 50,
             }).length,
           };
         } else if (uri === "vpsagent://apps/list") {
-          const apps = await syncAppStatuses(store, bridge);
+          const apps = await listVisibleApps(token);
           data = { apps };
         } else if (uri === "vpsagent://audit/recent") {
-          const events = store.listAuditEvents({ limit: 30 });
+          const events = listVisibleAuditEvents(token, { limit: 30 });
           data = { events };
         } else {
           return c.json(
@@ -1838,14 +1903,11 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
 
       switch (toolName) {
         case "get_server_info": {
-          const [stats, allApps, hostAdminEnabled] = await Promise.all([
+          const [stats, visibleApps, hostAdminEnabled] = await Promise.all([
             bridge.getHostStats(),
-            syncAppStatuses(store, bridge),
+            listVisibleApps(token),
             isHostAdminEnabled(bridge),
           ]);
-          const visibleApps = allApps.filter((a) =>
-            isSlugAllowedForToken(token, a.slug),
-          );
           const setup = store.getSetupState();
           const gitCredentials = store.listGitCredentials();
           const isAppLocked = token.allowedSlugs.length > 0;
@@ -1912,18 +1974,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
         }
 
         case "get_host_health": {
-          const [stats, allApps] = await Promise.all([
-            bridge.getHostStats(),
-            syncAppStatuses(store, bridge),
-          ]);
-          const apps = allApps.filter((a) =>
-            isSlugAllowedForToken(token, a.slug),
-          );
-          callResult = toolOk({
-            ...stats,
-            appCount: apps.length,
-            runningApps: apps.filter((a) => a.status === "running").length,
-          });
+          callResult = toolOk(await buildHostHealthSummary(token));
           break;
         }
 
@@ -2032,10 +2083,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
         }
 
         case "list_apps": {
-          const allApps = await syncAppStatuses(store, bridge);
-          const apps = allApps.filter((a) =>
-            isSlugAllowedForToken(token, a.slug),
-          );
+          const apps = await listVisibleApps(token);
           callResult = toolOk({ apps });
           break;
         }
@@ -2190,15 +2238,10 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
                   | "executed"
                   | "failed")
               : undefined;
-          const approvals = store
-            .listApprovals(status ? { status, limit: 50 } : { limit: 50 })
-            .filter((a) =>
-              token.allowedSlugs.length > 0
-                ? Boolean(
-                    a.targetSlug && isSlugAllowedForToken(token, a.targetSlug),
-                  )
-                : true,
-            );
+          const approvals = listVisibleApprovals(token, {
+            ...(status ? { status } : {}),
+            limit: 50,
+          });
           callResult = toolOk({ approvals });
           break;
         }
@@ -2581,13 +2624,10 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
             typeof args.limit === "number"
               ? Math.min(Math.max(Math.trunc(args.limit), 1), 200)
               : 50;
-          const events = store.listAuditEvents({
+          const events = listVisibleAuditEvents(token, {
             limit,
             ...(query ? { query } : {}),
             ...(targetSlug ? { targetSlug } : {}),
-            ...(token.allowedSlugs.length > 0
-              ? { allowedSlugs: token.allowedSlugs }
-              : {}),
           });
           callResult = toolOk({ events });
           break;
