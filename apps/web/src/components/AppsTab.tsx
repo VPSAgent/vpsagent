@@ -267,8 +267,17 @@ export function AppsTab({
     [apps, onInspectSync, populateEditForm, selectedSlug],
   );
 
+  const deepLinkRefreshRef = useRef<{
+    key: string;
+    status: "refreshing" | "done";
+  } | null>(null);
+  const [deepLinkRefreshTick, setDeepLinkRefreshTick] = useState(0);
+
   useEffect(() => {
-    if (!deepLink) return;
+    if (!deepLink) {
+      deepLinkRefreshRef.current = null;
+      return;
+    }
     const match = apps.find((a) => a.slug === deepLink.slug);
     if (deepLink.deploymentId) {
       void api
@@ -277,10 +286,34 @@ export function AppsTab({
         .catch(() => {});
     }
     if (match) {
+      deepLinkRefreshRef.current = null;
       void openDrawerBySlug(match.slug, deepLink.section, match.domain);
+      onConsumeDeepLink?.();
+      return;
     }
+    // If the app was freshly deployed (e.g. from an AI agent while on Monitor),
+    // wait for a fresh registry read to complete before concluding it does not exist.
+    const linkKey = `${deepLink.slug}:${deepLink.section}`;
+    const state = deepLinkRefreshRef.current;
+    if (!state || state.key !== linkKey) {
+      deepLinkRefreshRef.current = { key: linkKey, status: "refreshing" };
+      void Promise.resolve(onRefresh())
+        .catch(() => {})
+        .finally(() => {
+          if (deepLinkRefreshRef.current?.key === linkKey) {
+            deepLinkRefreshRef.current = { key: linkKey, status: "done" };
+            setDeepLinkRefreshTick((n) => n + 1);
+          }
+        });
+      return;
+    }
+    if (state.status === "refreshing") {
+      return;
+    }
+    deepLinkRefreshRef.current = null;
+    setError(`App "${deepLink.slug}" was not found in the registry.`);
     onConsumeDeepLink?.();
-  }, [apps, deepLink, onConsumeDeepLink, openDrawerBySlug]);
+  }, [apps, deepLink, deepLinkRefreshTick, onConsumeDeepLink, onRefresh, openDrawerBySlug]);
 
   useEffect(() => {
     if (!trackedDeployment || !isDeploymentActive(trackedDeployment.status)) {

@@ -15,19 +15,22 @@ import { applyInspectStatusToApps } from "./health-display";
 import { ApprovalsTab } from "./components/ApprovalsTab";
 import { AppsTab } from "./components/AppsTab";
 import { KeysSettingsTab } from "./components/KeysSettingsTab";
+import { MonitorTab } from "./components/MonitorTab";
 import { OverviewTab } from "./components/OverviewTab";
 import { SetupAndAuth } from "./components/SetupAndAuth";
-import { Boxes, Inbox, LayoutGrid, LogOut, Settings2, type LucideIcon } from "lucide-react";
+import { Activity, Boxes, Inbox, LayoutGrid, LogOut, Settings2, type LucideIcon } from "lucide-react";
 import { Logo } from "./brand/Logo";
 import {
   appendResourceSample,
   loadResourceDisplayMode,
+  mapServerTelemetryToResourceSamples,
+  resolveCpuPercent,
   saveResourceDisplayMode,
   type ResourceDisplayMode,
   type ResourceSample,
 } from "./resource-display";
 
-type TabId = "overview" | "apps" | "approvals" | "keys";
+type TabId = "overview" | "monitor" | "apps" | "approvals" | "keys";
 type AppDrawerSection =
   | "deployments"
   | "logs"
@@ -72,11 +75,18 @@ function isApprovalsDeepLink(hash: string): boolean {
   return /^#?\/?approvals$/i.test(hash.trim());
 }
 
+function isMonitorDeepLink(hash: string): boolean {
+  return /^#?\/?(monitor|performance)$/i.test(hash.trim());
+}
+
 export function App() {
   const [session, setSession] = useState<SessionInfo | null>(null);
   const [connectError, setConnectError] = useState<string | null>(null);
   const [tab, setTab] = useState<TabId>(() => {
     if (typeof window !== "undefined") {
+      if (isMonitorDeepLink(window.location.hash)) {
+        return "monitor";
+      }
       if (isApprovalsDeepLink(window.location.hash)) {
         return "approvals";
       }
@@ -121,14 +131,14 @@ export function App() {
   );
 
   const recordOverviewSample = useCallback(
-    (sample: Pick<OverviewResponse, "metrics" | "disk">) => {
-      const cpuPercent = Math.min(
-        100,
-        Math.round(
-          (sample.metrics.loadAverage1m / Math.max(1, sample.metrics.cpuCount)) *
-            100,
-        ),
-      );
+    (sample: Pick<OverviewResponse, "metrics" | "disk" | "telemetryHistory">) => {
+      if (sample.telemetryHistory && sample.telemetryHistory.length > 0) {
+        setResourceHistory(
+          mapServerTelemetryToResourceSamples(sample.telemetryHistory),
+        );
+        return;
+      }
+      const cpuPercent = resolveCpuPercent(sample.metrics);
       setResourceHistory((prev) =>
         appendResourceSample(prev, {
           timestamp: sample.metrics.collectedAt,
@@ -143,6 +153,10 @@ export function App() {
 
   useEffect(() => {
     const syncFromHash = () => {
+      if (isMonitorDeepLink(window.location.hash)) {
+        setTab("monitor");
+        return;
+      }
       if (isApprovalsDeepLink(window.location.hash)) {
         setTab("approvals");
         return;
@@ -228,6 +242,8 @@ export function App() {
                   ...prev,
                   metrics: sample.metrics,
                   disk: sample.disk,
+                  telemetryHistory: sample.telemetryHistory,
+                  insights: sample.insights,
                   apps: sample.apps,
                   pendingApprovals: sample.pendingApprovals,
                 }
@@ -331,6 +347,7 @@ export function App() {
     dot?: boolean;
   }> = [
     { id: "overview", label: "Overview", icon: LayoutGrid },
+    { id: "monitor", label: "Monitor", icon: Activity },
     { id: "apps", label: "Apps", icon: Boxes },
     {
       id: "approvals",
@@ -492,6 +509,26 @@ export function App() {
             onOpenApp={(slug) => {
               setDeepLink({ slug, section: "deployments" });
               setTab("apps");
+            }}
+          />
+        )}
+        {tab === "monitor" && (
+          <MonitorTab
+            onOpenApp={(slug) => {
+              setDeepLink({ slug, section: "deployments" });
+              setTab("apps");
+              if (!overview?.apps.some((a) => a.slug === slug)) {
+                void api
+                  .listApps()
+                  .then((res) => {
+                    setOverview((prev) =>
+                      prev ? { ...prev, apps: res.apps } : prev,
+                    );
+                  })
+                  .catch(() => {
+                    // AppsTab will also surface a clear fallback if the app is missing.
+                  });
+              }
             }}
           />
         )}

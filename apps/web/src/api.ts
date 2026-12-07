@@ -196,15 +196,56 @@ export interface AppEnvRequest {
   updatedAt: string;
 }
 
+export interface CpuBreakdown {
+  userPercent: number;
+  systemPercent: number;
+  iowaitPercent: number;
+  stealPercent: number;
+  idlePercent: number;
+}
+
+export interface PressureMetric {
+  someAvg10: number;
+  someAvg60: number;
+  someAvg300: number;
+  fullAvg10: number | null;
+  fullAvg60: number | null;
+  fullAvg300: number | null;
+}
+
+export interface HostPressure {
+  cpu: PressureMetric | null;
+  memory: PressureMetric | null;
+  io: PressureMetric | null;
+}
+
+export interface HostIoRates {
+  diskReadKbPerSec: number;
+  diskWriteKbPerSec: number;
+  netRxKbPerSec: number;
+  netTxKbPerSec: number;
+}
+
 export interface SystemMetrics {
   hostname: string;
   platform: string;
   uptimeSeconds: number;
   cpuCount: number;
   loadAverage1m: number;
+  loadAverage5m?: number;
+  loadAverage15m?: number;
+  cpuUsagePercent?: number;
+  cpuBreakdown?: CpuBreakdown;
   memoryTotalMb: number;
   memoryUsedMb: number;
+  memoryAvailableMb?: number;
+  memoryCachedMb?: number;
   memoryUsagePercent: number;
+  swapTotalMb?: number;
+  swapUsedMb?: number;
+  swapUsagePercent?: number;
+  io?: HostIoRates;
+  pressure?: HostPressure;
   collectedAt: string;
 }
 
@@ -216,9 +257,111 @@ export interface DiskMetrics {
   mount: string;
 }
 
+export interface ContainerResourceStat {
+  id: string;
+  name: string;
+  appSlug: string | null;
+  role: "app" | "companion" | "core" | "other";
+  cpuPercent: number;
+  memoryUsedMb: number;
+  memoryLimitMb: number | null;
+  memoryPercent: number;
+  netRxMb: number;
+  netTxMb: number;
+  blockReadMb: number;
+  blockWriteMb: number;
+  pids: number;
+}
+
+export interface HostProcessStat {
+  pid: number;
+  name: string;
+  cpuPercent: number;
+  memoryPercent: number;
+  memoryMb: number;
+  state: string;
+}
+
+export type TelemetryRange = "15m" | "1h" | "6h" | "24h";
+
+export interface TelemetrySample {
+  collectedAt: string;
+  cpuPercent: number;
+  cpuUserPercent: number | null;
+  cpuSystemPercent: number | null;
+  cpuIowaitPercent: number | null;
+  cpuStealPercent: number | null;
+  load1m: number;
+  load5m: number | null;
+  load15m: number | null;
+  memoryUsedMb: number;
+  memoryTotalMb: number;
+  memoryPercent: number;
+  swapUsedMb: number | null;
+  swapTotalMb: number | null;
+  swapPercent: number | null;
+  diskUsedGb: number;
+  diskTotalGb: number;
+  diskPercent: number;
+  diskReadKbPerSec: number | null;
+  diskWriteKbPerSec: number | null;
+  netRxKbPerSec: number | null;
+  netTxKbPerSec: number | null;
+  psiCpuSome10: number | null;
+  psiMemorySome10: number | null;
+  psiIoSome10: number | null;
+}
+
+export interface TelemetrySeriesSummary {
+  min: number;
+  avg: number;
+  p95: number;
+  max: number;
+}
+
+export interface TelemetryHistorySummary {
+  sampleCount: number;
+  oldestAt: string | null;
+  newestAt: string | null;
+  cpuPercent: TelemetrySeriesSummary | null;
+  cpuStealPercent: TelemetrySeriesSummary | null;
+  cpuIowaitPercent: TelemetrySeriesSummary | null;
+  load1m: TelemetrySeriesSummary | null;
+  memoryPercent: TelemetrySeriesSummary | null;
+  swapPercent: TelemetrySeriesSummary | null;
+  diskPercent: TelemetrySeriesSummary | null;
+  diskWriteKbPerSec: TelemetrySeriesSummary | null;
+  netRxKbPerSec: TelemetrySeriesSummary | null;
+  netTxKbPerSec: TelemetrySeriesSummary | null;
+}
+
+export interface PerformanceInsight {
+  id: string;
+  severity: "ok" | "warn" | "high";
+  category: "cpu" | "memory" | "swap" | "disk" | "io" | "container";
+  title: string;
+  detail: string;
+  appSlug: string | null;
+}
+
+export interface PerformanceResponse {
+  metrics: SystemMetrics;
+  disk: DiskMetrics;
+  containers: ContainerResourceStat[];
+  topProcesses: HostProcessStat[];
+  dockerStatsAvailable: boolean;
+  range: TelemetryRange;
+  history: TelemetrySample[];
+  summary: TelemetryHistorySummary;
+  insights: PerformanceInsight[];
+  collectedAt: string;
+}
+
 export interface OverviewResponse {
   metrics: SystemMetrics;
   disk: DiskMetrics;
+  telemetryHistory?: TelemetrySample[];
+  insights?: PerformanceInsight[];
   apps: AppRecord[];
   pendingApprovals: number;
   activeMcpTokens: number;
@@ -571,10 +714,17 @@ export const api = {
   getOverview: () => apiFetch<OverviewResponse>("/api/overview"),
   getMetrics: () =>
     apiFetch<
-      Pick<OverviewResponse, "metrics" | "disk" | "apps" | "pendingApprovals"> & {
+      Pick<
+        OverviewResponse,
+        "metrics" | "disk" | "telemetryHistory" | "insights" | "apps" | "pendingApprovals"
+      > & {
         approvals: ApprovalRequest[];
       }
     >("/api/metrics"),
+  getPerformance: (range: TelemetryRange = "1h") =>
+    apiFetch<PerformanceResponse>(
+      `/api/performance?range=${encodeURIComponent(range)}`,
+    ),
   listApps: () => apiFetch<{ apps: AppRecord[] }>("/api/apps"),
   inspectGitRepo: (
     gitRepoUrl: string,

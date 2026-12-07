@@ -20,6 +20,8 @@ import {
   RuntimeBridgeError,
   type RuntimeTailscaleStatus,
   type SetupState,
+  TelemetryRangeSchema,
+  analyzePerformanceInsights,
   buildHostAdminDisabledError,
   isBuildTimePublicEnvKey,
   isHostAdminEnabled,
@@ -58,6 +60,10 @@ import {
   enforceMcpBoundary,
 } from "./mcp-gateway.js";
 import { AppHealthAlerter, NotificationService } from "./notifications.js";
+import {
+  TelemetryCollector,
+  fetchHostPerformanceWithFallback,
+} from "./telemetry.js";
 
 export interface VpsAgentAppOptions {
   store: RegistryStore;
@@ -85,6 +91,7 @@ export interface VpsAgentAppOptions {
   telegramApiBaseUrl?: string | undefined;
   notifier?: NotificationService | undefined;
   healthAlerter?: AppHealthAlerter | undefined;
+  telemetryCollector?: TelemetryCollector | undefined;
   executor?: AppExecutor | undefined;
 }
 
@@ -413,6 +420,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   executor: AppExecutor;
   notifier: NotificationService;
   healthAlerter: AppHealthAlerter;
+  telemetryCollector: TelemetryCollector;
   generatedClaimToken: string | null;
 } {
   const { store, bridge } = options;
@@ -441,6 +449,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
 
   const healthAlerter =
     options.healthAlerter ?? new AppHealthAlerter({ store, bridge, notifier });
+
+  const telemetryCollector =
+    options.telemetryCollector ?? new TelemetryCollector({ store, bridge });
 
   const executor =
     options.executor ??
@@ -767,6 +778,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       mcpDeployGraceMs: options.mcpDeployGraceMs,
       sessions: mcpSessions,
       notifier,
+      telemetryCollector,
     }),
   );
 
@@ -1007,6 +1019,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   app.use("/api/setup/tls-recheck", requireOwner);
   app.use("/api/overview", requireOwner);
   app.use("/api/metrics", requireOwner);
+  app.use("/api/performance", requireOwner);
   app.use("/api/git/*", requireOwner);
   app.use("/api/deployments/*", requireOwner);
   app.use("/api/deployments", requireOwner);
@@ -1412,6 +1425,15 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         bridge.getHostStats(),
         syncAppStatuses(store, bridge),
       ]);
+      telemetryCollector.recordFromStats(hostStats);
+      const { history: telemetryHistory } = telemetryCollector.getHistory(
+        "1h",
+        60,
+      );
+      const insights = analyzePerformanceInsights({
+        metrics: hostStats.metrics,
+        disk: hostStats.disk,
+      });
       const pendingApprovals = store.listApprovals({
         status: "pending",
         limit: 50,
@@ -1419,6 +1441,8 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       const tokens = store.listMcpTokens().filter((t) => !t.revokedAt).length;
       return c.json({
         ...hostStats,
+        telemetryHistory,
+        insights,
         apps,
         pendingApprovals,
         activeMcpTokens: tokens,
@@ -1434,15 +1458,62 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   app.get("/api/metrics", async (c) => {
     try {
       const hostStats = await bridge.getHostStats();
+      telemetryCollector.recordFromStats(hostStats);
+      const { history: telemetryHistory } = telemetryCollector.getHistory(
+        "1h",
+        60,
+      );
+      const insights = analyzePerformanceInsights({
+        metrics: hostStats.metrics,
+        disk: hostStats.disk,
+      });
       const apps = store.listApps();
       const { approvals: rawApprovals, pendingApprovals } =
         listApprovalsWithPending(store);
       const approvals = attachOwnerApprovalExecutionReviews(store, rawApprovals);
       return c.json({
         ...hostStats,
+        telemetryHistory,
+        insights,
         apps,
         approvals,
         pendingApprovals,
+      });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  // Tab — Performance Monitor
+  app.get("/api/performance", async (c) => {
+    try {
+      const rawRange = (c.req.query("range") ?? "1h").trim();
+      const parsedRange = TelemetryRangeSchema.safeParse(rawRange);
+      if (!parsedRange.success) {
+        return c.json(
+          { error: 'Invalid range. Use one of: "15m", "1h", "6h", "24h".' },
+          400,
+        );
+      }
+      const range = parsedRange.data;
+      const perf = await fetchHostPerformanceWithFallback(bridge);
+      telemetryCollector.recordFromStats({
+        metrics: perf.metrics,
+        disk: perf.disk,
+      });
+      const { history, summary } = telemetryCollector.getHistory(range, 120);
+      const insights = analyzePerformanceInsights({
+        metrics: perf.metrics,
+        disk: perf.disk,
+        containers: perf.containers,
+      });
+      return c.json({
+        ...perf,
+        range,
+        history,
+        summary,
+        insights,
       });
     } catch (err) {
       const { status, error } = handleError(err);
@@ -2694,6 +2765,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     executor,
     notifier,
     healthAlerter,
+    telemetryCollector,
     generatedClaimToken,
   };
 }
