@@ -540,47 +540,110 @@ export class RegistryStore {
     this.migrateDeploymentActionConstraint();
   }
 
+  private static readonly APPROVAL_HMAC_MIGRATION_KEY =
+    "migration.approval_payload_hmac_v1";
+
   private backfillApprovalPayloadChecksums(): void {
-    const rows = this.db
-      .prepare(
-        `SELECT a.id, a.execution_payload_sha256, p.payload_enc
-         FROM approval_requests a
-         JOIN approval_execution_payloads p ON p.approval_id = a.id`,
-      )
-      .all() as Array<{
-      id: string;
-      execution_payload_sha256: string | null;
-      payload_enc: string;
-    }>;
-    if (rows.length === 0) {
-      return;
-    }
+    const BATCH_SIZE = 16;
     const update = this.db.prepare(
       "UPDATE approval_requests SET execution_payload_sha256 = ? WHERE id = ?",
     );
-    for (const row of rows) {
-      try {
-        const serialized = decryptValue(row.payload_enc, this.encryptionKey);
-        const currentMac = hashExecutionPayload(serialized, this.encryptionKey);
-        if (row.execution_payload_sha256 === null) {
-          update.run(currentMac, row.id);
-        } else if (
-          this.encryptionKey &&
-          !timingSafeHexMatch(row.execution_payload_sha256, currentMac) &&
-          timingSafeHexMatch(
-            row.execution_payload_sha256,
-            hashLegacyExecutionPayload(serialized),
-          )
-        ) {
-          // One-time migration from legacy unkeyed SHA-256 checksums to keyed
-          // HMAC-SHA256 only after verifying the legacy checksum matches the
-          // decrypted payload. Tampered/mismatched rows stay invalid.
-          update.run(currentMac, row.id);
+
+    // 1. Backfill any rows missing a checksum in bounded cursor batches so
+    //    startup memory stays bounded regardless of queue size.
+    const selectMissing = this.db.prepare(
+      `SELECT a.id, p.payload_enc
+       FROM approval_requests a
+       JOIN approval_execution_payloads p ON p.approval_id = a.id
+       WHERE a.execution_payload_sha256 IS NULL AND a.id > ?
+       ORDER BY a.id ASC
+       LIMIT ?`,
+    );
+    let lastMissingId = "";
+    for (;;) {
+      const batch = selectMissing.all(lastMissingId, BATCH_SIZE) as Array<{
+        id: string;
+        payload_enc: string;
+      }>;
+      if (batch.length === 0) {
+        break;
+      }
+      for (const row of batch) {
+        lastMissingId = row.id;
+        try {
+          const serialized = decryptValue(row.payload_enc, this.encryptionKey);
+          update.run(hashExecutionPayload(serialized, this.encryptionKey), row.id);
+        } catch {
+          // Leave NULL so execution refuses to run an undecryptable legacy payload.
         }
-      } catch {
-        // Leave row untouched so undecryptable/tampered payloads remain rejected.
       }
     }
+
+    // 2. One-time upgrade from legacy unkeyed SHA-256 to keyed HMAC-SHA256
+    //    when an encryption key is configured. Processes rows in bounded cursor
+    //    batches and records completion so later startups never reload payloads
+    //    that already use keyed checksums.
+    if (!this.encryptionKey) {
+      return;
+    }
+    const migrationDone = this.db
+      .prepare("SELECT value_json FROM system_settings WHERE key = ?")
+      .get(RegistryStore.APPROVAL_HMAC_MIGRATION_KEY) as
+      | { value_json: string }
+      | undefined;
+    if (migrationDone) {
+      return;
+    }
+
+    const selectLegacy = this.db.prepare(
+      `SELECT a.id, a.execution_payload_sha256, p.payload_enc
+       FROM approval_requests a
+       JOIN approval_execution_payloads p ON p.approval_id = a.id
+       WHERE a.execution_payload_sha256 IS NOT NULL AND a.id > ?
+       ORDER BY a.id ASC
+       LIMIT ?`,
+    );
+    let lastLegacyId = "";
+    for (;;) {
+      const batch = selectLegacy.all(lastLegacyId, BATCH_SIZE) as Array<{
+        id: string;
+        execution_payload_sha256: string;
+        payload_enc: string;
+      }>;
+      if (batch.length === 0) {
+        break;
+      }
+      for (const row of batch) {
+        lastLegacyId = row.id;
+        try {
+          const serialized = decryptValue(row.payload_enc, this.encryptionKey);
+          const currentMac = hashExecutionPayload(serialized, this.encryptionKey);
+          if (
+            !timingSafeHexMatch(row.execution_payload_sha256, currentMac) &&
+            timingSafeHexMatch(
+              row.execution_payload_sha256,
+              hashLegacyExecutionPayload(serialized),
+            )
+          ) {
+            update.run(currentMac, row.id);
+          }
+        } catch {
+          // Leave row untouched so undecryptable/tampered payloads remain rejected.
+        }
+      }
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO system_settings (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      )
+      .run(
+        RegistryStore.APPROVAL_HMAC_MIGRATION_KEY,
+        JSON.stringify({ completed: true }),
+        new Date().toISOString(),
+      );
   }
 
   private migrateDeploymentActionConstraint(): void {

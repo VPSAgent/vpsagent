@@ -1248,8 +1248,16 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       input.maxEntries !== undefined
         ? z.number().int().min(1).max(500).parse(input.maxEntries)
         : undefined;
+    if (
+      input.restrictToSlugs !== undefined &&
+      input.restrictToSlugs.length === 0
+    ) {
+      throw new Error(
+        "Field 'restrictToSlugs' must be a non-empty list of app slugs when provided.",
+      );
+    }
     const restrictToSlugs =
-      input.restrictToSlugs && input.restrictToSlugs.length > 0
+      input.restrictToSlugs !== undefined
         ? input.restrictToSlugs.map((slug) => validateAppSlug(slug))
         : undefined;
     const raw = await this.requestJson(
@@ -1285,8 +1293,16 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       input.maxBytes !== undefined
         ? z.number().int().min(256).max(131072).parse(input.maxBytes)
         : undefined;
+    if (
+      input.restrictToSlugs !== undefined &&
+      input.restrictToSlugs.length === 0
+    ) {
+      throw new Error(
+        "Field 'restrictToSlugs' must be a non-empty list of app slugs when provided.",
+      );
+    }
     const restrictToSlugs =
-      input.restrictToSlugs && input.restrictToSlugs.length > 0
+      input.restrictToSlugs !== undefined
         ? input.restrictToSlugs.map((slug) => validateAppSlug(slug))
         : undefined;
     const raw = await this.requestJson(

@@ -5813,21 +5813,6 @@ class RuntimeService:
     @staticmethod
     def _is_secret_path(target_path: str) -> bool:
         for candidate in (target_path, os.path.realpath(target_path)):
-            base = os.path.basename(candidate)
-            lower_base = base.lower()
-            if (
-                base in SECRET_FILE_BASENAMES
-                or lower_base == ".env"
-                or lower_base.startswith(".env.")
-                or lower_base.endswith(".pem")
-                or lower_base.endswith(".key")
-                or lower_base.endswith(".sqlite")
-                or lower_base.endswith(".sqlite-wal")
-                or lower_base.endswith(".sqlite-shm")
-                or lower_base == "registry.db"
-                or lower_base.startswith("registry.db-")
-            ):
-                return True
             if (
                 candidate in ("/etc/shadow", "/etc/gshadow")
                 or candidate.startswith("/var/lib/vpsagent/run/")
@@ -5836,6 +5821,23 @@ class RuntimeService:
                 or candidate == "/var/lib/vpsagent/data"
             ):
                 return True
+            for part in candidate.split(os.sep):
+                if not part:
+                    continue
+                lower_part = part.lower()
+                if (
+                    part in SECRET_FILE_BASENAMES
+                    or lower_part == ".env"
+                    or lower_part.startswith(".env.")
+                    or lower_part.endswith(".pem")
+                    or lower_part.endswith(".key")
+                    or lower_part.endswith(".sqlite")
+                    or lower_part.endswith(".sqlite-wal")
+                    or lower_part.endswith(".sqlite-shm")
+                    or lower_part == "registry.db"
+                    or lower_part.startswith("registry.db-")
+                ):
+                    return True
         return False
 
     def _assert_not_secret_file(self, abs_path: str) -> None:
@@ -5910,7 +5912,9 @@ class RuntimeService:
                 403,
                 f"Path '{target_path}' is outside the allowed file scope.",
             )
-        allowed_root = max(matching_allowed, key=len)
+        # Start from the shallowest matching allowed root so nested allowlists
+        # never skip ancestor secret-directory or symlink checks.
+        allowed_root = min(matching_allowed, key=len)
 
         if restricted_roots is not None:
             matching_restricted = [
@@ -5923,7 +5927,7 @@ class RuntimeService:
                     403,
                     f"Path '{target_path}' is outside the allowed file scope.",
                 )
-            pass_root = max(matching_restricted, key=len)
+            pass_root = min(matching_restricted, key=len)
             # Both allowed_root and pass_root are canonical ancestors of resolved;
             # pick the deeper one as their intersection.
             base_root = (
@@ -5931,6 +5935,9 @@ class RuntimeService:
             )
         else:
             base_root = allowed_root
+
+        # Ensure the anchor itself (and all of its ancestors) are not protected.
+        self._assert_not_secret_file(base_root)
 
         # When restricted_roots is active and base_root lies inside real_apps_root
         # (either an app folder or a narrower allowlisted subfolder inside it),

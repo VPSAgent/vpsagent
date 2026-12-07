@@ -5698,6 +5698,28 @@ sys.exit(0)
                 svc.read_file({"path": escape_link, "restrictToSlugs": ["blog"]})
             self.assertEqual(cm_esc.exception.status_code, 403)
 
+            # Nested allowlist inside a protected directory (.env.d) must still be blocked
+            srv_root = os.path.join(tmp, "srv")
+            nested_protected = os.path.join(srv_root, ".env.d", "public")
+            os.makedirs(nested_protected, exist_ok=True)
+            nested_file = os.path.join(nested_protected, "notes.txt")
+            Path(nested_file).write_text("hidden\n", encoding="utf-8")
+
+            svc_nested = rb.RuntimeService(
+                apps_root=apps_root,
+                caddy_apps_dir=caddy_dir,
+                caddy_container="vpsagent-caddy",
+                runtime_token="nested-protected-token-123456",
+                allowed_file_roots=[srv_root, nested_protected],
+            )
+            with self.assertRaises(rb.BridgeRequestError) as cm_nested_read:
+                svc_nested.read_file({"path": nested_file})
+            self.assertEqual(cm_nested_read.exception.status_code, 403)
+
+            with self.assertRaises(rb.BridgeRequestError) as cm_nested_list:
+                svc_nested.list_files({"path": nested_protected})
+            self.assertEqual(cm_nested_list.exception.status_code, 403)
+
 
 if __name__ == "__main__":
     unittest.main()

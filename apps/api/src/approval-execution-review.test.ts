@@ -636,22 +636,32 @@ describe("Fix 1: exact owner approval review & SHA-256 execution binding", () =>
     }
   });
 
-  it("migrates valid legacy plain SHA-256 pending approvals on upgrade while keeping tampered rows rejected", async () => {
+  it("migrates valid legacy plain SHA-256 pending approvals in bounded batches on upgrade while keeping tampered rows rejected", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-legacy-sha-"));
     const dbPath = path.join(tmp, "registry.sqlite");
     const secret = "upgrade-migration-encryption-secret";
     const { DatabaseSync } = await import("node:sqlite");
     try {
       const store1 = new RegistryStore(dbPath, { encryptionSecret: secret });
-      const validPayload = { command: "echo upgraded-safely" };
-      const validReq = store1.createApproval({
-        action: "run_host_command",
-        summary: "Run host command",
-        payload: { command: "echo upgraded-safely" },
-        executionPayload: validPayload,
-        requestedBy: "Cursor",
-        tokenScope: "approval-required",
-      });
+      // Create 20 valid pending approvals (more than the 16-row migration batch
+      // size) plus 1 tampered approval.
+      const validApprovals: Array<{ id: string; payload: Record<string, unknown>; legacySha: string }> = [];
+      for (let i = 0; i < 20; i++) {
+        const payload = { command: `echo upgraded-safely-${i}` };
+        const req = store1.createApproval({
+          action: "run_host_command",
+          summary: `Run host command #${i}`,
+          payload,
+          executionPayload: payload,
+          requestedBy: "Cursor",
+          tokenScope: "approval-required",
+        });
+        const legacySha = crypto
+          .createHash("sha256")
+          .update(JSON.stringify(payload), "utf8")
+          .digest("hex");
+        validApprovals.push({ id: req.id, payload, legacySha });
+      }
       const tamperedReq = store1.createApproval({
         action: "run_host_command",
         summary: "Run host command",
@@ -662,48 +672,49 @@ describe("Fix 1: exact owner approval review & SHA-256 execution binding", () =>
       });
       store1.close();
 
-      // Simulate a pre-HMAC database where validReq stored plain SHA-256 and
-      // tamperedReq has a mismatched checksum.
-      const legacyPlainSha = crypto
-        .createHash("sha256")
-        .update(JSON.stringify(validPayload), "utf8")
-        .digest("hex");
+      // Simulate a pre-HMAC database: replace checksums with legacy plain
+      // SHA-256 and remove the one-time migration completion marker.
       const rawDb = new DatabaseSync(dbPath);
+      const setSha = rawDb.prepare(
+        "UPDATE approval_requests SET execution_payload_sha256 = ? WHERE id = ?",
+      );
+      for (const item of validApprovals) {
+        setSha.run(item.legacySha, item.id);
+      }
+      setSha.run("f".repeat(64), tamperedReq.id);
       rawDb
-        .prepare(
-          "UPDATE approval_requests SET execution_payload_sha256 = ? WHERE id = ?",
-        )
-        .run(legacyPlainSha, validReq.id);
-      rawDb
-        .prepare(
-          "UPDATE approval_requests SET execution_payload_sha256 = ? WHERE id = ?",
-        )
-        .run("f".repeat(64), tamperedReq.id);
+        .prepare("DELETE FROM system_settings WHERE key = ?")
+        .run("migration.approval_payload_hmac_v1");
       rawDb.close();
 
       // Reopen with the same encryption key (simulating server upgrade).
       const store2 = new RegistryStore(dbPath, { encryptionSecret: secret });
       try {
-        const migratedSha = store2.getApprovalExecutionPayloadSha256(validReq.id);
-        expect(migratedSha).toMatch(/^[a-f0-9]{64}$/);
-        expect(migratedSha).not.toBe(legacyPlainSha);
+        for (const item of validApprovals) {
+          const migratedSha = store2.getApprovalExecutionPayloadSha256(item.id);
+          expect(migratedSha).toMatch(/^[a-f0-9]{64}$/);
+          expect(migratedSha).not.toBe(item.legacySha);
 
-        const peeked = store2.peekApprovalExecutionPayload(validReq.id);
-        expect(peeked?.payload).toEqual(validPayload);
-        expect(peeked?.sha256).toBe(migratedSha);
+          const peeked = store2.peekApprovalExecutionPayload(item.id);
+          expect(peeked?.payload).toEqual(item.payload);
+          expect(peeked?.sha256).toBe(migratedSha);
+        }
 
+        // Approve & consume the last migrated item to prove end-to-end execution works.
+        const lastItem = validApprovals[validApprovals.length - 1]!;
+        const lastSha = store2.getApprovalExecutionPayloadSha256(lastItem.id)!;
         const decided = store2.decideApproval(
-          validReq.id,
+          lastItem.id,
           "approved",
           "owner",
           undefined,
-          { expectedPayloadSha256: migratedSha! },
+          { expectedPayloadSha256: lastSha },
         );
         expect(decided?.status).toBe("approved");
-        const consumed = store2.consumeApprovalExecutionPayload(validReq.id, {
-          expectedSha256: migratedSha!,
+        const consumed = store2.consumeApprovalExecutionPayload(lastItem.id, {
+          expectedSha256: lastSha,
         });
-        expect(consumed).toEqual(validPayload);
+        expect(consumed).toEqual(lastItem.payload);
 
         // Tampered row MUST stay invalid after migration.
         expect(() => store2.peekApprovalExecutionPayload(tamperedReq.id)).toThrow(
@@ -715,6 +726,16 @@ describe("Fix 1: exact owner approval review & SHA-256 execution binding", () =>
       } finally {
         store2.close();
       }
+
+      // Verify migration completion marker was persisted so later startups skip
+      // reloading already-current approval payloads.
+      const checkDb = new DatabaseSync(dbPath);
+      const marker = checkDb
+        .prepare("SELECT value_json FROM system_settings WHERE key = ?")
+        .get("migration.approval_payload_hmac_v1") as { value_json: string } | undefined;
+      checkDb.close();
+      expect(marker).toBeDefined();
+      expect(JSON.parse(marker!.value_json)).toEqual({ completed: true });
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

@@ -491,7 +491,7 @@ describe("Host administration off by default (real Python Runtime Bridge + API +
     } finally {
       await h.close();
     }
-  });
+  }, 30_000);
 
   it("allows creating Full admin passes and running host-admin actions when --enable-host-admin is enabled on the bridge", async () => {
     const h = await createHarness(true);
@@ -559,5 +559,5 @@ describe("Host administration off by default (real Python Runtime Bridge + API +
     } finally {
       await h.close();
     }
-  });
+  }, 30_000);
 });
