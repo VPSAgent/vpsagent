@@ -5721,5 +5721,191 @@ sys.exit(0)
             self.assertEqual(cm_nested_list.exception.status_code, 403)
 
 
+class HostPerformanceTelemetryTests(unittest.TestCase):
+    def test_proc_parsers_and_cpu_breakdown(self) -> None:
+        s1 = rb.parse_proc_stat_cpu("cpu  100 10 50 700 40 5 5 90 0 0\ncpu0 50 5 25 350 20 2 3 45 0 0\n")
+        s2 = rb.parse_proc_stat_cpu("cpu  150 15 70 720 60 5 5 110 0 0\n")
+        self.assertIsNotNone(s1)
+        self.assertIsNotNone(s2)
+        res = rb.compute_cpu_breakdown(s1, s2)
+        self.assertIsNotNone(res)
+        busy_pct, breakdown = res
+        # d_user=55, d_sys=20, d_iowait=20, d_steal=20, d_idle=20 -> total=135
+        self.assertGreater(busy_pct, 80.0)
+        self.assertAlmostEqual(breakdown["stealPercent"], round((20 / 135) * 100, 1))
+        self.assertAlmostEqual(breakdown["iowaitPercent"], round((20 / 135) * 100, 1))
+
+        diskstats = (
+            "   7       0 loop0 100 0 800 0 0 0 0 0 0 0 0\n"
+            " 252       0 vda 100 0 2000 0 50 0 4000 0 0 0 0\n"
+            " 252       1 vda1 100 0 2000 0 50 0 4000 0 0 0 0\n"
+        )
+        r_bytes, w_bytes = rb.parse_proc_diskstats(diskstats)
+        self.assertEqual(r_bytes, 2000 * 512)
+        self.assertEqual(w_bytes, 4000 * 512)
+
+        netdev = (
+            "Inter-|   Receive                                                |  Transmit\n"
+            " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets\n"
+            "    lo: 999999 10 0 0 0 0 0 0 999999 10\n"
+            "docker0: 555555 10 0 0 0 0 0 0 555555 10\n"
+            "veth1234: 444444 10 0 0 0 0 0 0 444444 10\n"
+            "  eth0: 102400 100 0 0 0 0 0 0 204800 120\n"
+        )
+        rx_b, tx_b = rb.parse_proc_net_dev(netdev)
+        self.assertEqual(rx_b, 102400)
+        self.assertEqual(tx_b, 204800)
+
+        psi = rb.parse_proc_pressure_text(
+            "some avg10=4.25 avg60=2.10 avg300=1.05 total=12345\n"
+            "full avg10=1.50 avg60=0.75 avg300=0.25 total=4567\n"
+        )
+        self.assertEqual(
+            psi,
+            {
+                "someAvg10": 4.25,
+                "someAvg60": 2.1,
+                "someAvg300": 1.05,
+                "fullAvg10": 1.5,
+                "fullAvg60": 0.75,
+                "fullAvg300": 0.25,
+            },
+        )
+
+    def test_docker_stats_and_ps_parsers(self) -> None:
+        stats_json = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "ID": "aaaaaaaaaaaa1111",
+                        "Name": "vpsagent-blog-app-1",
+                        "CPUPerc": "42.5%",
+                        "MemUsage": "450MiB / 512MiB",
+                        "MemPerc": "87.89%",
+                        "NetIO": "12.5MB / 3.2MB",
+                        "BlockIO": "100MB / 50MB",
+                        "PIDs": "18",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "ID": "bbbbbbbbbbbb2222",
+                        "Name": "vpsagent-blog-postgres-1",
+                        "CPUPerc": "8.1%",
+                        "MemUsage": "256MiB / 1GiB",
+                        "MemPerc": "25.0%",
+                        "NetIO": "1MB / 2MB",
+                        "BlockIO": "20MB / 40MB",
+                        "PIDs": "9",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "ID": "cccccccccccc3333",
+                        "Name": "vpsagent-api",
+                        "CPUPerc": "3.0%",
+                        "MemUsage": "120MiB / 512MiB",
+                        "MemPerc": "23.4%",
+                        "NetIO": "5MB / 5MB",
+                        "BlockIO": "0B / 0B",
+                        "PIDs": "12",
+                    }
+                ),
+            ]
+        )
+        meta = {
+            "aaaaaaaaaaaa": ("vpsagent-blog", "app"),
+            "bbbbbbbbbbbb": ("vpsagent-blog", "postgres"),
+            "cccccccccccc": ("vpsagent-core", "api"),
+        }
+        rows = rb.parse_docker_stats_output(stats_json, meta)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0]["appSlug"], "blog")
+        self.assertEqual(rows[0]["role"], "app")
+        self.assertEqual(rows[0]["cpuPercent"], 42.5)
+        self.assertEqual(rows[0]["memoryUsedMb"], 450.0)
+        self.assertEqual(rows[0]["memoryLimitMb"], 512.0)
+        self.assertEqual(rows[1]["appSlug"], "blog")
+        self.assertEqual(rows[1]["role"], "companion")
+        self.assertIsNone(rows[2]["appSlug"])
+        self.assertEqual(rows[2]["role"], "core")
+
+        ps_out = (
+            "  101 node            65.4 12.1 1048576 Sl\n"
+            "  202 postgres        12.0 24.5 2097152 Ss\n"
+            "  303 ps               0.0  0.1    2048 R+\n"
+            "  404 kworker/0:0      0.0  0.0       0 I\n"
+        )
+        procs = rb.parse_ps_output(ps_out, limit=10)
+        self.assertEqual(len(procs), 2)
+        self.assertEqual(procs[0]["name"], "node")
+        self.assertEqual(procs[0]["memoryMb"], 1024.0)
+        self.assertEqual(procs[1]["name"], "postgres")
+
+    def test_host_performance_method_and_caching(self) -> None:
+        from unittest import mock
+
+        calls: list[list[str]] = []
+
+        def fake_run_cmd(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if len(cmd) >= 2 and cmd[1] == "ps":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout="aaa111222333\tvpsagent-demo-app-1\tvpsagent-demo\tapp\n",
+                    stderr="",
+                )
+            if len(cmd) >= 2 and cmd[1] == "stats":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ID": "aaa111222333",
+                            "Name": "vpsagent-demo-app-1",
+                            "CPUPerc": "15.2%",
+                            "MemUsage": "128MiB / 512MiB",
+                            "MemPerc": "25.0%",
+                            "NetIO": "2MB / 1MB",
+                            "BlockIO": "4MB / 2MB",
+                            "PIDs": "7",
+                        }
+                    )
+                    + "\n",
+                    stderr="",
+                )
+            if cmd[0] == "ps":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout="  123 node 14.5 3.2 262144 Sl\n",
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = rb.RuntimeService(
+                apps_root=os.path.join(tmp, "apps"),
+                caddy_apps_dir=os.path.join(tmp, "caddy"),
+                caddy_container="vpsagent-caddy",
+                runtime_token="perf-test-token-123456",
+            )
+            with mock.patch.object(svc, "_run_cmd", side_effect=fake_run_cmd):
+                first = svc.host_performance()
+                self.assertTrue(first["dockerStatsAvailable"])
+                self.assertEqual(len(first["containers"]), 1)
+                self.assertEqual(first["containers"][0]["appSlug"], "demo")
+                self.assertEqual(len(first["topProcesses"]), 1)
+                self.assertIn("loadAverage5m", first["metrics"])
+                self.assertIn("swapTotalMb", first["metrics"])
+
+                # Second call within TTL hits cache without re-invoking docker/ps
+                call_count_after_first = len(calls)
+                second = svc.host_performance()
+                self.assertEqual(len(calls), call_count_after_first)
+                self.assertEqual(second["collectedAt"], first["collectedAt"])
+
+
 if __name__ == "__main__":
     unittest.main()

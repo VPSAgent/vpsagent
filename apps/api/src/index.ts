@@ -13,6 +13,7 @@ export * from "./executor.js";
 export * from "./github.js";
 export * from "./mcp-gateway.js";
 export * from "./notifications.js";
+export * from "./telemetry.js";
 
 function startServerFromEnv(): void {
   const port = Number.parseInt(process.env.PORT ?? "3001", 10);
@@ -83,7 +84,14 @@ function startServerFromEnv(): void {
   }
 
   // 1. Primary Caddy-fronted server (strictly requires HTTPS via X-Forwarded-Proto)
-  const { app, generatedClaimToken, executor, notifier, healthAlerter } = createVpsAgentApp({
+  const {
+    app,
+    generatedClaimToken,
+    executor,
+    notifier,
+    healthAlerter,
+    telemetryCollector,
+  } = createVpsAgentApp({
     store,
     bridge,
     appsRoot,
@@ -98,6 +106,9 @@ function startServerFromEnv(): void {
 
   if (process.env.VPSAGENT_ALERT_POLL_MS !== "0") {
     healthAlerter.start();
+  }
+  if (process.env.VPSAGENT_TELEMETRY_POLL_MS !== "0") {
+    telemetryCollector.start();
   }
 
   if (generatedClaimToken) {
@@ -126,6 +137,7 @@ function startServerFromEnv(): void {
       executor,
       notifier,
       healthAlerter,
+      telemetryCollector,
     });
     serve({ fetch: localApp.fetch, port: localSetupPort }, (info) => {
       console.log(

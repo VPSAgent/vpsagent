@@ -651,4 +651,69 @@ describe("RegistryStore (SQLite WAL)", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("persists, queries by window, and prunes telemetry samples", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-telemetry-"));
+    const dbFile = path.join(tmpDir, "registry.db");
+    const store = new RegistryStore(dbFile, {
+      encryptionSecret: "telemetry-store-secret-32-bytes!",
+    });
+    try {
+      const base = {
+        cpuUserPercent: 22.5,
+        cpuSystemPercent: 4.5,
+        cpuIowaitPercent: 1.5,
+        cpuStealPercent: 0.5,
+        load1m: 0.85,
+        load5m: 0.72,
+        load15m: 0.65,
+        memoryUsedMb: 4096,
+        memoryTotalMb: 8192,
+        memoryPercent: 50,
+        swapUsedMb: 128,
+        swapTotalMb: 2048,
+        swapPercent: 6.3,
+        diskUsedGb: 30,
+        diskTotalGb: 80,
+        diskPercent: 37.5,
+        diskReadKbPerSec: 120,
+        diskWriteKbPerSec: 340,
+        netRxKbPerSec: 88,
+        netTxKbPerSec: 94,
+        psiCpuSome10: 1.2,
+        psiMemorySome10: 0.1,
+        psiIoSome10: 0.4,
+      };
+      store.recordTelemetrySample({
+        ...base,
+        collectedAt: "2026-12-07T10:00:00.000Z",
+        cpuPercent: 29,
+      });
+      store.recordTelemetrySample({
+        ...base,
+        collectedAt: "2026-12-07T11:30:00.000Z",
+        cpuPercent: 55,
+      });
+      store.recordTelemetrySample({
+        ...base,
+        collectedAt: "2026-12-07T12:00:00.000Z",
+        cpuPercent: 78,
+      });
+
+      const all = store.listTelemetrySamples();
+      expect(all.map((s) => s.cpuPercent)).toEqual([29, 55, 78]);
+
+      const recent = store.listTelemetrySamples({
+        sinceIso: "2026-12-07T11:00:00.000Z",
+      });
+      expect(recent.map((s) => s.cpuPercent)).toEqual([55, 78]);
+
+      const pruned = store.pruneTelemetrySamples("2026-12-07T11:00:00.000Z");
+      expect(pruned).toBe(1);
+      expect(store.listTelemetrySamples()).toHaveLength(2);
+    } finally {
+      store.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

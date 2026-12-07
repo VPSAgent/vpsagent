@@ -3,7 +3,10 @@ import { describe, it } from "node:test";
 import {
   appendResourceSample,
   buildChartGeometry,
+  buildScaledChartGeometry,
   clampPercent,
+  mapServerTelemetryToResourceSamples,
+  resolveCpuPercent,
   type ResourceSample,
 } from "../src/resource-display.ts";
 
@@ -66,5 +69,31 @@ describe("Resource display helpers", () => {
     assert.equal(multi.points[1]?.y, 40);
     assert.equal(multi.points[2]?.y, 10);
     assert.ok(multi.areaPath.endsWith("L 190 70 L 10 70 Z"));
+  });
+
+  it("prefers real cpuUsagePercent and hydrates persisted server telemetry samples", () => {
+    assert.equal(
+      resolveCpuPercent({ cpuUsagePercent: 64.4, loadAverage1m: 0.4, cpuCount: 4 }),
+      64,
+    );
+    assert.equal(
+      resolveCpuPercent({ loadAverage1m: 2.0, cpuCount: 4 }),
+      50,
+    );
+
+    const hydrated = mapServerTelemetryToResourceSamples([
+      { collectedAt: "t1", cpuPercent: 12.2, memoryPercent: 40.4, diskPercent: 30 },
+      { collectedAt: "t2", cpuPercent: 55.8, memoryPercent: 45.1, diskPercent: 30 },
+    ]);
+    assert.equal(hydrated.length, 2);
+    assert.equal(hydrated[1]?.cpu, 56);
+    assert.equal(hydrated[1]?.memory, 45);
+
+    const scaled = buildScaledChartGeometry([0, 200, 400], 200, 80, {
+      padding: 10,
+      minMaxY: 10,
+    });
+    assert.ok(scaled.maxY >= 400);
+    assert.equal(scaled.points.length, 3);
   });
 });

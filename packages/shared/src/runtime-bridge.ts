@@ -21,8 +21,10 @@ import {
   type AppRecord,
   type AppStatus,
   AppStatusSchema,
+  ContainerResourceStatSchema,
   type DeploymentRecord,
   DiskMetricsSchema,
+  HostProcessStatSchema,
   SystemMetricsSchema,
   TlsStatusSchema,
 } from "./types.js";
@@ -138,6 +140,18 @@ export const RuntimeHostStatsResultSchema = z.object({
 });
 export type RuntimeHostStatsResult = z.infer<
   typeof RuntimeHostStatsResultSchema
+>;
+
+export const RuntimeHostPerformanceResultSchema = z.object({
+  metrics: SystemMetricsSchema,
+  disk: DiskMetricsSchema,
+  containers: z.array(ContainerResourceStatSchema).default([]),
+  topProcesses: z.array(HostProcessStatSchema).default([]),
+  dockerStatsAvailable: z.boolean().default(true),
+  collectedAt: z.string(),
+});
+export type RuntimeHostPerformanceResult = z.infer<
+  typeof RuntimeHostPerformanceResultSchema
 >;
 
 export const RuntimeBuildGitResultSchema = z.object({
@@ -646,6 +660,7 @@ export interface RuntimeTailscaleConnectInput {
 export interface RuntimeBridge {
   health(): Promise<RuntimeHealthResult>;
   getHostStats(): Promise<RuntimeHostStatsResult>;
+  getHostPerformance?(): Promise<RuntimeHostPerformanceResult>;
   lifecycle(
     slug: string,
     action: RuntimeLifecycleAction,
@@ -797,6 +812,16 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       SHORT_TIMEOUT_MS,
     );
     return RuntimeHostStatsResultSchema.parse(raw);
+  }
+
+  async getHostPerformance(): Promise<RuntimeHostPerformanceResult> {
+    const raw = await this.requestJson(
+      "GET",
+      "/v1/host/performance",
+      undefined,
+      SHORT_TIMEOUT_MS,
+    );
+    return RuntimeHostPerformanceResultSchema.parse(raw);
   }
 
   async lifecycle(

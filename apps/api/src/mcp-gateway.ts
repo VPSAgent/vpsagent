@@ -9,6 +9,9 @@ import {
   type RiskLevel,
   type RuntimeBridge,
   RuntimeBridgeError,
+  type TelemetryRange,
+  TelemetryRangeSchema,
+  analyzePerformanceInsights,
   buildHostAdminDisabledError,
   canScopeMutate,
   getBridgeHostAppsRoot,
@@ -47,6 +50,10 @@ import {
   WriteHostFileInputSchema,
 } from "./executor.js";
 import type { NotificationService } from "./notifications.js";
+import {
+  TelemetryCollector,
+  fetchHostPerformanceWithFallback,
+} from "./telemetry.js";
 
 export const SUPPORTED_MCP_PROTOCOL_VERSIONS = [
   "2025-11-25",
@@ -93,6 +100,20 @@ interface McpToolDefinition {
 const TOOL_ANNOTATIONS: Record<string, McpToolAnnotations> = {
   get_host_health: {
     title: "Get Server Health",
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  get_host_performance: {
+    title: "Get Server Performance & Container Telemetry",
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  get_telemetry_history: {
+    title: "Get Historical Server Telemetry",
     readOnlyHint: true,
     destructiveHint: false,
     idempotentHint: true,
@@ -305,6 +326,13 @@ export const MCP_RESOURCES = [
     mimeType: "application/json",
   },
   {
+    uri: "vpsagent://server/performance",
+    name: "Server Performance & Telemetry",
+    description:
+      "Detailed VPS CPU breakdown (user/system/iowait/steal), swap, PSI pressure, disk & network I/O, per-container resource usage, top processes, and bottleneck insights.",
+    mimeType: "application/json",
+  },
+  {
     uri: "vpsagent://apps/list",
     name: "Managed Apps",
     description: "Live list of all apps managed by VPSAgent and their current status.",
@@ -328,8 +356,50 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "get_host_health",
     description:
-      "Read live server CPU, memory, uptime, disk space, and running app counts.",
+      "Read live server CPU (real utilization & user/system/iowait/steal breakdown), load averages (1m/5m/15m), memory & swap, disk & network I/O, PSI pressure stalls, uptime, disk space, bottleneck insights, and running app counts.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "get_host_performance",
+    description:
+      "Read a detailed live VPS performance report: true CPU utilization & breakdown (user, system, disk I/O wait, shared-host steal), memory & swap pressure, Linux PSI stalls, disk & network throughput, per-container CPU/RAM/I/O stats, top host processes, recent range summary (avg/p95/max), and plain-English bottleneck insights.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        range: {
+          type: "string",
+          enum: ["15m", "1h", "6h", "24h"],
+          default: "1h",
+          description:
+            "Time window for summary statistics (min/avg/p95/max): 15m, 1h, 6h, or 24h.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "get_telemetry_history",
+    description:
+      "Read persisted historical VPS telemetry time-series samples (CPU %, steal %, I/O wait %, load averages, memory & swap %, disk & network I/O rates, and PSI pressure) plus min/avg/p95/max summaries for diagnosing intermittent slowdowns.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        range: {
+          type: "string",
+          enum: ["15m", "1h", "6h", "24h"],
+          default: "1h",
+          description: "Historical time window: 15m, 1h, 6h, or 24h.",
+        },
+        maxPoints: {
+          type: "integer",
+          minimum: 10,
+          maximum: 120,
+          default: 60,
+          description: "Maximum downsampled data points to return (10–120).",
+        },
+      },
+      additionalProperties: false,
+    },
   },
   {
     name: "list_github_repos",
@@ -1276,6 +1346,7 @@ export interface McpGatewayDeps {
   mcpDeployGraceMs?: number | undefined;
   sessions?: McpSessionStore | undefined;
   notifier?: NotificationService | undefined;
+  telemetryCollector?: TelemetryCollector | undefined;
 }
 
 function isPathWithinDir(candidatePath: string, baseDir: string): boolean {
@@ -1435,6 +1506,8 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
   const { store, bridge, executor, transportOptions, appsRoot, hostAppsRoot } =
     deps;
   const deployGraceMs = deps.mcpDeployGraceMs ?? DEFAULT_MCP_DEPLOY_GRACE_MS;
+  const telemetryCollector =
+    deps.telemetryCollector ?? new TelemetryCollector({ store, bridge });
 
   async function listVisibleApps(token: McpTokenRecord) {
     const allApps = await syncAppStatuses(store, bridge);
@@ -1483,10 +1556,54 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
       bridge.getHostStats(),
       listVisibleApps(token),
     ]);
+    telemetryCollector.recordFromStats(stats);
+    const insights = analyzePerformanceInsights({
+      metrics: stats.metrics,
+      disk: stats.disk,
+    });
     return {
       ...stats,
+      insights,
       appCount: apps.length,
       runningApps: apps.filter((a) => a.status === "running").length,
+    };
+  }
+
+  async function buildHostPerformanceSummary(
+    token: McpTokenRecord,
+    range: TelemetryRange = "1h",
+  ) {
+    const perf = await fetchHostPerformanceWithFallback(bridge);
+    telemetryCollector.recordFromStats({
+      metrics: perf.metrics,
+      disk: perf.disk,
+    });
+    const isAppLocked = token.allowedSlugs.length > 0;
+    const visibleContainers = isAppLocked
+      ? perf.containers.filter(
+          (c) => c.appSlug !== null && isSlugAllowedForToken(token, c.appSlug),
+        )
+      : perf.containers;
+    const visibleProcesses = isAppLocked ? [] : perf.topProcesses;
+    const insights = analyzePerformanceInsights({
+      metrics: perf.metrics,
+      disk: perf.disk,
+      containers: visibleContainers,
+    }).filter(
+      (i) => i.appSlug === null || isSlugAllowedForToken(token, i.appSlug),
+    );
+    const { summary } = telemetryCollector.getHistory(range, 120);
+    return {
+      metrics: perf.metrics,
+      disk: perf.disk,
+      containers: visibleContainers,
+      topProcesses: visibleProcesses,
+      ...(isAppLocked ? { processesHiddenForAppScope: true } : {}),
+      dockerStatsAvailable: perf.dockerStatsAvailable,
+      range,
+      summary,
+      insights,
+      collectedAt: perf.collectedAt,
     };
   }
 
@@ -1906,6 +2023,8 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
               limit: 50,
             }).length,
           };
+        } else if (uri === "vpsagent://server/performance") {
+          data = await buildHostPerformanceSummary(token, "1h");
         } else if (uri === "vpsagent://apps/list") {
           const apps = await listVisibleApps(token);
           data = { apps };
@@ -2031,6 +2150,60 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
 
         case "get_host_health": {
           callResult = toolOk(await buildHostHealthSummary(token));
+          break;
+        }
+
+        case "get_host_performance": {
+          const rawRange =
+            typeof args.range === "string" && args.range.trim()
+              ? args.range.trim()
+              : "1h";
+          const parsedRange = TelemetryRangeSchema.safeParse(rawRange);
+          if (!parsedRange.success) {
+            callResult = toolErr(
+              'Invalid range. Use one of: "15m", "1h", "6h", "24h".',
+            );
+            break;
+          }
+          callResult = toolOk(
+            await buildHostPerformanceSummary(token, parsedRange.data),
+          );
+          break;
+        }
+
+        case "get_telemetry_history": {
+          const rawRange =
+            typeof args.range === "string" && args.range.trim()
+              ? args.range.trim()
+              : "1h";
+          const parsedRange = TelemetryRangeSchema.safeParse(rawRange);
+          if (!parsedRange.success) {
+            callResult = toolErr(
+              'Invalid range. Use one of: "15m", "1h", "6h", "24h".',
+            );
+            break;
+          }
+          const maxPoints =
+            typeof args.maxPoints === "number" && Number.isFinite(args.maxPoints)
+              ? Math.min(Math.max(Math.trunc(args.maxPoints), 10), 120)
+              : 60;
+          // Ensure at least one fresh sample exists if history is currently empty
+          const existing = telemetryCollector.getHistory(
+            parsedRange.data,
+            maxPoints,
+          );
+          if (existing.history.length === 0) {
+            await telemetryCollector.sampleNow();
+          }
+          const result = telemetryCollector.getHistory(
+            parsedRange.data,
+            maxPoints,
+          );
+          callResult = toolOk({
+            range: result.range,
+            summary: result.summary,
+            samples: result.history,
+          });
           break;
         }
 

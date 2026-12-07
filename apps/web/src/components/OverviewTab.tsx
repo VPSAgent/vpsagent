@@ -3,6 +3,7 @@ import type { AppRecord, OverviewResponse } from "../api";
 import {
   buildChartGeometry,
   clampPercent,
+  resolveCpuPercent,
   type ResourceDisplayMode,
   type ResourceSample,
 } from "../resource-display";
@@ -15,7 +16,7 @@ interface OverviewTabProps {
   resourceDisplay?: ResourceDisplayMode;
   resourceHistory?: ResourceSample[];
   onRefresh: () => void;
-  onNavigateTab: (tab: "overview" | "apps" | "approvals" | "keys") => void;
+  onNavigateTab: (tab: "overview" | "monitor" | "apps" | "approvals" | "keys") => void;
   onOpenAccessSettings?: () => void;
   onOpenApp?: (slug: string) => void;
 }
@@ -217,9 +218,19 @@ export function OverviewTab({
   const apps = [...data.apps].sort(
     (a, b) => (ATTENTION_ORDER[a.status] ?? 2) - (ATTENTION_ORDER[b.status] ?? 2),
   );
-  const cpuPercent = Math.min(
-    100,
-    Math.round((metrics.loadAverage1m / Math.max(1, metrics.cpuCount)) * 100),
+  const cpuPercent = resolveCpuPercent(metrics);
+  const cpuNotes: string[] = [`load ${metrics.loadAverage1m.toFixed(2)}`];
+  if (metrics.cpuBreakdown && metrics.cpuBreakdown.stealPercent >= 5) {
+    cpuNotes.push(`steal ${metrics.cpuBreakdown.stealPercent.toFixed(0)}%`);
+  } else if (metrics.cpuBreakdown && metrics.cpuBreakdown.iowaitPercent >= 10) {
+    cpuNotes.push(`disk wait ${metrics.cpuBreakdown.iowaitPercent.toFixed(0)}%`);
+  }
+  const memoryDetail =
+    metrics.swapTotalMb && metrics.swapTotalMb > 0 && (metrics.swapUsedMb ?? 0) >= 64
+      ? `${formatMb(metrics.memoryUsedMb)} / ${formatMb(metrics.memoryTotalMb)} · swap ${formatMb(metrics.swapUsedMb ?? 0)}`
+      : `${formatMb(metrics.memoryUsedMb)} / ${formatMb(metrics.memoryTotalMb)}`;
+  const activeBottlenecks = (data.insights ?? []).filter(
+    (i) => i.severity !== "ok",
   );
 
   const domainLive = Boolean(setup.domain && setup.httpsActive && setup.tlsStatus === "active");
@@ -264,12 +275,45 @@ export function OverviewTab({
         )}
 
         <section>
-          <SectionHeading title="Resources" />
+          <SectionHeading
+            title="Resources"
+            action={
+              <button
+                type="button"
+                onClick={() => onNavigateTab("monitor")}
+                className="btn-press text-xs text-muted hover:text-fg cursor-pointer"
+              >
+                Performance monitor
+              </button>
+            }
+          />
+          {activeBottlenecks.length > 0 && (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-4 rounded-lg border border-warn-line bg-warn-soft px-5 py-3.5">
+              <div className="min-w-0">
+                <p className="text-sm font-medium text-fg">
+                  {activeBottlenecks[0]!.title}
+                  {activeBottlenecks.length > 1
+                    ? ` (+${activeBottlenecks.length - 1} more)`
+                    : ""}
+                </p>
+                <p className="mt-0.5 text-xs text-fg-2">
+                  {activeBottlenecks[0]!.detail}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigateTab("monitor")}
+                className={buttonSecondary}
+              >
+                Inspect performance
+              </button>
+            </div>
+          )}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <Stat
               label="CPU"
               percent={cpuPercent}
-              detail={`load ${metrics.loadAverage1m.toFixed(2)}`}
+              detail={cpuNotes.join(" · ")}
               displayMode={resourceDisplay}
               series={
                 resourceHistory.length > 0
@@ -280,7 +324,7 @@ export function OverviewTab({
             <Stat
               label="Memory"
               percent={metrics.memoryUsagePercent}
-              detail={`${formatMb(metrics.memoryUsedMb)} / ${formatMb(metrics.memoryTotalMb)}`}
+              detail={memoryDetail}
               displayMode={resourceDisplay}
               series={
                 resourceHistory.length > 0
