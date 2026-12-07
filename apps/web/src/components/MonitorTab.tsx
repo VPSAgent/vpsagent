@@ -7,8 +7,10 @@ import {
   type TelemetryRange,
 } from "../api";
 import {
-  buildScaledChartGeometry,
+  TELEMETRY_RANGE_MS,
+  buildTimeSeriesChartGeometry,
   clampPercent,
+  findNearestChartPoint,
   resolveCpuPercent,
 } from "../resource-display";
 import {
@@ -74,91 +76,144 @@ function InteractiveAreaChart({
   values,
   secondaryValues,
   timestamps,
+  range,
+  windowEndMs,
   maxY,
   unit,
   label,
   secondaryLabel,
   tight = false,
   formatValue,
+  emptyMessage,
 }: {
-  values: number[];
+  values: Array<number | null>;
   secondaryValues?: Array<number | null>;
   timestamps: string[];
+  range: TelemetryRange;
+  windowEndMs: number;
   maxY?: number;
   unit: string;
   label: string;
   secondaryLabel?: string;
   tight?: boolean;
   formatValue?: (v: number) => string;
+  emptyMessage?: string;
 }) {
   const gradientId = useId();
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [hoverSourceIdx, setHoverSourceIdx] = useState<number | null>(null);
 
   const width = 440;
   const height = 112;
   const padding = 8;
+  const windowDurationMs = TELEMETRY_RANGE_MS[range];
 
-  const primary = buildScaledChartGeometry(values, width, height, {
-    padding,
-    ...(maxY !== undefined ? { maxY } : { minMaxY: 10 }),
-  });
+  const primary = buildTimeSeriesChartGeometry(
+    timestamps.map((timestamp, idx) => ({
+      timestamp,
+      value: values[idx] ?? null,
+    })),
+    width,
+    height,
+    {
+      windowDurationMs,
+      windowEndMs,
+      padding,
+      ...(maxY !== undefined ? { maxY } : { minMaxY: 10 }),
+    },
+  );
 
   const hasSecondary =
     secondaryValues !== undefined &&
     secondaryValues.some((v) => v !== null && v > 0);
   const secondary = hasSecondary
-    ? buildScaledChartGeometry(
-        secondaryValues.map((v) => (v === null ? 0 : v)),
+    ? buildTimeSeriesChartGeometry(
+        timestamps.map((timestamp, idx) => ({
+          timestamp,
+          value: secondaryValues[idx] ?? null,
+        })),
         width,
         height,
-        { padding, maxY: primary.maxY },
+        {
+          windowDurationMs,
+          windowEndMs,
+          padding,
+          maxY: primary.maxY,
+        },
       )
     : null;
 
-  const activeIdx =
-    hoverIdx !== null && hoverIdx >= 0 && hoverIdx < primary.points.length
-      ? hoverIdx
-      : null;
-  const activePoint =
-    activeIdx !== null ? primary.points[activeIdx] : primary.points[primary.points.length - 1];
-  const activeTime =
-    activeIdx !== null
-      ? timestamps[activeIdx]
-      : timestamps[timestamps.length - 1];
-  const activeSecondaryVal =
-    activeIdx !== null && secondaryValues
-      ? secondaryValues[activeIdx]
-      : secondaryValues?.[secondaryValues.length - 1];
+  const fmt =
+    formatValue ?? ((v: number) => `${Math.round(v * 10) / 10}${unit}`);
 
-  const fmt = formatValue ?? ((v: number) => `${Math.round(v * 10) / 10}${unit}`);
+  if (primary.points.length === 0) {
+    return (
+      <div className="flex h-[132px] items-center justify-center rounded-md border border-dashed border-line bg-well px-4 text-center text-xs text-subtle">
+        {emptyMessage ?? "No measurements available for this time range yet."}
+      </div>
+    );
+  }
+
+  const hoveredPoint =
+    hoverSourceIdx !== null
+      ? primary.points.find((p) => p.sourceIndex === hoverSourceIdx) ?? null
+      : null;
+  const activePoint = hoveredPoint ?? primary.points[primary.points.length - 1]!;
+  const activeSecondaryVal = secondaryValues
+    ? secondaryValues[activePoint.sourceIndex] ?? null
+    : null;
 
   const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (primary.points.length <= 1) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-    const idx = Math.round(relX * (primary.points.length - 1));
-    setHoverIdx(idx);
+    if (primary.points.length === 0) return;
+    const svg = e.currentTarget;
+    let svgX: number | null = null;
+    const ctm = svg.getScreenCTM?.();
+    if (ctm && typeof svg.createSVGPoint === "function") {
+      try {
+        const pt = svg.createSVGPoint();
+        pt.x = e.clientX;
+        pt.y = e.clientY;
+        svgX = pt.matrixTransform(ctm.inverse()).x;
+      } catch {
+        svgX = null;
+      }
+    }
+    if (svgX === null) {
+      const rect = svg.getBoundingClientRect();
+      const relX = Math.max(
+        0,
+        Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)),
+      );
+      svgX = relX * width;
+    }
+    const nearest = findNearestChartPoint(primary.points, svgX);
+    if (nearest) {
+      setHoverSourceIdx(nearest.sourceIndex);
+    }
   };
 
   return (
     <div>
       <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] text-subtle tabular-nums min-h-[16px]">
         <span>
-          {activeIdx !== null && activeTime ? (
+          {hoveredPoint ? (
             <>
-              <span className="text-fg-2 font-medium">{fmt(activePoint?.value ?? 0)}</span>
-              {hasSecondary && secondaryLabel && activeSecondaryVal !== null && activeSecondaryVal !== undefined && (
-                <span>
-                  {" "}· {secondaryLabel} {fmt(activeSecondaryVal)}
-                </span>
-              )}
-              <span> · {formatTimeShort(activeTime)}</span>
+              <span className="text-fg-2 font-medium">
+                {fmt(hoveredPoint.value)}
+              </span>
+              {hasSecondary &&
+                secondaryLabel &&
+                activeSecondaryVal !== null && (
+                  <span>
+                    {" "}· {secondaryLabel} {fmt(activeSecondaryVal)}
+                  </span>
+                )}
+              <span> · {formatTimeShort(hoveredPoint.timestamp)}</span>
             </>
           ) : (
             <>
-              {timestamps.length <= 1
+              {primary.points.length === 1
                 ? "1 sample recorded"
-                : `${timestamps.length} samples`}
+                : `${primary.points.length} samples`}
             </>
           )}
         </span>
@@ -171,7 +226,7 @@ function InteractiveAreaChart({
         role="img"
         aria-label={`${label} chart`}
         onPointerMove={handlePointerMove}
-        onPointerLeave={() => setHoverIdx(null)}
+        onPointerLeave={() => setHoverSourceIdx(null)}
       >
         <defs>
           <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
@@ -209,44 +264,67 @@ function InteractiveAreaChart({
           stroke="var(--color-line)"
           strokeWidth="1"
         />
-        <path d={primary.areaPath} fill={`url(#${gradientId})`} />
-        {secondary && (
-          <path
-            d={secondary.linePath}
-            fill="none"
-            stroke="var(--color-subtle)"
-            strokeWidth="1.25"
-            strokeDasharray="3 3"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
+        {primary.segments.map((seg, idx) =>
+          seg.areaPath ? (
+            <path
+              key={`area-${idx}`}
+              d={seg.areaPath}
+              fill={`url(#${gradientId})`}
+            />
+          ) : null,
         )}
-        <path
-          d={primary.linePath}
-          fill="none"
-          stroke={tight ? "var(--color-fg)" : "var(--color-fg-2)"}
-          strokeWidth="1.75"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-        {activeIdx !== null && activePoint && (
+        {secondary &&
+          secondary.segments.map((seg, idx) =>
+            seg.linePath ? (
+              <path
+                key={`sec-${idx}`}
+                d={seg.linePath}
+                fill="none"
+                stroke="var(--color-subtle)"
+                strokeWidth="1.25"
+                strokeDasharray="3 3"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            ) : null,
+          )}
+        {primary.segments.map((seg, idx) =>
+          seg.linePath ? (
+            <path
+              key={`line-${idx}`}
+              d={seg.linePath}
+              fill="none"
+              stroke={tight ? "var(--color-fg)" : "var(--color-fg-2)"}
+              strokeWidth="1.75"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          ) : seg.points[0] ? (
+            <circle
+              key={`dot-${idx}`}
+              cx={seg.points[0].x}
+              cy={seg.points[0].y}
+              r="2.5"
+              fill={tight ? "var(--color-fg)" : "var(--color-fg-2)"}
+            />
+          ) : null,
+        )}
+        {hoveredPoint && (
           <line
-            x1={activePoint.x}
+            x1={hoveredPoint.x}
             y1={padding}
-            x2={activePoint.x}
+            x2={hoveredPoint.x}
             y2={height - padding}
             stroke="var(--color-line-strong)"
             strokeWidth="1"
           />
         )}
-        {activePoint && (
-          <circle
-            cx={activePoint.x}
-            cy={activePoint.y}
-            r={activeIdx !== null ? 3.75 : 3}
-            fill={tight || activeIdx !== null ? "var(--color-fg)" : "var(--color-fg-2)"}
-          />
-        )}
+        <circle
+          cx={activePoint.x}
+          cy={activePoint.y}
+          r={hoveredPoint ? 3.75 : 3}
+          fill={tight || hoveredPoint ? "var(--color-fg)" : "var(--color-fg-2)"}
+        />
       </svg>
     </div>
   );
@@ -425,8 +503,12 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
   const swapUsed = metrics.swapUsedMb ?? 0;
   const swapPct = clampPercent(metrics.swapUsagePercent ?? 0);
   const timestamps = history.length > 0 ? history.map((h) => h.collectedAt) : [metrics.collectedAt];
+  const parsedCollectedMs = Date.parse(data.collectedAt);
+  const windowEndMs = Number.isFinite(parsedCollectedMs)
+    ? parsedCollectedMs
+    : Date.now();
 
-  const cpuSeries =
+  const cpuSeries: Array<number | null> =
     history.length > 0 ? history.map((h) => h.cpuPercent) : [cpuPct];
   const cpuWaitStealSeries =
     history.length > 0
@@ -440,7 +522,7 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
             : null,
         ];
 
-  const memSeries =
+  const memSeries: Array<number | null> =
     history.length > 0
       ? history.map((h) => h.memoryPercent)
       : [metrics.memoryUsagePercent];
@@ -449,16 +531,30 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
       ? history.map((h) => h.swapPercent)
       : [swapTotal > 0 ? swapPct : null];
 
-  const diskThroughputSeries =
+  const diskThroughputSeries: Array<number | null> =
     history.length > 0
-      ? history.map(
-          (h) => (h.diskReadKbPerSec ?? 0) + (h.diskWriteKbPerSec ?? 0),
+      ? history.map((h) =>
+          h.diskReadKbPerSec === null && h.diskWriteKbPerSec === null
+            ? null
+            : (h.diskReadKbPerSec ?? 0) + (h.diskWriteKbPerSec ?? 0),
         )
-      : [(metrics.io?.diskReadKbPerSec ?? 0) + (metrics.io?.diskWriteKbPerSec ?? 0)];
-  const netThroughputSeries =
+      : [
+          metrics.io
+            ? metrics.io.diskReadKbPerSec + metrics.io.diskWriteKbPerSec
+            : null,
+        ];
+  const netThroughputSeries: Array<number | null> =
     history.length > 0
-      ? history.map((h) => (h.netRxKbPerSec ?? 0) + (h.netTxKbPerSec ?? 0))
-      : [(metrics.io?.netRxKbPerSec ?? 0) + (metrics.io?.netTxKbPerSec ?? 0)];
+      ? history.map((h) =>
+          h.netRxKbPerSec === null && h.netTxKbPerSec === null
+            ? null
+            : (h.netRxKbPerSec ?? 0) + (h.netTxKbPerSec ?? 0),
+        )
+      : [
+          metrics.io
+            ? metrics.io.netRxKbPerSec + metrics.io.netTxKbPerSec
+            : null,
+        ];
 
   const totalContainerCpu = data.containers.reduce((acc, c) => acc + c.cpuPercent, 0);
   const totalContainerMemMb = data.containers.reduce((acc, c) => acc + c.memoryUsedMb, 0);
@@ -592,6 +688,8 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
                 values={cpuSeries}
                 secondaryValues={cpuWaitStealSeries}
                 timestamps={timestamps}
+                range={range}
+                windowEndMs={windowEndMs}
                 maxY={100}
                 unit="%"
                 label="CPU usage"
@@ -691,6 +789,8 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
                 values={memSeries}
                 secondaryValues={swapTotal > 0 ? swapSeries : undefined}
                 timestamps={timestamps}
+                range={range}
+                windowEndMs={windowEndMs}
                 maxY={100}
                 unit="%"
                 label="Memory usage"
@@ -753,20 +853,24 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
                   </p>
                   <p className="mt-1 flex items-baseline gap-2.5">
                     <span className="text-2xl font-semibold tabular-nums tracking-[-0.02em]">
-                      {ioView === "disk"
-                        ? formatRateKb(
-                            (metrics.io?.diskReadKbPerSec ?? 0) +
-                              (metrics.io?.diskWriteKbPerSec ?? 0),
-                          )
-                        : formatRateKb(
-                            (metrics.io?.netRxKbPerSec ?? 0) +
-                              (metrics.io?.netTxKbPerSec ?? 0),
-                          )}
+                      {!metrics.io
+                        ? "Unavailable"
+                        : ioView === "disk"
+                          ? formatRateKb(
+                              metrics.io.diskReadKbPerSec +
+                                metrics.io.diskWriteKbPerSec,
+                            )
+                          : formatRateKb(
+                              metrics.io.netRxKbPerSec +
+                                metrics.io.netTxKbPerSec,
+                            )}
                     </span>
                     <span className="text-xs text-subtle tabular-nums">
-                      {ioView === "disk"
-                        ? `R ${formatRateKb(metrics.io?.diskReadKbPerSec)} · W ${formatRateKb(metrics.io?.diskWriteKbPerSec)}`
-                        : `In ${formatRateKb(metrics.io?.netRxKbPerSec)} · Out ${formatRateKb(metrics.io?.netTxKbPerSec)}`}
+                      {!metrics.io
+                        ? "Update host Runtime Bridge"
+                        : ioView === "disk"
+                          ? `R ${formatRateKb(metrics.io.diskReadKbPerSec)} · W ${formatRateKb(metrics.io.diskWriteKbPerSec)}`
+                          : `In ${formatRateKb(metrics.io.netRxKbPerSec)} · Out ${formatRateKb(metrics.io.netTxKbPerSec)}`}
                     </span>
                   </p>
                 </div>
@@ -799,9 +903,12 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
               <InteractiveAreaChart
                 values={ioView === "disk" ? diskThroughputSeries : netThroughputSeries}
                 timestamps={timestamps}
+                range={range}
+                windowEndMs={windowEndMs}
                 unit=" KB/s"
                 label={ioView === "disk" ? "Disk throughput" : "Network throughput"}
                 formatValue={(v) => formatRateKb(v)}
+                emptyMessage="Throughput metrics require an updated host Runtime Bridge."
               />
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-line text-[11px] text-subtle tabular-nums">

@@ -15,7 +15,8 @@ import {
 
 const DEFAULT_POLL_INTERVAL_MS = 30_000;
 const DEFAULT_RETENTION_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_MIN_RECORD_GAP_MS = 5_000;
+const DEFAULT_MIN_RECORD_GAP_MS = 15_000;
+const MAX_WINDOW_READ_LIMIT = 25_000;
 
 export interface TelemetryCollectorOptions {
   store: RegistryStore;
@@ -119,7 +120,10 @@ export class TelemetryCollector {
     summary: TelemetryHistorySummary;
   } {
     const sinceIso = getTelemetrySinceIso(range);
-    const raw = this.store.listTelemetrySamples({ sinceIso, limit: 4000 });
+    const raw = this.store.listTelemetrySamples({
+      sinceIso,
+      limit: MAX_WINDOW_READ_LIMIT,
+    });
     const summary = summarizeTelemetryHistory(raw);
     const history = downsampleTelemetrySamples(raw, maxPoints);
     return { range, history, summary };

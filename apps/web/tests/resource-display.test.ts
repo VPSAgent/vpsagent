@@ -4,7 +4,9 @@ import {
   appendResourceSample,
   buildChartGeometry,
   buildScaledChartGeometry,
+  buildTimeSeriesChartGeometry,
   clampPercent,
+  findNearestChartPoint,
   mapServerTelemetryToResourceSamples,
   resolveCpuPercent,
   type ResourceSample,
@@ -95,5 +97,52 @@ describe("Resource display helpers", () => {
     });
     assert.ok(scaled.maxY >= 400);
     assert.equal(scaled.points.length, 3);
+  });
+
+  it("positions time-series points by timestamp, splits gaps/nulls, and finds nearest SVG X point", () => {
+    const endMs = Date.parse("2026-12-07T12:15:00.000Z");
+    const geom = buildTimeSeriesChartGeometry(
+      [
+        { timestamp: "2026-12-07T12:00:00.000Z", value: 20 },
+        { timestamp: "2026-12-07T12:01:00.000Z", value: 30 },
+        // Large 9-minute gap before next sample -> must start a second segment
+        { timestamp: "2026-12-07T12:10:00.000Z", value: 80 },
+        { timestamp: "2026-12-07T12:11:00.000Z", value: null },
+        { timestamp: "2026-12-07T12:15:00.000Z", value: 60 },
+      ],
+      440,
+      112,
+      {
+        windowDurationMs: 15 * 60 * 1000,
+        windowEndMs: endMs,
+        padding: 8,
+        maxY: 100,
+      },
+    );
+
+    assert.equal(geom.points.length, 4);
+    assert.equal(geom.segments.length, 3);
+    // Point at 12:00 sits at left padding (8), 12:15 at right padding (432), 12:10 at 2/3 across
+    assert.equal(geom.points[0]?.x, 8);
+    assert.equal(geom.points[3]?.x, 432);
+    assert.ok((geom.points[2]?.x ?? 0) > 280 && (geom.points[2]?.x ?? 0) < 300);
+
+    const nearLeft = findNearestChartPoint(geom.points, 12);
+    assert.equal(nearLeft?.value, 20);
+    const nearTen = findNearestChartPoint(geom.points, 290);
+    assert.equal(nearTen?.value, 80);
+
+    // All-null series produces 0 plotted points (never flat zeroes)
+    const empty = buildTimeSeriesChartGeometry(
+      [
+        { timestamp: "2026-12-07T12:00:00.000Z", value: null },
+        { timestamp: "2026-12-07T12:15:00.000Z", value: null },
+      ],
+      440,
+      112,
+      { windowDurationMs: 15 * 60 * 1000, windowEndMs: endMs },
+    );
+    assert.equal(empty.points.length, 0);
+    assert.equal(empty.segments.length, 0);
   });
 });

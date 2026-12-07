@@ -335,6 +335,22 @@ describe("Performance telemetry API & MCP tools", () => {
         tlsStatus: "active",
       });
       await store.setAdminPassphrase("super-secure-passphrase");
+      store.upsertApp({
+        slug: "blog",
+        name: "Blog",
+        sourceType: "image",
+        image: "nginx:alpine",
+        gitRepoUrl: null,
+        gitBranch: null,
+        dockerfilePath: "Dockerfile",
+        domain: null,
+        folderPath: path.join(tmpDir, "apps", "blog"),
+        internalPort: 80,
+        status: "running",
+        cpuLimit: "0.5",
+        memoryLimitMb: 512,
+        companions: [],
+      });
 
       // Unauthenticated request to /api/performance must be rejected
       const unauth = await app.request("https://vps.example.com/api/performance", {
@@ -494,6 +510,22 @@ describe("Performance telemetry API & MCP tools", () => {
         tlsStatus: "active",
       });
       await store.setAdminPassphrase("super-secure-passphrase");
+      store.upsertApp({
+        slug: "blog",
+        name: "Blog",
+        sourceType: "image",
+        image: "nginx:alpine",
+        gitRepoUrl: null,
+        gitBranch: null,
+        dockerfilePath: "Dockerfile",
+        domain: null,
+        folderPath: path.join(tmpDir, "apps", "blog"),
+        internalPort: 80,
+        status: "running",
+        cpuLimit: "0.5",
+        memoryLimitMb: 512,
+        companions: [],
+      });
       const loginRes = await app.request("https://vps.example.com/api/auth/login", {
         method: "POST",
         headers: {

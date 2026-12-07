@@ -3026,7 +3026,11 @@ export class RegistryStore {
     sinceIso?: string | undefined;
     limit?: number | undefined;
   }): TelemetrySample[] {
-    const limit = Math.min(Math.max(Math.trunc(options?.limit ?? 3000), 1), 10000);
+    const defaultLimit = options?.sinceIso ? 25_000 : 3_000;
+    const limit = Math.min(
+      Math.max(Math.trunc(options?.limit ?? defaultLimit), 1),
+      25_000,
+    );
     const rows = options?.sinceIso
       ? (this.db
           .prepare(

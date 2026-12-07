@@ -2622,7 +2622,22 @@ def _extract_domains_from_caddy_text(text: str) -> set[str]:
 WHOLE_DISK_DEVICE_RE = re.compile(
     r"^(?:sd[a-z]+|vd[a-z]+|xvd[a-z]+|hd[a-z]+|nvme\d+n\d+)$"
 )
-IGNORED_NET_PREFIXES = ("lo", "docker", "veth", "br-", "virbr", "cni", "flannel")
+IGNORED_NET_PREFIXES = (
+    "lo",
+    "docker",
+    "veth",
+    "br-",
+    "virbr",
+    "cni",
+    "flannel",
+    "tailscale",
+    "wg",
+    "tun",
+    "tap",
+    "utun",
+    "sit",
+    "gre",
+)
 HUMAN_SIZE_RE = re.compile(
     r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)?\s*$"
 )
@@ -2819,9 +2834,16 @@ def parse_percent_string(raw: str) -> float:
 
 
 def classify_container_role(
-    name: str, compose_project: str = "", compose_service: str = ""
+    name: str,
+    compose_project: str = "",
+    compose_service: str = "",
+    managed_slugs: set[str] | None = None,
 ) -> tuple[str | None, str]:
-    """Maps a Docker container to (appSlug, role) where role in app|companion|core|other."""
+    """
+    Maps a Docker container to (appSlug, role) where role in app|companion|core|other.
+    Security: Never assigns an appSlug from an untrusted container name alone — requires
+    authoritative Compose project & service labels (and managed_slugs membership when supplied).
+    """
     proj = (compose_project or "").strip().lower()
     svc = (compose_service or "").strip().lower()
     cname = (name or "").strip().lstrip("/")
@@ -2834,25 +2856,14 @@ def classify_container_role(
     ):
         return (None, "core")
 
-    if proj.startswith("vpsagent-"):
+    if proj.startswith("vpsagent-") and svc in ("app", "postgres", "redis"):
         slug = proj[len("vpsagent-") :]
-        if SLUG_PATTERN.match(slug):
+        if SLUG_PATTERN.match(slug) and (
+            managed_slugs is None or slug in managed_slugs
+        ):
             if svc in ("postgres", "redis"):
                 return (slug, "companion")
             return (slug, "app")
-
-    if cname_lower.startswith("vpsagent-"):
-        rest = cname_lower[len("vpsagent-") :]
-        for suffix in ("-app-1", "-web-1"):
-            if rest.endswith(suffix):
-                slug = rest[: -len(suffix)]
-                if SLUG_PATTERN.match(slug):
-                    return (slug, "app")
-        for suffix in ("-postgres-1", "-redis-1"):
-            if rest.endswith(suffix):
-                slug = rest[: -len(suffix)]
-                if SLUG_PATTERN.match(slug):
-                    return (slug, "companion")
 
     return (None, "other")
 
@@ -2860,6 +2871,7 @@ def classify_container_role(
 def parse_docker_stats_output(
     stats_stdout: str,
     container_meta: dict[str, tuple[str, str]] | None = None,
+    managed_slugs: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Parses `docker stats --no-stream --format '{{json .}}'` lines into structured records."""
     meta = container_meta or {}
@@ -2880,7 +2892,9 @@ def parse_docker_stats_output(
             continue
 
         proj, svc = meta.get(cid) or meta.get(cid[:12]) or meta.get(cname) or ("", "")
-        app_slug, role = classify_container_role(cname, proj, svc)
+        app_slug, role = classify_container_role(
+            cname, proj, svc, managed_slugs=managed_slugs
+        )
         mem_used_mb, mem_limit_mb = parse_docker_pair_to_mb(str(obj.get("MemUsage") or ""))
         net_rx_mb, net_tx_mb = parse_docker_pair_to_mb(str(obj.get("NetIO") or ""))
         blk_read_mb, blk_write_mb = parse_docker_pair_to_mb(str(obj.get("BlockIO") or ""))
@@ -2911,11 +2925,198 @@ def parse_docker_stats_output(
     return rows
 
 
+def parse_proc_pid_stat(
+    stat_text: str,
+) -> tuple[int, str, str, int, int, int] | None:
+    """
+    Parses a single /proc/<pid>/stat line into:
+      (pid, comm, state, cpu_ticks, starttime_ticks, rss_pages)
+    Uses short `comm` name only — never touches cmdline or environment variables.
+    """
+    lparen = stat_text.find("(")
+    rparen = stat_text.rfind(")")
+    if lparen <= 0 or rparen <= lparen:
+        return None
+    try:
+        pid = int(stat_text[:lparen].strip())
+    except ValueError:
+        return None
+    comm = stat_text[lparen + 1 : rparen].strip()[:40]
+    after = stat_text[rparen + 1 :].split()
+    # Field indices after "(comm)": 0=state(3), 11=utime(14), 12=stime(15), 19=starttime(22), 21=rss(24)
+    if len(after) < 22 or not comm:
+        return None
+    try:
+        state = after[0][:8]
+        utime = int(after[11])
+        stime = int(after[12])
+        starttime = int(after[19])
+        rss_pages = max(0, int(after[21]))
+    except ValueError:
+        return None
+    return (pid, comm, state, max(0, utime + stime), starttime, rss_pages)
+
+
+def compute_process_cpu_deltas(
+    prev_snapshot: dict[tuple[int, int], tuple[str, str, int, int]],
+    curr_snapshot: dict[tuple[int, int], tuple[str, str, int, int]],
+    elapsed_s: float,
+    *,
+    clk_tck: float = 100.0,
+    page_size: int = 4096,
+    mem_total_kb: int = 0,
+    limit: int = 12,
+) -> list[dict[str, Any]]:
+    """
+    Computes live interval CPU% for processes matched by (pid, starttime_ticks)
+    so PID reuse never corrupts deltas and spikes on long-running workers rank accurately.
+    """
+    all_procs: list[dict[str, Any]] = []
+    safe_elapsed = max(0.01, float(elapsed_s))
+    safe_clk = max(1.0, float(clk_tck))
+    for key, (comm, state, cpu_ticks, rss_pages) in curr_snapshot.items():
+        pid = key[0]
+        prev = prev_snapshot.get(key)
+        if prev is not None:
+            d_ticks = max(0, cpu_ticks - prev[2])
+            cpu_pct = round((d_ticks / safe_clk) / safe_elapsed * 100.0, 1)
+        else:
+            cpu_pct = 0.0
+        rss_kb = (rss_pages * page_size) / 1024.0
+        mem_mb = round(rss_kb / 1024.0, 1)
+        mem_pct = (
+            round(min(100.0, max(0.0, (rss_kb / mem_total_kb) * 100.0)), 1)
+            if mem_total_kb > 0
+            else 0.0
+        )
+        if cpu_pct == 0.0 and rss_pages == 0:
+            continue
+        all_procs.append(
+            {
+                "pid": pid,
+                "name": comm,
+                "cpuPercent": cpu_pct,
+                "memoryPercent": mem_pct,
+                "memoryMb": mem_mb,
+                "state": state,
+            }
+        )
+
+    by_cpu = sorted(
+        all_procs, key=lambda p: (p["cpuPercent"], p["memoryMb"]), reverse=True
+    )
+    by_mem = sorted(
+        all_procs, key=lambda p: (p["memoryMb"], p["cpuPercent"]), reverse=True
+    )
+
+    picked: list[dict[str, Any]] = []
+    seen_pids: set[int] = set()
+    for bucket in (by_cpu[:8], by_mem[:8]):
+        for proc in bucket:
+            if proc["pid"] in seen_pids:
+                continue
+            seen_pids.add(proc["pid"])
+            picked.append(proc)
+            if len(picked) >= limit:
+                break
+        if len(picked) >= limit:
+            break
+
+    picked.sort(key=lambda p: (p["cpuPercent"], p["memoryMb"]), reverse=True)
+    return picked[:limit]
+
+
+class ProcessCpuTracker:
+    """Thread-safe /proc/<pid>/stat interval CPU tracker keyed by (pid, starttime)."""
+
+    def __init__(self, cold_sample_sleep_s: float = 0.1) -> None:
+        self._lock = threading.Lock()
+        self._cold_sample_sleep_s = max(0.0, float(cold_sample_sleep_s))
+        self._prev_snapshot: dict[tuple[int, int], tuple[str, str, int, int]] | None = None
+        self._prev_mono: float | None = None
+        self._last_result: list[dict[str, Any]] = []
+        try:
+            self._clk_tck = float(os.sysconf("SC_CLK_TCK"))
+        except (AttributeError, ValueError, OSError):
+            self._clk_tck = 100.0
+        try:
+            self._page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        except (AttributeError, ValueError, OSError):
+            self._page_size = 4096
+
+    @staticmethod
+    def _read_mem_total_kb() -> int:
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("MemTotal:"):
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            return int(parts[1])
+        except OSError:
+            pass
+        return 0
+
+    @staticmethod
+    def _scan_proc() -> dict[tuple[int, int], tuple[str, str, int, int]]:
+        snap: dict[tuple[int, int], tuple[str, str, int, int]] = {}
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return snap
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry}/stat", "r", encoding="utf-8") as fh:
+                    parsed = parse_proc_pid_stat(fh.read())
+            except OSError:
+                continue
+            if parsed is None:
+                continue
+            pid, comm, state, cpu_ticks, starttime, rss_pages = parsed
+            snap[(pid, starttime)] = (comm, state, cpu_ticks, rss_pages)
+        return snap
+
+    def collect(self, limit: int = 12) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        curr = self._scan_proc()
+        if not curr:
+            return []
+
+        with self._lock:
+            need_cold_sleep = self._prev_snapshot is None and self._cold_sample_sleep_s > 0
+            if self._prev_snapshot is None:
+                self._prev_snapshot = curr
+                self._prev_mono = now
+
+        if need_cold_sleep:
+            time.sleep(self._cold_sample_sleep_s)
+            now = time.monotonic()
+            curr = self._scan_proc()
+
+        mem_total_kb = self._read_mem_total_kb()
+        with self._lock:
+            elapsed = (
+                now - self._prev_mono if self._prev_mono is not None else 0.0
+            )
+            if self._prev_snapshot is not None and elapsed >= 0.05:
+                self._last_result = compute_process_cpu_deltas(
+                    self._prev_snapshot,
+                    curr,
+                    elapsed,
+                    clk_tck=self._clk_tck,
+                    page_size=self._page_size,
+                    mem_total_kb=mem_total_kb,
+                    limit=limit,
+                )
+                self._prev_snapshot = curr
+                self._prev_mono = now
+            return list(self._last_result)
+
+
 def parse_ps_output(stdout: str, limit: int = 12) -> list[dict[str, Any]]:
-    """
-    Parses `ps -eo pid=,comm=,%cpu=,%mem=,rss=,stat= --sort=-%cpu` safely.
-    Uses `comm` (short executable name only) so command-line args and secrets are never exposed.
-    """
+    """Legacy fallback parser kept for unit tests and non-Linux hosts."""
     all_procs: list[dict[str, Any]] = []
     for line in stdout.splitlines():
         parts = line.split()
@@ -3861,6 +4062,7 @@ class RuntimeService:
         )
         self._update_state: dict[str, Any] = self._load_persisted_update_state()
         self._telemetry_collector = HostTelemetryCollector()
+        self._process_tracker = ProcessCpuTracker()
         self._perf_lock = threading.Lock()
         self._perf_cache: tuple[float, dict[str, Any]] | None = None
         self._perf_cache_ttl_s = 5.0
@@ -4239,6 +4441,19 @@ class RuntimeService:
     def host_stats(self) -> dict[str, Any]:
         return self._telemetry_collector.collect("/")
 
+    def _list_managed_slugs(self) -> set[str]:
+        slugs: set[str] = set()
+        try:
+            for entry in os.listdir(self.apps_root):
+                if not SLUG_PATTERN.match(entry):
+                    continue
+                compose_file = os.path.join(self.apps_root, entry, "docker-compose.yml")
+                if os.path.isfile(compose_file) and not os.path.islink(compose_file):
+                    slugs.add(entry)
+        except OSError:
+            pass
+        return slugs
+
     def _collect_container_stats(self) -> tuple[list[dict[str, Any]], bool]:
         container_meta: dict[str, tuple[str, str]] = {}
         try:
@@ -4274,31 +4489,20 @@ class RuntimeService:
             )
             if stats_proc.returncode != 0:
                 return ([], False)
+            managed_slugs = self._list_managed_slugs()
             return (
-                parse_docker_stats_output(stats_proc.stdout, container_meta),
+                parse_docker_stats_output(
+                    stats_proc.stdout,
+                    container_meta,
+                    managed_slugs=managed_slugs,
+                ),
                 True,
             )
         except BridgeRequestError:
             return ([], False)
 
     def _collect_top_processes(self) -> list[dict[str, Any]]:
-        try:
-            proc = self._run_cmd(
-                [
-                    "ps",
-                    "-eo",
-                    "pid=,comm=,%cpu=,%mem=,rss=,stat=",
-                    "--sort=-%cpu",
-                ],
-                label="Process list",
-                timeout=5,
-                check=False,
-            )
-            if proc.returncode != 0:
-                return []
-            return parse_ps_output(proc.stdout, limit=12)
-        except BridgeRequestError:
-            return []
+        return self._process_tracker.collect(limit=12)
 
     def host_performance(self, force_refresh: bool = False) -> dict[str, Any]:
         """Collects rich host telemetry plus cached per-container stats and top host processes."""

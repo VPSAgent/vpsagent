@@ -5750,6 +5750,8 @@ class HostPerformanceTelemetryTests(unittest.TestCase):
             "    lo: 999999 10 0 0 0 0 0 0 999999 10\n"
             "docker0: 555555 10 0 0 0 0 0 0 555555 10\n"
             "veth1234: 444444 10 0 0 0 0 0 0 444444 10\n"
+            "tailscale0: 333333 10 0 0 0 0 0 0 333333 10\n"
+            "   wg0: 222222 10 0 0 0 0 0 0 222222 10\n"
             "  eth0: 102400 100 0 0 0 0 0 0 204800 120\n"
         )
         rx_b, tx_b = rb.parse_proc_net_dev(netdev)
@@ -5830,17 +5832,58 @@ class HostPerformanceTelemetryTests(unittest.TestCase):
         self.assertIsNone(rows[2]["appSlug"])
         self.assertEqual(rows[2]["role"], "core")
 
-        ps_out = (
-            "  101 node            65.4 12.1 1048576 Sl\n"
-            "  202 postgres        12.0 24.5 2097152 Ss\n"
-            "  303 ps               0.0  0.1    2048 R+\n"
-            "  404 kworker/0:0      0.0  0.0       0 I\n"
+        # Unmanaged container spoofed with a vpsagent-* name MUST NOT be mapped to an appSlug
+        self.assertEqual(
+            rb.classify_container_role("vpsagent-blog-app-1", "", ""),
+            (None, "other"),
         )
-        procs = rb.parse_ps_output(ps_out, limit=10)
-        self.assertEqual(len(procs), 2)
-        self.assertEqual(procs[0]["name"], "node")
-        self.assertEqual(procs[0]["memoryMb"], 1024.0)
-        self.assertEqual(procs[1]["name"], "postgres")
+        self.assertEqual(
+            rb.classify_container_role(
+                "vpsagent-unmanaged-app-1",
+                "vpsagent-unmanaged",
+                "app",
+                managed_slugs={"blog"},
+            ),
+            (None, "other"),
+        )
+
+        # Interval /proc/<pid>/stat CPU deltas match by (pid, starttime) and catch live spikes
+        parsed_stat = rb.parse_proc_pid_stat(
+            "101 (node (worker)) R 1 1 1 0 -1 0 0 0 0 0 250 50 0 0 20 0 1 0 99999 0 65536 0"
+        )
+        self.assertIsNotNone(parsed_stat)
+        self.assertEqual(parsed_stat[0], 101)
+        self.assertEqual(parsed_stat[1], "node (worker)")
+        self.assertEqual(parsed_stat[3], 300)
+        self.assertEqual(parsed_stat[4], 99999)
+        self.assertEqual(parsed_stat[5], 65536)
+
+        prev_snap = {
+            (101, 1000): ("worker-spike", "R", 500, 10000),
+            (202, 2000): ("idle-heavy", "S", 90000, 20000),
+            (303, 3000): ("reused-old", "S", 5000, 1000),
+        }
+        curr_snap = {
+            # Spiked by 90 ticks in 1.0s (= 90% CPU) despite tiny lifetime total
+            (101, 1000): ("worker-spike", "R", 590, 10000),
+            # No new ticks in interval (= 0% CPU) despite huge lifetime total
+            (202, 2000): ("idle-heavy", "S", 90000, 20000),
+            # Different starttime for PID 303 -> must not subtract old PID's ticks
+            (303, 9999): ("reused-new", "S", 10, 1000),
+        }
+        procs = rb.compute_process_cpu_deltas(
+            prev_snap,
+            curr_snap,
+            1.0,
+            clk_tck=100.0,
+            page_size=4096,
+            mem_total_kb=8 * 1024 * 1024,
+            limit=10,
+        )
+        self.assertEqual(procs[0]["name"], "worker-spike")
+        self.assertEqual(procs[0]["cpuPercent"], 90.0)
+        reused = next(p for p in procs if p["pid"] == 303)
+        self.assertEqual(reused["cpuPercent"], 0.0)
 
     def test_host_performance_method_and_caching(self) -> None:
         from unittest import mock
@@ -5885,8 +5928,14 @@ class HostPerformanceTelemetryTests(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         with tempfile.TemporaryDirectory() as tmp:
+            apps_root = os.path.join(tmp, "apps")
+            demo_dir = os.path.join(apps_root, "demo")
+            os.makedirs(demo_dir, exist_ok=True)
+            Path(os.path.join(demo_dir, "docker-compose.yml")).write_text(
+                "services:\n  app:\n    image: nginx:alpine\n", encoding="utf-8"
+            )
             svc = rb.RuntimeService(
-                apps_root=os.path.join(tmp, "apps"),
+                apps_root=apps_root,
                 caddy_apps_dir=os.path.join(tmp, "caddy"),
                 caddy_container="vpsagent-caddy",
                 runtime_token="perf-test-token-123456",
@@ -5896,7 +5945,7 @@ class HostPerformanceTelemetryTests(unittest.TestCase):
                 self.assertTrue(first["dockerStatsAvailable"])
                 self.assertEqual(len(first["containers"]), 1)
                 self.assertEqual(first["containers"][0]["appSlug"], "demo")
-                self.assertEqual(len(first["topProcesses"]), 1)
+                self.assertGreaterEqual(len(first["topProcesses"]), 1)
                 self.assertIn("loadAverage5m", first["metrics"])
                 self.assertIn("swapTotalMb", first["metrics"])
 

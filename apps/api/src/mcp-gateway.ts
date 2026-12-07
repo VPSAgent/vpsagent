@@ -1579,9 +1579,16 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
       disk: perf.disk,
     });
     const isAppLocked = token.allowedSlugs.length > 0;
+    const registeredSlugs = isAppLocked
+      ? new Set(store.listApps().map((a) => a.slug))
+      : null;
     const visibleContainers = isAppLocked
       ? perf.containers.filter(
-          (c) => c.appSlug !== null && isSlugAllowedForToken(token, c.appSlug),
+          (c) =>
+            c.appSlug !== null &&
+            (c.role === "app" || c.role === "companion") &&
+            registeredSlugs!.has(c.appSlug) &&
+            isSlugAllowedForToken(token, c.appSlug),
         )
       : perf.containers;
     const visibleProcesses = isAppLocked ? [] : perf.topProcesses;

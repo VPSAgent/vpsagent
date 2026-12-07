@@ -517,6 +517,18 @@ export function App() {
             onOpenApp={(slug) => {
               setDeepLink({ slug, section: "deployments" });
               setTab("apps");
+              if (!overview?.apps.some((a) => a.slug === slug)) {
+                void api
+                  .listApps()
+                  .then((res) => {
+                    setOverview((prev) =>
+                      prev ? { ...prev, apps: res.apps } : prev,
+                    );
+                  })
+                  .catch(() => {
+                    // AppsTab will also surface a clear fallback if the app is missing.
+                  });
+              }
             }}
           />
         )}

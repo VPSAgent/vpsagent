@@ -267,8 +267,13 @@ export function AppsTab({
     [apps, onInspectSync, populateEditForm, selectedSlug],
   );
 
+  const deepLinkRefreshAttemptedRef = useRef<string | null>(null);
+
   useEffect(() => {
-    if (!deepLink) return;
+    if (!deepLink) {
+      deepLinkRefreshAttemptedRef.current = null;
+      return;
+    }
     const match = apps.find((a) => a.slug === deepLink.slug);
     if (deepLink.deploymentId) {
       void api
@@ -277,10 +282,25 @@ export function AppsTab({
         .catch(() => {});
     }
     if (match) {
+      deepLinkRefreshAttemptedRef.current = null;
       void openDrawerBySlug(match.slug, deepLink.section, match.domain);
+      onConsumeDeepLink?.();
+      return;
     }
+    // If the app was freshly deployed (e.g. from an AI agent while on Monitor),
+    // refresh once from the registry before concluding it does not exist.
+    const linkKey = `${deepLink.slug}:${deepLink.section}`;
+    if (deepLinkRefreshAttemptedRef.current !== linkKey) {
+      deepLinkRefreshAttemptedRef.current = linkKey;
+      void Promise.resolve(onRefresh()).catch(() => {
+        setError(`Could not find app "${deepLink.slug}".`);
+        onConsumeDeepLink?.();
+      });
+      return;
+    }
+    setError(`App "${deepLink.slug}" was not found in the registry.`);
     onConsumeDeepLink?.();
-  }, [apps, deepLink, onConsumeDeepLink, openDrawerBySlug]);
+  }, [apps, deepLink, onConsumeDeepLink, onRefresh, openDrawerBySlug]);
 
   useEffect(() => {
     if (!trackedDeployment || !isDeploymentActive(trackedDeployment.status)) {
