@@ -28,7 +28,7 @@ function createTestHarness() {
 
   const bridge = {
     async health() {
-      return { ok: true, service: "mock-bridge" };
+      return { ok: true, service: "mock-bridge", hostAdminEnabled: true };
     },
     async listHostFiles(input: RuntimeListFilesInput) {
       listCalls.push(input);

@@ -894,7 +894,10 @@ export const api = {
       `/api/audit${query ? `?query=${encodeURIComponent(query)}` : ""}`,
     ),
 
-  listTokens: () => apiFetch<{ tokens: McpTokenRecord[] }>("/api/mcp/tokens"),
+  listTokens: () =>
+    apiFetch<{ tokens: McpTokenRecord[]; hostAdminEnabled?: boolean }>(
+      "/api/mcp/tokens",
+    ),
   createToken: (
     name: string,
     scope: McpTokenScope,

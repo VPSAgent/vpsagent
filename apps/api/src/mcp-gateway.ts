@@ -9,9 +9,11 @@ import {
   type RiskLevel,
   type RuntimeBridge,
   RuntimeBridgeError,
+  buildHostAdminDisabledError,
   canScopeMutate,
   isBuildTimePublicEnvKey,
   isHostAdminAction,
+  isHostAdminEnabled,
   isProtectedHostService,
   isSlugAllowedForToken,
   redactSecrets,
@@ -1232,23 +1234,33 @@ export class McpSessionStore {
 function buildServerInstructions(
   token: McpTokenRecord,
   dashboardUrl: string | null,
+  hostAdminEnabled: boolean,
 ): string {
+  const hostSuffix = hostAdminEnabled
+    ? `host-level admin tools (run_host_command, write_file, delete_file, manage_service changes, docker_cleanup) queue for human approval${dashboardUrl ? ` (${dashboardUrl})` : ""}.`
+    : "host-level admin tools (run_host_command, write_file, delete_file, manage_service changes, docker_cleanup) are turned OFF on this server and will be refused.";
   const scopeDesc =
     token.scope === "read-only"
       ? "LOOK-ONLY (read-only): you can inspect server health, apps, logs, allowed files, services, and history, but you cannot make changes or run commands."
       : token.scope === "approval-required"
-        ? `ASK-FIRST (approval-required): read-only tools run immediately; mutating tools queue an approval request in the owner's dashboard${dashboardUrl ? ` (${dashboardUrl})` : ""}. When a tool returns status "pending_approval", share the dashboard link with the owner and call wait_for_approval with the approvalId if you want to wait for their decision.`
+        ? `ASK-FIRST (approval-required): read-only tools run immediately; app mutating tools queue an approval request in the owner's dashboard${dashboardUrl ? ` (${dashboardUrl})` : ""}; ${hostSuffix} When a tool returns status "pending_approval", share the dashboard link with the owner and call wait_for_approval with the approvalId if you want to wait for their decision.`
         : token.scope === "safe-auto-deploy"
-          ? `SAFE AUTO-DEPLOY (safe-auto-deploy): app deploys, rebuilds, restarts, env updates, and domains run right away; deleting apps and host-level admin actions queue for human approval${dashboardUrl ? ` (${dashboardUrl})` : ""}.`
+          ? `SAFE AUTO-DEPLOY (safe-auto-deploy): app deploys, rebuilds, restarts, env updates, and domains run right away; deleting apps queues for human approval${dashboardUrl ? ` (${dashboardUrl})` : ""}; ${hostSuffix}`
           : token.scope === "auto-approve"
-            ? `TRUSTED AUTO-PASS (auto-approve): all isolated app actions run right away; host-level admin tools (run_host_command, write_file, delete_file, manage_service, docker_cleanup) still queue for human approval${dashboardUrl ? ` (${dashboardUrl})` : ""}.`
-            : "FULL SERVER ADMIN (host-admin): explicit root-level host administration access; both app and host tools run immediately and are logged in History.";
+            ? `TRUSTED AUTO-PASS (auto-approve): all isolated app actions run right away; ${hostSuffix}`
+            : hostAdminEnabled
+              ? "FULL SERVER ADMIN (host-admin): explicit root-level host administration access; both app and host tools run immediately and are logged in History."
+              : "FULL SERVER ADMIN (host-admin) — host administration is currently TURNED OFF on this server: all isolated app actions run immediately, while host-admin tools (run_host_command, write_file, delete_file, manage_service changes, docker_cleanup) are blocked by the host Runtime Bridge until the owner enables host administration over SSH.";
+
+  const hostBoundaryLine = hostAdminEnabled
+    ? "Tool boundaries: structured file tools (list_files/read_file/write_file/delete_file) are restricted to explicitly allowed directories and block secret files (.env, private keys, VPSAgent DB); manage_service blocks stop/disable on critical host services (ssh/sshd, docker, containerd, tailscaled, ufw, networking, systemd-journald/networkd/resolved, vpsagent-runtime). Host administration is ENABLED on this server (run_host_command executes directly on the host with full shell privileges, gated by approval unless this pass has explicit host-admin scope)."
+    : "Tool boundaries: host administration is TURNED OFF on this server by default, so run_host_command, write_file, delete_file, docker_cleanup, and non-status manage_service actions are blocked by the host Runtime Bridge (read-only host inspection — list_files, read_file, list_services, and manage_service with action=\"status\" — remain available within your pass boundaries). Structured file tools are restricted to allowed directories and block secret files (.env, private keys, VPSAgent DB).";
 
   return [
     `You are connected to VPSAgent as AI pass "${token.name}".`,
     `Permission level: ${scopeDesc}`,
     MCP_SERVER_INSTRUCTIONS,
-    "Tool boundaries: structured file tools (list_files/read_file/write_file/delete_file) are restricted to explicitly allowed directories and block secret files (.env, private keys, VPSAgent DB); manage_service blocks stop/disable on critical host services (ssh/sshd, docker, containerd, tailscaled, ufw, networking, systemd-journald/networkd/resolved, vpsagent-runtime). Note: run_host_command executes directly on the host with full shell privileges (gated by approval unless this pass has explicit host-admin scope).",
+    hostBoundaryLine,
   ].join("\n");
 }
 
@@ -1557,6 +1569,18 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
       );
     }
 
+    if (isHostAdminAction(input.action) && !(await isHostAdminEnabled(bridge))) {
+      store.recordAudit({
+        actor: "agent",
+        actorTokenId: token.id,
+        action: "mcp.blocked_host_admin_disabled",
+        targetSlug: null,
+        summary: `Blocked AI pass "${token.name}" from running ${input.action} because host administration is turned off on this server`,
+        riskLevel: "medium",
+      });
+      return toolErr(buildHostAdminDisabledError(input.action));
+    }
+
     if (requiresApprovalForScope(token.scope, input.action)) {
       const safePreview = buildSafeApprovalPreview(input.action, input.payload);
       const approval = store.createApproval({
@@ -1709,6 +1733,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
         ? requestedVersion
         : DEFAULT_MCP_PROTOCOL_VERSION;
       const dashboardUrl = buildActiveHttpsDashboardUrl(store);
+      const hostAdminEnabled = await isHostAdminEnabled(bridge);
       c.header("MCP-Protocol-Version", negotiatedVersion);
       if (sessionStore) {
         c.header("Mcp-Session-Id", sessionStore.create(token.id));
@@ -1724,7 +1749,11 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
             tools: {},
             resources: {},
           },
-          instructions: buildServerInstructions(token, dashboardUrl),
+          instructions: buildServerInstructions(
+            token,
+            dashboardUrl,
+            hostAdminEnabled,
+          ),
         }),
       );
     }
@@ -1809,9 +1838,10 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
 
       switch (toolName) {
         case "get_server_info": {
-          const [stats, allApps] = await Promise.all([
+          const [stats, allApps, hostAdminEnabled] = await Promise.all([
             bridge.getHostStats(),
             syncAppStatuses(store, bridge),
+            isHostAdminEnabled(bridge),
           ]);
           const visibleApps = allApps.filter((a) =>
             isSlugAllowedForToken(token, a.slug),
@@ -1819,6 +1849,8 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
           const setup = store.getSetupState();
           const gitCredentials = store.listGitCredentials();
           const isAppLocked = token.allowedSlugs.length > 0;
+          const canRunHostAdminActions =
+            hostAdminEnabled && !isAppLocked && canScopeMutate(token.scope);
           callResult = toolOk({
             server: {
               dashboardUrl: buildDashboardBaseUrl(store),
@@ -1831,6 +1863,10 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
                 setup.tailscaleServeEnabled && setup.tailscaleDomain
                   ? `https://${setup.tailscaleDomain}`
                   : null,
+              hostAdminEnabled,
+              hostAdminStatus: hostAdminEnabled
+                ? "enabled"
+                : "disabled_by_default",
               publicReposSupported: true,
               privateReposSupported: true,
               githubConnected: gitCredentials.length > 0,
@@ -1862,6 +1898,9 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
               deleteRequiresApproval:
                 token.scope === "approval-required" ||
                 token.scope === "safe-auto-deploy",
+              canRunHostAdminActions,
+              hostAdminRequiresApproval:
+                canRunHostAdminActions && token.scope !== "host-admin",
             },
             host: stats,
             apps: {

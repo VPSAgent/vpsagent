@@ -928,5 +928,96 @@ ensure_swap
         self.assertNotIn("swap sw", self.fstab.read_text(encoding="utf-8"))
 
 
+class TestInstallScriptHostAdminSwitch(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="vpsagent-install-host-admin-")
+        self.bin_dir = Path(self.tmp) / "bin"
+        self.bin_dir.mkdir()
+        (self.bin_dir / "chown").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        os.chmod(self.bin_dir / "chown", 0o755)
+        (self.bin_dir / "curl").write_text(
+            "#!/usr/bin/env bash\nprintf '203.0.113.10'\n", encoding="utf-8"
+        )
+        os.chmod(self.bin_dir / "curl", 0o755)
+        self.vpsagent_root = Path(self.tmp) / "var-lib-vpsagent"
+        self.vpsagent_root.mkdir(parents=True)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run_prepare(self, cli_args: list[str]) -> subprocess.CompletedProcess[str]:
+        quoted = " ".join(f'"{a}"' for a in cli_args)
+        script = f"""
+set -euo pipefail
+export PATH="{self.bin_dir}:$PATH"
+export VPSAGENT_ROOT="{self.vpsagent_root}"
+export VPSAGENT_INSTALL_LIBRARY_ONLY=true
+source "{INSTALL_SH}"
+parse_args {quoted}
+prepare_state_and_secrets
+"""
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+
+    def _read_env(self) -> dict[str, str]:
+        env_file = self.vpsagent_root / ".env"
+        self.assertEqual(stat.S_IMODE(os.stat(env_file).st_mode), 0o600)
+        parsed: dict[str, str] = {}
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                parsed[k] = v
+        return parsed
+
+    def test_fresh_install_defaults_off_and_flags_toggle_and_preserve(self) -> None:
+        # 1. Fresh install without flag defaults to false
+        p1 = self._run_prepare([])
+        self.assertEqual(p1.returncode, 0, msg=p1.stderr)
+        env1 = self._read_env()
+        self.assertEqual(env1["VPSAGENT_ENABLE_HOST_ADMIN"], "false")
+
+        # 2. Turning it on with --enable-host-admin flips it to true and preserves secrets
+        p2 = self._run_prepare(["--enable-host-admin"])
+        self.assertEqual(p2.returncode, 0, msg=p2.stderr)
+        env2 = self._read_env()
+        self.assertEqual(env2["VPSAGENT_ENABLE_HOST_ADMIN"], "true")
+        self.assertEqual(env2["VPSAGENT_RUNTIME_TOKEN"], env1["VPSAGENT_RUNTIME_TOKEN"])
+
+        # 3. Re-running without flags preserves the owner's "true" choice
+        p3 = self._run_prepare([])
+        self.assertEqual(p3.returncode, 0, msg=p3.stderr)
+        env3 = self._read_env()
+        self.assertEqual(env3["VPSAGENT_ENABLE_HOST_ADMIN"], "true")
+
+        # 4. Turning it off with --disable-host-admin flips it back to false
+        p4 = self._run_prepare(["--disable-host-admin"])
+        self.assertEqual(p4.returncode, 0, msg=p4.stderr)
+        env4 = self._read_env()
+        self.assertEqual(env4["VPSAGENT_ENABLE_HOST_ADMIN"], "false")
+
+        # 5. Re-running without flags preserves "false"
+        p5 = self._run_prepare([])
+        self.assertEqual(p5.returncode, 0, msg=p5.stderr)
+        self.assertEqual(self._read_env()["VPSAGENT_ENABLE_HOST_ADMIN"], "false")
+
+    def test_upgrade_from_legacy_env_without_key_defaults_off_and_rejects_conflicting_flags(
+        self,
+    ) -> None:
+        env_file = self.vpsagent_root / ".env"
+        env_file.write_text(
+            "VPSAGENT_RUNTIME_TOKEN=legacy_token_1111222233334444\n"
+            "VPSAGENT_CLAIM_TOKEN=legacy_claim_1234\n",
+            encoding="utf-8",
+        )
+        os.chmod(env_file, 0o600)
+
+        p = self._run_prepare([])
+        self.assertEqual(p.returncode, 0, msg=p.stderr)
+        self.assertEqual(self._read_env()["VPSAGENT_ENABLE_HOST_ADMIN"], "false")
+
+        conflict = self._run_prepare(["--enable-host-admin", "--disable-host-admin"])
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertIn("cannot use --enable-host-admin and --disable-host-admin together", conflict.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

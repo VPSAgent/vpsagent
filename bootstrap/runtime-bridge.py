@@ -73,6 +73,17 @@ SERVICE_UNIT_PATTERN = re.compile(r"^[A-Za-z0-9@._-]{1,128}$")
 ALLOWED_SERVICE_ACTIONS = frozenset(
     {"start", "stop", "restart", "reload", "enable", "disable", "status"}
 )
+ENABLE_HOST_ADMIN_CMD_HINT = (
+    "sudo bash ~/vpsagent/bootstrap/install.sh --enable-host-admin"
+)
+
+
+def parse_bool_env(raw: str | None) -> bool:
+    if not isinstance(raw, str):
+        return False
+    return raw.strip().lower() in ("1", "true", "yes")
+
+
 PROTECTED_SERVICES = frozenset(
     {
         "vpsagent-runtime",
@@ -3181,6 +3192,7 @@ class RuntimeService:
         release_github_token: str | None = None,
         runtime_token: str | None = None,
         allow_unauthenticated: bool = False,
+        enable_host_admin: bool = False,
         status_deadline_s: float = DEFAULT_STATUS_DEADLINE_S,
         health_interval_s: float = DEFAULT_HEALTH_INTERVAL_S,
         health_retries: int = DEFAULT_HEALTH_RETRIES,
@@ -3303,6 +3315,7 @@ class RuntimeService:
         self.release_github_token: str | None = raw_gh_token or None
         self.runtime_token = cleaned_token
         self.allow_unauthenticated = allow_unauthenticated
+        self.enable_host_admin = bool(enable_host_admin)
         self.status_deadline_s = max(0.2, float(status_deadline_s))
         self.health_interval_s = max(0.2, float(health_interval_s))
         self.health_retries = max(1, int(health_retries))
@@ -6065,7 +6078,19 @@ class RuntimeService:
                     "truncated": truncated,
                 }
 
+    def _require_host_admin(self, action_label: str) -> None:
+        if not self.enable_host_admin:
+            raise BridgeRequestError(
+                403,
+                f"Host administration is turned off on this server, so '{action_label}' is blocked. "
+                "To turn it on, connect to your server over SSH and run "
+                f"`{ENABLE_HOST_ADMIN_CMD_HINT}` "
+                "(or set VPSAGENT_ENABLE_HOST_ADMIN=true in /var/lib/vpsagent/.env and run "
+                "`sudo systemctl restart vpsagent-runtime`).",
+            )
+
     def host_exec(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_host_admin("run_host_command")
         command = payload.get("command")
         if not isinstance(command, str) or not command.strip() or len(command) > 8000:
             raise BridgeRequestError(
@@ -6220,6 +6245,7 @@ class RuntimeService:
         }
 
     def write_file(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_host_admin("write_file")
         target_path = self._validate_abs_path(payload.get("path"))
         self._assert_allowed_file_path(target_path)
 
@@ -6261,6 +6287,7 @@ class RuntimeService:
         }
 
     def delete_file(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_host_admin("delete_file")
         target_path = self._validate_abs_path(payload.get("path"))
         if target_path in PROTECTED_DELETE_PATHS or os.path.realpath(
             target_path
@@ -6385,6 +6412,8 @@ class RuntimeService:
                 400,
                 "Field 'action' must be one of: start, stop, restart, reload, enable, disable, status.",
             )
+        if action != "status":
+            self._require_host_admin("manage_service")
         if is_protected_service(service) and action in ("stop", "disable"):
             raise BridgeRequestError(
                 403,
@@ -6414,6 +6443,7 @@ class RuntimeService:
         }
 
     def docker_cleanup(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_host_admin("docker_cleanup")
         prune_images = payload.get("pruneImages", True) is not False
         prune_build_cache = payload.get("pruneBuildCache", True) is not False
         prune_volumes = bool(payload.get("pruneVolumes", False))
@@ -9862,7 +9892,14 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:
             if self.path == "/health":
-                self._send_json(200, {"ok": True, "service": "vpsagent-runtime"})
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "service": "vpsagent-runtime",
+                        "hostAdminEnabled": service.enable_host_admin,
+                    },
+                )
                 return
             if self.path == "/v1/host/stats":
                 if not self._require_auth():
@@ -10195,6 +10232,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Allow starting without VPSAGENT_RUNTIME_TOKEN (tests only).",
     )
     parser.add_argument(
+        "--enable-host-admin",
+        action=argparse.BooleanOptionalAction,
+        default=parse_bool_env(os.environ.get("VPSAGENT_ENABLE_HOST_ADMIN")),
+        help="Allow host-level administration endpoints (run_host_command, write_file, delete_file, manage_service mutations, docker_cleanup). Off by default.",
+    )
+    parser.add_argument(
         "--status-deadline",
         type=float,
         default=float(
@@ -10314,6 +10357,7 @@ def main(argv: list[str] | None = None) -> int:
         release_api_base=args.release_api_base or None,
         runtime_token=token or None,
         allow_unauthenticated=bool(args.allow_unauthenticated),
+        enable_host_admin=bool(args.enable_host_admin),
         status_deadline_s=args.status_deadline,
         health_interval_s=args.health_interval,
     )

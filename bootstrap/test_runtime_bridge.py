@@ -1144,6 +1144,7 @@ sys.exit(1)
             caddy_apps_dir=self.caddy_dir,
             caddy_container="vpsagent-caddy",
             allow_unauthenticated=True,
+            enable_host_admin=True,
             allowed_file_roots=[self.apps_root],
         )
 
@@ -4716,6 +4717,7 @@ sys.exit(0)
             git_bin=self.git_sh,
             vpsagent_root=self.vpsagent_root,
             runtime_token="alpha2-python-bridge-secret-token",
+            enable_host_admin=True,
             dns_resolver=lambda _host, _port: ["140.82.121.4"],
         )
 
@@ -5319,6 +5321,7 @@ sys.exit(0)
                 caddy_apps_dir=os.path.join(tmp, "caddy"),
                 caddy_container="vpsagent-caddy",
                 runtime_token="secret-token-for-unit-test-1234",
+                enable_host_admin=True,
             )
             ran_cmds: list[list[str]] = []
 
@@ -5419,6 +5422,153 @@ sys.exit(0)
         self.assertNotIn("FakeRestricted123456", stripe_out)
         aws_out = rb.redact_secrets(samples[4][0])
         self.assertNotIn("ASIAIOSFODNN7EXAMPLE", aws_out)
+
+    def test_host_admin_disabled_by_default_blocks_all_five_actions_and_keeps_readonly_working(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory(prefix="vpsagent-host-admin-off-") as tmp:
+            apps_root = os.path.join(tmp, "apps")
+            caddy_dir = os.path.join(tmp, "caddy", "apps.d")
+            blog_dir = os.path.join(apps_root, "blog")
+            os.makedirs(blog_dir, exist_ok=True)
+            os.makedirs(caddy_dir, exist_ok=True)
+            existing_file = os.path.join(blog_dir, "hello.txt")
+            Path(existing_file).write_text("safe content\n", encoding="utf-8")
+
+            token = "host-admin-off-test-token-123456"
+            svc = rb.RuntimeService(
+                apps_root=apps_root,
+                caddy_apps_dir=caddy_dir,
+                caddy_container="vpsagent-caddy",
+                runtime_token=token,
+                allowed_file_roots=[apps_root],
+            )
+            self.assertFalse(svc.enable_host_admin)
+
+            ran_cmds: list[list[str]] = []
+
+            def fake_run_cmd(cmd, **_kwargs):
+                ran_cmds.append(cmd)
+                if cmd[:2] == ["systemctl", "list-units"]:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout="nginx.service loaded active running A high performance web server\n",
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(cmd, 0, stdout="active\n", stderr="")
+
+            def fake_run_docker(args, **_kwargs):
+                ran_cmds.append(["docker", *args])
+                return subprocess.CompletedProcess(["docker", *args], 0, stdout="Total reclaimed space: 0B\n", stderr="")
+
+            svc._run_cmd = fake_run_cmd  # type: ignore[method-assign]
+            svc._run_docker = fake_run_docker  # type: ignore[method-assign]
+
+            handler_cls = rb.make_handler(svc)
+            server = rb.ThreadingTcpHttpServer(("127.0.0.1", 0), handler_cls)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def req(method: str, path: str, body: dict | None = None):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    headers = {"X-VPSAgent-Runtime-Token": token}
+                    payload = None
+                    if body is not None:
+                        payload = json.dumps(body).encode("utf-8")
+                        headers["Content-Type"] = "application/json"
+                        headers["Content-Length"] = str(len(payload))
+                    conn.request(method, path, body=payload, headers=headers)
+                    resp = conn.getresponse()
+                    raw = resp.read().decode("utf-8")
+                    conn.close()
+                    return resp.status, json.loads(raw)
+
+                # /health reports hostAdminEnabled: False
+                st_health, health_body = req("GET", "/health")
+                self.assertEqual(st_health, 200)
+                self.assertEqual(health_body["ok"], True)
+                self.assertIs(health_body["hostAdminEnabled"], False)
+
+                # All 5 host-admin actions return 403 with plain-English instructions
+                blocked_calls = [
+                    ("/v1/host/exec", {"command": "echo should-not-run"}),
+                    (
+                        "/v1/host/files/write",
+                        {"path": os.path.join(blog_dir, "new.txt"), "content": "nope"},
+                    ),
+                    ("/v1/host/files/delete", {"path": existing_file}),
+                    ("/v1/host/services/manage", {"service": "nginx", "action": "restart"}),
+                    ("/v1/host/services/manage", {"service": "nginx", "action": "stop"}),
+                    ("/v1/host/services/manage", {"service": "nginx", "action": "start"}),
+                    ("/v1/host/services/manage", {"service": "nginx", "action": "reload"}),
+                    ("/v1/host/services/manage", {"service": "nginx", "action": "enable"}),
+                    ("/v1/host/services/manage", {"service": "nginx", "action": "disable"}),
+                    ("/v1/host/docker/cleanup", {"pruneImages": True}),
+                ]
+                for route, payload in blocked_calls:
+                    status, data = req("POST", route, payload)
+                    self.assertEqual(status, 403, msg=f"expected 403 for {route} {payload}")
+                    self.assertIn("Host administration is turned off", data["error"])
+                    self.assertIn("--enable-host-admin", data["error"])
+                    self.assertIn("VPSAGENT_ENABLE_HOST_ADMIN=true", data["error"])
+
+                # No side effects happened
+                self.assertFalse(os.path.exists(os.path.join(blog_dir, "new.txt")))
+                self.assertTrue(os.path.exists(existing_file))
+                self.assertEqual(ran_cmds, [])
+
+                # Read-only host endpoints KEEP WORKING while host admin is off
+                st_stats, _ = req("GET", "/v1/host/stats")
+                self.assertEqual(st_stats, 200)
+
+                st_list, list_data = req("POST", "/v1/host/files/list", {"path": blog_dir})
+                self.assertEqual(st_list, 200)
+                self.assertEqual([e["name"] for e in list_data["entries"]], ["hello.txt"])
+
+                st_read, read_data = req("POST", "/v1/host/files/read", {"path": existing_file})
+                self.assertEqual(st_read, 200)
+                self.assertIn("safe content", read_data["content"])
+
+                st_svcs, svcs_data = req("POST", "/v1/host/services/list", {})
+                self.assertEqual(st_svcs, 200)
+                self.assertEqual(svcs_data["services"][0]["name"], "nginx.service")
+
+                st_status, status_data = req(
+                    "POST",
+                    "/v1/host/services/manage",
+                    {"service": "nginx", "action": "status"},
+                )
+                self.assertEqual(st_status, 200)
+                self.assertTrue(status_data["ok"])
+                self.assertEqual(status_data["action"], "status")
+            finally:
+                server.shutdown()
+                server.server_close()
+
+        # Verify CLI / env parsing for --enable-host-admin and VPSAGENT_ENABLE_HOST_ADMIN
+        old_env = os.environ.get("VPSAGENT_ENABLE_HOST_ADMIN")
+        try:
+            os.environ.pop("VPSAGENT_ENABLE_HOST_ADMIN", None)
+            self.assertFalse(rb.parse_args([]).enable_host_admin)
+            self.assertTrue(rb.parse_args(["--enable-host-admin"]).enable_host_admin)
+
+            for falsy in ("", "false", "0", "no", "maybe"):
+                os.environ["VPSAGENT_ENABLE_HOST_ADMIN"] = falsy
+                self.assertFalse(rb.parse_args([]).enable_host_admin)
+
+            for truthy in ("true", "TRUE", "1", "yes"):
+                os.environ["VPSAGENT_ENABLE_HOST_ADMIN"] = truthy
+                self.assertTrue(rb.parse_args([]).enable_host_admin)
+                self.assertFalse(
+                    rb.parse_args(["--no-enable-host-admin"]).enable_host_admin
+                )
+        finally:
+            if old_env is None:
+                os.environ.pop("VPSAGENT_ENABLE_HOST_ADMIN", None)
+            else:
+                os.environ["VPSAGENT_ENABLE_HOST_ADMIN"] = old_env
 
 
 if __name__ == "__main__":

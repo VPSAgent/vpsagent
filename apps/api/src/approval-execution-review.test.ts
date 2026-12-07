@@ -18,7 +18,7 @@ function createTestHarness() {
   const ranHostCommands: string[] = [];
   const bridge = {
     async health() {
-      return { ok: true, service: "mock-bridge" };
+      return { ok: true, service: "mock-bridge", hostAdminEnabled: true };
     },
     async runHostCommand(input: { command: string }): Promise<RuntimeCommandResult> {
       ranHostCommands.push(input.command);

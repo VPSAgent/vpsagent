@@ -100,6 +100,7 @@ export function App() {
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [tokens, setTokens] = useState<McpTokenRecord[]>([]);
+  const [hostAdminEnabled, setHostAdminEnabled] = useState(false);
   const [gitCredentials, setGitCredentials] = useState<GitCredentialRecord[]>([]);
   const [snippets, setSnippets] = useState<McpSnippets | null>(null);
   const [systemUpdate, setSystemUpdate] = useState<SystemUpdateStatus | null>(
@@ -187,6 +188,7 @@ export function App() {
         setApprovals(appr.approvals);
         setAuditEvents(aud.events);
         setTokens(toks.tokens);
+        setHostAdminEnabled(toks.hostAdminEnabled === true);
         setSnippets(snips);
         setGitCredentials(gitCreds.credentials);
         if (upd) {
@@ -522,6 +524,7 @@ export function App() {
         {tab === "keys" && (
           <KeysSettingsTab
             tokens={tokens}
+            hostAdminEnabled={hostAdminEnabled}
             apps={overview?.apps ?? []}
             gitCredentials={gitCredentials}
             snippets={snippets}

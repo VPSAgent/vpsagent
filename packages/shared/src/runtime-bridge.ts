@@ -97,8 +97,24 @@ export type RuntimeStatusesResult = z.infer<typeof RuntimeStatusesResultSchema>;
 export const RuntimeHealthResultSchema = z.object({
   ok: z.boolean(),
   service: z.string().optional(),
+  hostAdminEnabled: z.boolean().optional(),
 });
 export type RuntimeHealthResult = z.infer<typeof RuntimeHealthResultSchema>;
+
+/**
+ * Checks whether the host Runtime Bridge has host-level administration enabled.
+ * Fails closed (`false`) if the bridge omits the flag or cannot be reached.
+ */
+export async function isHostAdminEnabled(
+  bridge: Pick<RuntimeBridge, "health">,
+): Promise<boolean> {
+  try {
+    const res = await bridge.health();
+    return res.ok === true && res.hostAdminEnabled === true;
+  } catch {
+    return false;
+  }
+}
 
 export const RuntimeHostStatsResultSchema = z.object({
   metrics: SystemMetricsSchema,

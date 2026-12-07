@@ -20,7 +20,9 @@ import {
   RuntimeBridgeError,
   type RuntimeTailscaleStatus,
   type SetupState,
+  buildHostAdminDisabledError,
   isBuildTimePublicEnvKey,
+  isHostAdminEnabled,
   redactSecrets,
   scrubAppDeploymentRecord,
   scrubAppInspectResult,
@@ -1923,8 +1925,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   });
 
   // Tab 4 — AI Keys & Settings (creating raw keys requires HTTPS or genuine local loopback)
-  app.get("/api/mcp/tokens", (c) => {
-    return c.json({ tokens: store.listMcpTokens() });
+  app.get("/api/mcp/tokens", async (c) => {
+    const hostAdminEnabled = await isHostAdminEnabled(bridge);
+    return c.json({ tokens: store.listMcpTokens(), hostAdminEnabled });
   });
 
   app.post("/api/mcp/tokens", async (c) => {
@@ -1938,6 +1941,14 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     }
     try {
       const input = CreateMcpTokenInputSchema.parse(await c.req.json());
+      if (input.scope === "host-admin" && !(await isHostAdminEnabled(bridge))) {
+        return c.json(
+          {
+            error: `Cannot create a "Full admin (root)" access key because ${buildHostAdminDisabledError()}`,
+          },
+          403,
+        );
+      }
       const { record, rawToken } = store.createMcpToken(input);
       store.recordAudit({
         actor: "user",
