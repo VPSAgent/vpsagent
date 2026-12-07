@@ -5782,8 +5782,9 @@ class RuntimeService:
                 "Access to sensitive secret or credential files is blocked for safety.",
             )
 
-    def _is_within_allowed_roots(self, resolved_path: str) -> bool:
-        for root in self.allowed_file_roots:
+    @staticmethod
+    def _is_within_roots(resolved_path: str, roots: list[str]) -> bool:
+        for root in roots:
             try:
                 if os.path.commonpath([resolved_path, root]) == root:
                     return True
@@ -5791,14 +5792,57 @@ class RuntimeService:
                 continue
         return False
 
+    def _is_within_allowed_roots(self, resolved_path: str) -> bool:
+        return self._is_within_roots(resolved_path, self.allowed_file_roots)
+
+    def _resolve_restricted_file_roots(self, payload: dict[str, Any]) -> list[str] | None:
+        raw_slugs = payload.get("restrictToSlugs")
+        if raw_slugs is not None:
+            if not isinstance(raw_slugs, list) or len(raw_slugs) == 0:
+                raise BridgeRequestError(
+                    400, "Field 'restrictToSlugs' must be a non-empty list of app slugs."
+                )
+            real_apps_root = os.path.realpath(self.apps_root)
+            roots: list[str] = []
+            for raw_slug in raw_slugs:
+                slug = validate_slug(raw_slug)
+                candidate = os.path.join(real_apps_root, slug)
+                real_candidate = os.path.realpath(candidate)
+                try:
+                    common = os.path.commonpath([real_candidate, real_apps_root])
+                except ValueError as exc:
+                    raise BridgeRequestError(
+                        403, f"App folder for '{slug}' escapes apps root."
+                    ) from exc
+                if common != real_apps_root or real_candidate == real_apps_root:
+                    raise BridgeRequestError(
+                        403, f"App folder for '{slug}' escapes apps root."
+                    )
+                roots.append(real_candidate)
+            return roots
+        if payload.get("restrictToAppsRoot") is True:
+            return [os.path.realpath(self.apps_root)]
+        return None
+
     def _assert_allowed_file_path(
-        self, abs_path: str, *, allow_root_self: bool = True
+        self,
+        abs_path: str,
+        *,
+        allow_root_self: bool = True,
+        restricted_roots: list[str] | None = None,
     ) -> str:
         resolved = os.path.realpath(abs_path)
         if not self._is_within_allowed_roots(resolved):
             raise BridgeRequestError(
                 403,
                 f"Path '{abs_path}' is outside the allowed file directories ({', '.join(self.allowed_file_roots)}).",
+            )
+        if restricted_roots is not None and not self._is_within_roots(
+            resolved, restricted_roots
+        ):
+            raise BridgeRequestError(
+                403,
+                f"Path '{abs_path}' is outside the allowed file scope for this AI pass.",
             )
         if not allow_root_self and resolved in self.allowed_file_roots:
             raise BridgeRequestError(
@@ -6010,7 +6054,8 @@ class RuntimeService:
 
     def list_files(self, payload: dict[str, Any]) -> dict[str, Any]:
         target_path = self._validate_abs_path(payload.get("path"))
-        self._assert_allowed_file_path(target_path)
+        restricted_roots = self._resolve_restricted_file_roots(payload)
+        self._assert_allowed_file_path(target_path, restricted_roots=restricted_roots)
         show_hidden = bool(payload.get("showHidden", False))
         raw_max = payload.get("maxEntries", 200)
         if not isinstance(raw_max, int) or isinstance(raw_max, bool):
@@ -6070,7 +6115,8 @@ class RuntimeService:
 
     def read_file(self, payload: dict[str, Any]) -> dict[str, Any]:
         target_path = self._validate_abs_path(payload.get("path"))
-        self._assert_allowed_file_path(target_path)
+        restricted_roots = self._resolve_restricted_file_roots(payload)
+        self._assert_allowed_file_path(target_path, restricted_roots=restricted_roots)
 
         if not os.path.exists(target_path):
             raise BridgeRequestError(404, f"File not found: {target_path}")

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import path from "node:path";
 import type { Context } from "hono";
 import { z } from "zod";
 import {
@@ -10,6 +11,7 @@ import {
   RuntimeBridgeError,
   canScopeMutate,
   isBuildTimePublicEnvKey,
+  isHostAdminAction,
   isSlugAllowedForToken,
   redactSecrets,
   redactStructuredValue,
@@ -1251,9 +1253,17 @@ export interface McpGatewayDeps {
   bridge: RuntimeBridge;
   executor: AppExecutor;
   transportOptions: TransportContextOptions;
+  appsRoot?: string | undefined;
   mcpDeployGraceMs?: number | undefined;
   sessions?: McpSessionStore | undefined;
   notifier?: NotificationService | undefined;
+}
+
+function isPathWithinDir(candidatePath: string, baseDir: string): boolean {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedCandidate = path.resolve(candidatePath);
+  const rel = path.relative(resolvedBase, resolvedCandidate);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
 function buildActiveHttpsDashboardUrl(store: RegistryStore): string | null {
@@ -1403,7 +1413,7 @@ export async function enforceMcpBoundary(
 }
 
 export function createMcpPostHandler(deps: McpGatewayDeps) {
-  const { store, bridge, executor, transportOptions } = deps;
+  const { store, bridge, executor, transportOptions, appsRoot } = deps;
   const deployGraceMs = deps.mcpDeployGraceMs ?? DEFAULT_MCP_DEPLOY_GRACE_MS;
 
   function checkSlugAccess(
@@ -1427,6 +1437,84 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
     );
   }
 
+  function checkHostToolAccess(
+    token: McpTokenRecord,
+    toolName: string,
+  ): ReturnType<typeof toolErr> | null {
+    if (token.allowedSlugs.length === 0) {
+      return null;
+    }
+    store.recordAudit({
+      actor: "agent",
+      actorTokenId: token.id,
+      action: "mcp.blocked_app_scope",
+      targetSlug: null,
+      summary: `Blocked app-locked AI pass "${token.name}" from running host tool ${toolName} (allowed apps: ${token.allowedSlugs.join(", ")})`,
+      riskLevel: "high",
+    });
+    return toolErr(
+      `Permission denied: visitor pass "${token.name}" is locked to [${token.allowedSlugs.join(", ")}] and cannot run host-level tool "${toolName}".`,
+    );
+  }
+
+  function resolveFileReadRestrictions(
+    token: McpTokenRecord,
+    targetPath: string,
+    toolName: "list_files" | "read_file",
+  ):
+    | { ok: true; restrictToSlugs?: string[]; restrictToAppsRoot?: boolean }
+    | { ok: false; error: ReturnType<typeof toolErr> } {
+    if (token.allowedSlugs.length > 0) {
+      if (appsRoot) {
+        const resolvedAppsRoot = path.resolve(appsRoot);
+        const withinAllowedApp = token.allowedSlugs.some((slug) =>
+          isPathWithinDir(targetPath, path.join(resolvedAppsRoot, slug)),
+        );
+        if (!withinAllowedApp) {
+          store.recordAudit({
+            actor: "agent",
+            actorTokenId: token.id,
+            action: "mcp.blocked_app_scope",
+            targetSlug: null,
+            summary: `Blocked app-locked AI pass "${token.name}" from running ${toolName} outside allowed app folders (${token.allowedSlugs.join(", ")})`,
+            riskLevel: "high",
+          });
+          return {
+            ok: false,
+            error: toolErr(
+              `Permission denied: visitor pass "${token.name}" is locked to [${token.allowedSlugs.join(", ")}] and can only access files inside those app folders.`,
+            ),
+          };
+        }
+      }
+      return { ok: true, restrictToSlugs: token.allowedSlugs };
+    }
+
+    const canReadHostRoots =
+      token.scope === "auto-approve" || token.scope === "host-admin";
+    if (!canReadHostRoots) {
+      if (appsRoot && !isPathWithinDir(targetPath, appsRoot)) {
+        store.recordAudit({
+          actor: "agent",
+          actorTokenId: token.id,
+          action: "mcp.blocked_host_scope",
+          targetSlug: null,
+          summary: `Blocked ${token.scope} AI pass "${token.name}" from running ${toolName} outside apps root`,
+          riskLevel: "high",
+        });
+        return {
+          ok: false,
+          error: toolErr(
+            `Permission denied: "${token.scope}" passes can only read or list files inside the apps directory. Reading host folders (/srv, /opt/apps, /tmp/vpsagent-work) requires an "auto-approve" or "host-admin" pass.`,
+          ),
+        };
+      }
+      return { ok: true, restrictToAppsRoot: true };
+    }
+
+    return { ok: true };
+  }
+
   async function handleMutation(
     token: McpTokenRecord,
     input: {
@@ -1438,6 +1526,12 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
       run: () => Promise<unknown>;
     },
   ) {
+    if (isHostAdminAction(input.action) || !input.targetSlug) {
+      const hostDenied = checkHostToolAccess(token, input.action);
+      if (hostDenied) {
+        return hostDenied;
+      }
+    }
     if (input.targetSlug) {
       const denied = checkSlugAccess(token, input.targetSlug, input.action);
       if (denied) {
@@ -2035,9 +2129,12 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
               : undefined;
           const approvals = store
             .listApprovals(status ? { status, limit: 50 } : { limit: 50 })
-            .filter(
-              (a) =>
-                !a.targetSlug || isSlugAllowedForToken(token, a.targetSlug),
+            .filter((a) =>
+              token.allowedSlugs.length > 0
+                ? Boolean(
+                    a.targetSlug && isSlugAllowedForToken(token, a.targetSlug),
+                  )
+                : true,
             );
           callResult = toolOk({ approvals });
           break;
@@ -2406,6 +2503,17 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
             typeof args.targetSlug === "string" && args.targetSlug.trim()
               ? validateAppSlug(args.targetSlug.trim())
               : undefined;
+          if (targetSlug) {
+            const denied = checkSlugAccess(
+              token,
+              targetSlug,
+              "get_audit_history",
+            );
+            if (denied) {
+              callResult = denied;
+              break;
+            }
+          }
           const limit =
             typeof args.limit === "number"
               ? Math.min(Math.max(Math.trunc(args.limit), 1), 200)
@@ -2414,6 +2522,9 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
             limit,
             ...(query ? { query } : {}),
             ...(targetSlug ? { targetSlug } : {}),
+            ...(token.allowedSlugs.length > 0
+              ? { allowedSlugs: token.allowedSlugs }
+              : {}),
           });
           callResult = toolOk({ events });
           break;
@@ -2489,6 +2600,15 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
 
         case "list_files": {
           const targetPath = z.string().trim().min(1).max(1024).parse(args.path);
+          const restriction = resolveFileReadRestrictions(
+            token,
+            targetPath,
+            "list_files",
+          );
+          if (!restriction.ok) {
+            callResult = restriction.error;
+            break;
+          }
           const res = await bridge.listHostFiles({
             path: targetPath,
             showHidden:
@@ -2499,6 +2619,12 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
               typeof args.maxEntries === "number"
                 ? Math.min(Math.max(Math.trunc(args.maxEntries), 1), 500)
                 : undefined,
+            ...(restriction.restrictToAppsRoot
+              ? { restrictToAppsRoot: true }
+              : {}),
+            ...(restriction.restrictToSlugs
+              ? { restrictToSlugs: restriction.restrictToSlugs }
+              : {}),
           });
           callResult = toolOk(res);
           break;
@@ -2506,6 +2632,15 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
 
         case "read_file": {
           const targetPath = z.string().trim().min(1).max(1024).parse(args.path);
+          const restriction = resolveFileReadRestrictions(
+            token,
+            targetPath,
+            "read_file",
+          );
+          if (!restriction.ok) {
+            callResult = restriction.error;
+            break;
+          }
           const res = await bridge.readHostFile({
             path: targetPath,
             startLine:
@@ -2520,6 +2655,12 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
               typeof args.maxBytes === "number"
                 ? Math.min(Math.max(Math.trunc(args.maxBytes), 256), 131072)
                 : undefined,
+            ...(restriction.restrictToAppsRoot
+              ? { restrictToAppsRoot: true }
+              : {}),
+            ...(restriction.restrictToSlugs
+              ? { restrictToSlugs: restriction.restrictToSlugs }
+              : {}),
           });
           callResult = toolOk(res);
           break;
@@ -2552,6 +2693,11 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
         }
 
         case "list_services": {
+          const hostDenied = checkHostToolAccess(token, "list_services");
+          if (hostDenied) {
+            callResult = hostDenied;
+            break;
+          }
           const res = await bridge.listHostServices({
             filter: typeof args.filter === "string" ? args.filter : undefined,
             state:
@@ -2570,6 +2716,11 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
         }
 
         case "manage_service": {
+          const hostDenied = checkHostToolAccess(token, "manage_service");
+          if (hostDenied) {
+            callResult = hostDenied;
+            break;
+          }
           const input = ManageHostServiceInputSchema.parse(args);
           if (input.action === "status") {
             const res = await bridge.manageHostService(input);

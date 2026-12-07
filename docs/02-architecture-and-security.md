@@ -95,13 +95,18 @@ Every app deployed through VPSAgent (whether from a Docker image or a GitHub rep
 
 Every AI key you create is a **Visitor Pass** with one of five permission levels, plus an optional list of **allowed app slugs** (`allowedSlugs`) so you can restrict an AI to specific apps only.
 
-| Visitor Pass Level | Read / Inspect | App Deploy / Restart / Env / Domain | Delete App | Host Admin (`run_host_command`, `write_file`, `manage_service`, `docker_cleanup`, `delete_file`) |
-| :--- | :---: | :---: | :---: | :---: |
-| **`read-only`** | Allowed | Blocked | Blocked | Blocked |
-| **`approval-required`** *(Recommended)* | Allowed | Queued for 1-click Approval | Queued for 1-click Approval | Queued for 1-click Approval |
-| **`safe-auto-deploy`** | Allowed | Runs immediately | Queued for 1-click Approval | Queued for 1-click Approval |
-| **`auto-approve`** | Allowed | Runs immediately | Runs immediately | Queued for 1-click Approval |
-| **`host-admin`** | Allowed | Runs immediately | Runs immediately | Runs immediately |
+| Visitor Pass Level | Read / Inspect (Apps Root) | Read Host Folders (`/srv`, `/opt/apps`, `/tmp/vpsagent-work`) | App Deploy / Restart / Env / Domain | Delete App | Host Admin (`run_host_command`, `write_file`, `manage_service`, `docker_cleanup`, `delete_file`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`read-only`** | Allowed | Blocked | Blocked | Blocked | Blocked |
+| **`approval-required`** *(Recommended)* | Allowed | Blocked | Queued for 1-click Approval | Queued for 1-click Approval | Queued for 1-click Approval |
+| **`safe-auto-deploy`** | Allowed | Blocked | Runs immediately | Queued for 1-click Approval | Queued for 1-click Approval |
+| **`auto-approve`** | Allowed | Allowed | Runs immediately | Runs immediately | Queued for 1-click Approval |
+| **`host-admin`** | Allowed | Allowed | Runs immediately | Runs immediately | Runs immediately |
+
+**App-Locked Passes (`allowedSlugs` non-empty):**
+- Denied **all** host-level tools (`run_host_command`, `write_file`, `delete_file`, `manage_service`, `docker_cleanup`, and `list_services`), even if created with `host-admin` scope.
+- `read_file` and `list_files` are restricted strictly to the allowed apps' own directories (enforced with symlink-resolving `realpath` checks in the Host Runtime Bridge).
+- `get_audit_history` and `list_approvals` only return records belonging to the pass's allowed apps (excluding global host events and other apps).
 
 ```mermaid
 flowchart TD

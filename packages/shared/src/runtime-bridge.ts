@@ -522,6 +522,8 @@ export interface RuntimeListFilesInput {
   path: string;
   showHidden?: boolean | undefined;
   maxEntries?: number | undefined;
+  restrictToAppsRoot?: boolean | undefined;
+  restrictToSlugs?: string[] | undefined;
 }
 
 export interface RuntimeReadFileInput {
@@ -529,6 +531,8 @@ export interface RuntimeReadFileInput {
   startLine?: number | undefined;
   endLine?: number | undefined;
   maxBytes?: number | undefined;
+  restrictToAppsRoot?: boolean | undefined;
+  restrictToSlugs?: string[] | undefined;
 }
 
 export interface RuntimeWriteFileInput {
@@ -1210,6 +1214,10 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       input.maxEntries !== undefined
         ? z.number().int().min(1).max(500).parse(input.maxEntries)
         : undefined;
+    const restrictToSlugs =
+      input.restrictToSlugs && input.restrictToSlugs.length > 0
+        ? input.restrictToSlugs.map((slug) => validateAppSlug(slug))
+        : undefined;
     const raw = await this.requestJson(
       "POST",
       "/v1/host/files/list",
@@ -1219,6 +1227,8 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
           ? { showHidden: Boolean(input.showHidden) }
           : {}),
         ...(maxEntries !== undefined ? { maxEntries } : {}),
+        ...(input.restrictToAppsRoot ? { restrictToAppsRoot: true } : {}),
+        ...(restrictToSlugs ? { restrictToSlugs } : {}),
       },
       SHORT_TIMEOUT_MS,
     );
@@ -1241,6 +1251,10 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       input.maxBytes !== undefined
         ? z.number().int().min(256).max(131072).parse(input.maxBytes)
         : undefined;
+    const restrictToSlugs =
+      input.restrictToSlugs && input.restrictToSlugs.length > 0
+        ? input.restrictToSlugs.map((slug) => validateAppSlug(slug))
+        : undefined;
     const raw = await this.requestJson(
       "POST",
       "/v1/host/files/read",
@@ -1249,6 +1263,8 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
         ...(startLine !== undefined ? { startLine } : {}),
         ...(endLine !== undefined ? { endLine } : {}),
         ...(maxBytes !== undefined ? { maxBytes } : {}),
+        ...(input.restrictToAppsRoot ? { restrictToAppsRoot: true } : {}),
+        ...(restrictToSlugs ? { restrictToSlugs } : {}),
       },
       SHORT_TIMEOUT_MS,
     );

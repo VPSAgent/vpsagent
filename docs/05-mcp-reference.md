@@ -32,10 +32,10 @@ All 14 tools below are available to **every** Visitor Pass scope, including `rea
 | `inspect_app` | Inspect live container health, Locked Apartment security compliance, masked env variable names, missing `.env.example` keys, and `envSettingsUrl`. | `slug: string` *(required)*, `probeHttp?: boolean` (default `false`), `probePath?: string` (default `"/"`) |
 | `list_approvals` | List pending and recent approval requests in the dashboard queue. | `status?: "pending" \| "approved" \| "rejected" \| "executed" \| "failed"` |
 | `wait_for_approval` | Wait up to 60s for a queued human approval request to be decided and executed. | `approvalId: string` *(required)*, `timeoutSeconds?: integer` (`1..60`, default `30`) |
-| `get_audit_history` | Search and read recent activity and audit history. | `query?: string`, `targetSlug?: string`, `limit?: integer` (`1..200`, default `50`) |
-| `list_files` | List files and folders inside a directory on the VPS host. | `path: string` *(required)*, `showHidden?: boolean` (default `false`), `maxEntries?: integer` (`1..500`, default `200`) |
-| `read_file` | Read a text file on the VPS host (`.env`, private keys, and DB files are blocked; embedded secrets are redacted). | `path: string` *(required)*, `startLine?: integer` (default `1`), `endLine?: integer`, `maxBytes?: integer` (`256..131072`, default `65536`) |
-| `list_services` | List systemd background services on the VPS host. | `filter?: string`, `state?: "all" \| "running" \| "failed"` (default `"all"`), `limit?: integer` (`1..300`, default `100`) |
+| `get_audit_history` | Search and read recent activity and audit history (app-locked passes only see events for their `allowedSlugs` and cannot query other apps or global events). | `query?: string`, `targetSlug?: string`, `limit?: integer` (`1..200`, default `50`) |
+| `list_files` | List files and folders inside allowed directories on the VPS host (app-locked passes are restricted to their own app folders; unlocked `read-only` / `approval-required` / `safe-auto-deploy` passes are restricted to the apps root; `/srv`, `/opt/apps`, and `/tmp/vpsagent-work` require `auto-approve` or `host-admin`; enforced with `realpath` symlink checks in the Runtime Bridge). | `path: string` *(required)*, `showHidden?: boolean` (default `false`), `maxEntries?: integer` (`1..500`, default `200`) |
+| `read_file` | Read a text file inside allowed directories on the VPS host (`.env`, private keys, and DB files are blocked; embedded secrets are redacted; same app-lock and scope directory rules as `list_files`, enforced with `realpath` symlink checks). | `path: string` *(required)*, `startLine?: integer` (default `1`), `endLine?: integer`, `maxBytes?: integer` (`256..131072`, default `65536`) |
+| `list_services` | List systemd background services on the VPS host (blocked for app-locked passes). | `filter?: string`, `state?: "all" \| "running" \| "failed"` (default `"all"`), `limit?: integer` (`1..300`, default `100`) |
 
 *(Note: There are 16 read-only tools above; 16 mutating tools follow below — 32 tools total.)*
 
@@ -63,7 +63,7 @@ Blocked for `read-only`. Queued for approval under `approval-required`. Run imme
 
 ## 4. Host Administration Tools (5 Tools)
 
-These tools operate directly on the VPS host. They are blocked for `read-only`, **require human approval** for `approval-required`, `safe-auto-deploy`, and `auto-approve`, and run immediately **only** with a `host-admin` Visitor Pass.
+These tools operate directly on the VPS host. They are **always blocked for app-locked passes** (`allowedSlugs` non-empty) regardless of scope, blocked for `read-only`, **require human approval** for `approval-required`, `safe-auto-deploy`, and `auto-approve`, and run immediately **only** with an unlocked `host-admin` Visitor Pass.
 
 | Tool | Description | Parameters |
 | :--- | :--- | :--- |

@@ -1,0 +1,328 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  RegistryStore,
+  type RuntimeBridge,
+  type RuntimeListFilesInput,
+  type RuntimeReadFileInput,
+} from "@vpsagent/shared";
+import { createVpsAgentApp } from "./app.js";
+
+function createTestHarness() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-scope-"));
+  const appsRoot = path.join(tmp, "apps");
+  const extraRoot = path.join(tmp, "srv");
+  fs.mkdirSync(path.join(appsRoot, "app-a"), { recursive: true });
+  fs.mkdirSync(path.join(appsRoot, "app-b"), { recursive: true });
+  fs.mkdirSync(extraRoot, { recursive: true });
+  fs.writeFileSync(path.join(appsRoot, "app-a", "hello.txt"), "from app-a\n");
+  fs.writeFileSync(path.join(appsRoot, "app-b", "data.db"), "from app-b\n");
+  fs.writeFileSync(path.join(extraRoot, "host.txt"), "from host srv\n");
+
+  const store = new RegistryStore(":memory:");
+  const listCalls: RuntimeListFilesInput[] = [];
+  const readCalls: RuntimeReadFileInput[] = [];
+  let hostOpsCalled = 0;
+
+  const bridge = {
+    async health() {
+      return { ok: true, service: "mock-bridge" };
+    },
+    async listHostFiles(input: RuntimeListFilesInput) {
+      listCalls.push(input);
+      return {
+        path: input.path,
+        entries: [],
+        truncated: false,
+      };
+    },
+    async readHostFile(input: RuntimeReadFileInput) {
+      readCalls.push(input);
+      return {
+        path: input.path,
+        content: "ok",
+        sizeBytes: 2,
+        totalLines: 1,
+        startLine: 1,
+        endLine: 1,
+        truncated: false,
+      };
+    },
+    async listHostServices() {
+      hostOpsCalled += 1;
+      return { services: [], truncated: false };
+    },
+    async manageHostService() {
+      hostOpsCalled += 1;
+      return {
+        ok: true,
+        service: "nginx",
+        action: "status",
+        activeState: "active",
+        output: "active",
+      };
+    },
+    async runHostCommand() {
+      hostOpsCalled += 1;
+      return {
+        exitCode: 0,
+        stdout: "ok",
+        stderr: "",
+        durationMs: 1,
+        truncated: false,
+      };
+    },
+    async writeHostFile() {
+      hostOpsCalled += 1;
+      return { ok: true, path: "/tmp/x", bytesWritten: 1, appended: false };
+    },
+    async deleteHostFile() {
+      hostOpsCalled += 1;
+      return { ok: true, path: "/tmp/x", deletedType: "file" };
+    },
+    async dockerCleanup() {
+      hostOpsCalled += 1;
+      return { ok: true, output: "", reclaimedSummary: "0B" };
+    },
+  } as unknown as RuntimeBridge;
+
+  const { app } = createVpsAgentApp({
+    store,
+    bridge,
+    appsRoot,
+    sessionSecret: "scope-session-secret-32-bytes-ok!",
+    claimToken: "scope-claim-token",
+    trustProxy: true,
+    isLocalListener: false,
+    defaultPeerIp: "172.18.0.2",
+  });
+  store.updateSetupState({
+    domain: "vps.example.com",
+    httpsActive: true,
+    tlsStatus: "active",
+  });
+
+  return {
+    tmp,
+    appsRoot,
+    extraRoot,
+    store,
+    app,
+    listCalls,
+    readCalls,
+    getHostOpsCalled: () => hostOpsCalled,
+  };
+}
+
+async function mcpCall(
+  app: ReturnType<typeof createVpsAgentApp>["app"],
+  rawToken: string,
+  name: string,
+  args: Record<string, unknown>,
+) {
+  const res = await app.request("https://vps.example.com/mcp", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${rawToken}`,
+      host: "vps.example.com",
+      "x-forwarded-proto": "https",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name, arguments: args },
+    }),
+  });
+  expect(res.status).toBe(200);
+  const rpc = (await res.json()) as {
+    result: { content: Array<{ text: string }>; isError?: boolean };
+  };
+  return {
+    isError: Boolean(rpc.result.isError),
+    text: rpc.result.content[0]?.text ?? "",
+  };
+}
+
+describe("Fix 2: read-only & app-locked scope boundaries", () => {
+  it("blocks app-locked passes (even host-admin) from all host tools and logs mcp.blocked_app_scope", async () => {
+    const h = createTestHarness();
+    try {
+      const { record, rawToken } = h.store.createMcpToken({
+        name: "App A Admin",
+        scope: "host-admin",
+        allowedSlugs: ["app-a"],
+      });
+
+      const hostTools: Array<[string, Record<string, unknown>]> = [
+        ["run_host_command", { command: "id" }],
+        ["write_file", { path: path.join(h.appsRoot, "app-a", "x.txt"), content: "hi" }],
+        ["delete_file", { path: path.join(h.appsRoot, "app-a", "hello.txt") }],
+        ["manage_service", { service: "nginx", action: "restart" }],
+        ["manage_service", { service: "nginx", action: "status" }],
+        ["docker_cleanup", {}],
+        ["list_services", {}],
+      ];
+
+      for (const [tool, args] of hostTools) {
+        const res = await mcpCall(h.app, rawToken, tool, args);
+        expect(res.isError, `expected ${tool} to be blocked`).toBe(true);
+        expect(res.text).toMatch(/Permission denied/i);
+      }
+
+      expect(h.getHostOpsCalled()).toBe(0);
+      expect(h.store.listApprovals()).toHaveLength(0);
+
+      const audits = h.store.listAuditEvents({ limit: 50 });
+      const blockedEvents = audits.filter(
+        (e) => e.action === "mcp.blocked_app_scope" && e.actorTokenId === record.id,
+      );
+      expect(blockedEvents.length).toBe(hostTools.length);
+    } finally {
+      h.store.close();
+      fs.rmSync(h.tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("restricts read_file and list_files for app-locked passes to their own app folders and forwards restrictToSlugs to the bridge", async () => {
+    const h = createTestHarness();
+    try {
+      const { rawToken } = h.store.createMcpToken({
+        name: "App A Reader",
+        scope: "auto-approve",
+        allowedSlugs: ["app-a"],
+      });
+
+      // Reading own app is allowed and passes restrictToSlugs
+      const ownRead = await mcpCall(h.app, rawToken, "read_file", {
+        path: path.join(h.appsRoot, "app-a", "hello.txt"),
+      });
+      expect(ownRead.isError).toBe(false);
+      expect(h.readCalls.at(-1)?.restrictToSlugs).toEqual(["app-a"]);
+
+      const ownList = await mcpCall(h.app, rawToken, "list_files", {
+        path: path.join(h.appsRoot, "app-a"),
+      });
+      expect(ownList.isError).toBe(false);
+      expect(h.listCalls.at(-1)?.restrictToSlugs).toEqual(["app-a"]);
+
+      // Reading app-b, apps root itself, or host folder is blocked
+      for (const forbiddenPath of [
+        path.join(h.appsRoot, "app-b", "data.db"),
+        h.appsRoot,
+        path.join(h.extraRoot, "host.txt"),
+      ]) {
+        const res = await mcpCall(h.app, rawToken, "read_file", {
+          path: forbiddenPath,
+        });
+        expect(res.isError).toBe(true);
+        expect(res.text).toMatch(/Permission denied/i);
+
+        const listRes = await mcpCall(h.app, rawToken, "list_files", {
+          path: forbiddenPath,
+        });
+        expect(listRes.isError).toBe(true);
+        expect(listRes.text).toMatch(/Permission denied/i);
+      }
+    } finally {
+      h.store.close();
+      fs.rmSync(h.tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("restricts unlocked non-privileged passes to appsRoot while allowing auto-approve/host-admin to read host roots", async () => {
+    const h = createTestHarness();
+    try {
+      const readOnly = h.store.createMcpToken({
+        name: "RO",
+        scope: "read-only",
+      });
+      const safeAuto = h.store.createMcpToken({
+        name: "SafeAuto",
+        scope: "safe-auto-deploy",
+      });
+      const autoApprove = h.store.createMcpToken({
+        name: "AutoApprove",
+        scope: "auto-approve",
+      });
+
+      // read-only & safe-auto-deploy can read under appsRoot with restrictToAppsRoot: true
+      for (const tok of [readOnly.rawToken, safeAuto.rawToken]) {
+        const okRes = await mcpCall(h.app, tok, "read_file", {
+          path: path.join(h.appsRoot, "app-a", "hello.txt"),
+        });
+        expect(okRes.isError).toBe(false);
+        expect(h.readCalls.at(-1)?.restrictToAppsRoot).toBe(true);
+
+        const deniedRes = await mcpCall(h.app, tok, "read_file", {
+          path: path.join(h.extraRoot, "host.txt"),
+        });
+        expect(deniedRes.isError).toBe(true);
+        expect(deniedRes.text).toMatch(/auto-approve.*host-admin/i);
+      }
+
+      // auto-approve can read outside appsRoot (no restrictToAppsRoot)
+      const hostRes = await mcpCall(h.app, autoApprove.rawToken, "read_file", {
+        path: path.join(h.extraRoot, "host.txt"),
+      });
+      expect(hostRes.isError).toBe(false);
+      expect(h.readCalls.at(-1)?.restrictToAppsRoot).toBeUndefined();
+    } finally {
+      h.store.close();
+      fs.rmSync(h.tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("filters get_audit_history to allowedSlugs (excluding global and other apps) and rejects disallowed targetSlug", async () => {
+    const h = createTestHarness();
+    try {
+      h.store.recordAudit({
+        actor: "user",
+        action: "app.deploy",
+        targetSlug: "app-a",
+        summary: "Deployed app-a",
+        riskLevel: "low",
+      });
+      h.store.recordAudit({
+        actor: "user",
+        action: "app.deploy",
+        targetSlug: "app-b",
+        summary: "Deployed app-b",
+        riskLevel: "low",
+      });
+      h.store.recordAudit({
+        actor: "user",
+        action: "host.exec",
+        targetSlug: null,
+        summary: "Global host event",
+        riskLevel: "high",
+      });
+
+      const { rawToken } = h.store.createMcpToken({
+        name: "App A Audit",
+        scope: "read-only",
+        allowedSlugs: ["app-a"],
+      });
+
+      const hist = await mcpCall(h.app, rawToken, "get_audit_history", {});
+      expect(hist.isError).toBe(false);
+      const events = (
+        JSON.parse(hist.text) as { events: Array<{ targetSlug: string | null }> }
+      ).events;
+      expect(events.length).toBeGreaterThan(0);
+      expect(events.every((e) => e.targetSlug === "app-a")).toBe(true);
+
+      const denied = await mcpCall(h.app, rawToken, "get_audit_history", {
+        targetSlug: "app-b",
+      });
+      expect(denied.isError).toBe(true);
+      expect(denied.text).toMatch(/Permission denied/i);
+    } finally {
+      h.store.close();
+      fs.rmSync(h.tmp, { recursive: true, force: true });
+    }
+  });
+});

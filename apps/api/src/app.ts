@@ -688,6 +688,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       bridge,
       executor,
       transportOptions,
+      appsRoot: options.appsRoot,
       mcpDeployGraceMs: options.mcpDeployGraceMs,
       sessions: mcpSessions,
       notifier,

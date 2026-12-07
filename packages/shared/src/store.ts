@@ -1801,20 +1801,38 @@ export class RegistryStore {
   listAuditEvents(options?: {
     limit?: number;
     targetSlug?: string;
+    allowedSlugs?: string[];
     query?: string;
   }): AuditEvent[] {
     const limit = Math.min(Math.max(options?.limit ?? 100, 1), 500);
-    const rows = options?.targetSlug
-      ? (this.db
-          .prepare(
-            "SELECT * FROM audit_events WHERE target_slug = ? ORDER BY created_at DESC LIMIT ?",
-          )
-          .all(options.targetSlug, limit) as unknown as AuditRow[])
-      : (this.db
-          .prepare(
-            "SELECT * FROM audit_events ORDER BY created_at DESC LIMIT ?",
-          )
-          .all(limit) as unknown as AuditRow[]);
+    let rows: AuditRow[];
+    if (options?.targetSlug) {
+      if (
+        options.allowedSlugs &&
+        options.allowedSlugs.length > 0 &&
+        !options.allowedSlugs.includes(options.targetSlug)
+      ) {
+        return [];
+      }
+      rows = this.db
+        .prepare(
+          "SELECT * FROM audit_events WHERE target_slug = ? ORDER BY created_at DESC LIMIT ?",
+        )
+        .all(options.targetSlug, limit) as unknown as AuditRow[];
+    } else if (options?.allowedSlugs && options.allowedSlugs.length > 0) {
+      const placeholders = options.allowedSlugs.map(() => "?").join(", ");
+      rows = this.db
+        .prepare(
+          `SELECT * FROM audit_events WHERE target_slug IN (${placeholders}) ORDER BY created_at DESC LIMIT ?`,
+        )
+        .all(...options.allowedSlugs, limit) as unknown as AuditRow[];
+    } else {
+      rows = this.db
+        .prepare(
+          "SELECT * FROM audit_events ORDER BY created_at DESC LIMIT ?",
+        )
+        .all(limit) as unknown as AuditRow[];
+    }
 
     const events = rows.map((row) =>
       AuditEventSchema.parse({

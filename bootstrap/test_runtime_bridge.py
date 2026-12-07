@@ -5230,6 +5230,86 @@ sys.exit(0)
                 vite_df.index("RUN npm run build"),
             )
 
+    def test_file_scope_restrictions_and_symlink_realpath_enforcement(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vpsagent-file-scope-") as tmp:
+            apps_root = os.path.join(tmp, "apps")
+            extra_root = os.path.join(tmp, "srv")
+            caddy_dir = os.path.join(tmp, "caddy")
+            os.makedirs(os.path.join(apps_root, "app-a"), exist_ok=True)
+            os.makedirs(os.path.join(apps_root, "app-b"), exist_ok=True)
+            os.makedirs(extra_root, exist_ok=True)
+            os.makedirs(caddy_dir, exist_ok=True)
+
+            Path(os.path.join(apps_root, "app-a", "ok.txt")).write_text(
+                "app-a content\n", encoding="utf-8"
+            )
+            Path(os.path.join(apps_root, "app-b", "data.db")).write_text(
+                "app-b private data\n", encoding="utf-8"
+            )
+            Path(os.path.join(extra_root, "host.txt")).write_text(
+                "host srv data\n", encoding="utf-8"
+            )
+            # Symlink inside app-a pointing to app-b and to extra_root
+            symlink_to_b = os.path.join(apps_root, "app-a", "escape-b")
+            os.symlink(os.path.join(apps_root, "app-b", "data.db"), symlink_to_b)
+            symlink_to_srv = os.path.join(apps_root, "app-a", "escape-srv")
+            os.symlink(os.path.join(extra_root, "host.txt"), symlink_to_srv)
+            symlink_dir_to_b = os.path.join(apps_root, "app-a", "dir-b")
+            os.symlink(os.path.join(apps_root, "app-b"), symlink_dir_to_b)
+
+            svc = rb.RuntimeService(
+                apps_root=apps_root,
+                caddy_apps_dir=caddy_dir,
+                caddy_container="vpsagent-caddy",
+                runtime_token="secret-token-for-unit-test-1234",
+                allowed_file_roots=[apps_root, extra_root],
+            )
+
+            # restrictToSlugs allows own file and directory
+            res = svc.read_file(
+                {
+                    "path": os.path.join(apps_root, "app-a", "ok.txt"),
+                    "restrictToSlugs": ["app-a"],
+                }
+            )
+            self.assertIn("app-a content", res["content"])
+            listed = svc.list_files(
+                {
+                    "path": os.path.join(apps_root, "app-a"),
+                    "restrictToSlugs": ["app-a"],
+                }
+            )
+            self.assertEqual(listed["path"], os.path.join(apps_root, "app-a"))
+
+            # restrictToSlugs blocks other app, host root, and symlink escapes
+            for bad_path in (
+                os.path.join(apps_root, "app-b", "data.db"),
+                os.path.join(extra_root, "host.txt"),
+                symlink_to_b,
+                symlink_to_srv,
+            ):
+                with self.assertRaises(rb.BridgeRequestError) as ctx:
+                    svc.read_file({"path": bad_path, "restrictToSlugs": ["app-a"]})
+                self.assertEqual(ctx.exception.status_code, 403)
+
+            with self.assertRaises(rb.BridgeRequestError) as ctx:
+                svc.list_files({"path": symlink_dir_to_b, "restrictToSlugs": ["app-a"]})
+            self.assertEqual(ctx.exception.status_code, 403)
+
+            # restrictToAppsRoot allows apps_root but blocks extra_root and symlink into extra_root
+            ok_any_app = svc.read_file(
+                {
+                    "path": os.path.join(apps_root, "app-b", "data.db"),
+                    "restrictToAppsRoot": True,
+                }
+            )
+            self.assertIn("app-b private data", ok_any_app["content"])
+
+            for bad_path in (os.path.join(extra_root, "host.txt"), symlink_to_srv):
+                with self.assertRaises(rb.BridgeRequestError) as ctx:
+                    svc.read_file({"path": bad_path, "restrictToAppsRoot": True})
+                self.assertEqual(ctx.exception.status_code, 403)
+
 
 if __name__ == "__main__":
     unittest.main()
