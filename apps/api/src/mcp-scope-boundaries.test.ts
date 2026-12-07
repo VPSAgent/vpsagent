@@ -865,4 +865,101 @@ describe("Fix 2: read-only & app-locked scope boundaries", () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("uses the host apps directory reported by the bridge on custom installs where host and container mount paths differ", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-custom-root-"));
+    const store = new RegistryStore(":memory:");
+    const readCalls: RuntimeReadFileInput[] = [];
+    const listCalls: RuntimeListFilesInput[] = [];
+    const customHostAppsRoot = "/data/vpsagent/apps";
+    const containerMountAppsRoot = "/var/lib/vpsagent/apps";
+    try {
+      const bridge = {
+        async health() {
+          return {
+            ok: true,
+            service: "mock-bridge",
+            hostAdminEnabled: false,
+            appsRoot: customHostAppsRoot,
+          };
+        },
+        async listHostFiles(input: RuntimeListFilesInput) {
+          listCalls.push(input);
+          return { path: input.path, entries: [], truncated: false };
+        },
+        async readHostFile(input: RuntimeReadFileInput) {
+          readCalls.push(input);
+          return {
+            path: input.path,
+            content: "from custom host root\n",
+            sizeBytes: 22,
+            totalLines: 1,
+            startLine: 1,
+            endLine: 1,
+            truncated: false,
+          };
+        },
+      } as unknown as RuntimeBridge;
+
+      const { app } = createVpsAgentApp({
+        store,
+        bridge,
+        appsRoot: containerMountAppsRoot,
+        sessionSecret: "custom-root-session-secret-32-ok",
+        claimToken: "custom-root-claim",
+        trustProxy: true,
+        isLocalListener: false,
+        defaultPeerIp: "172.18.0.2",
+      });
+      store.updateSetupState({
+        claimed: true,
+        domain: "vps.example.com",
+        httpsActive: true,
+        tlsStatus: "active",
+      });
+
+      const locked = store.createMcpToken({
+        name: "Blog Custom Root",
+        scope: "read-only",
+        allowedSlugs: ["blog"],
+      });
+      const unlockedRo = store.createMcpToken({
+        name: "Unlocked RO Custom Root",
+        scope: "read-only",
+      });
+
+      // Valid host paths under customHostAppsRoot succeed
+      const okList = await mcpCall(app, locked.rawToken, "list_files", {
+        path: `${customHostAppsRoot}/blog/data`,
+      });
+      expect(okList.isError).toBe(false);
+      expect(listCalls.at(-1)?.restrictToSlugs).toEqual(["blog"]);
+
+      const okRead = await mcpCall(app, locked.rawToken, "read_file", {
+        path: `${customHostAppsRoot}/blog/data/post.md`,
+      });
+      expect(okRead.isError).toBe(false);
+      expect(readCalls.at(-1)?.restrictToSlugs).toEqual(["blog"]);
+
+      const okUnlockedRead = await mcpCall(app, unlockedRo.rawToken, "read_file", {
+        path: `${customHostAppsRoot}/billing/data/info.txt`,
+      });
+      expect(okUnlockedRead.isError).toBe(false);
+      expect(readCalls.at(-1)?.restrictToAppsRoot).toBe(true);
+
+      // Disallowed app or container-only path is still rejected
+      const deniedOtherApp = await mcpCall(app, locked.rawToken, "read_file", {
+        path: `${customHostAppsRoot}/billing/data/customers.csv`,
+      });
+      expect(deniedOtherApp.isError).toBe(true);
+
+      const deniedOutside = await mcpCall(app, unlockedRo.rawToken, "read_file", {
+        path: "/srv/other/file.txt",
+      });
+      expect(deniedOutside.isError).toBe(true);
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

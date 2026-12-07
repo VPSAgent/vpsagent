@@ -24,6 +24,8 @@ function startServerFromEnv(): void {
     process.env.VPSAGENT_DB_PATH?.trim() || "/var/lib/vpsagent/data/registry.db";
   const appsRoot =
     process.env.VPSAGENT_APPS_ROOT?.trim() || "/var/lib/vpsagent/apps";
+  const hostAppsRoot =
+    process.env.VPSAGENT_HOST_APPS_ROOT?.trim() || undefined;
   const encryptionSecret =
     process.env.VPSAGENT_ENCRYPTION_SECRET?.trim() ||
     process.env.VPSAGENT_SESSION_SECRET?.trim() ||
@@ -85,6 +87,7 @@ function startServerFromEnv(): void {
     store,
     bridge,
     appsRoot,
+    hostAppsRoot,
     sessionSecret,
     claimToken: process.env.VPSAGENT_CLAIM_TOKEN,
     webDistDir: process.env.VPSAGENT_WEB_DIST,
@@ -113,6 +116,7 @@ function startServerFromEnv(): void {
       store,
       bridge,
       appsRoot,
+      hostAppsRoot,
       sessionSecret,
       claimToken: process.env.VPSAGENT_CLAIM_TOKEN,
       webDistDir: process.env.VPSAGENT_WEB_DIST,

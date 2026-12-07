@@ -153,4 +153,102 @@ describe("Fix 5: request body limits and async scrypt password checks", () => {
       store.close();
     }
   });
+
+  it("blocks concurrent first-time claims, rejects old-password logins racing with password rotation, and caps in-flight login bursts", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-auth-race-"));
+    const store = new RegistryStore(":memory:");
+    try {
+      const claimToken = "single-use-race-claim-token";
+      const { app } = createVpsAgentApp({
+        store,
+        bridge: {
+          async health() {
+            return { ok: true, service: "mock-bridge" };
+          },
+        } as unknown as RuntimeBridge,
+        appsRoot: tmp,
+        sessionSecret: "race-session-secret-32-bytes-ok!",
+        claimToken,
+        trustProxy: true,
+        isLocalListener: false,
+        defaultPeerIp: "172.18.0.2",
+      });
+
+      // 1. Overlapping first-time claims: only ONE may succeed (200); the other must get 409
+      const [c1, c2] = await Promise.all([
+        app.request("https://vps.example.com/api/setup/claim", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            host: "vps.example.com",
+            "x-forwarded-proto": "https",
+          },
+          body: JSON.stringify({
+            claimToken,
+            passphrase: "first-owner-password-2026",
+          }),
+        }),
+        app.request("https://vps.example.com/api/setup/claim", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            host: "vps.example.com",
+            "x-forwarded-proto": "https",
+          },
+          body: JSON.stringify({
+            claimToken,
+            passphrase: "second-attacker-password-2026",
+          }),
+        }),
+      ]);
+      expect([c1.status, c2.status].sort()).toEqual([200, 409]);
+      expect(store.verifyAdminPassphrase("first-owner-password-2026")).toBe(true);
+      expect(store.verifyAdminPassphrase("second-attacker-password-2026")).toBe(
+        false,
+      );
+
+      // 2. Old-password login racing with password rotation must NEVER receive a valid session
+      const loginPromise = app.request("https://vps.example.com/api/auth/login", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          host: "vps.example.com",
+          "x-forwarded-proto": "https",
+          "x-forwarded-for": "203.0.113.50",
+        },
+        body: JSON.stringify({ passphrase: "first-owner-password-2026" }),
+      });
+      // Immediately rotate the password while the async login scrypt is in flight
+      store.setAdminPassphrase("rotated-new-password-2026");
+      store.bumpSessionVersion();
+      const racedLogin = await loginPromise;
+      expect(racedLogin.status).toBe(401);
+      expect(racedLogin.headers.get("set-cookie")).toBeNull();
+
+      // 3. Burst of concurrent wrong-password logins from one client is capped at MAX_FAILED_LOGINS (10)
+      const burst = await Promise.all(
+        Array.from({ length: 15 }, () =>
+          app.request("https://vps.example.com/api/auth/login", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              host: "vps.example.com",
+              "x-forwarded-proto": "https",
+              "x-forwarded-for": "203.0.113.99",
+            },
+            body: JSON.stringify({ passphrase: "wrong-guess-password-2026" }),
+          }),
+        ),
+      );
+      const statuses = burst.map((r) => r.status);
+      const authAttempts = statuses.filter((s) => s === 401).length;
+      const rateLimited = statuses.filter((s) => s === 429).length;
+      expect(authAttempts).toBeLessThanOrEqual(10);
+      expect(rateLimited).toBeGreaterThanOrEqual(5);
+      expect(authAttempts + rateLimited).toBe(15);
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

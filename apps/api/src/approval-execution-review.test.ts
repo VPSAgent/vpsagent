@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -592,6 +593,42 @@ describe("Fix 1: exact owner approval review & SHA-256 execution binding", () =>
         expect(surface).not.toContain("attacker.example");
         expect(surface).not.toContain("/srv/pwned");
         expect(surface).not.toContain("super-hidden-tail-9999");
+      }
+
+      // Checksum stored in SQLite must be keyed HMAC-SHA256 (not plain unkeyed SHA-256)
+      const samplePayload = { command: "export secret=guessable-value" };
+      const plainSha = crypto
+        .createHash("sha256")
+        .update(JSON.stringify(samplePayload), "utf8")
+        .digest("hex");
+      const otherStore = new RegistryStore(":memory:", {
+        encryptionSecret: "different-encryption-secret-for-hmac-test",
+      });
+      try {
+        const aprA = store.createApproval({
+          action: "run_host_command",
+          summary: "Run host command",
+          payload: { command: "[REDACTED]" },
+          executionPayload: samplePayload,
+          requestedBy: "Cursor",
+          tokenScope: "approval-required",
+        });
+        const aprB = otherStore.createApproval({
+          action: "run_host_command",
+          summary: "Run host command",
+          payload: { command: "[REDACTED]" },
+          executionPayload: samplePayload,
+          requestedBy: "Cursor",
+          tokenScope: "approval-required",
+        });
+        const macA = store.getApprovalExecutionPayloadSha256(aprA.id);
+        const macB = otherStore.getApprovalExecutionPayloadSha256(aprB.id);
+        expect(macA).toMatch(/^[a-f0-9]{64}$/);
+        expect(macA).not.toBe(plainSha);
+        expect(macB).not.toBe(plainSha);
+        expect(macA).not.toBe(macB);
+      } finally {
+        otherStore.close();
       }
     } finally {
       store.close();

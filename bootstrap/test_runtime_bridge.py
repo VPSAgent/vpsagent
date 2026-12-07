@@ -5570,6 +5570,72 @@ sys.exit(0)
             else:
                 os.environ["VPSAGENT_ENABLE_HOST_ADMIN"] = old_env
 
+    def test_app_directory_symlink_alias_and_cli_set_host_admin(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vpsagent-alias-cli-") as tmp:
+            apps_root = os.path.join(tmp, "apps")
+            caddy_dir = os.path.join(tmp, "caddy", "apps.d")
+            billing_dir = os.path.join(apps_root, "billing")
+            os.makedirs(os.path.join(billing_dir, "data"), exist_ok=True)
+            os.makedirs(caddy_dir, exist_ok=True)
+            billing_file = os.path.join(billing_dir, "data", "customers.csv")
+            Path(billing_file).write_text("alice@billing.example,4242\n", encoding="utf-8")
+
+            # Make apps/blog a symlink alias pointing directly to apps/billing
+            blog_alias = os.path.join(apps_root, "blog")
+            os.symlink(billing_dir, blog_alias)
+
+            svc = rb.RuntimeService(
+                apps_root=apps_root,
+                caddy_apps_dir=caddy_dir,
+                caddy_container="vpsagent-caddy",
+                runtime_token="alias-test-runtime-token-123456",
+                allowed_file_roots=[apps_root],
+            )
+            with self.assertRaises(rb.BridgeRequestError) as cm_read:
+                svc.read_file(
+                    {
+                        "path": os.path.join(blog_alias, "data", "customers.csv"),
+                        "restrictToSlugs": ["blog"],
+                    }
+                )
+            self.assertEqual(cm_read.exception.status_code, 403)
+
+            with self.assertRaises(rb.BridgeRequestError) as cm_list:
+                svc.list_files(
+                    {
+                        "path": os.path.join(blog_alias, "data"),
+                        "restrictToSlugs": ["blog"],
+                    }
+                )
+            self.assertEqual(cm_list.exception.status_code, 403)
+
+            # Verify CLI --set-host-admin on / off atomically updates .env with mode 0600 and refuses symlinks
+            env_file = os.path.join(tmp, ".env")
+            Path(env_file).write_text(
+                "VPSAGENT_RUNTIME_TOKEN=fake_token_keep_me\nVPSAGENT_ENABLE_HOST_ADMIN=false\n",
+                encoding="utf-8",
+            )
+            os.chmod(env_file, 0o600)
+
+            rc_on = rb.main(["--set-host-admin", "on", "--env-file", env_file])
+            self.assertEqual(rc_on, 0)
+            self.assertEqual(stat.S_IMODE(os.stat(env_file).st_mode), 0o600)
+            env_text_on = Path(env_file).read_text(encoding="utf-8")
+            self.assertIn("VPSAGENT_ENABLE_HOST_ADMIN=true\n", env_text_on)
+            self.assertIn("VPSAGENT_RUNTIME_TOKEN=fake_token_keep_me\n", env_text_on)
+
+            rc_off = rb.main(["--set-host-admin", "off", "--env-file", env_file])
+            self.assertEqual(rc_off, 0)
+            self.assertIn(
+                "VPSAGENT_ENABLE_HOST_ADMIN=false\n",
+                Path(env_file).read_text(encoding="utf-8"),
+            )
+
+            env_link = os.path.join(tmp, ".env.link")
+            os.symlink(env_file, env_link)
+            rc_link = rb.main(["--set-host-admin", "on", "--env-file", env_link])
+            self.assertEqual(rc_link, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

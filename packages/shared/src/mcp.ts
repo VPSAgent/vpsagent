@@ -22,14 +22,14 @@ export const HOST_ADMIN_ACTIONS = new Set([
 ]);
 
 export const HOST_ADMIN_ENABLE_COMMAND =
-  "sudo bash ~/vpsagent/bootstrap/install.sh --enable-host-admin";
+  "sudo python3 /var/lib/vpsagent/runtime-bridge.py --set-host-admin on && sudo systemctl restart vpsagent-runtime";
 
 /** Plain-English error explaining why host-admin actions are refused and how the owner turns them on. */
 export function buildHostAdminDisabledError(action?: string): string {
   const actionPrefix = action
     ? `Host administration is turned off on this server, so "${action}" is blocked.`
     : "Host administration is turned off on this server.";
-  return `${actionPrefix} Only the server owner can turn it on from the server itself over SSH by running \`${HOST_ADMIN_ENABLE_COMMAND}\` (or setting VPSAGENT_ENABLE_HOST_ADMIN=true in /var/lib/vpsagent/.env and running \`sudo systemctl restart vpsagent-runtime\`).`;
+  return `${actionPrefix} Only the server owner can turn it on from the server itself over SSH by running \`${HOST_ADMIN_ENABLE_COMMAND}\` (or re-running install.sh with \`--enable-host-admin\`).`;
 }
 
 /** Returns true when an action operates directly on the VPS host rather than an isolated app. */

@@ -200,8 +200,24 @@ export class ApprovalPayloadMismatchError extends Error {
   }
 }
 
-function hashExecutionPayload(serializedJson: string): string {
+function hashExecutionPayload(
+  serializedJson: string,
+  encryptionKey: Buffer | null,
+): string {
+  if (encryptionKey) {
+    return crypto
+      .createHmac("sha256", encryptionKey)
+      .update("vpsagent-approval-mac-v1:", "utf8")
+      .update(serializedJson, "utf8")
+      .digest("hex");
+  }
   return crypto.createHash("sha256").update(serializedJson, "utf8").digest("hex");
+}
+
+function timingSafeHexMatch(a: string, b: string): boolean {
+  const bufA = Buffer.from(a.toLowerCase(), "utf8");
+  const bufB = Buffer.from(b.toLowerCase(), "utf8");
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
 }
 
 function scryptAsync(
@@ -538,7 +554,7 @@ export class RegistryStore {
     for (const row of missing) {
       try {
         const serialized = decryptValue(row.payload_enc, this.encryptionKey);
-        update.run(hashExecutionPayload(serialized), row.id);
+        update.run(hashExecutionPayload(serialized, this.encryptionKey), row.id);
       } catch {
         // Leave NULL so execution refuses to run an undecryptable legacy payload.
       }
@@ -1530,7 +1546,7 @@ export class RegistryStore {
       ? JSON.stringify(input.executionPayload)
       : null;
     const executionPayloadSha256 = serializedExecPayload
-      ? hashExecutionPayload(serializedExecPayload)
+      ? hashExecutionPayload(serializedExecPayload, this.encryptionKey)
       : null;
 
     this.db
@@ -1608,8 +1624,11 @@ export class RegistryStore {
       return null;
     }
     const serialized = decryptValue(row.payload_enc, this.encryptionKey);
-    const actualSha = hashExecutionPayload(serialized);
-    if (!meta.execution_payload_sha256 || meta.execution_payload_sha256 !== actualSha) {
+    const actualSha = hashExecutionPayload(serialized, this.encryptionKey);
+    if (
+      !meta.execution_payload_sha256 ||
+      !timingSafeHexMatch(meta.execution_payload_sha256, actualSha)
+    ) {
       throw new ApprovalPayloadMismatchError(id);
     }
     return {
@@ -1640,13 +1659,16 @@ export class RegistryStore {
       .prepare("DELETE FROM approval_execution_payloads WHERE approval_id = ?")
       .run(id);
     const serialized = decryptValue(row.payload_enc, this.encryptionKey);
-    const actualSha = hashExecutionPayload(serialized);
-    if (!meta?.execution_payload_sha256 || meta.execution_payload_sha256 !== actualSha) {
+    const actualSha = hashExecutionPayload(serialized, this.encryptionKey);
+    if (
+      !meta?.execution_payload_sha256 ||
+      !timingSafeHexMatch(meta.execution_payload_sha256, actualSha)
+    ) {
       throw new ApprovalPayloadMismatchError(id);
     }
     if (
       options?.expectedSha256 &&
-      options.expectedSha256.toLowerCase() !== actualSha
+      !timingSafeHexMatch(options.expectedSha256, actualSha)
     ) {
       throw new ApprovalPayloadMismatchError(id);
     }
@@ -1763,7 +1785,7 @@ export class RegistryStore {
       const recordedSha = this.getApprovalExecutionPayloadSha256(id);
       if (
         !recordedSha ||
-        recordedSha !== options.expectedPayloadSha256.toLowerCase()
+        !timingSafeHexMatch(recordedSha, options.expectedPayloadSha256)
       ) {
         throw new ApprovalPayloadMismatchError(id);
       }
@@ -2249,7 +2271,15 @@ export class RegistryStore {
       return false;
     }
     const candidate = await scryptAsync(passphrase, parsed.salt, 64);
-    const stored = Buffer.from(parsed.hash, "hex");
+    const current = this.getStoredAdminPassphrase();
+    if (
+      !current ||
+      current.salt !== parsed.salt ||
+      current.hash !== parsed.hash
+    ) {
+      return false;
+    }
+    const stored = Buffer.from(current.hash, "hex");
     if (candidate.length !== stored.length) {
       return false;
     }

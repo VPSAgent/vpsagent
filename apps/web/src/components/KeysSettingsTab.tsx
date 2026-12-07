@@ -125,7 +125,7 @@ const SETTINGS_PANES: Array<{ id: SettingsPane; label: string }> = [
 const RESET_PASSWORD_CMD =
   "sudo python3 /var/lib/vpsagent/runtime-bridge.py --reset-password";
 const ENABLE_HOST_ADMIN_CMD =
-  "sudo bash ~/vpsagent/bootstrap/install.sh --enable-host-admin";
+  "sudo python3 /var/lib/vpsagent/runtime-bridge.py --set-host-admin on && sudo systemctl restart vpsagent-runtime";
 
 const SCOPE_LABELS: Record<
   McpTokenScope,

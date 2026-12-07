@@ -98,6 +98,7 @@ export const RuntimeHealthResultSchema = z.object({
   ok: z.boolean(),
   service: z.string().optional(),
   hostAdminEnabled: z.boolean().optional(),
+  appsRoot: z.string().optional(),
 });
 export type RuntimeHealthResult = z.infer<typeof RuntimeHealthResultSchema>;
 
@@ -113,6 +114,21 @@ export async function isHostAdminEnabled(
     return res.ok === true && res.hostAdminEnabled === true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Returns the authoritative host apps directory reported by the Runtime Bridge, if available.
+ */
+export async function getBridgeHostAppsRoot(
+  bridge: Pick<RuntimeBridge, "health">,
+): Promise<string | undefined> {
+  try {
+    const res = await bridge.health();
+    const trimmed = res.appsRoot?.trim();
+    return trimmed ? trimmed : undefined;
+  } catch {
+    return undefined;
   }
 }
 

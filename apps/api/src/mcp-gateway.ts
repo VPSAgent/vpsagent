@@ -11,6 +11,7 @@ import {
   RuntimeBridgeError,
   buildHostAdminDisabledError,
   canScopeMutate,
+  getBridgeHostAppsRoot,
   isBuildTimePublicEnvKey,
   isHostAdminAction,
   isHostAdminEnabled,
@@ -1270,6 +1271,8 @@ export interface McpGatewayDeps {
   executor: AppExecutor;
   transportOptions: TransportContextOptions;
   appsRoot?: string | undefined;
+  /** Host-side apps directory when different from container mount `appsRoot`. */
+  hostAppsRoot?: string | undefined;
   mcpDeployGraceMs?: number | undefined;
   sessions?: McpSessionStore | undefined;
   notifier?: NotificationService | undefined;
@@ -1429,7 +1432,8 @@ export async function enforceMcpBoundary(
 }
 
 export function createMcpPostHandler(deps: McpGatewayDeps) {
-  const { store, bridge, executor, transportOptions, appsRoot } = deps;
+  const { store, bridge, executor, transportOptions, appsRoot, hostAppsRoot } =
+    deps;
   const deployGraceMs = deps.mcpDeployGraceMs ?? DEFAULT_MCP_DEPLOY_GRACE_MS;
 
   async function listVisibleApps(token: McpTokenRecord) {
@@ -1539,16 +1543,20 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
     );
   }
 
-  function resolveFileReadRestrictions(
+  async function resolveFileReadRestrictions(
     token: McpTokenRecord,
     targetPath: string,
     toolName: "list_files" | "read_file",
-  ):
+  ): Promise<
     | { ok: true; restrictToSlugs?: string[]; restrictToAppsRoot?: boolean }
-    | { ok: false; error: ReturnType<typeof toolErr> } {
+    | { ok: false; error: ReturnType<typeof toolErr> }
+  > {
+    const bridgeAppsRoot = await getBridgeHostAppsRoot(bridge);
+    const effectiveAppsRoot = bridgeAppsRoot ?? hostAppsRoot ?? appsRoot;
+
     if (token.allowedSlugs.length > 0) {
-      if (appsRoot) {
-        const resolvedAppsRoot = path.resolve(appsRoot);
+      if (effectiveAppsRoot) {
+        const resolvedAppsRoot = path.resolve(effectiveAppsRoot);
         const withinAllowedApp = token.allowedSlugs.some((slug) =>
           isPathWithinDir(targetPath, path.join(resolvedAppsRoot, slug)),
         );
@@ -1575,7 +1583,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
     const canReadHostRoots =
       token.scope === "auto-approve" || token.scope === "host-admin";
     if (!canReadHostRoots) {
-      if (appsRoot && !isPathWithinDir(targetPath, appsRoot)) {
+      if (effectiveAppsRoot && !isPathWithinDir(targetPath, effectiveAppsRoot)) {
         store.recordAudit({
           actor: "agent",
           actorTokenId: token.id,
@@ -1645,6 +1653,14 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
         riskLevel: "medium",
       });
       return toolErr(buildHostAdminDisabledError(input.action));
+    }
+
+    // Re-verify pass status after any async check (such as isHostAdminEnabled)
+    // so a pass revoked mid-request cannot queue approvals or run mutations.
+    if (!store.isMcpTokenActive(token.id)) {
+      return toolErr(
+        `Permission denied: AI pass "${token.name}" has been revoked.`,
+      );
     }
 
     if (requiresApprovalForScope(token.scope, input.action)) {
@@ -2703,7 +2719,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
 
         case "list_files": {
           const targetPath = z.string().trim().min(1).max(1024).parse(args.path);
-          const restriction = resolveFileReadRestrictions(
+          const restriction = await resolveFileReadRestrictions(
             token,
             targetPath,
             "list_files",
@@ -2735,7 +2751,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
 
         case "read_file": {
           const targetPath = z.string().trim().min(1).max(1024).parse(args.path);
-          const restriction = resolveFileReadRestrictions(
+          const restriction = await resolveFileReadRestrictions(
             token,
             targetPath,
             "read_file",

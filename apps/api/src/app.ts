@@ -63,6 +63,8 @@ export interface VpsAgentAppOptions {
   store: RegistryStore;
   bridge: RuntimeBridge;
   appsRoot: string;
+  /** Host-side apps directory when different from container mount `appsRoot`. */
+  hostAppsRoot?: string | undefined;
   sessionSecret: string;
   claimToken?: string | undefined;
   webDistDir?: string | undefined;
@@ -619,6 +621,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   // 2-Step First-Boot Setup + Login / Logout (HTTPS or genuine local loopback)
   // ---------------------------------------------------------------------------
 
+  let claimInProgress = false;
+  let passwordChangeInProgress = false;
+
   app.post("/api/setup/claim", async (c) => {
     let transport: { isHttps: boolean; isLocalLoopback: boolean };
     try {
@@ -630,14 +635,21 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       );
     }
 
-    if (store.getSetupState().claimed) {
+    if (store.getSetupState().claimed || claimInProgress) {
       return c.json(
         { error: "This VPSAgent server has already been claimed." },
         409,
       );
     }
+    let acquiredClaimLock = false;
     try {
       const body = ClaimInputSchema.parse(await c.req.json());
+      if (store.getSetupState().claimed || claimInProgress) {
+        return c.json(
+          { error: "This VPSAgent server has already been claimed." },
+          409,
+        );
+      }
       if (!sessions.verifyClaimToken(body.claimToken)) {
         return c.json(
           {
@@ -647,6 +659,8 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           401,
         );
       }
+      claimInProgress = true;
+      acquiredClaimLock = true;
       await store.setAdminPassphraseAsync(body.passphrase);
       sessions.clearStoredClaimToken();
       const setup = store.updateSetupState({
@@ -669,6 +683,10 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     } catch (err) {
       const { status, error } = handleError(err);
       return c.json({ error }, status);
+    } finally {
+      if (acquiredClaimLock) {
+        claimInProgress = false;
+      }
     }
   });
 
@@ -691,7 +709,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     }
     const clientKey =
       c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || "local";
-    if (!sessions.checkLoginRateLimit(clientKey)) {
+    if (!sessions.tryAcquireLoginSlot(clientKey)) {
       return c.json(
         { error: "Too many failed login attempts. Please wait 5 minutes." },
         429,
@@ -699,12 +717,19 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     }
     try {
       const body = LoginInputSchema.parse(await c.req.json());
+      const sessionVersionBefore = store.getSessionVersion();
       if (!(await store.verifyAdminPassphraseAsync(body.passphrase))) {
         sessions.recordLoginFailure(clientKey);
         return c.json({ error: "Incorrect password." }, 401);
       }
+      if (store.getSessionVersion() !== sessionVersionBefore) {
+        return c.json(
+          { error: "Password or session state changed. Please sign in again." },
+          401,
+        );
+      }
       sessions.clearLoginFailures(clientKey);
-      const token = sessions.createSessionToken();
+      const token = sessions.createSessionToken(sessionVersionBefore);
       c.header(
         "Set-Cookie",
         sessions.buildSetSessionCookie(token, transport.isHttps),
@@ -713,6 +738,8 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     } catch (err) {
       const { status, error } = handleError(err);
       return c.json({ error }, status);
+    } finally {
+      sessions.releaseLoginSlot(clientKey);
     }
   });
 
@@ -736,6 +763,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       executor,
       transportOptions,
       appsRoot: options.appsRoot,
+      hostAppsRoot: options.hostAppsRoot,
       mcpDeployGraceMs: options.mcpDeployGraceMs,
       sessions: mcpSessions,
       notifier,
@@ -1007,10 +1035,26 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     if (csrfBlocked) {
       return csrfBlocked;
     }
+    let acquiredPwLock = false;
     try {
       const body = ChangePasswordBodySchema.parse(await c.req.json());
+      if (passwordChangeInProgress) {
+        return c.json(
+          { error: "Another password change is already in progress." },
+          409,
+        );
+      }
+      passwordChangeInProgress = true;
+      acquiredPwLock = true;
+      const sessionVersionBefore = store.getSessionVersion();
       if (!(await store.verifyAdminPassphraseAsync(body.currentPassword))) {
         return c.json({ error: "Current password is incorrect." }, 401);
+      }
+      if (
+        store.getSessionVersion() !== sessionVersionBefore ||
+        !sessions.isAuthenticatedRequest(c)
+      ) {
+        return c.json({ error: "Authentication required." }, 401);
       }
       await store.setAdminPassphraseAsync(body.newPassword);
       store.bumpSessionVersion();
@@ -1029,6 +1073,10 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     } catch (err) {
       const { status, error } = handleError(err);
       return c.json({ error }, status);
+    } finally {
+      if (acquiredPwLock) {
+        passwordChangeInProgress = false;
+      }
     }
   });
 

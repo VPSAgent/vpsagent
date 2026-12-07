@@ -274,4 +274,85 @@ describe("Fix 3: pass revocation cancels pending approvals & risk levels", () =>
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("blocks an in-flight host-admin mutation if the pass is revoked while isHostAdminEnabled is awaited", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-revoke-race-"));
+    const store = new RegistryStore(":memory:", {
+      encryptionSecret: "revoke-race-encryption-secret",
+    });
+    try {
+      const ranCommands: string[] = [];
+      let tokenIdToRevoke: string | null = null;
+      const bridge = {
+        async health() {
+          if (tokenIdToRevoke) {
+            store.revokeMcpToken(tokenIdToRevoke);
+          }
+          return { ok: true, service: "mock-bridge", hostAdminEnabled: true };
+        },
+        async runHostCommand(input: { command: string }): Promise<RuntimeCommandResult> {
+          ranCommands.push(input.command);
+          return {
+            exitCode: 0,
+            stdout: "should-not-run",
+            stderr: "",
+            durationMs: 1,
+            truncated: false,
+          };
+        },
+      } as unknown as RuntimeBridge;
+
+      const { app } = createVpsAgentApp({
+        store,
+        bridge,
+        appsRoot: tmp,
+        sessionSecret: "revoke-race-session-secret-32-ok",
+        claimToken: "revoke-race-claim",
+        trustProxy: true,
+        isLocalListener: false,
+        defaultPeerIp: "172.18.0.2",
+      });
+      store.updateSetupState({
+        claimed: true,
+        domain: "vps.example.com",
+        httpsActive: true,
+        tlsStatus: "active",
+      });
+
+      const { record, rawToken } = store.createMcpToken({
+        name: "Revoked Mid-Flight",
+        scope: "host-admin",
+      });
+      tokenIdToRevoke = record.id;
+
+      const res = await app.request("https://vps.example.com/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${rawToken}`,
+          host: "vps.example.com",
+          "x-forwarded-proto": "https",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "run_host_command",
+            arguments: { command: "echo should-not-run" },
+          },
+        }),
+      });
+      expect(res.status).toBe(200);
+      const rpc = (await res.json()) as {
+        result: { isError?: boolean; content: Array<{ text: string }> };
+      };
+      expect(rpc.result.isError).toBe(true);
+      expect(rpc.result.content[0]?.text).toMatch(/revoked/i);
+      expect(ranCommands).toHaveLength(0);
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
