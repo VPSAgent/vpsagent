@@ -11,11 +11,13 @@ import {
   hashMcpToken,
 } from "./mcp.js";
 import {
+  collectScrubbableSecretValues,
   formatGitTokenHint,
   isBuildTimePublicEnvKey,
   isForbiddenAppEnvKey,
   redactSecrets,
   redactStructuredValue,
+  scrubSecretValuesFromText,
   validateAppSlug,
   validateDomain,
   validateEnvKey,
@@ -1075,11 +1077,14 @@ export class RegistryStore {
       return null;
     }
     const now = new Date().toISOString();
+    const appSecrets = this.getAppSecretValuesForScrubbing(existing.slug);
     const nextLogs =
       patch.buildLogs !== undefined
         ? patch.buildLogs
             .slice(-120)
-            .map((line) => redactSecrets(line).slice(0, 1000))
+            .map((line) =>
+              scrubSecretValuesFromText(line, appSecrets).slice(0, 1000),
+            )
         : existing.buildLogs;
     const nextStatus = patch.status ?? existing.status;
     const nextFinishedAt =
@@ -1108,13 +1113,16 @@ export class RegistryStore {
         patch.domain !== undefined ? patch.domain : existing.domain,
         patch.phaseDetail !== undefined
           ? patch.phaseDetail
-            ? redactSecrets(patch.phaseDetail).slice(0, 500)
+            ? scrubSecretValuesFromText(patch.phaseDetail, appSecrets).slice(
+                0,
+                500,
+              )
             : null
           : existing.phaseDetail,
         JSON.stringify(nextLogs),
         patch.error !== undefined
           ? patch.error
-            ? redactSecrets(patch.error).slice(0, 1000)
+            ? scrubSecretValuesFromText(patch.error, appSecrets).slice(0, 1000)
             : null
           : existing.error,
         now,
@@ -1269,6 +1277,47 @@ export class RegistryStore {
       out[row.key] = decryptValue(row.value_enc, this.encryptionKey);
     }
     return out;
+  }
+
+  /**
+   * Internal output-scrubbing helper: returns an app's secret env values (>= 6 chars,
+   * plus companion DB/Redis passwords and their URL-encoded forms) sorted longest-first
+   * so logs, exec output, inspect output, and build logs never leak app secrets.
+   */
+  getAppSecretValuesForScrubbing(slug: string): string[] {
+    const rows = this.db
+      .prepare(
+        "SELECT key, value_enc, is_secret FROM app_env_vars WHERE app_slug = ?",
+      )
+      .all(slug) as unknown as Array<{
+      key: string;
+      value_enc: string;
+      is_secret: number;
+    }>;
+    if (rows.length === 0) {
+      return [];
+    }
+    const entries: Array<{ key: string; value: string; isSecret: boolean }> = [];
+    for (const row of rows) {
+      const isSecret = row.is_secret === 1;
+      if (
+        !isSecret &&
+        row.key !== "POSTGRES_PASSWORD" &&
+        row.key !== "REDIS_PASSWORD"
+      ) {
+        continue;
+      }
+      try {
+        entries.push({
+          key: row.key,
+          value: decryptValue(row.value_enc, this.encryptionKey),
+          isSecret,
+        });
+      } catch {
+        // Skip undecryptable rows gracefully
+      }
+    }
+    return collectScrubbableSecretValues(entries);
   }
 
   /**

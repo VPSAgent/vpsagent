@@ -40,10 +40,17 @@ const JSON_SECRET_PATTERN =
   /"([A-Za-z0-9_]*(?:key|token|secret|password|passwd|pass|passphrase|credential|auth)[A-Za-z0-9_]*)"\s*:\s*"([^"]*)"/gi;
 const AUTH_HEADER_PATTERN = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 const KNOWN_TOKEN_PREFIX_PATTERN =
-  /\b(sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|vpsmcp_[A-Za-z0-9_-]{16,}|tskey-[a-z]+-[A-Za-z0-9_-]{8,}|\d{6,12}:AA[A-Za-z0-9_-]{25,})\b/g;
+  /\b(sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|vpsmcp_[A-Za-z0-9_-]{16,}|tskey-[a-z]+-[A-Za-z0-9_-]{8,}|\d{6,12}:AA[A-Za-z0-9_-]{25,})\b/g;
+const JWT_PATTERN =
+  /\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{6,}(?![A-Za-z0-9_-])/g;
+const SLACK_WEBHOOK_PATTERN =
+  /https?:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9_/-]{10,}/gi;
+const DISCORD_WEBHOOK_PATTERN =
+  /https?:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[A-Za-z0-9_-]{10,}/gi;
 const PEM_KEY_PATTERN =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
-const URL_CREDENTIALS_PATTERN = /\b(https?:\/\/)([^:@\s/]+):([^@\s/]+)@/gi;
+const URL_CREDENTIALS_PATTERN =
+  /\b([a-z][a-z0-9+.-]*:\/\/)([^:@\s/]*):([^@\s/]+)@/gi;
 const GIT_TOKEN_PATTERN = /^[A-Za-z0-9_.-]{8,512}$/;
 const TAILSCALE_AUTHKEY_PATTERN = /^tskey-auth-[A-Za-z0-9_-]{8,256}$/;
 const GITHUB_OWNER_REPO_SEGMENT = /^[A-Za-z0-9._-]+$/;
@@ -1001,6 +1008,11 @@ export function redactSecrets(input: string): string {
   return input
     .replace(PEM_KEY_PATTERN, "[REDACTED_PRIVATE_KEY]")
     .replace(URL_CREDENTIALS_PATTERN, "$1$2:[REDACTED]@")
+    .replace(SLACK_WEBHOOK_PATTERN, "https://hooks.slack.com/services/[REDACTED]")
+    .replace(
+      DISCORD_WEBHOOK_PATTERN,
+      "https://discord.com/api/webhooks/[REDACTED]",
+    )
     .replace(AUTH_HEADER_PATTERN, "$1 [REDACTED]")
     .replace(JSON_SECRET_PATTERN, '"$1":"[REDACTED]"')
     .replace(
@@ -1008,7 +1020,85 @@ export function redactSecrets(input: string): string {
       (_match, key: string, sep: string) =>
         `${key}${sep}${sep === ":" ? " " : ""}[REDACTED]`,
     )
+    .replace(JWT_PATTERN, "[REDACTED]")
     .replace(KNOWN_TOKEN_PREFIX_PATTERN, "[REDACTED]");
+}
+
+export const MIN_SCRUB_SECRET_VALUE_LEN = 6;
+
+const COMPANION_PASSWORD_KEYS = new Set([
+  "POSTGRES_PASSWORD",
+  "REDIS_PASSWORD",
+]);
+
+/**
+ * Extracts scrubbable secret strings (>= 6 chars) from an app's env entries,
+ * including URL-encoded forms and embedded URL passwords, sorted longest-first.
+ */
+export function collectScrubbableSecretValues(
+  entries: ReadonlyArray<{ key?: string; value: string; isSecret: boolean }>,
+): string[] {
+  const values = new Set<string>();
+  const addCandidate = (raw: string) => {
+    if (raw.length < MIN_SCRUB_SECRET_VALUE_LEN) {
+      return;
+    }
+    values.add(raw);
+    try {
+      const encoded = encodeURIComponent(raw);
+      if (encoded !== raw && encoded.length >= MIN_SCRUB_SECRET_VALUE_LEN) {
+        values.add(encoded);
+      }
+    } catch {
+      // Ignore malformed UTF-16 surrogates
+    }
+  };
+
+  for (const entry of entries) {
+    const isCompanionPwd = Boolean(
+      entry.key && COMPANION_PASSWORD_KEYS.has(entry.key),
+    );
+    if (!entry.isSecret && !isCompanionPwd) {
+      continue;
+    }
+    const raw = entry.value;
+    if (!raw || raw.length < MIN_SCRUB_SECRET_VALUE_LEN) {
+      continue;
+    }
+    addCandidate(raw);
+    // Also extract embedded password from connection URLs (e.g. DATABASE_URL / REDIS_URL)
+    const urlMatch = raw.match(/^[a-z][a-z0-9+.-]*:\/\/[^:@\s/]*:([^@\s/]+)@/i);
+    if (urlMatch?.[1]) {
+      addCandidate(urlMatch[1]);
+      try {
+        const decoded = decodeURIComponent(urlMatch[1]);
+        if (decoded !== urlMatch[1]) {
+          addCandidate(decoded);
+        }
+      } catch {
+        // Ignore invalid percent-encoding
+      }
+    }
+  }
+
+  return Array.from(values).sort((a, b) => b.length - a.length);
+}
+
+/**
+ * Applies regex secret redaction AND replaces exact occurrences of known secret values
+ * (at least 6 characters long) with `[REDACTED]`.
+ */
+export function scrubSecretValuesFromText(
+  text: string,
+  secretValues: readonly string[],
+): string {
+  let out = redactSecrets(text);
+  for (const val of secretValues) {
+    if (val.length >= MIN_SCRUB_SECRET_VALUE_LEN) {
+      out = out.split(val).join("[REDACTED]");
+    }
+  }
+  return out;
 }
 
 /**

@@ -22,6 +22,9 @@ import {
   type SetupState,
   isBuildTimePublicEnvKey,
   redactSecrets,
+  scrubAppDeploymentRecord,
+  scrubAppInspectResult,
+  scrubAppLogLines,
   scrubTokenFromText,
   syncAppStatuses,
   validateAppSlug,
@@ -1308,10 +1311,20 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     const limit = Number.isFinite(rawLimit)
       ? Math.min(Math.max(rawLimit, 1), 100)
       : 20;
-    const deployments = store.listDeployments({
-      ...(slug ? { slug } : {}),
-      limit,
-    });
+    const secretCache = new Map<string, string[]>();
+    const deployments = store
+      .listDeployments({
+        ...(slug ? { slug } : {}),
+        limit,
+      })
+      .map((d) => {
+        let secrets = secretCache.get(d.slug);
+        if (!secrets) {
+          secrets = store.getAppSecretValuesForScrubbing(d.slug);
+          secretCache.set(d.slug, secrets);
+        }
+        return scrubAppDeploymentRecord(d, secrets);
+      });
     return c.json({ deployments });
   });
 
@@ -1321,8 +1334,12 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       return c.json({ error: "Deployment not found." }, 404);
     }
     const appRecord = store.getApp(deployment.slug);
-    return c.json({
+    const scrubbedDeployment = scrubAppDeploymentRecord(
       deployment,
+      store.getAppSecretValuesForScrubbing(deployment.slug),
+    );
+    return c.json({
+      deployment: scrubbedDeployment,
       app: appRecord,
       missingEnvKeys: executor.getMissingEnvKeys(deployment.slug),
     });
@@ -1627,7 +1644,11 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       const detailed = bridge.getLogsDetailed
         ? await bridge.getLogsDetailed(slug, tail)
         : { slug, lines: await bridge.getLogs(slug, tail), truncated: false };
-      return c.json(detailed);
+      const appSecrets = store.getAppSecretValuesForScrubbing(slug);
+      return c.json({
+        ...detailed,
+        lines: scrubAppLogLines(detailed.lines, appSecrets),
+      });
     } catch (err) {
       const { status, error } = handleError(err);
       return c.json({ error }, status);
@@ -1638,7 +1659,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     try {
       const slug = c.req.param("slug");
       const appRecord = store.getApp(slug);
-      const inspect = await bridge.inspectWorkload(slug, {
+      const rawInspect = await bridge.inspectWorkload(slug, {
         probeHttp:
           c.req.query("probe") === "false"
             ? false
@@ -1646,6 +1667,10 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         internalPort: appRecord?.internalPort ?? 8080,
         probePath: appRecord?.probePath ?? "/",
       });
+      const inspect = scrubAppInspectResult(
+        rawInspect,
+        store.getAppSecretValuesForScrubbing(slug),
+      );
       return c.json({ inspect });
     } catch (err) {
       const { status, error } = handleError(err);

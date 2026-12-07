@@ -27,6 +27,7 @@ import {
   parseGithubRepoOwnerAndName,
   redactSecrets,
   resolveScopedAppDir,
+  scrubAppCommandResult,
   scrubTokenFromText,
   validateAppSlug,
   validateDockerfilePath,
@@ -2379,12 +2380,14 @@ export class AppExecutor {
       throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
     }
 
-    const result = await this.bridge.execInApp({
+    const rawResult = await this.bridge.execInApp({
       slug,
       command: input.command,
       service: input.service,
       timeoutSeconds: input.timeoutSeconds,
     });
+    const appSecrets = this.store.getAppSecretValuesForScrubbing(slug);
+    const result = scrubAppCommandResult(rawResult, appSecrets);
     const cmdPreview = redactSecrets(input.command).slice(0, 120);
     this.store.recordAudit({
       actor,

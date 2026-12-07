@@ -6,6 +6,7 @@ import {
   isBuildTimePublicEnvKey,
   isGithubHttpsRepoUrl,
   redactSecrets,
+  scrubSecretValuesFromText,
   scrubTokenFromText,
   validateAppSlug,
   validateDockerfilePath,
@@ -20,6 +21,7 @@ import {
   type AppRecord,
   type AppStatus,
   AppStatusSchema,
+  type DeploymentRecord,
   DiskMetricsSchema,
   SystemMetricsSchema,
   TlsStatusSchema,
@@ -1973,4 +1975,87 @@ export async function syncAppStatuses(
   } catch {
     return existingApps;
   }
+}
+
+/** Scrubs both regex-matched secrets and an app's known secret env values from log lines. */
+export function scrubAppLogLines(
+  lines: readonly string[],
+  secretValues: readonly string[],
+): string[] {
+  return lines.map((line) => scrubSecretValuesFromText(line, secretValues));
+}
+
+/** Scrubs both regex-matched secrets and an app's known secret env values from command stdout/stderr. */
+export function scrubAppCommandResult(
+  result: RuntimeCommandResult,
+  secretValues: readonly string[],
+): RuntimeCommandResult {
+  return {
+    ...result,
+    stdout: scrubSecretValuesFromText(result.stdout, secretValues),
+    stderr: scrubSecretValuesFromText(result.stderr, secretValues),
+  };
+}
+
+/** Scrubs both regex-matched secrets and an app's known secret env values from container inspect outputs. */
+export function scrubAppInspectResult(
+  inspect: RuntimeInspectResult,
+  secretValues: readonly string[],
+): RuntimeInspectResult {
+  return {
+    ...inspect,
+    containers: inspect.containers.map((c) => ({
+      ...c,
+      lastHealthOutput:
+        c.lastHealthOutput !== null
+          ? scrubSecretValuesFromText(c.lastHealthOutput, secretValues)
+          : null,
+    })),
+    httpProbe: inspect.httpProbe
+      ? {
+          ...inspect.httpProbe,
+          error:
+            inspect.httpProbe.error !== null
+              ? scrubSecretValuesFromText(inspect.httpProbe.error, secretValues)
+              : null,
+        }
+      : null,
+    ...(inspect.hostHttpHealth !== undefined
+      ? {
+          hostHttpHealth: inspect.hostHttpHealth
+            ? {
+                ...inspect.hostHttpHealth,
+                lastOutput:
+                  inspect.hostHttpHealth.lastOutput !== null
+                    ? scrubSecretValuesFromText(
+                        inspect.hostHttpHealth.lastOutput,
+                        secretValues,
+                      )
+                    : null,
+              }
+            : null,
+        }
+      : {}),
+  };
+}
+
+/** Scrubs both regex-matched secrets and an app's known secret env values from a deployment record. */
+export function scrubAppDeploymentRecord(
+  deployment: DeploymentRecord,
+  secretValues: readonly string[],
+): DeploymentRecord {
+  return {
+    ...deployment,
+    phaseDetail:
+      deployment.phaseDetail !== null
+        ? scrubSecretValuesFromText(deployment.phaseDetail, secretValues)
+        : null,
+    buildLogs: deployment.buildLogs.map((line) =>
+      scrubSecretValuesFromText(line, secretValues),
+    ),
+    error:
+      deployment.error !== null
+        ? scrubSecretValuesFromText(deployment.error, secretValues)
+        : null,
+  };
 }

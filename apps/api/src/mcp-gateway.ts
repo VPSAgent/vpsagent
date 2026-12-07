@@ -17,6 +17,9 @@ import {
   redactSecrets,
   redactStructuredValue,
   requiresApprovalForScope,
+  scrubAppDeploymentRecord,
+  scrubAppInspectResult,
+  scrubAppLogLines,
   syncAppStatuses,
   validateAppSlug,
 } from "@vpsagent/shared";
@@ -2016,8 +2019,12 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
           }
           const app = store.getApp(deployment.slug);
           const missingEnvKeys = executor.getMissingEnvKeys(deployment.slug);
-          callResult = toolOk({
+          const scrubbedDeployment = scrubAppDeploymentRecord(
             deployment,
+            store.getAppSecretValuesForScrubbing(deployment.slug),
+          );
+          callResult = toolOk({
+            deployment: scrubbedDeployment,
             app,
             liveUrl: app?.domain ? `https://${app.domain}` : null,
             missingEnvKeys,
@@ -2046,12 +2053,21 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
             typeof args.limit === "number"
               ? Math.min(Math.max(Math.trunc(args.limit), 1), 50)
               : 10;
+          const secretCache = new Map<string, string[]>();
           const deployments = store
             .listDeployments({
               ...(rawSlug ? { slug: rawSlug } : {}),
               limit: rawLimit,
             })
-            .filter((d) => isSlugAllowedForToken(token, d.slug));
+            .filter((d) => isSlugAllowedForToken(token, d.slug))
+            .map((d) => {
+              let secrets = secretCache.get(d.slug);
+              if (!secrets) {
+                secrets = store.getAppSecretValuesForScrubbing(d.slug);
+                secretCache.set(d.slug, secrets);
+              }
+              return scrubAppDeploymentRecord(d, secrets);
+            });
           callResult = toolOk({ deployments });
           break;
         }
@@ -2070,10 +2086,12 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
           const detailed = bridge.getLogsDetailed
             ? await bridge.getLogsDetailed(slug, tail)
             : { slug, lines: await bridge.getLogs(slug, tail), truncated: false };
+          const appSecrets = store.getAppSecretValuesForScrubbing(slug);
+          const scrubbedLines = scrubAppLogLines(detailed.lines, appSecrets);
           const budgeted = budgetWireLogsResponse(
             id,
             slug,
-            detailed.lines,
+            scrubbedLines,
             Boolean(detailed.truncated),
           );
           callResult = toolOk(budgeted);
@@ -2088,7 +2106,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
             break;
           }
           const app = store.getApp(slug);
-          const inspect = await bridge.inspectWorkload(slug, {
+          const rawInspect = await bridge.inspectWorkload(slug, {
             probeHttp:
               typeof args.probeHttp === "boolean"
                 ? args.probeHttp
@@ -2099,9 +2117,14 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
                 ? args.probePath
                 : (app?.probePath ?? "/"),
           });
+          const appSecrets = store.getAppSecretValuesForScrubbing(slug);
+          const inspect = scrubAppInspectResult(rawInspect, appSecrets);
           const envVars = store.listAppEnvVars(slug);
           const missingEnvKeys = executor.getMissingEnvKeys(slug);
           const envRequest = store.getAppEnvRequest(slug);
+          const recentDeployments = store
+            .listDeployments({ slug, limit: 5 })
+            .map((d) => scrubAppDeploymentRecord(d, appSecrets));
           callResult = toolOk({
             app,
             inspect,
@@ -2113,7 +2136,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
               missingEnvKeys.length > 0 || envRequest !== null
                 ? buildEnvSettingsUrl(store, slug)
                 : null,
-            recentDeployments: store.listDeployments({ slug, limit: 5 }),
+            recentDeployments,
           });
           break;
         }

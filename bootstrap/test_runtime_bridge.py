@@ -5366,6 +5366,60 @@ sys.exit(0)
             res_nginx = svc.manage_service({"service": "nginx.service", "action": "stop"})
             self.assertTrue(res_nginx["ok"])
 
+    def test_redact_secrets_closes_db_stripe_aws_webhook_and_jwt_gaps(self) -> None:
+        samples = [
+            (
+                "DATABASE_URL=postgresql://appuser:fakeDbPass123@postgres:5432/appdb",
+                "fakeDbPass123",
+                "postgresql://appuser:[REDACTED]@postgres:5432/appdb",
+            ),
+            (
+                "REDIS_URL=redis://:fakeRedisPass99@redis:6379/0",
+                "fakeRedisPass99",
+                "redis://:[REDACTED]@redis:6379/0",
+            ),
+            (
+                "mongodb+srv://mongo:fakeMongoSecret88@cluster.example.net/db",
+                "fakeMongoSecret88",
+                "mongodb+srv://mongo:[REDACTED]@cluster.example.net/db",
+            ),
+            (
+                "sk_live_FakeStripeKey1234567890 sk_test_FakeStripeTest123456 rk_live_FakeRestricted123456",
+                "FakeStripeKey1234567890",
+                "[REDACTED]",
+            ),
+            (
+                "AKIAIOSFODNN7EXAMPLE ASIAIOSFODNN7EXAMPLE",
+                "AKIAIOSFODNN7EXAMPLE",
+                "[REDACTED]",
+            ),
+            (
+                "https://hooks.slack.com/services/T00000000/B00000000/FakeSlackToken123456789",
+                "FakeSlackToken123456789",
+                "https://hooks.slack.com/services/[REDACTED]",
+            ),
+            (
+                "https://discord.com/api/webhooks/123456789012345678/FakeDiscordWebhookToken_abc123",
+                "FakeDiscordWebhookToken_abc123",
+                "https://discord.com/api/webhooks/[REDACTED]",
+            ),
+            (
+                "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.FakeJwtSignature123456789",
+                "FakeJwtSignature123456789",
+                "[REDACTED]",
+            ),
+        ]
+        for raw, leaked, expected_contains in samples:
+            out = rb.redact_secrets(raw)
+            self.assertNotIn(leaked, out)
+            self.assertIn(expected_contains, out)
+
+        stripe_out = rb.redact_secrets(samples[3][0])
+        self.assertNotIn("FakeStripeTest123456", stripe_out)
+        self.assertNotIn("FakeRestricted123456", stripe_out)
+        aws_out = rb.redact_secrets(samples[4][0])
+        self.assertNotIn("ASIAIOSFODNN7EXAMPLE", aws_out)
+
 
 if __name__ == "__main__":
     unittest.main()

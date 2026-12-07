@@ -312,7 +312,16 @@ MAX_BUILD_ARGS_BYTES = 16 * 1024
 PEM_KEY_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
 )
-URL_CREDS_RE = re.compile(r"\b(https?://)([^:@\s/]+):([^@\s/]+)@", re.IGNORECASE)
+URL_CREDS_RE = re.compile(
+    r"\b([A-Za-z][A-Za-z0-9+.-]*://)([^:@\s/]*):([^@\s/]+)@", re.IGNORECASE
+)
+SLACK_WEBHOOK_RE = re.compile(
+    r"https?://hooks\.slack\.com/services/[A-Za-z0-9_/-]{10,}", re.IGNORECASE
+)
+DISCORD_WEBHOOK_RE = re.compile(
+    r"https?://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]{10,}",
+    re.IGNORECASE,
+)
 AUTH_HEADER_RE = re.compile(
     r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}", re.IGNORECASE
 )
@@ -324,8 +333,11 @@ ENV_OR_YAML_SECRET_RE = re.compile(
     r'\b([A-Za-z0-9_]*(?:key|token|secret|password|passwd|pass|passphrase|credential|auth)[A-Za-z0-9_]*)\s*([:=])\s*(?!\[REDACTED\]@)("[^"]*"|\'[^\']*\'|[^\s,;]+)',
     re.IGNORECASE,
 )
+JWT_RE = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{6,}(?![A-Za-z0-9_-])"
+)
 KNOWN_TOKEN_RE = re.compile(
-    r"\b(sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|vpsmcp_[A-Za-z0-9_-]{16,}|tskey-[a-z]+-[A-Za-z0-9_-]{8,}|\d{6,12}:AA[A-Za-z0-9_-]{25,})\b"
+    r"\b(sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|vpsmcp_[A-Za-z0-9_-]{16,}|tskey-[a-z]+-[A-Za-z0-9_-]{8,}|\d{6,12}:AA[A-Za-z0-9_-]{25,})\b"
 )
 GIT_AUTH_ERROR_RE = re.compile(
     r"(?:authentication failed|could not read username|terminal prompts disabled|repository not found|returned error:\s*40[134]|access denied|invalid username or (?:password|token))",
@@ -475,12 +487,17 @@ def redact_secrets(text: str) -> str:
         return ""
     result = PEM_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", text)
     result = URL_CREDS_RE.sub(r"\1\2:[REDACTED]@", result)
+    result = SLACK_WEBHOOK_RE.sub("https://hooks.slack.com/services/[REDACTED]", result)
+    result = DISCORD_WEBHOOK_RE.sub(
+        "https://discord.com/api/webhooks/[REDACTED]", result
+    )
     result = AUTH_HEADER_RE.sub(r"\1 [REDACTED]", result)
     result = JSON_SECRET_RE.sub(r'"\1":"[REDACTED]"', result)
     result = ENV_OR_YAML_SECRET_RE.sub(
         lambda m: f"{m.group(1)}{m.group(2)}{' ' if m.group(2) == ':' else ''}[REDACTED]",
         result,
     )
+    result = JWT_RE.sub("[REDACTED]", result)
     return KNOWN_TOKEN_RE.sub("[REDACTED]", result)
 
 
