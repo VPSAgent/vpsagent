@@ -158,6 +158,10 @@ function InteractiveAreaChart({
       ? primary.points.find((p) => p.sourceIndex === hoverSourceIdx) ?? null
       : null;
   const activePoint = hoveredPoint ?? primary.points[primary.points.length - 1]!;
+  const activePos = Math.max(
+    0,
+    primary.points.findIndex((p) => p.sourceIndex === activePoint.sourceIndex),
+  );
   const activeSecondaryVal = secondaryValues
     ? secondaryValues[activePoint.sourceIndex] ?? null
     : null;
@@ -167,30 +171,37 @@ function InteractiveAreaChart({
       : ""
   } at ${formatTimeShort(activePoint.timestamp)}`;
 
-  const handleKeyDown = (e: React.KeyboardEvent<SVGSVGElement>) => {
+  const stepSample = (delta: number) => {
     if (primary.points.length === 0) return;
-    const currentPos = hoveredPoint
-      ? primary.points.findIndex((p) => p.sourceIndex === hoveredPoint.sourceIndex)
-      : primary.points.length - 1;
-    let nextPos: number | null = null;
-    if (e.key === "ArrowLeft") {
-      nextPos = Math.max(0, currentPos - 1);
-    } else if (e.key === "ArrowRight") {
-      nextPos = Math.min(primary.points.length - 1, currentPos + 1);
-    } else if (e.key === "Home") {
-      nextPos = 0;
-    } else if (e.key === "End") {
-      nextPos = primary.points.length - 1;
-    } else if (e.key === "Escape") {
-      setHoverSourceIdx(null);
-      return;
-    } else {
-      return;
-    }
-    e.preventDefault();
+    const nextPos = Math.min(
+      primary.points.length - 1,
+      Math.max(0, activePos + delta),
+    );
     const target = primary.points[nextPos];
     if (target) {
       setHoverSourceIdx(target.sourceIndex);
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<SVGSVGElement>) => {
+    if (primary.points.length === 0) return;
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      stepSample(-1);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      stepSample(1);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      const first = primary.points[0];
+      if (first) setHoverSourceIdx(first.sourceIndex);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      const last = primary.points[primary.points.length - 1];
+      if (last) setHoverSourceIdx(last.sourceIndex);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      setHoverSourceIdx(null);
     }
   };
 
@@ -224,7 +235,13 @@ function InteractiveAreaChart({
   };
 
   return (
-    <div>
+    <div
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setHoverSourceIdx(null);
+        }
+      }}
+    >
       <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] text-subtle tabular-nums min-h-[16px]">
         <span aria-live="polite" aria-atomic="true">
           {hoveredPoint ? (
@@ -249,15 +266,43 @@ function InteractiveAreaChart({
             </>
           )}
         </span>
-        <span>top {fmt(primary.maxY)}</span>
+        <div className="flex items-center gap-2">
+          {primary.points.length > 1 && (
+            <span className="sr-only focus-within:not-sr-only inline-flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => stepSample(-1)}
+                disabled={activePos <= 0}
+                aria-label={`Previous ${label} sample`}
+                className="rounded border border-line-strong bg-surface-2 px-1.5 py-0.5 text-[10px] text-fg disabled:opacity-40 cursor-pointer"
+              >
+                Prev
+              </button>
+              <button
+                type="button"
+                onClick={() => stepSample(1)}
+                disabled={activePos >= primary.points.length - 1}
+                aria-label={`Next ${label} sample`}
+                className="rounded border border-line-strong bg-surface-2 px-1.5 py-0.5 text-[10px] text-fg disabled:opacity-40 cursor-pointer"
+              >
+                Next
+              </button>
+            </span>
+          )}
+          <span>top {fmt(primary.maxY)}</span>
+        </div>
       </div>
 
       <svg
         viewBox={`0 0 ${width} ${height}`}
         className="block h-28 w-full overflow-visible select-none touch-none cursor-crosshair rounded focus-visible:outline-2 focus-visible:outline-fg-2 focus-visible:outline-offset-2"
-        role="img"
+        role="slider"
         tabIndex={0}
-        aria-label={`${activeAnnouncement}. Use Left and Right arrow keys to inspect samples.`}
+        aria-label={`${label} history`}
+        aria-valuemin={1}
+        aria-valuemax={primary.points.length}
+        aria-valuenow={activePos + 1}
+        aria-valuetext={activeAnnouncement}
         onPointerMove={handlePointerMove}
         onPointerLeave={() => setHoverSourceIdx(null)}
         onFocus={() => {
@@ -265,7 +310,6 @@ function InteractiveAreaChart({
             setHoverSourceIdx(activePoint.sourceIndex);
           }
         }}
-        onBlur={() => setHoverSourceIdx(null)}
         onKeyDown={handleKeyDown}
       >
         <defs>
@@ -495,7 +539,7 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
             : "Could not load performance telemetry.",
         );
       } finally {
-        if (requestId === requestSeqRef.current && !silent) {
+        if (requestId === requestSeqRef.current) {
           setLoading(false);
         }
       }
