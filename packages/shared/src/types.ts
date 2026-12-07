@@ -209,6 +209,28 @@ export const ApprovalActionTypeSchema = z.enum([
 ]);
 export type ApprovalActionType = z.infer<typeof ApprovalActionTypeSchema>;
 
+export const ApprovalExecutionReviewSchema = z.object({
+  kind: z.enum([
+    "host_command",
+    "app_command",
+    "file_write",
+    "container_command",
+  ]),
+  label: z.string(),
+  text: z.string(),
+  path: z.string().optional(),
+  cwd: z.string().nullable().optional(),
+  service: z.string().optional(),
+  append: z.boolean().optional(),
+  createDirs: z.boolean().optional(),
+  bytes: z.number().int().nonnegative().optional(),
+  containsPossibleSecrets: z.boolean(),
+  payloadSha256: z.string(),
+});
+export type ApprovalExecutionReview = z.infer<
+  typeof ApprovalExecutionReviewSchema
+>;
+
 export const ApprovalRequestSchema = z.object({
   id: z.string().min(1),
   action: ApprovalActionTypeSchema,

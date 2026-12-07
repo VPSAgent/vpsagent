@@ -233,6 +233,20 @@ export type McpTokenScope =
   | "auto-approve"
   | "host-admin";
 
+export interface ApprovalExecutionReview {
+  kind: "host_command" | "app_command" | "file_write" | "container_command";
+  label: string;
+  text: string;
+  path?: string;
+  cwd?: string | null;
+  service?: string;
+  append?: boolean;
+  createDirs?: boolean;
+  bytes?: number;
+  containsPossibleSecrets: boolean;
+  payloadSha256: string;
+}
+
 export interface ApprovalRequest {
   id: string;
   action: string;
@@ -250,6 +264,7 @@ export interface ApprovalRequest {
   decidedAt: string | null;
   executedAt: string | null;
   expiresAt?: string | null;
+  executionReview?: ApprovalExecutionReview;
 }
 
 export interface AuditEvent {
@@ -844,7 +859,12 @@ export const api = {
 
   listApprovals: () =>
     apiFetch<{ approvals: ApprovalRequest[] }>("/api/approvals"),
-  approveRequest: (id: string, note?: string, asyncDeploy = true) =>
+  approveRequest: (
+    id: string,
+    note?: string,
+    asyncDeploy = true,
+    expectedPayloadSha256?: string,
+  ) =>
     apiFetch<{
       ok: boolean;
       approval: ApprovalRequest;
@@ -857,6 +877,7 @@ export const api = {
         body: JSON.stringify({
           ...(note ? { note } : {}),
           ...(asyncDeploy ? { async: true } : {}),
+          ...(expectedPayloadSha256 ? { expectedPayloadSha256 } : {}),
         }),
       },
     ),

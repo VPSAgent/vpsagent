@@ -6,7 +6,9 @@ import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { z } from "zod";
 import {
+  type ApprovalExecutionReview,
   ApprovalExpiredError,
+  ApprovalPayloadMismatchError,
   type ApprovalRequest,
   CreateMcpTokenInputSchema,
   type HostLookupFn,
@@ -105,6 +107,10 @@ const SetAppDomainBodySchema = z.object({
 const DecisionBodySchema = z.object({
   note: z.string().max(400).optional(),
   async: z.boolean().optional(),
+  expectedPayloadSha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/i, "Invalid payload checksum.")
+    .optional(),
 });
 
 const CreateGitCredentialBodySchema = z.object({
@@ -266,6 +272,86 @@ function listApprovalsWithPending(store: RegistryStore): {
   };
 }
 
+function buildOwnerApprovalExecutionReview(
+  store: RegistryStore,
+  approval: ApprovalRequest,
+): ApprovalExecutionReview | undefined {
+  if (approval.status !== "pending") {
+    return undefined;
+  }
+  let peeked: { payload: Record<string, unknown>; sha256: string } | null = null;
+  try {
+    peeked = store.peekApprovalExecutionPayload(approval.id);
+  } catch {
+    return undefined;
+  }
+  if (!peeked) {
+    return undefined;
+  }
+  const raw = peeked.payload;
+
+  if (approval.action === "run_host_command") {
+    const text = typeof raw.command === "string" ? raw.command : "";
+    return {
+      kind: "host_command",
+      label: "Exact host command that will run",
+      text,
+      cwd: typeof raw.cwd === "string" ? raw.cwd : null,
+      containsPossibleSecrets: redactSecrets(text) !== text,
+      payloadSha256: peeked.sha256,
+    };
+  }
+
+  if (approval.action === "exec_in_app") {
+    const text = typeof raw.command === "string" ? raw.command : "";
+    return {
+      kind: "app_command",
+      label: "Exact container command that will run",
+      text,
+      service: typeof raw.service === "string" ? raw.service : "app",
+      containsPossibleSecrets: redactSecrets(text) !== text,
+      payloadSha256: peeked.sha256,
+    };
+  }
+
+  if (approval.action === "write_file") {
+    const text = typeof raw.content === "string" ? raw.content : "";
+    return {
+      kind: "file_write",
+      label: raw.append
+        ? "Exact content that will be appended"
+        : "Exact file content that will be written",
+      text,
+      path: typeof raw.path === "string" ? raw.path : "",
+      append: Boolean(raw.append),
+      createDirs: Boolean(raw.createDirs),
+      bytes: Buffer.byteLength(text, "utf8"),
+      containsPossibleSecrets: redactSecrets(text) !== text,
+      payloadSha256: peeked.sha256,
+    };
+  }
+
+  if (approval.action === "deploy_app" && raw.command !== undefined) {
+    const text =
+      typeof raw.command === "string"
+        ? raw.command
+        : Array.isArray(raw.command) && raw.command.length > 0
+          ? JSON.stringify(raw.command)
+          : "";
+    if (text) {
+      return {
+        kind: "container_command",
+        label: "Exact container command that will run",
+        text,
+        containsPossibleSecrets: redactSecrets(text) !== text,
+        payloadSha256: peeked.sha256,
+      };
+    }
+  }
+
+  return undefined;
+}
+
 function handleError(err: unknown): {
   status: ContentfulStatusCode;
   error: string;
@@ -273,7 +359,10 @@ function handleError(err: unknown): {
   if (err instanceof RuntimeBridgeError) {
     return { status: toStatusCode(err.statusCode), error: err.message };
   }
-  if (err instanceof ApprovalExpiredError) {
+  if (
+    err instanceof ApprovalExpiredError ||
+    err instanceof ApprovalPayloadMismatchError
+  ) {
     return { status: 409, error: err.message };
   }
   if (err instanceof z.ZodError) {
@@ -1659,9 +1748,16 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
             | "executed"
             | "failed")
         : undefined;
-    const approvals = status
+    const rawApprovals = status
       ? store.listApprovals({ status, limit: 100 })
       : listApprovalsWithPending(store).approvals;
+    const approvals = rawApprovals.map((approval) => {
+      const executionReview = buildOwnerApprovalExecutionReview(
+        store,
+        approval,
+      );
+      return executionReview ? { ...approval, executionReview } : approval;
+    });
     return c.json({ approvals });
   });
 
@@ -1670,17 +1766,25 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       const id = c.req.param("id");
       let note: string | undefined;
       let asyncDeploy = c.req.query("async") === "true";
+      let expectedPayloadSha256: string | undefined;
       try {
         const parsed = DecisionBodySchema.parse(await c.req.json());
         note = parsed.note;
         if (parsed.async) {
           asyncDeploy = true;
         }
+        expectedPayloadSha256 = parsed.expectedPayloadSha256;
       } catch {
         // Optional body
       }
 
-      const decided = store.decideApproval(id, "approved", "owner", note);
+      const decided = store.decideApproval(
+        id,
+        "approved",
+        "owner",
+        note,
+        expectedPayloadSha256 ? { expectedPayloadSha256 } : undefined,
+      );
       if (!decided) {
         return c.json({ error: "Approval request not found." }, 404);
       }
@@ -1696,6 +1800,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
 
       const execution = await executor.executeApprovedRequest(id, {
         asyncDeploy,
+        ...(expectedPayloadSha256 ? { expectedPayloadSha256 } : {}),
       });
       const finalRecord = store.getApproval(id);
       return c.json(

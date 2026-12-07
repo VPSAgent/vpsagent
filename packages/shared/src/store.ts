@@ -145,6 +145,7 @@ interface ApprovalRow {
   created_at: string;
   decided_at: string | null;
   executed_at: string | null;
+  execution_payload_sha256: string | null;
 }
 
 interface AuditRow {
@@ -185,6 +186,20 @@ export class ApprovalExpiredError extends Error {
     );
     this.name = "ApprovalExpiredError";
   }
+}
+
+/** Thrown when an approval's sealed execution payload does not match its recorded SHA-256 checksum. */
+export class ApprovalPayloadMismatchError extends Error {
+  constructor(readonly approvalId: string) {
+    super(
+      `Approval "${approvalId}" payload checksum mismatch — refusing to execute because the request does not match what was reviewed.`,
+    );
+    this.name = "ApprovalPayloadMismatchError";
+  }
+}
+
+function hashExecutionPayload(serializedJson: string): string {
+  return crypto.createHash("sha256").update(serializedJson, "utf8").digest("hex");
 }
 
 export const DEFAULT_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
@@ -384,7 +399,8 @@ export class RegistryStore {
         created_at TEXT NOT NULL,
         decided_at TEXT,
         executed_at TEXT,
-        execution_owner TEXT
+        execution_owner TEXT,
+        execution_payload_sha256 TEXT
       );
 
       CREATE TABLE IF NOT EXISTS approval_execution_payloads (
@@ -465,7 +481,38 @@ export class RegistryStore {
       "TEXT NOT NULL DEFAULT '[]'",
     );
     this.migrateScopeCheckConstraints();
+    this.ensureColumn(
+      "approval_requests",
+      "execution_payload_sha256",
+      "TEXT",
+    );
+    this.backfillApprovalPayloadChecksums();
     this.migrateDeploymentActionConstraint();
+  }
+
+  private backfillApprovalPayloadChecksums(): void {
+    const missing = this.db
+      .prepare(
+        `SELECT a.id, p.payload_enc
+         FROM approval_requests a
+         JOIN approval_execution_payloads p ON p.approval_id = a.id
+         WHERE a.execution_payload_sha256 IS NULL`,
+      )
+      .all() as Array<{ id: string; payload_enc: string }>;
+    if (missing.length === 0) {
+      return;
+    }
+    const update = this.db.prepare(
+      "UPDATE approval_requests SET execution_payload_sha256 = ? WHERE id = ?",
+    );
+    for (const row of missing) {
+      try {
+        const serialized = decryptValue(row.payload_enc, this.encryptionKey);
+        update.run(hashExecutionPayload(serialized), row.id);
+      } catch {
+        // Leave NULL so execution refuses to run an undecryptable legacy payload.
+      }
+    }
   }
 
   private migrateDeploymentActionConstraint(): void {
@@ -1402,14 +1449,20 @@ export class RegistryStore {
       unknown
     >;
     const riskLevel = input.riskLevel ?? "medium";
+    const serializedExecPayload = input.executionPayload
+      ? JSON.stringify(input.executionPayload)
+      : null;
+    const executionPayloadSha256 = serializedExecPayload
+      ? hashExecutionPayload(serializedExecPayload)
+      : null;
 
     this.db
       .prepare(
         `INSERT INTO approval_requests (
           id, action, target_slug, summary, payload_json, requested_by, token_id, token_scope,
           status, risk_level, decided_by, decision_note, result_summary,
-          created_at, decided_at, executed_at, execution_owner
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, ?, NULL, NULL, NULL)`,
+          created_at, decided_at, executed_at, execution_owner, execution_payload_sha256
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, ?, NULL, NULL, NULL, ?)`,
       )
       .run(
         id,
@@ -1422,11 +1475,12 @@ export class RegistryStore {
         input.tokenScope,
         riskLevel,
         now,
+        executionPayloadSha256,
       );
 
-    if (input.executionPayload) {
+    if (serializedExecPayload) {
       const encrypted = encryptValue(
-        JSON.stringify(input.executionPayload),
+        serializedExecPayload,
         this.encryptionKey,
       );
       this.db
@@ -1440,8 +1494,63 @@ export class RegistryStore {
     return this.getApproval(id)!;
   }
 
-  /** Internal executor helper: retrieves and consumes the encrypted execution payload for an approved request. */
-  consumeApprovalExecutionPayload(id: string): Record<string, unknown> | null {
+  /** Returns the recorded SHA-256 checksum of a request's sealed execution payload, if any. */
+  getApprovalExecutionPayloadSha256(id: string): string | null {
+    const row = this.db
+      .prepare(
+        "SELECT execution_payload_sha256 FROM approval_requests WHERE id = ?",
+      )
+      .get(id) as { execution_payload_sha256: string | null } | undefined;
+    return row?.execution_payload_sha256 ?? null;
+  }
+
+  /**
+   * Non-consuming owner-review helper: decrypts a PENDING approval's sealed execution payload
+   * and verifies it against the recorded SHA-256 checksum. Never expose this to AI agents.
+   */
+  peekApprovalExecutionPayload(
+    id: string,
+  ): { payload: Record<string, unknown>; sha256: string } | null {
+    this.expireStaleApprovals();
+    const meta = this.db
+      .prepare(
+        "SELECT status, execution_payload_sha256 FROM approval_requests WHERE id = ?",
+      )
+      .get(id) as
+      | { status: ApprovalStatus; execution_payload_sha256: string | null }
+      | undefined;
+    if (!meta || meta.status !== "pending") {
+      return null;
+    }
+    const row = this.db
+      .prepare(
+        "SELECT payload_enc FROM approval_execution_payloads WHERE approval_id = ?",
+      )
+      .get(id) as { payload_enc: string } | undefined;
+    if (!row) {
+      return null;
+    }
+    const serialized = decryptValue(row.payload_enc, this.encryptionKey);
+    const actualSha = hashExecutionPayload(serialized);
+    if (!meta.execution_payload_sha256 || meta.execution_payload_sha256 !== actualSha) {
+      throw new ApprovalPayloadMismatchError(id);
+    }
+    return {
+      payload: JSON.parse(serialized) as Record<string, unknown>,
+      sha256: actualSha,
+    };
+  }
+
+  /** Internal executor helper: retrieves, verifies SHA-256 integrity, and consumes the encrypted execution payload for an approved request. */
+  consumeApprovalExecutionPayload(
+    id: string,
+    options?: { expectedSha256?: string | null },
+  ): Record<string, unknown> | null {
+    const meta = this.db
+      .prepare(
+        "SELECT execution_payload_sha256 FROM approval_requests WHERE id = ?",
+      )
+      .get(id) as { execution_payload_sha256: string | null } | undefined;
     const row = this.db
       .prepare(
         "SELECT payload_enc FROM approval_execution_payloads WHERE approval_id = ?",
@@ -1453,9 +1562,18 @@ export class RegistryStore {
     this.db
       .prepare("DELETE FROM approval_execution_payloads WHERE approval_id = ?")
       .run(id);
-    return JSON.parse(
-      decryptValue(row.payload_enc, this.encryptionKey),
-    ) as Record<string, unknown>;
+    const serialized = decryptValue(row.payload_enc, this.encryptionKey);
+    const actualSha = hashExecutionPayload(serialized);
+    if (!meta?.execution_payload_sha256 || meta.execution_payload_sha256 !== actualSha) {
+      throw new ApprovalPayloadMismatchError(id);
+    }
+    if (
+      options?.expectedSha256 &&
+      options.expectedSha256.toLowerCase() !== actualSha
+    ) {
+      throw new ApprovalPayloadMismatchError(id);
+    }
+    return JSON.parse(serialized) as Record<string, unknown>;
   }
 
   /** Rejects pending approvals older than the TTL so stale requests can never be approved and run. */
@@ -1518,6 +1636,7 @@ export class RegistryStore {
     decision: "approved" | "rejected",
     decidedBy: string,
     note?: string,
+    options?: { expectedPayloadSha256?: string },
   ): ApprovalRequest | null {
     const existing = this.getApproval(id);
     if (!existing) {
@@ -1538,6 +1657,15 @@ export class RegistryStore {
       throw new Error(
         `Approval "${id}" is already "${existing.status}" and cannot be decided again.`,
       );
+    }
+    if (decision === "approved" && options?.expectedPayloadSha256) {
+      const recordedSha = this.getApprovalExecutionPayloadSha256(id);
+      if (
+        !recordedSha ||
+        recordedSha !== options.expectedPayloadSha256.toLowerCase()
+      ) {
+        throw new ApprovalPayloadMismatchError(id);
+      }
     }
     const now = new Date().toISOString();
     const safeNote = note ? redactSecrets(note).slice(0, 500) : null;
