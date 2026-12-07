@@ -202,6 +202,22 @@ function hashExecutionPayload(serializedJson: string): string {
   return crypto.createHash("sha256").update(serializedJson, "utf8").digest("hex");
 }
 
+function scryptAsync(
+  passphrase: string,
+  salt: string,
+  keylen: number,
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(passphrase, salt, keylen, (err, derivedKey) => {
+      if (err) {
+        reject(err);
+      } else {
+        resolve(derivedKey);
+      }
+    });
+  });
+}
+
 /** Thrown when someone tries to decide or execute an approval whose AI pass was revoked or removed. */
 export class ApprovalTokenRevokedError extends Error {
   constructor(readonly approvalId: string) {
@@ -2130,6 +2146,19 @@ export class RegistryStore {
     }
     const salt = crypto.randomBytes(16).toString("hex");
     const derived = crypto.scryptSync(passphrase, salt, 64).toString("hex");
+    this.saveAdminPassphraseHash(salt, derived);
+  }
+
+  async setAdminPassphraseAsync(passphrase: string): Promise<void> {
+    if (passphrase.length < 8) {
+      throw new Error("Admin passphrase must be at least 8 characters.");
+    }
+    const salt = crypto.randomBytes(16).toString("hex");
+    const derived = (await scryptAsync(passphrase, salt, 64)).toString("hex");
+    this.saveAdminPassphraseHash(salt, derived);
+  }
+
+  private saveAdminPassphraseHash(salt: string, hash: string): void {
     const now = new Date().toISOString();
     this.db
       .prepare(
@@ -2137,20 +2166,40 @@ export class RegistryStore {
          VALUES ('admin_passphrase', ?, ?)
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
       )
-      .run(JSON.stringify({ salt, hash: derived }), now);
+      .run(JSON.stringify({ salt, hash }), now);
   }
 
-  verifyAdminPassphrase(passphrase: string): boolean {
+  private getStoredAdminPassphrase(): { salt: string; hash: string } | null {
     const row = this.db
       .prepare(
         "SELECT value_json FROM system_settings WHERE key = 'admin_passphrase'",
       )
       .get() as { value_json: string } | undefined;
     if (!row) {
+      return null;
+    }
+    return JSON.parse(row.value_json) as { salt: string; hash: string };
+  }
+
+  verifyAdminPassphrase(passphrase: string): boolean {
+    const parsed = this.getStoredAdminPassphrase();
+    if (!parsed) {
       return false;
     }
-    const parsed = JSON.parse(row.value_json) as { salt: string; hash: string };
     const candidate = crypto.scryptSync(passphrase, parsed.salt, 64);
+    const stored = Buffer.from(parsed.hash, "hex");
+    if (candidate.length !== stored.length) {
+      return false;
+    }
+    return crypto.timingSafeEqual(candidate, stored);
+  }
+
+  async verifyAdminPassphraseAsync(passphrase: string): Promise<boolean> {
+    const parsed = this.getStoredAdminPassphrase();
+    if (!parsed) {
+      return false;
+    }
+    const candidate = await scryptAsync(passphrase, parsed.salt, 64);
     const stored = Buffer.from(parsed.hash, "hex");
     if (candidate.length !== stored.length) {
       return false;

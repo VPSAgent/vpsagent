@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { z } from "zod";
 import {
@@ -540,6 +541,35 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     await next();
   });
 
+  // Request body size limits (auth endpoints: 16 KB; general API & MCP: 1 MB; webhooks keep their own bounded reader)
+  const authBodyLimit = bodyLimit({
+    maxSize: 16 * 1024,
+    onError: (c) =>
+      c.json(
+        { error: "Request body too large (maximum 16 KB for authentication requests)." },
+        413,
+      ),
+  });
+  const defaultBodyLimit = bodyLimit({
+    maxSize: 1024 * 1024,
+    onError: (c) =>
+      c.json({ error: "Request body too large (maximum 1 MB)." }, 413),
+  });
+  app.use("/api/auth/*", authBodyLimit);
+  app.use("/api/setup/claim", authBodyLimit);
+  app.use("/mcp", defaultBodyLimit);
+  app.use("/api/*", async (c, next) => {
+    if (
+      c.req.path.startsWith("/api/webhooks/") ||
+      c.req.path.startsWith("/api/auth/") ||
+      c.req.path === "/api/setup/claim"
+    ) {
+      await next();
+      return;
+    }
+    return defaultBodyLimit(c, next);
+  });
+
   // ---------------------------------------------------------------------------
   // Public Health & Session State
   // ---------------------------------------------------------------------------
@@ -602,7 +632,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           401,
         );
       }
-      store.setAdminPassphrase(body.passphrase);
+      await store.setAdminPassphraseAsync(body.passphrase);
       sessions.clearStoredClaimToken();
       const setup = store.updateSetupState({
         claimed: true,
@@ -654,7 +684,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     }
     try {
       const body = LoginInputSchema.parse(await c.req.json());
-      if (!store.verifyAdminPassphrase(body.passphrase)) {
+      if (!(await store.verifyAdminPassphraseAsync(body.passphrase))) {
         sessions.recordLoginFailure(clientKey);
         return c.json({ error: "Incorrect password." }, 401);
       }
@@ -964,10 +994,10 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     }
     try {
       const body = ChangePasswordBodySchema.parse(await c.req.json());
-      if (!store.verifyAdminPassphrase(body.currentPassword)) {
+      if (!(await store.verifyAdminPassphraseAsync(body.currentPassword))) {
         return c.json({ error: "Current password is incorrect." }, 401);
       }
-      store.setAdminPassphrase(body.newPassword);
+      await store.setAdminPassphraseAsync(body.newPassword);
       store.bumpSessionVersion();
       const freshToken = sessions.createSessionToken();
       c.header(

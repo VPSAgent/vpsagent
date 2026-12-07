@@ -474,6 +474,8 @@ sys.exit(0)
         content = Path(dash_caddy).read_text(encoding="utf-8")
         self.assertIn("vps.example.com {", content)
         self.assertIn("tls ops@example.com", content)
+        self.assertIn("request_body {", content)
+        self.assertIn("max_size 2MB", content)
 
         # Failed TLS issuance reports httpsActive=False and tlsStatus="failed" even though Caddy reloaded
         tls_state["result"] = (False, "failed", "TLS handshake failed: unknown ca")

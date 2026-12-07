@@ -282,6 +282,9 @@ write_core_caddy_route() {
 # Managed by VPSAgent Installer / Host Runtime Bridge (Core Dashboard & MCP)
 ${ARG_DOMAIN} {
 ${tls_line}	encode zstd gzip
+	request_body {
+		max_size 2MB
+	}
 	handle /mcp {
 		reverse_proxy vpsagent-core:3001
 	}
