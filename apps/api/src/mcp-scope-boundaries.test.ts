@@ -1,14 +1,27 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  HttpRuntimeBridgeClient,
   RegistryStore,
   type RuntimeBridge,
   type RuntimeListFilesInput,
   type RuntimeReadFileInput,
 } from "@vpsagent/shared";
 import { createVpsAgentApp } from "./app.js";
+
+const REPO_ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../../..",
+);
+const RUNTIME_BRIDGE_SCRIPT = path.join(
+  REPO_ROOT,
+  "bootstrap",
+  "runtime-bridge.py",
+);
 
 function createTestHarness() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-scope-"));
@@ -611,6 +624,245 @@ describe("Fix 2: read-only & app-locked scope boundaries", () => {
     } finally {
       h.store.close();
       fs.rmSync(h.tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks a read-only pass locked to blog from reading billing/data/customers.csv (directly or via symlinks) against the REAL Python Runtime Bridge, and hides billing from every list and history surface", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-real-scope-"));
+    const appsRoot = path.join(tmp, "apps");
+    const caddyAppsDir = path.join(tmp, "caddy", "apps.d");
+    const caddyCoreDir = path.join(tmp, "caddy", "core.d");
+    const blogDataDir = path.join(appsRoot, "blog", "data");
+    const billingDataDir = path.join(appsRoot, "billing", "data");
+    fs.mkdirSync(blogDataDir, { recursive: true });
+    fs.mkdirSync(billingDataDir, { recursive: true });
+    fs.mkdirSync(caddyAppsDir, { recursive: true });
+    fs.mkdirSync(caddyCoreDir, { recursive: true });
+
+    const blogPost = path.join(blogDataDir, "post.md");
+    const billingCsv = path.join(billingDataDir, "customers.csv");
+    fs.writeFileSync(blogPost, "# Public blog post\n", "utf8");
+    fs.writeFileSync(
+      billingCsv,
+      "email,card_last4\nalice@billing.example,4242\n",
+      "utf8",
+    );
+
+    // Place both a folder symlink and a file symlink inside blog/data pointing at billing
+    const folderSymlink = path.join(blogDataDir, "billing-link");
+    const fileSymlink = path.join(blogDataDir, "customers-link.csv");
+    fs.symlinkSync(billingDataDir, folderSymlink);
+    fs.symlinkSync(billingCsv, fileSymlink);
+
+    const fakeDocker = path.join(tmp, "fake-docker");
+    fs.writeFileSync(fakeDocker, "#!/usr/bin/env sh\nexit 0\n", "utf8");
+    fs.chmodSync(fakeDocker, 0o755);
+
+    const runtimeToken = "real-scope-test-runtime-token-1234";
+    const socketPath = path.join(tmp, "runtime.sock");
+    const child = spawn(
+      "python3",
+      [
+        RUNTIME_BRIDGE_SCRIPT,
+        "--socket",
+        socketPath,
+        "--apps-root",
+        appsRoot,
+        "--caddy-apps-dir",
+        caddyAppsDir,
+        "--caddy-core-dir",
+        caddyCoreDir,
+        "--docker-bin",
+        fakeDocker,
+        "--runtime-token",
+        runtimeToken,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+
+    await new Promise<void>((resolve, reject) => {
+      let out = "";
+      let err = "";
+      const timer = setTimeout(
+        () => reject(new Error(`Bridge startup timeout: ${err}`)),
+        8000,
+      );
+      child.stdout.on("data", (d: Buffer) => {
+        out += d.toString("utf8");
+        if (out.includes("LISTENING unix://")) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      child.stderr.on("data", (d: Buffer) => {
+        err += d.toString("utf8");
+      });
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`Bridge exited early (${code}): ${err}`));
+      });
+    });
+
+    const store = new RegistryStore(":memory:");
+    try {
+      const bridge = new HttpRuntimeBridgeClient({ socketPath, runtimeToken });
+      const { app } = createVpsAgentApp({
+        store,
+        bridge,
+        appsRoot,
+        sessionSecret: "real-scope-session-secret-32bytes",
+        claimToken: "real-scope-claim-token",
+        trustProxy: true,
+        isLocalListener: false,
+        defaultPeerIp: "172.18.0.2",
+      });
+      store.updateSetupState({
+        claimed: true,
+        domain: "vps.example.com",
+        httpsActive: true,
+        tlsStatus: "active",
+      });
+
+      for (const slug of ["blog", "billing"] as const) {
+        store.upsertApp({
+          slug,
+          name: slug === "blog" ? "Blog" : "Billing",
+          sourceType: "image",
+          image: "nginx:alpine",
+          gitRepoUrl: null,
+          gitBranch: null,
+          dockerfilePath: "Dockerfile",
+          domain: `${slug}.example.com`,
+          folderPath: path.join(appsRoot, slug),
+          internalPort: 80,
+          status: "running",
+          cpuLimit: "0.5",
+          memoryLimitMb: 256,
+        });
+        store.createDeployment({
+          slug,
+          action: "deploy_app",
+          actor: "user",
+          sourceType: "image",
+          domain: `${slug}.example.com`,
+        });
+        store.createApproval({
+          action: "restart_app",
+          targetSlug: slug,
+          summary: `Restart ${slug}`,
+          payload: { slug },
+          requestedBy: "Cursor",
+          tokenScope: "approval-required",
+          riskLevel: "low",
+        });
+        store.recordAudit({
+          actor: "user",
+          action: "app.deploy",
+          targetSlug: slug,
+          summary: `Deployed ${slug}`,
+          riskLevel: "low",
+        });
+      }
+
+      const { rawToken } = store.createMcpToken({
+        name: "Blog Read Only",
+        scope: "read-only",
+        allowedSlugs: ["blog"],
+      });
+
+      // 1. Direct read of billing/data/customers.csv is blocked
+      const directRead = await mcpCall(app, rawToken, "read_file", {
+        path: billingCsv,
+      });
+      expect(directRead.isError).toBe(true);
+      expect(directRead.text).not.toContain("alice@billing.example");
+
+      // 2. Symlink folder escape inside blog/data -> billing/data/customers.csv is blocked by REAL helper
+      const viaFolderSymlink = await mcpCall(app, rawToken, "read_file", {
+        path: path.join(folderSymlink, "customers.csv"),
+      });
+      expect(viaFolderSymlink.isError).toBe(true);
+      expect(viaFolderSymlink.text).toMatch(/outside the allowed file scope/i);
+      expect(viaFolderSymlink.text).not.toContain("alice@billing.example");
+
+      // 3. Symlink file escape inside blog/data -> billing/data/customers.csv is blocked by REAL helper
+      const viaFileSymlink = await mcpCall(app, rawToken, "read_file", {
+        path: fileSymlink,
+      });
+      expect(viaFileSymlink.isError).toBe(true);
+      expect(viaFileSymlink.text).toMatch(/outside the allowed file scope/i);
+      expect(viaFileSymlink.text).not.toContain("alice@billing.example");
+
+      // 4. Listing billing folder directly or through symlink is blocked
+      for (const target of [billingDataDir, folderSymlink]) {
+        const listRes = await mcpCall(app, rawToken, "list_files", {
+          path: target,
+        });
+        expect(listRes.isError).toBe(true);
+        expect(listRes.text).not.toContain("customers.csv");
+      }
+
+      // 5. Reading blog's own file succeeds through the REAL helper
+      const ownRead = await mcpCall(app, rawToken, "read_file", {
+        path: blogPost,
+      });
+      expect(ownRead.isError).toBe(false);
+      expect(ownRead.text).toContain("Public blog post");
+
+      // 6. billing must NOT appear in ANY list, overview, or history tool/resource
+      const toolChecks = await Promise.all([
+        mcpCall(app, rawToken, "list_apps", {}),
+        mcpCall(app, rawToken, "list_deployments", {}),
+        mcpCall(app, rawToken, "list_approvals", {}),
+        mcpCall(app, rawToken, "get_audit_history", {}),
+        mcpCall(app, rawToken, "get_host_health", {}),
+        mcpCall(app, rawToken, "get_server_info", {}),
+      ]);
+      for (const res of toolChecks) {
+        expect(res.isError).toBe(false);
+        expect(res.text).not.toContain("billing");
+      }
+
+      for (const uri of [
+        "vpsagent://apps/list",
+        "vpsagent://audit/recent",
+        "vpsagent://server/overview",
+      ]) {
+        const res = await app.request("https://vps.example.com/mcp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${rawToken}`,
+            host: "vps.example.com",
+            "x-forwarded-proto": "https",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "resources/read",
+            params: { uri },
+          }),
+        });
+        expect(res.status).toBe(200);
+        const text = await res.text();
+        expect(text).not.toContain("billing");
+      }
+    } finally {
+      store.close();
+      if (child.exitCode === null) {
+        child.kill("SIGTERM");
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            child.kill("SIGKILL");
+            resolve();
+          }, 3000);
+          child.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

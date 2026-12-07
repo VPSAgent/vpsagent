@@ -359,6 +359,16 @@ function buildOwnerApprovalExecutionReview(
   return undefined;
 }
 
+function attachOwnerApprovalExecutionReviews(
+  store: RegistryStore,
+  approvals: ApprovalRequest[],
+) {
+  return approvals.map((approval) => {
+    const executionReview = buildOwnerApprovalExecutionReview(store, approval);
+    return executionReview ? { ...approval, executionReview } : approval;
+  });
+}
+
 function handleError(err: unknown): {
   status: ContentfulStatusCode;
   error: string;
@@ -1377,7 +1387,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     try {
       const hostStats = await bridge.getHostStats();
       const apps = store.listApps();
-      const { approvals, pendingApprovals } = listApprovalsWithPending(store);
+      const { approvals: rawApprovals, pendingApprovals } =
+        listApprovalsWithPending(store);
+      const approvals = attachOwnerApprovalExecutionReviews(store, rawApprovals);
       return c.json({
         ...hostStats,
         apps,
@@ -1811,13 +1823,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     const rawApprovals = status
       ? store.listApprovals({ status, limit: 100 })
       : listApprovalsWithPending(store).approvals;
-    const approvals = rawApprovals.map((approval) => {
-      const executionReview = buildOwnerApprovalExecutionReview(
-        store,
-        approval,
-      );
-      return executionReview ? { ...approval, executionReview } : approval;
-    });
+    const approvals = attachOwnerApprovalExecutionReviews(store, rawApprovals);
     return c.json({ approvals });
   });
 
