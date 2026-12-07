@@ -52,9 +52,9 @@ Click any app card to open its full page with quick action buttons (**Start / St
 
 ## 3. Approvals
 
-Whenever an AI agent with an `approval-required` pass (or a `safe-auto-deploy` pass requesting `delete_app`, or a non-`host-admin` pass requesting a host action) requests a change, it appears in **Approvals**:
+Whenever an AI agent with an `approval-required` pass (or a `safe-auto-deploy` pass requesting `delete_app`, or a non-`host-admin` pass requesting a host action when host administration is enabled) requests a change, it appears in **Approvals**:
 
-- **One-Click Decision:** Review the plain-English summary, risk level (`low`, `medium`, `high`), and target app, then click **Approve** or **Reject** (with an optional note).
+- **One-Click Decision:** Review the plain-English summary, the exact command or file content that will run (with a SHA-256 fingerprint verified when you click Approve), risk level (`low`, `medium`, `high`), and target app, then click **Approve** or **Reject** (with an optional note).
 - **Searchable Activity History:** Browse or search the full audit log of every action taken by you, your AI agents, or the system.
 
 ---
@@ -63,7 +63,7 @@ Whenever an AI agent with an `approval-required` pass (or a `safe-auto-deploy` p
 
 The **Settings** area has 7 sections along the top bar:
 
-1. **AI access:** Create or revoke `vpsmcp_...` Visitor Passes (`read-only`, `approval-required`, `safe-auto-deploy`, `auto-approve`, `host-admin`), lock a pass to specific apps, copy ready-to-paste configs for **Claude Code**, **Cursor**, **Codex**, or **T3 Code / Antigravity**, and run **Test Connection**.
+1. **AI access:** Create or revoke `vpsmcp_...` Visitor Passes (`read-only`, `approval-required`, `safe-auto-deploy`, `auto-approve`, plus `host-admin` when host administration is enabled over SSH), lock a pass to specific apps, copy ready-to-paste configs for **Claude Code**, **Cursor**, **Codex**, or **T3 Code / Antigravity**, and run **Test Connection**.
 2. **Domains & network:** Update your dashboard domain, re-check TLS certificate status, set a default `appsBaseDomain`, or connect **Tailscale Private HTTPS**.
 3. **GitHub:** Save encrypted GitHub Personal Access Tokens so both you and your AI can browse and deploy private repos without pasting tokens into chat.
 4. **Alerts:** Connect **Discord**, **Slack**, **Telegram**, or a **Custom HTTPS Webhook** (all secrets encrypted at rest) to get instant alerts for pending AI approvals, offline/recovered apps, or failed builds/rollbacks.

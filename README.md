@@ -31,8 +31,8 @@ Think of VPSAgent like a well-run **apartment building**:
 | :--- | :--- |
 | **Your VPS** | The building itself — hardened Ubuntu 22.04 / 24.04 LTS. |
 | **Every App** | Lives in a **Locked Apartment** container (`cap_drop: ALL`, `no-new-privileges`, isolated network, CPU/RAM/process caps, size-capped rotating logs, zero Docker socket). |
-| **VPSAgent** | The front desk (`vpsagent-core`) paired with a strictly allowlisted host handyman (`vpsagent-runtime`) over a Unix socket. |
-| **Your AI** | Carries a scoped **Visitor Pass** (`read-only`, `approval-required`, `safe-auto-deploy`, `auto-approve`, or `host-admin`). |
+| **VPSAgent** | The front desk (`vpsagent-core`) paired with a strictly allowlisted host handyman (`vpsagent-runtime`) over a Unix socket (with host-level admin actions turned **off by default**). |
+| **Your AI** | Carries a scoped **Visitor Pass** (`read-only`, `approval-required`, `safe-auto-deploy`, `auto-approve`, or `host-admin` when host administration is explicitly enabled over SSH). |
 
 ```mermaid
 flowchart LR
@@ -48,8 +48,8 @@ flowchart LR
 
 ## Why VPSAgent?
 
-- **Zero Docker Socket Exposure** — Core containers never mount `/var/run/docker.sock`. Host Docker and Caddy actions flow strictly through an allowlisted Unix-socket Runtime Bridge.
-- **5 Scoped AI Visitor Passes** — Start with `approval-required` (every mutating action waits for your **Approve** click in the dashboard; unanswered requests expire after 24 hours) or grant `safe-auto-deploy` for trusted apps.
+- **Zero Docker Socket & Host Admin Off by Default** — Core containers never mount `/var/run/docker.sock` or `/var/lib/vpsagent/.env`. Host-level admin actions (host shell commands, file writes/deletes, service changes, and Docker clean-up) are disabled inside the host Runtime Bridge by default and can only be turned on from the server itself over SSH (`--enable-host-admin`). See [Architecture & Security Model](docs/02-architecture-and-security.md) for the exact security boundaries.
+- **Scoped AI Visitor Passes** — Start with `approval-required` (every app change waits for your **Approve** click showing the exact unredacted command with SHA-256 verification; unanswered requests expire after 24 hours) or grant `safe-auto-deploy` for trusted apps, optionally locked to specific app slugs.
 - **32 MCP Tools & 3 Resources** — Native Streamable HTTP Remote MCP (`POST /mcp`) for deploying from GitHub, attaching Postgres/Redis, inspecting logs, managing domains, and rolling back releases.
 - **Auto-Build & GitHub Webhooks** — Deploys public or private GitHub repos (`Dockerfile`, Next.js, Vite, Node.js, Python, Static HTML) with push-to-deploy webhooks and one-click rollback.
 - **Encrypted Secrets & Scrubbed Logs** — App environment secrets are encrypted at rest with `AES-256-GCM`, masked in the UI, and automatically redacted from logs and MCP responses.
