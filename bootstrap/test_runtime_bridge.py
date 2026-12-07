@@ -5955,6 +5955,36 @@ class HostPerformanceTelemetryTests(unittest.TestCase):
                 self.assertEqual(len(calls), call_count_after_first)
                 self.assertEqual(second["collectedAt"], first["collectedAt"])
 
+    def test_per_stream_baselines_and_non_utf8_proc_stat(self) -> None:
+        collector = rb.HostTelemetryCollector(cold_sample_sleep_s=0.0)
+        # First tick: CPU succeeds, disk & net fail -> must NOT lock disk/net at zero forever
+        collector._apply_counters_locked((10, 5, 0, 0, 85, 100), None, None, 100.0)
+        # Second tick at t=110s: disk & net succeed for the first time -> initializes baselines
+        collector._apply_counters_locked(
+            (20, 10, 0, 0, 170, 200), (102400, 204800), (51200, 102400), 110.0
+        )
+        # Third tick at t=120s: disk read fails temporarily while CPU/net succeed
+        collector._apply_counters_locked(
+            (30, 15, 0, 0, 255, 300), None, (153600, 204800), 120.0
+        )
+        # Fourth tick at t=130s (20s since disk baseline at t=110s!): +204800 bytes read -> 200 KB / 20s = 10.0 KB/s
+        collector._apply_counters_locked(
+            (40, 20, 0, 0, 340, 400),
+            (102400 + 204800, 204800),
+            (256000, 307200),
+            130.0,
+        )
+        self.assertAlmostEqual(collector._last_io["diskReadKbPerSec"], 10.0, places=1)
+        self.assertAlmostEqual(collector._last_io["netRxKbPerSec"], 10.0, places=1)
+
+        # Truncated non-UTF-8 bytes in /proc/<pid>/stat must decode with replacement instead of crashing
+        raw_stat = b"4242 (bad\xffname) R 1 1 1 0 -1 0 0 0 0 0 120 30 0 0 20 0 1 0 55555 0 2048 0\n"
+        decoded = raw_stat.decode("utf-8", errors="replace")
+        parsed = rb.parse_proc_pid_stat(decoded)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed[0], 4242)
+        self.assertEqual(parsed[3], 150)
+
 
 if __name__ == "__main__":
     unittest.main()

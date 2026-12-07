@@ -3047,7 +3047,7 @@ class ProcessCpuTracker:
     @staticmethod
     def _read_mem_total_kb() -> int:
         try:
-            with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            with open("/proc/meminfo", "r", encoding="utf-8", errors="replace") as fh:
                 for line in fh:
                     if line.startswith("MemTotal:"):
                         parts = line.split()
@@ -3068,9 +3068,11 @@ class ProcessCpuTracker:
             if not entry.isdigit():
                 continue
             try:
-                with open(f"/proc/{entry}/stat", "r", encoding="utf-8") as fh:
+                with open(
+                    f"/proc/{entry}/stat", "r", encoding="utf-8", errors="replace"
+                ) as fh:
                     parsed = parse_proc_pid_stat(fh.read())
-            except OSError:
+            except (OSError, UnicodeError):
                 continue
             if parsed is None:
                 continue
@@ -3079,28 +3081,48 @@ class ProcessCpuTracker:
         return snap
 
     def collect(self, limit: int = 12) -> list[dict[str, Any]]:
-        now = time.monotonic()
-        curr = self._scan_proc()
-        if not curr:
-            return []
-
+        need_cold_sleep = False
         with self._lock:
-            need_cold_sleep = self._prev_snapshot is None and self._cold_sample_sleep_s > 0
+            now = time.monotonic()
+            curr = self._scan_proc()
+            if not curr:
+                return []
             if self._prev_snapshot is None:
                 self._prev_snapshot = curr
                 self._prev_mono = now
+                need_cold_sleep = self._cold_sample_sleep_s > 0
+            else:
+                elapsed = (
+                    now - self._prev_mono if self._prev_mono is not None else 0.0
+                )
+                if elapsed >= 0.05:
+                    mem_total_kb = self._read_mem_total_kb()
+                    self._last_result = compute_process_cpu_deltas(
+                        self._prev_snapshot,
+                        curr,
+                        elapsed,
+                        clk_tck=self._clk_tck,
+                        page_size=self._page_size,
+                        mem_total_kb=mem_total_kb,
+                        limit=limit,
+                    )
+                    self._prev_snapshot = curr
+                    self._prev_mono = now
+                return list(self._last_result)
 
         if need_cold_sleep:
             time.sleep(self._cold_sample_sleep_s)
+
+        with self._lock:
             now = time.monotonic()
             curr = self._scan_proc()
-
-        mem_total_kb = self._read_mem_total_kb()
-        with self._lock:
+            if not curr:
+                return list(self._last_result)
             elapsed = (
                 now - self._prev_mono if self._prev_mono is not None else 0.0
             )
             if self._prev_snapshot is not None and elapsed >= 0.05:
+                mem_total_kb = self._read_mem_total_kb()
                 self._last_result = compute_process_cpu_deltas(
                     self._prev_snapshot,
                     curr,
@@ -3167,15 +3189,14 @@ def parse_ps_output(stdout: str, limit: int = 12) -> list[dict[str, Any]]:
 
 
 class HostTelemetryCollector:
-    """Thread-safe, zero-subprocess host /proc telemetry collector with delta CPU & I/O rates."""
+    """Thread-safe, zero-subprocess host /proc telemetry collector with per-stream delta baselines."""
 
     def __init__(self, cold_sample_sleep_s: float = 0.08) -> None:
         self._lock = threading.Lock()
         self._cold_sample_sleep_s = max(0.0, float(cold_sample_sleep_s))
-        self._prev_cpu: tuple[int, int, int, int, int, int] | None = None
-        self._prev_disk: tuple[int, int] | None = None
-        self._prev_net: tuple[int, int] | None = None
-        self._prev_mono: float | None = None
+        self._prev_cpu: tuple[tuple[int, int, int, int, int, int], float] | None = None
+        self._prev_disk: tuple[tuple[int, int], float] | None = None
+        self._prev_net: tuple[tuple[int, int], float] | None = None
         self._last_cpu_pct: float | None = None
         self._last_cpu_breakdown: dict[str, float] | None = None
         self._last_io: dict[str, float] = {
@@ -3185,99 +3206,119 @@ class HostTelemetryCollector:
             "netTxKbPerSec": 0.0,
         }
 
-    def _sample_deltas(self) -> tuple[float | None, dict[str, float] | None, dict[str, float]]:
+    @staticmethod
+    def _read_counters() -> tuple[
+        tuple[int, int, int, int, int, int] | None,
+        tuple[int, int] | None,
+        tuple[int, int] | None,
+        float,
+    ]:
         now = time.monotonic()
         cpu_now: tuple[int, int, int, int, int, int] | None = None
         disk_now: tuple[int, int] | None = None
         net_now: tuple[int, int] | None = None
 
         try:
-            with open("/proc/stat", "r", encoding="utf-8") as fh:
+            with open("/proc/stat", "r", encoding="utf-8", errors="replace") as fh:
                 cpu_now = parse_proc_stat_cpu(fh.read())
         except OSError:
             cpu_now = None
 
         try:
-            with open("/proc/diskstats", "r", encoding="utf-8") as fh:
+            with open("/proc/diskstats", "r", encoding="utf-8", errors="replace") as fh:
                 disk_now = parse_proc_diskstats(fh.read())
         except OSError:
             disk_now = None
 
         try:
-            with open("/proc/net/dev", "r", encoding="utf-8") as fh:
+            with open("/proc/net/dev", "r", encoding="utf-8", errors="replace") as fh:
                 net_now = parse_proc_net_dev(fh.read())
         except OSError:
             net_now = None
 
-        with self._lock:
-            if self._prev_cpu is None and cpu_now is not None:
-                self._prev_cpu = cpu_now
-                self._prev_disk = disk_now
-                self._prev_net = net_now
-                self._prev_mono = now
+        return (cpu_now, disk_now, net_now, now)
+
+    def _apply_counters_locked(
+        self,
+        cpu_now: tuple[int, int, int, int, int, int] | None,
+        disk_now: tuple[int, int] | None,
+        net_now: tuple[int, int] | None,
+        now: float,
+    ) -> bool:
+        """
+        Applies newly read counters under self._lock using independent per-stream
+        baselines and timestamps. Returns True if a cold-start sleep is needed.
+        """
+        need_cold_sleep = False
+
+        if cpu_now is not None:
+            if self._prev_cpu is None:
+                self._prev_cpu = (cpu_now, now)
                 need_cold_sleep = self._cold_sample_sleep_s > 0
             else:
-                need_cold_sleep = False
-
-        if need_cold_sleep:
-            time.sleep(self._cold_sample_sleep_s)
-            now = time.monotonic()
-            try:
-                with open("/proc/stat", "r", encoding="utf-8") as fh:
-                    cpu_now = parse_proc_stat_cpu(fh.read())
-            except OSError:
-                pass
-            try:
-                with open("/proc/diskstats", "r", encoding="utf-8") as fh:
-                    disk_now = parse_proc_diskstats(fh.read())
-            except OSError:
-                pass
-            try:
-                with open("/proc/net/dev", "r", encoding="utf-8") as fh:
-                    net_now = parse_proc_net_dev(fh.read())
-            except OSError:
-                pass
-
-        with self._lock:
-            elapsed = (
-                now - self._prev_mono if self._prev_mono is not None else 0.0
-            )
-            if elapsed >= 0.05:
-                if self._prev_cpu is not None and cpu_now is not None:
-                    res = compute_cpu_breakdown(self._prev_cpu, cpu_now)
+                prev_val, prev_ts = self._prev_cpu
+                if now - prev_ts >= 0.05:
+                    res = compute_cpu_breakdown(prev_val, cpu_now)
                     if res is not None:
                         self._last_cpu_pct, self._last_cpu_breakdown = res
-                    self._prev_cpu = cpu_now
-                if (
-                    self._prev_disk is not None
-                    and disk_now is not None
-                    and elapsed > 0
-                ):
-                    d_read = max(0, disk_now[0] - self._prev_disk[0])
-                    d_write = max(0, disk_now[1] - self._prev_disk[1])
+                    self._prev_cpu = (cpu_now, now)
+
+        if disk_now is not None:
+            if self._prev_disk is None:
+                self._prev_disk = (disk_now, now)
+            else:
+                prev_val, prev_ts = self._prev_disk
+                elapsed = now - prev_ts
+                if elapsed >= 0.05:
+                    d_read = max(0, disk_now[0] - prev_val[0])
+                    d_write = max(0, disk_now[1] - prev_val[1])
                     self._last_io["diskReadKbPerSec"] = round(
                         (d_read / 1024.0) / elapsed, 1
                     )
                     self._last_io["diskWriteKbPerSec"] = round(
                         (d_write / 1024.0) / elapsed, 1
                     )
-                    self._prev_disk = disk_now
-                if (
-                    self._prev_net is not None
-                    and net_now is not None
-                    and elapsed > 0
-                ):
-                    d_rx = max(0, net_now[0] - self._prev_net[0])
-                    d_tx = max(0, net_now[1] - self._prev_net[1])
+                    self._prev_disk = (disk_now, now)
+
+        if net_now is not None:
+            if self._prev_net is None:
+                self._prev_net = (net_now, now)
+            else:
+                prev_val, prev_ts = self._prev_net
+                elapsed = now - prev_ts
+                if elapsed >= 0.05:
+                    d_rx = max(0, net_now[0] - prev_val[0])
+                    d_tx = max(0, net_now[1] - prev_val[1])
                     self._last_io["netRxKbPerSec"] = round(
                         (d_rx / 1024.0) / elapsed, 1
                     )
                     self._last_io["netTxKbPerSec"] = round(
                         (d_tx / 1024.0) / elapsed, 1
                     )
-                    self._prev_net = net_now
-                self._prev_mono = now
+                    self._prev_net = (net_now, now)
 
+        return need_cold_sleep
+
+    def _sample_deltas(self) -> tuple[float | None, dict[str, float] | None, dict[str, float]]:
+        with self._lock:
+            cpu_now, disk_now, net_now, now = self._read_counters()
+            need_cold_sleep = self._apply_counters_locked(
+                cpu_now, disk_now, net_now, now
+            )
+            if not need_cold_sleep:
+                return (
+                    self._last_cpu_pct,
+                    dict(self._last_cpu_breakdown)
+                    if self._last_cpu_breakdown is not None
+                    else None,
+                    dict(self._last_io),
+                )
+
+        time.sleep(self._cold_sample_sleep_s)
+
+        with self._lock:
+            cpu_now, disk_now, net_now, now = self._read_counters()
+            self._apply_counters_locked(cpu_now, disk_now, net_now, now)
             return (
                 self._last_cpu_pct,
                 dict(self._last_cpu_breakdown)

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   api,
   type ContainerResourceStat,
@@ -161,6 +161,38 @@ function InteractiveAreaChart({
   const activeSecondaryVal = secondaryValues
     ? secondaryValues[activePoint.sourceIndex] ?? null
     : null;
+  const activeAnnouncement = `${label}: ${fmt(activePoint.value)}${
+    hasSecondary && secondaryLabel && activeSecondaryVal !== null
+      ? `, ${secondaryLabel} ${fmt(activeSecondaryVal)}`
+      : ""
+  } at ${formatTimeShort(activePoint.timestamp)}`;
+
+  const handleKeyDown = (e: React.KeyboardEvent<SVGSVGElement>) => {
+    if (primary.points.length === 0) return;
+    const currentPos = hoveredPoint
+      ? primary.points.findIndex((p) => p.sourceIndex === hoveredPoint.sourceIndex)
+      : primary.points.length - 1;
+    let nextPos: number | null = null;
+    if (e.key === "ArrowLeft") {
+      nextPos = Math.max(0, currentPos - 1);
+    } else if (e.key === "ArrowRight") {
+      nextPos = Math.min(primary.points.length - 1, currentPos + 1);
+    } else if (e.key === "Home") {
+      nextPos = 0;
+    } else if (e.key === "End") {
+      nextPos = primary.points.length - 1;
+    } else if (e.key === "Escape") {
+      setHoverSourceIdx(null);
+      return;
+    } else {
+      return;
+    }
+    e.preventDefault();
+    const target = primary.points[nextPos];
+    if (target) {
+      setHoverSourceIdx(target.sourceIndex);
+    }
+  };
 
   const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
     if (primary.points.length === 0) return;
@@ -194,7 +226,7 @@ function InteractiveAreaChart({
   return (
     <div>
       <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] text-subtle tabular-nums min-h-[16px]">
-        <span>
+        <span aria-live="polite" aria-atomic="true">
           {hoveredPoint ? (
             <>
               <span className="text-fg-2 font-medium">
@@ -222,11 +254,19 @@ function InteractiveAreaChart({
 
       <svg
         viewBox={`0 0 ${width} ${height}`}
-        className="block h-28 w-full overflow-visible select-none touch-none cursor-crosshair"
+        className="block h-28 w-full overflow-visible select-none touch-none cursor-crosshair rounded focus-visible:outline-2 focus-visible:outline-fg-2 focus-visible:outline-offset-2"
         role="img"
-        aria-label={`${label} chart`}
+        tabIndex={0}
+        aria-label={`${activeAnnouncement}. Use Left and Right arrow keys to inspect samples.`}
         onPointerMove={handlePointerMove}
         onPointerLeave={() => setHoverSourceIdx(null)}
+        onFocus={() => {
+          if (hoverSourceIdx === null) {
+            setHoverSourceIdx(activePoint.sourceIndex);
+          }
+        }}
+        onBlur={() => setHoverSourceIdx(null)}
+        onKeyDown={handleKeyDown}
       >
         <defs>
           <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
@@ -285,6 +325,14 @@ function InteractiveAreaChart({
                 strokeDasharray="3 3"
                 strokeLinecap="round"
                 strokeLinejoin="round"
+              />
+            ) : seg.points[0] ? (
+              <circle
+                key={`sec-dot-${idx}`}
+                cx={seg.points[0].x}
+                cy={seg.points[0].y}
+                r="2.25"
+                fill="var(--color-subtle)"
               />
             ) : null,
           )}
@@ -428,22 +476,28 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
   const [data, setData] = useState<PerformanceResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const requestSeqRef = useRef(0);
 
   const loadPerformance = useCallback(
     async (selectedRange: TelemetryRange, silent = false) => {
+      const requestId = ++requestSeqRef.current;
       if (!silent) setLoading(true);
       try {
         const res = await api.getPerformance(selectedRange);
+        if (requestId !== requestSeqRef.current) return;
         setData(res);
         setError(null);
       } catch (err) {
+        if (requestId !== requestSeqRef.current) return;
         setError(
           err instanceof Error
             ? err.message
             : "Could not load performance telemetry.",
         );
       } finally {
-        if (!silent) setLoading(false);
+        if (requestId === requestSeqRef.current && !silent) {
+          setLoading(false);
+        }
       }
     },
     [],
@@ -451,6 +505,10 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
 
   useEffect(() => {
     void loadPerformance(range, false);
+    return () => {
+      // Invalidate any in-flight request when switching ranges or unmounting
+      requestSeqRef.current += 1;
+    };
   }, [range, loadPerformance]);
 
   useEffect(() => {
@@ -647,9 +705,14 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
 
         <section>
           <SectionHeading
-            title={`Server telemetry · last ${range}`}
+            title={`Server telemetry · last ${data.range}`}
             action={
               <span className="text-[11px] text-subtle tabular-nums">
+                {range !== data.range
+                  ? loading
+                    ? `Loading ${range}… · `
+                    : `Showing ${data.range} (${range} unavailable) · `
+                  : ""}
                 {summary.sampleCount}{" "}
                 {summary.sampleCount === 1 ? "sample" : "samples"} stored
               </span>
@@ -688,7 +751,7 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
                 values={cpuSeries}
                 secondaryValues={cpuWaitStealSeries}
                 timestamps={timestamps}
-                range={range}
+                range={data.range}
                 windowEndMs={windowEndMs}
                 maxY={100}
                 unit="%"
@@ -789,7 +852,7 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
                 values={memSeries}
                 secondaryValues={swapTotal > 0 ? swapSeries : undefined}
                 timestamps={timestamps}
-                range={range}
+                range={data.range}
                 windowEndMs={windowEndMs}
                 maxY={100}
                 unit="%"
@@ -903,7 +966,7 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
               <InteractiveAreaChart
                 values={ioView === "disk" ? diskThroughputSeries : netThroughputSeries}
                 timestamps={timestamps}
-                range={range}
+                range={data.range}
                 windowEndMs={windowEndMs}
                 unit=" KB/s"
                 label={ioView === "disk" ? "Disk throughput" : "Network throughput"}
@@ -984,19 +1047,19 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
 
               <div className="grid grid-cols-3 gap-2 pt-2 border-t border-line text-[11px] tabular-nums">
                 <div>
-                  <span className="text-subtle block">CPU p95 ({range})</span>
+                  <span className="text-subtle block">CPU p95 ({data.range})</span>
                   <span className="text-fg-2 font-medium">
                     {summary.cpuPercent ? `${summary.cpuPercent.p95}%` : "—"}
                   </span>
                 </div>
                 <div>
-                  <span className="text-subtle block">RAM p95 ({range})</span>
+                  <span className="text-subtle block">RAM p95 ({data.range})</span>
                   <span className="text-fg-2 font-medium">
                     {summary.memoryPercent ? `${summary.memoryPercent.p95}%` : "—"}
                   </span>
                 </div>
                 <div>
-                  <span className="text-subtle block">Peak steal ({range})</span>
+                  <span className="text-subtle block">Peak steal ({data.range})</span>
                   <span
                     className={
                       (summary.cpuStealPercent?.max ?? 0) >= 10

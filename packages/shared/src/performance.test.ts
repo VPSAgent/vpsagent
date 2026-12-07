@@ -120,6 +120,21 @@ describe("performance helpers", () => {
     expect(downsampled).toHaveLength(3);
     expect(downsampled[2]?.cpuPercent).toBe(100);
     expect(downsampled[2]?.collectedAt).toBe(samples[4]?.collectedAt);
+
+    // 123 samples downsampled to 120 must include prefix index 121 in the final bucket
+    const many = Array.from({ length: 123 }, (_, idx) =>
+      telemetrySampleFromHostStats({
+        metrics: makeMetrics({
+          cpuUsagePercent: idx === 121 ? 99 : 10,
+          collectedAt: new Date(Date.UTC(2026, 11, 7, 10, 0, idx * 10)).toISOString(),
+        }),
+        disk: makeDisk(),
+      }),
+    );
+    const ds120 = downsampleTelemetrySamples(many, 120);
+    expect(ds120).toHaveLength(120);
+    expect(ds120[118]?.cpuPercent).toBeGreaterThan(10);
+    expect(ds120[119]?.collectedAt).toBe(many[122]?.collectedAt);
   });
 
   it("flags CPU steal, disk iowait, swap pressure, and container RAM caps in plain English", () => {

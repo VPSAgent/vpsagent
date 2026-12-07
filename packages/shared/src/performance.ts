@@ -168,7 +168,10 @@ export function downsampleTelemetrySamples(
 
   for (let i = 0; i < bucketCount; i++) {
     const start = Math.floor(i * bucketSize);
-    const end = Math.max(start + 1, Math.floor((i + 1) * bucketSize));
+    const end =
+      i === bucketCount - 1
+        ? prefix.length
+        : Math.max(start + 1, Math.floor((i + 1) * bucketSize));
     const slice = prefix.slice(start, end);
     if (slice.length === 0) continue;
     const anchor = slice[slice.length - 1]!;
