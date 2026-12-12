@@ -1,6 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
+  type AppRecord,
   type ApprovalRequest,
   type AuditEvent,
   type GitCredentialRecord,
@@ -129,6 +130,16 @@ function isMonitorDeepLink(hash: string): boolean {
   return /^#?\/?(monitor|performance)$/i.test(hash.trim());
 }
 
+/** Runs `task` when the browser is idle (falling back to a short timeout). */
+function scheduleIdleTask(task: () => void, timeoutMs = 150): void {
+  if (typeof window === "undefined") return;
+  if (typeof window.requestIdleCallback === "function") {
+    window.requestIdleCallback(() => task(), { timeout: timeoutMs });
+    return;
+  }
+  window.setTimeout(task, timeoutMs);
+}
+
 export function App() {
   const [session, setSession] = useState<SessionInfo | null>(null);
   const [connectError, setConnectError] = useState<string | null>(null);
@@ -157,6 +168,7 @@ export function App() {
         : null,
     );
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [apps, setApps] = useState<AppRecord[]>([]);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [tokens, setTokens] = useState<McpTokenRecord[]>([]);
@@ -175,6 +187,15 @@ export function App() {
     gitCredentials: boolean;
     keys: boolean;
   }>({ gitCredentials: false, keys: false });
+  // Freshness window for the Approvals tab: re-entering the tab within this
+  // window skips the duplicate list fetch. Explicit refreshes and mutations
+  // reset it (see refreshApprovals / refreshAuditOnly).
+  const approvalsFreshAtRef = useRef(0);
+  const appsFreshAtRef = useRef(0);
+  // Monotonic generation counter for the app registry so stale async
+  // `listApps()` replies started before a mutation or full refresh never
+  // overwrite newer state (e.g. restoring a deleted app).
+  const appsGenerationRef = useRef(0);
 
   const handleResourceDisplayChange = useCallback(
     (mode: ResourceDisplayMode) => {
@@ -235,10 +256,18 @@ export function App() {
   const refreshOverview = useCallback(async () => {
     setLoading(true);
     setConnectError(null);
+    // Invalidate any earlier in-flight listApps() request before starting an
+    // authoritative refresh (e.g. post-delete onRefresh) so a late reply can
+    // never overwrite newer state.
+    const gen = ++appsGenerationRef.current;
     try {
       const ov = await api.getOverview();
       setOverview(ov);
       recordOverviewSample(ov);
+      if (appsGenerationRef.current === gen) {
+        setApps(ov.apps);
+        appsFreshAtRef.current = Date.now();
+      }
     } catch (err) {
       setConnectError(
         err instanceof Error ? err.message : "Could not reach your server.",
@@ -250,6 +279,8 @@ export function App() {
 
   const refreshAuditOnly = useCallback(async (auditQuery?: string) => {
     setConnectError(null);
+    // Explicit user action: always bypass the tab freshness window.
+    approvalsFreshAtRef.current = 0;
     try {
       const aud = await api.listAudit(auditQuery);
       setAuditEvents(aud.events);
@@ -262,22 +293,31 @@ export function App() {
 
   const refreshApprovals = useCallback(async (auditQuery?: string) => {
     setConnectError(null);
+    // Explicit refresh / mutation follow-up (approve, reject, search): always
+    // bypass the tab freshness window so the next tab entry fetches fresh data.
+    approvalsFreshAtRef.current = 0;
     try {
-      const [appr, aud, ov] = await Promise.all([
+      const [appr, aud] = await Promise.all([
         api.listApprovals(),
         api.listAudit(auditQuery),
-        api.getOverview(),
       ]);
       setApprovals(appr.approvals);
       setAuditEvents(aud.events);
-      setOverview(ov);
-      recordOverviewSample(ov);
+      // Update the pending badge straight from the approvals response instead
+      // of paying for a redundant full overview fetch.
+      const pending =
+        typeof appr.pendingApprovals === "number"
+          ? appr.pendingApprovals
+          : appr.approvals.filter((a) => a.status === "pending").length;
+      setOverview((prev) =>
+        prev ? { ...prev, pendingApprovals: pending } : prev,
+      );
     } catch (err) {
       setConnectError(
         err instanceof Error ? err.message : "Could not reach your server.",
       );
     }
-  }, [recordOverviewSample]);
+  }, []);
 
   const refreshSettings = useCallback(async () => {
     setConnectError(null);
@@ -307,22 +347,38 @@ export function App() {
     setLoading(true);
     setConnectError(null);
     try {
+      // Commit the authenticated session independently of Overview so an
+      // Overview/bridge outage never locks out Settings, Approvals, or Monitor.
       const sess = await api.getSession();
       setSession(sess);
       if (sess.claimed && sess.authenticated) {
-        const [ov, upd] = await Promise.all([
-          api.getOverview(),
-          api
-            .getSystemUpdateStatus()
-            .then((res) => res.status)
-            .catch(() => null),
-        ]);
-        setOverview(ov);
-        recordOverviewSample(ov);
-        if (upd) {
-          setSystemUpdate(upd);
+        const gen = ++appsGenerationRef.current;
+        try {
+          const ov = await api.getOverview();
+          setOverview(ov);
+          recordOverviewSample(ov);
+          if (appsGenerationRef.current === gen) {
+            setApps(ov.apps);
+            appsFreshAtRef.current = Date.now();
+          }
+        } catch (ovErr) {
+          setConnectError(
+            ovErr instanceof Error ? ovErr.message : "Could not reach your server.",
+          );
         }
+        // Keep the update-status check off the critical first-paint path.
+        scheduleIdleTask(() => {
+          void api
+            .getSystemUpdateStatus()
+            .then((res) => setSystemUpdate(res.status))
+            .catch(() => {
+              // Non-fatal; Settings re-checks on demand.
+            });
+        }, 150);
       } else {
+        appsGenerationRef.current += 1;
+        appsFreshAtRef.current = 0;
+        setApps([]);
         loadedTabsRef.current = {
           gitCredentials: false,
           keys: false,
@@ -341,34 +397,53 @@ export function App() {
     void loadInitial();
   }, [loadInitial]);
 
-  // Lazily fetch tab-specific data the first time a tab is opened
+  // Lazily fetch tab-specific data and keep the app registry fresh when
+  // navigating to Apps (since Overview's light metrics poll omits apps).
   useEffect(() => {
     if (!session?.claimed || !session.authenticated) return;
-    if (tab === "apps" && !loadedTabsRef.current.gitCredentials) {
-      loadedTabsRef.current.gitCredentials = true;
-      void api
-        .listGitCredentials()
-        .then((res) => setGitCredentials(res.credentials))
-        .catch(() => {
-          loadedTabsRef.current.gitCredentials = false;
-        });
+    if (tab === "apps") {
+      if (!loadedTabsRef.current.gitCredentials) {
+        loadedTabsRef.current.gitCredentials = true;
+        void api
+          .listGitCredentials()
+          .then((res) => setGitCredentials(res.credentials))
+          .catch(() => {
+            loadedTabsRef.current.gitCredentials = false;
+          });
+      }
+      if (Date.now() - appsFreshAtRef.current >= 4_000) {
+        const gen = ++appsGenerationRef.current;
+        void api
+          .listApps()
+          .then((res) => {
+            if (appsGenerationRef.current !== gen) return;
+            appsFreshAtRef.current = Date.now();
+            setApps(res.apps);
+            setOverview((prev) => (prev ? { ...prev, apps: res.apps } : prev));
+          })
+          .catch(() => {
+            // Non-fatal; existing registry state remains visible.
+          });
+      }
     } else if (tab === "keys" && !loadedTabsRef.current.keys) {
       loadedTabsRef.current.keys = true;
+      // Skip the git-credentials fetch when the Apps tab already loaded them;
+      // explicit credential changes still refresh via refreshSettings.
+      const needGitCredentials = !loadedTabsRef.current.gitCredentials;
       loadedTabsRef.current.gitCredentials = true;
-      void Promise.all([
-        api.listTokens(),
-        api.getSnippets(),
-        api.listGitCredentials(),
-      ])
+      const gitCredsPromise = needGitCredentials
+        ? api.listGitCredentials()
+        : Promise.resolve(null);
+      void Promise.all([api.listTokens(), api.getSnippets(), gitCredsPromise])
         .then(([toks, snips, gitCreds]) => {
           setTokens(toks.tokens);
           setHostAdminEnabled(toks.hostAdminEnabled === true);
           setSnippets(snips);
-          setGitCredentials(gitCreds.credentials);
+          if (gitCreds) setGitCredentials(gitCreds.credentials);
         })
         .catch(() => {
           loadedTabsRef.current.keys = false;
-          loadedTabsRef.current.gitCredentials = false;
+          if (needGitCredentials) loadedTabsRef.current.gitCredentials = false;
         });
     }
   }, [session?.authenticated, session?.claimed, tab]);
@@ -382,10 +457,16 @@ export function App() {
     ) {
       return;
     }
-    const timer = window.setInterval(() => {
-      if (document.hidden) return;
+    // Light poll: metrics/disk/telemetry/insights/pendingApprovals refresh
+    // every 10s via /api/metrics?light=1, while the app registry refreshes at
+    // a lower cadence (every 3rd poll = 30s) so agent deployments still appear
+    // on Overview without fetching full approvals/apps on every 10s tick.
+    let timer: number | null = null;
+    let pollCount = 0;
+    const poll = () => {
+      pollCount += 1;
       void api
-        .getMetrics()
+        .getMetrics({ light: true })
         .then((sample) => {
           setOverview((prev) =>
             prev
@@ -395,19 +476,57 @@ export function App() {
                   disk: sample.disk,
                   telemetryHistory: sample.telemetryHistory,
                   insights: sample.insights,
-                  apps: sample.apps,
                   pendingApprovals: sample.pendingApprovals,
                 }
               : prev,
           );
-          setApprovals(sample.approvals);
           recordOverviewSample(sample);
         })
         .catch(() => {
           // Ignore background poll errors; manual refresh surfaces connectivity issues.
         });
-    }, 10000);
-    return () => window.clearInterval(timer);
+      if (pollCount % 3 === 0) {
+        const gen = ++appsGenerationRef.current;
+        void api
+          .listApps()
+          .then((res) => {
+            if (appsGenerationRef.current !== gen) return;
+            appsFreshAtRef.current = Date.now();
+            setApps(res.apps);
+            setOverview((prev) => (prev ? { ...prev, apps: res.apps } : prev));
+          })
+          .catch(() => {
+            // Non-fatal; next tick or Apps tab entry will retry.
+          });
+      }
+    };
+    const start = () => {
+      if (timer !== null || document.hidden) return;
+      timer = window.setInterval(poll, 10000);
+    };
+    const stop = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    // True pause: while the tab is hidden the interval is cleared entirely, so
+    // there are zero background timer wakeups; returning to the tab restarts
+    // the interval and refreshes immediately.
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stop();
+      } else {
+        start();
+        poll();
+      }
+    };
+    start();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [
     session?.claimed,
     session?.authenticated,
@@ -420,6 +539,12 @@ export function App() {
     if (!session?.claimed || !session?.authenticated || tab !== "approvals") {
       return;
     }
+    // Skip a duplicate fetch when the tab was loaded within the freshness
+    // window (rapid tab switching); refreshes/mutations reset the timestamp.
+    if (Date.now() - approvalsFreshAtRef.current < 4_000) {
+      return;
+    }
+    approvalsFreshAtRef.current = Date.now();
     let cancelled = false;
     void Promise.all([api.listApprovals(), api.listAudit()])
       .then(([appr, aud]) => {
@@ -443,10 +568,49 @@ export function App() {
   }, [session?.claimed, session?.authenticated, tab]);
 
   const handleInspectSync = useCallback((inspect: InspectResult) => {
+    appsGenerationRef.current += 1;
+    setApps((prev) => applyInspectStatusToApps(prev, inspect));
     setOverview((prev) =>
       prev
         ? { ...prev, apps: applyInspectStatusToApps(prev.apps, inspect) }
         : prev,
+    );
+  }, []);
+
+  // Applies an app record returned by a mutation immediately, before the
+  // background overview refresh lands.
+  const handleAppUpdated = useCallback((app: AppRecord) => {
+    appsGenerationRef.current += 1;
+    setApps((prev) =>
+      prev.some((a) => a.slug === app.slug)
+        ? prev.map((a) => (a.slug === app.slug ? app : a))
+        : [app, ...prev],
+    );
+    setOverview((prev) =>
+      prev
+        ? {
+            ...prev,
+            apps: prev.apps.map((a) => (a.slug === app.slug ? app : a)),
+          }
+        : prev,
+    );
+  }, []);
+
+  const approvalsRef = useRef(approvals);
+  approvalsRef.current = approvals;
+
+  // Reflects an approval decision in state immediately, keeping the sidebar
+  // pending badge in sync without waiting for the background refresh.
+  const handleApprovalDecided = useCallback((approval: ApprovalRequest) => {
+    const prev = approvalsRef.current;
+    const next = prev.some((a) => a.id === approval.id)
+      ? prev.map((a) => (a.id === approval.id ? approval : a))
+      : [approval, ...prev];
+    approvalsRef.current = next;
+    setApprovals(next);
+    const pendingCount = next.filter((a) => a.status === "pending").length;
+    setOverview((prev) =>
+      prev ? { ...prev, pendingApprovals: pendingCount } : prev,
     );
   }, []);
 
@@ -469,10 +633,14 @@ export function App() {
     (slug: string) => {
       setDeepLink({ slug, section: "deployments" });
       setTab("apps");
-      if (!overview?.apps.some((a) => a.slug === slug)) {
+      if (!apps.some((a) => a.slug === slug)) {
+        const gen = ++appsGenerationRef.current;
         void api
           .listApps()
           .then((res) => {
+            if (appsGenerationRef.current !== gen) return;
+            appsFreshAtRef.current = Date.now();
+            setApps(res.apps);
             setOverview((prev) => (prev ? { ...prev, apps: res.apps } : prev));
           })
           .catch(() => {
@@ -480,7 +648,7 @@ export function App() {
           });
       }
     },
-    [overview?.apps],
+    [apps],
   );
 
   const handleOpenAccessSettings = useCallback(() => {
@@ -726,7 +894,7 @@ export function App() {
           )}
           {tab === "apps" && (
             <AppsTab
-              apps={overview?.apps ?? []}
+              apps={apps}
               appsBaseDomain={session.setup.appsBaseDomain}
               gitCredentials={gitCredentials}
               deepLink={deepLink}
@@ -734,6 +902,7 @@ export function App() {
               onOpenGithubSettings={handleOpenGithubSettings}
               onRefresh={refreshOverview}
               onInspectSync={handleInspectSync}
+              onAppUpdated={handleAppUpdated}
             />
           )}
           {tab === "approvals" && (
@@ -743,13 +912,14 @@ export function App() {
               onRefresh={refreshApprovals}
               onSearchAudit={refreshAuditOnly}
               onWatchDeployment={handleWatchDeployment}
+              onApprovalDecided={handleApprovalDecided}
             />
           )}
           {tab === "keys" && (
             <KeysSettingsTab
               tokens={tokens}
               hostAdminEnabled={hostAdminEnabled}
-              apps={overview?.apps ?? []}
+              apps={apps}
               gitCredentials={gitCredentials}
               snippets={snippets}
               setup={session.setup}

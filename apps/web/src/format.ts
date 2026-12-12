@@ -1,7 +1,22 @@
+// Module-level formatters: constructing an Intl.DateTimeFormat per row is
+// expensive when lists render hundreds of timestamps, so they are shared.
+const shortDateFormatter = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+});
+const shortDateWithYearFormatter = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  year: "numeric",
+});
+const fullDateTimeFormatter = new Intl.DateTimeFormat();
+
 /** "just now", "4 min ago", "3 h ago", "yesterday", "5 days ago", then a short date. */
 export function formatRelativeTime(iso: string, now: number = Date.now()): string {
-  const then = new Date(iso).getTime();
+  const thenDate = new Date(iso);
+  const then = thenDate.getTime();
   if (Number.isNaN(then)) return iso;
+  const nowDate = new Date(now);
   const seconds = Math.round((now - then) / 1000);
   if (seconds < 45) return "just now";
   const minutes = Math.round(seconds / 60);
@@ -11,11 +26,10 @@ export function formatRelativeTime(iso: string, now: number = Date.now()): strin
   const days = Math.round(hours / 24);
   if (days === 1) return "yesterday";
   if (days < 7) return `${days} days ago`;
-  return new Date(then).toLocaleDateString(undefined, {
-    month: "short",
-    day: "numeric",
-    year: new Date(then).getFullYear() === new Date(now).getFullYear() ? undefined : "numeric",
-  });
+  return (thenDate.getFullYear() === nowDate.getFullYear()
+    ? shortDateFormatter
+    : shortDateWithYearFormatter
+  ).format(thenDate);
 }
 
 export function formatTimeLeft(iso: string, now: number = Date.now()): string {
@@ -28,5 +42,5 @@ export function formatTimeLeft(iso: string, now: number = Date.now()): string {
 }
 
 export function formatFullTime(iso: string): string {
-  return new Date(iso).toLocaleString();
+  return fullDateTimeFormatter.format(new Date(iso));
 }

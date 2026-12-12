@@ -110,12 +110,21 @@ if args[:1] == ["compose"]:
 
 if args[:1] == ["ps"]:
     proj = ""
+    all_projects = False
     for item in args:
         if item.startswith("label=com.docker.compose.project="):
             proj = item.split("=", 2)[2]
             break
+        if item == "label=com.docker.compose.project":
+            all_projects = True
     if proj and proj in st.get("projects", {}):
         print(f"cid-{proj}")
+    elif all_projects:
+        for p, status in st.get("projects", {}).items():
+            if status == "running":
+                print(f"cid-{p}\\t{p}\\trunning\\tUp 5 seconds (healthy)")
+            elif status == "error":
+                print(f"cid-{p}\\t{p}\\texited\\tExited (1) 5 seconds ago")
     sys.exit(0)
 
 if args[:1] == ["inspect"]:
@@ -194,7 +203,10 @@ if "clone" in args:
             fh.write("OPENAI_API_KEY=sk-example-never-return\\nDATABASE_URL=postgres://x\\nAPP_THEME=dark\\n")
     sys.exit(0)
 if "rev-parse" in args:
-    if "--abbrev-ref" in args:
+    if "--abbrev-ref" in args and args.count("HEAD") >= 2:
+        print("fedcba9876543210fedcba9876543210fedcba98")
+        print("main")
+    elif "--abbrev-ref" in args:
         print("main")
     else:
         print("fedcba9876543210fedcba9876543210fedcba98")

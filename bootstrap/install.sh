@@ -23,6 +23,7 @@ ARG_EMAIL=""
 ARG_TAILSCALE="false"
 ARG_NO_SWAP="${VPSAGENT_SKIP_SWAP:-false}"
 ARG_HOST_ADMIN=""
+APT_BASE_DEPS_READY="${APT_BASE_DEPS_READY:-false}"
 
 SWAPFILE_PATH="${VPSAGENT_SWAPFILE:-/swapfile}"
 MEMINFO_PATH="${VPSAGENT_MEMINFO_PATH:-/proc/meminfo}"
@@ -32,7 +33,6 @@ SWAP_SYSCTL_PATH="${VPSAGENT_SWAP_SYSCTL_PATH:-/etc/sysctl.d/99-vpsagent-swap.co
 TAILSCALE_BACKEND_STATE=""
 TAILSCALE_IP=""
 TAILSCALE_DNS_NAME=""
-TAILSCALE_HTTPS_CERTS="false"
 TAILSCALE_SERVE_URL=""
 TAILSCALE_SERVE_CONFLICT=""
 
@@ -136,22 +136,52 @@ require_ubuntu() {
   log "Detected Ubuntu ${VERSION_ID:-unknown}"
 }
 
+ensure_base_apt_prereqs() {
+  if [[ "${APT_BASE_DEPS_READY}" == "true" ]]; then
+    return
+  fi
+  if command -v dpkg >/dev/null 2>&1 && dpkg -s ca-certificates curl gnupg >/dev/null 2>&1; then
+    APT_BASE_DEPS_READY="true"
+    return
+  fi
+  apt-get update -y
+  apt-get install -y ca-certificates curl gnupg
+  APT_BASE_DEPS_READY="true"
+}
+
 ensure_packages() {
   if ! command -v git >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
     log "Installing prerequisite packages (git, python3, curl, openssl, ufw)..."
     apt-get update -y
     apt-get install -y ca-certificates curl gnupg git python3 openssl ufw
+    APT_BASE_DEPS_READY="true"
   fi
 }
 
 ensure_docker() {
   if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
-    log "Docker Engine and Compose v2 already installed."
+    if docker buildx version >/dev/null 2>&1; then
+      log "Docker Engine, Compose v2, and Buildx already installed."
+      return
+    fi
+    log "Docker Engine and Compose v2 found, but Docker Buildx is missing; installing Buildx..."
+    if ! command -v apt-get >/dev/null 2>&1; then
+      echo "Error: Docker Buildx is missing and apt-get is unavailable to install Buildx." >&2
+      exit 1
+    fi
+    if ! apt-get update -y; then
+      echo "Error: Docker Buildx is required for BuildKit builds, and apt-get update failed." >&2
+      exit 1
+    fi
+    if ! (apt-get install -y docker-buildx-plugin || apt-get install -y docker-buildx) || ! docker buildx version >/dev/null 2>&1; then
+      echo "Error: Docker Buildx is required for BuildKit builds, and installing Buildx (docker-buildx-plugin / docker-buildx) failed." >&2
+      exit 1
+    fi
+    log "Docker Buildx installed successfully."
     return
   fi
   log "Installing Docker Engine and Docker Compose v2..."
-  apt-get update -y
-  apt-get install -y ca-certificates curl gnupg
+  ensure_base_apt_prereqs
   install -m 0755 -d /etc/apt/keyrings
   curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
   chmod a+r /etc/apt/keyrings/docker.asc
@@ -170,8 +200,7 @@ ensure_tailscale() {
   fi
   if ! command -v tailscale >/dev/null 2>&1; then
     log "Installing Tailscale for private HTTPS access..."
-    apt-get update -y
-    apt-get install -y ca-certificates curl gnupg
+    ensure_base_apt_prereqs
     install -m 0755 -d /usr/share/keyrings
     # shellcheck source=/dev/null
     source /etc/os-release
@@ -184,6 +213,14 @@ ensure_tailscale() {
     log "Tailscale is already installed."
   fi
   systemctl enable --now tailscaled || true
+}
+
+cleanup_apt_cache() {
+  local apt_lists_dir="${VPSAGENT_APT_LISTS_DIR:-/var/lib/apt/lists}"
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get clean
+    rm -rf "${apt_lists_dir:?}"/*
+  fi
 }
 
 ensure_repo_checkout() {
@@ -469,13 +506,13 @@ wait_for_runtime_bridge() {
   local sock="${VPSAGENT_ROOT}/run/runtime.sock"
   log "Verifying restarted host Runtime Bridge health on ${sock}..."
   local tries=0
-  while (( tries < 30 )); do
+  while (( tries < 100 )); do
     if [[ -S "${sock}" ]] && curl --unix-socket "${sock}" -fsS --max-time 2 http://localhost/health | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
       log "Host Runtime Bridge is healthy and accepting requests."
       return 0
     fi
     tries=$((tries + 1))
-    sleep 0.5
+    sleep 0.15
   done
   echo "Error: host Runtime Bridge did not become healthy on ${sock} after restart." >&2
   systemctl status vpsagent-runtime.service --no-pager >&2 || true
@@ -487,7 +524,7 @@ start_core_stack() {
     docker network create "${CORE_NETWORK}"
   fi
   log "Building and starting VPSAgent core stack from ${REPO_ROOT} (vpsagent-core + Caddy Auto-TLS)..."
-  VPSAGENT_REPO_DIR="${REPO_ROOT}" docker compose --project-directory "${VPSAGENT_ROOT}" \
+  DOCKER_BUILDKIT=1 COMPOSE_DOCKER_CLI_BUILD=1 VPSAGENT_REPO_DIR="${REPO_ROOT}" docker compose --project-directory "${VPSAGENT_ROOT}" \
     -f "${VPSAGENT_ROOT}/docker-compose.yml" \
     --env-file "${VPSAGENT_ROOT}/.env" up -d --build
 }
@@ -496,7 +533,6 @@ detect_tailscale_info() {
   TAILSCALE_BACKEND_STATE=""
   TAILSCALE_IP=""
   TAILSCALE_DNS_NAME=""
-  TAILSCALE_HTTPS_CERTS="false"
   TAILSCALE_SERVE_URL=""
   TAILSCALE_SERVE_CONFLICT=""
   TAILSCALE_FUNNEL_ACTIVE="false"
@@ -735,7 +771,7 @@ PY
       IFS= read -r TAILSCALE_BACKEND_STATE || true
       IFS= read -r TAILSCALE_IP || true
       IFS= read -r TAILSCALE_DNS_NAME || true
-      IFS= read -r TAILSCALE_HTTPS_CERTS || true
+      IFS= read -r _ || true
       IFS= read -r TAILSCALE_SERVE_URL || true
       IFS= read -r TAILSCALE_SERVE_CONFLICT || true
       IFS= read -r TAILSCALE_FUNNEL_ACTIVE || true
@@ -835,6 +871,7 @@ main() {
   ensure_packages
   ensure_docker
   ensure_tailscale
+  cleanup_apt_cache
   ensure_repo_checkout
   ensure_swap
   configure_firewall

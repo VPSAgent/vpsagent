@@ -260,23 +260,69 @@ export function summarizeTelemetryHistory(
     };
   }
 
+  // Single pass over all rows collecting each series' finite values, instead of
+  // one full .map() pass per series. Numeric/null semantics are identical to
+  // feeding per-series arrays into summarizeNumbers.
+  const cpuPercent: number[] = [];
+  const cpuStealPercent: number[] = [];
+  const cpuIowaitPercent: number[] = [];
+  const load1m: number[] = [];
+  const memoryPercent: number[] = [];
+  const swapPercent: number[] = [];
+  const diskPercent: number[] = [];
+  const diskWriteKbPerSec: number[] = [];
+  const netRxKbPerSec: number[] = [];
+  const netTxKbPerSec: number[] = [];
+  for (const s of samples) {
+    if (Number.isFinite(s.cpuPercent)) {
+      cpuPercent.push(s.cpuPercent);
+    }
+    if (s.cpuStealPercent !== null && Number.isFinite(s.cpuStealPercent)) {
+      cpuStealPercent.push(s.cpuStealPercent);
+    }
+    if (s.cpuIowaitPercent !== null && Number.isFinite(s.cpuIowaitPercent)) {
+      cpuIowaitPercent.push(s.cpuIowaitPercent);
+    }
+    if (Number.isFinite(s.load1m)) {
+      load1m.push(s.load1m);
+    }
+    if (Number.isFinite(s.memoryPercent)) {
+      memoryPercent.push(s.memoryPercent);
+    }
+    if (s.swapPercent !== null && Number.isFinite(s.swapPercent)) {
+      swapPercent.push(s.swapPercent);
+    }
+    if (Number.isFinite(s.diskPercent)) {
+      diskPercent.push(s.diskPercent);
+    }
+    if (
+      s.diskWriteKbPerSec !== null &&
+      Number.isFinite(s.diskWriteKbPerSec)
+    ) {
+      diskWriteKbPerSec.push(s.diskWriteKbPerSec);
+    }
+    if (s.netRxKbPerSec !== null && Number.isFinite(s.netRxKbPerSec)) {
+      netRxKbPerSec.push(s.netRxKbPerSec);
+    }
+    if (s.netTxKbPerSec !== null && Number.isFinite(s.netTxKbPerSec)) {
+      netTxKbPerSec.push(s.netTxKbPerSec);
+    }
+  }
+
   return {
     sampleCount: samples.length,
     oldestAt: samples[0]!.collectedAt,
     newestAt: samples[samples.length - 1]!.collectedAt,
-    cpuPercent: summarizeNumbers(samples.map((s) => s.cpuPercent)),
-    cpuStealPercent: summarizeNumbers(samples.map((s) => s.cpuStealPercent)),
-    cpuIowaitPercent: summarizeNumbers(samples.map((s) => s.cpuIowaitPercent)),
-    load1m: summarizeNumbers(
-      samples.map((s) => s.load1m),
-      round2,
-    ),
-    memoryPercent: summarizeNumbers(samples.map((s) => s.memoryPercent)),
-    swapPercent: summarizeNumbers(samples.map((s) => s.swapPercent)),
-    diskPercent: summarizeNumbers(samples.map((s) => s.diskPercent)),
-    diskWriteKbPerSec: summarizeNumbers(samples.map((s) => s.diskWriteKbPerSec)),
-    netRxKbPerSec: summarizeNumbers(samples.map((s) => s.netRxKbPerSec)),
-    netTxKbPerSec: summarizeNumbers(samples.map((s) => s.netTxKbPerSec)),
+    cpuPercent: summarizeNumbers(cpuPercent),
+    cpuStealPercent: summarizeNumbers(cpuStealPercent),
+    cpuIowaitPercent: summarizeNumbers(cpuIowaitPercent),
+    load1m: summarizeNumbers(load1m, round2),
+    memoryPercent: summarizeNumbers(memoryPercent),
+    swapPercent: summarizeNumbers(swapPercent),
+    diskPercent: summarizeNumbers(diskPercent),
+    diskWriteKbPerSec: summarizeNumbers(diskWriteKbPerSec),
+    netRxKbPerSec: summarizeNumbers(netRxKbPerSec),
+    netTxKbPerSec: summarizeNumbers(netTxKbPerSec),
   };
 }
 

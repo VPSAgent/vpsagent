@@ -1,4 +1,11 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { AppRecord, OverviewResponse } from "../api";
 import {
   buildChartGeometry,
@@ -50,11 +57,17 @@ function Stat({
   const gradientId = useId();
   const clamped = clampPercent(percent);
   const tight = clamped >= 75;
-  const chartValues = series && series.length > 0 ? series : [clamped];
-  const chart =
-    displayMode === "chart"
-      ? buildChartGeometry(chartValues, 280, 76, 6)
-      : null;
+  const chartValues = useMemo(
+    () => (series && series.length > 0 ? series : [clamped]),
+    [series, clamped],
+  );
+  const chart = useMemo(
+    () =>
+      displayMode === "chart"
+        ? buildChartGeometry(chartValues, 280, 76, 6)
+        : null,
+    [displayMode, chartValues],
+  );
   const lastPoint = chart?.points[chart.points.length - 1];
 
   return (
@@ -229,6 +242,38 @@ export function OverviewTab({
     return { running: runningCount, apps: sorted };
   }, [rawApps]);
 
+  // Memoize the resourceHistory series transformations so chart geometry and
+  // memoized children stay referentially stable across polls.
+  const resourceSeries = useMemo(() => {
+    if (resourceHistory.length === 0) return null;
+    return {
+      cpu: resourceHistory.map((s) => s.cpu),
+      memory: resourceHistory.map((s) => s.memory),
+      disk: resourceHistory.map((s) => s.disk),
+    };
+  }, [resourceHistory]);
+  const cpuSeries = useMemo(
+    () => resourceSeries?.cpu ?? (data ? [resolveCpuPercent(data.metrics)] : []),
+    [resourceSeries, data],
+  );
+  const memorySeries = useMemo(
+    () => resourceSeries?.memory ?? (data ? [data.metrics.memoryUsagePercent] : []),
+    [resourceSeries, data],
+  );
+  const diskSeries = useMemo(
+    () => resourceSeries?.disk ?? (data ? [data.disk.usedPercent] : []),
+    [resourceSeries, data],
+  );
+
+  // Stable AppCard opener so memo(AppCard) actually skips re-renders.
+  const handleOpenAppCard = useCallback(
+    (slug: string) => {
+      if (onOpenApp) onOpenApp(slug);
+      else onNavigateTab("apps");
+    },
+    [onOpenApp, onNavigateTab],
+  );
+
   if (!data) {
     if (loading) return <OverviewSkeleton />;
     return (
@@ -340,33 +385,21 @@ export function OverviewTab({
               percent={cpuPercent}
               detail={cpuNotes.join(" · ")}
               displayMode={resourceDisplay}
-              series={
-                resourceHistory.length > 0
-                  ? resourceHistory.map((s) => s.cpu)
-                  : [cpuPercent]
-              }
+              series={cpuSeries}
             />
             <Stat
               label="Memory"
               percent={metrics.memoryUsagePercent}
               detail={memoryDetail}
               displayMode={resourceDisplay}
-              series={
-                resourceHistory.length > 0
-                  ? resourceHistory.map((s) => s.memory)
-                  : [metrics.memoryUsagePercent]
-              }
+              series={memorySeries}
             />
             <Stat
               label="Disk"
               percent={disk.usedPercent}
               detail={`${disk.usedGb} / ${disk.totalGb} GB`}
               displayMode={resourceDisplay}
-              series={
-                resourceHistory.length > 0
-                  ? resourceHistory.map((s) => s.disk)
-                  : [disk.usedPercent]
-              }
+              series={diskSeries}
             />
           </div>
         </section>
@@ -400,7 +433,7 @@ export function OverviewTab({
                 <AppCard
                   key={app.slug}
                   app={app}
-                  onOpen={() => (onOpenApp ? onOpenApp(app.slug) : onNavigateTab("apps"))}
+                  onOpen={handleOpenAppCard}
                 />
               ))}
             </div>

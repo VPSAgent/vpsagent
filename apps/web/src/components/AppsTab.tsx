@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   Check,
   Copy,
@@ -20,12 +28,21 @@ import {
   type InspectResult,
 } from "../api";
 import { parseEnvBlock } from "../env-utils";
-import { createDeploymentPollGuard } from "../deployment-polling";
+import {
+  createDeploymentPollGuard,
+  createDeploymentPollTimer,
+} from "../deployment-polling";
 import { formatSafetyCheckHealth, type HealthBadge } from "../health-display";
+import { formatFullTime } from "../format";
 import { AppCard, AppStatus } from "./AppCard";
-import { AppEnvPanel } from "./AppEnvPanel";
 import { AppPreviewsPanel } from "./AppPreviewsPanel";
 import { PageHeader, buttonPrimary, buttonSecondary } from "./PageHeader";
+
+// Lazy-split so the ~788-line env editor stays out of the initial AppsTab
+// chunk until the user actually opens Environment Variables.
+const AppEnvPanel = lazy(() =>
+  import("./AppEnvPanel").then((m) => ({ default: m.AppEnvPanel })),
+);
 
 function healthToneClass(tone: HealthBadge["tone"]): string {
   if (tone === "healthy") return "text-ok";
@@ -123,6 +140,7 @@ interface AppsTabProps {
   onOpenGithubSettings?: () => void;
   onRefresh: () => Promise<void>;
   onInspectSync?: (inspect: InspectResult) => void;
+  onAppUpdated?: (app: AppRecord) => void;
 }
 
 export function AppsTab({
@@ -134,6 +152,7 @@ export function AppsTab({
   onOpenGithubSettings,
   onRefresh,
   onInspectSync,
+  onAppUpdated,
 }: AppsTabProps) {
   const [showCreate, setShowCreate] = useState(false);
   const [busySlug, setBusySlug] = useState<string | null>(null);
@@ -184,6 +203,10 @@ export function AppsTab({
   const [drawerLoading, setDrawerLoading] = useState(false);
   const drawerAbortRef = useRef<AbortController | null>(null);
   const reposAbortRef = useRef<AbortController | null>(null);
+  // Freshness window for drawer sections: reopening the same section within
+  // this window skips the duplicate fetch. Explicit Refresh clicks pass
+  // `force` and every mutation resets the entry (see invalidateDrawerFresh).
+  const drawerFreshRef = useRef<{ key: string; at: number } | null>(null);
 
   useEffect(() => {
     return () => {
@@ -234,8 +257,20 @@ export function AppsTab({
     setEditRedis(app.companions.some((c) => c.type === "redis"));
   }, []);
 
+  // Mutations (start/stop/restart/rebuild, deploy, env save, settings save,
+  // domain save, rollback, delete, webhook changes) must always load fresh
+  // data afterwards, so they clear the drawer freshness entry.
+  const invalidateDrawerFresh = useCallback(() => {
+    drawerFreshRef.current = null;
+  }, []);
+
   const openDrawerBySlug = useCallback(
-    async (targetSlug: string, sec: DrawerSection, currentDomain?: string | null) => {
+    async (
+      targetSlug: string,
+      sec: DrawerSection,
+      currentDomain?: string | null,
+      options?: { force?: boolean },
+    ) => {
       drawerAbortRef.current?.abort();
       const controller = new AbortController();
       drawerAbortRef.current = controller;
@@ -255,6 +290,17 @@ export function AppsTab({
         const match = apps.find((a) => a.slug === targetSlug);
         if (match) populateEditForm(match);
       }
+      const freshKey = `${targetSlug}:${sec}`;
+      if (
+        !options?.force &&
+        drawerFreshRef.current?.key === freshKey &&
+        Date.now() - drawerFreshRef.current.at < 4_000
+      ) {
+        // Within the freshness window: keep the data already on screen instead
+        // of firing a duplicate request.
+        return;
+      }
+      drawerFreshRef.current = { key: freshKey, at: Date.now() };
       setDrawerLoading(true);
       setError(null);
       try {
@@ -276,6 +322,8 @@ export function AppsTab({
         }
       } catch (err) {
         if (controller.signal.aborted) return;
+        // Allow a retry on the next open instead of caching the failure.
+        drawerFreshRef.current = null;
         setError(err instanceof Error ? err.message : "Could not load details.");
       } finally {
         if (drawerAbortRef.current === controller) {
@@ -350,10 +398,35 @@ export function AppsTab({
     slug: selectedSlug,
     section,
   });
+  const trackedSlugRef = useRef<string | null>(trackedDeployment?.slug ?? null);
+  const trackedStatusRef = useRef<DeploymentRecord["status"] | null>(
+    trackedDeployment?.status ?? null,
+  );
+  // Status at which the deployments list was last fetched during active
+  // polling; the list is only re-fetched when the status changes or the
+  // deployment reaches a terminal state.
+  const lastListStatusRef = useRef<DeploymentRecord["status"] | null>(null);
   pollGuardRef.current.setTrackedId(trackedDeploymentId);
   onRefreshRef.current = onRefresh;
   openDrawerBySlugRef.current = openDrawerBySlug;
   selectedDrawerRef.current = { slug: selectedSlug, section };
+  trackedSlugRef.current = trackedDeployment?.slug ?? null;
+  trackedStatusRef.current = trackedDeployment?.status ?? null;
+
+  // Memoized build-log text so polling updates don't re-join the log array.
+  const trackedBuildLogsText = useMemo(
+    () => trackedDeployment?.buildLogs.join("\n") ?? "",
+    [trackedDeployment?.buildLogs],
+  );
+
+  // Stable AppCard opener so memo(AppCard) actually skips re-renders.
+  const handleOpenAppCard = useCallback(
+    (slug: string) => {
+      const match = apps.find((a) => a.slug === slug);
+      void openDrawerBySlug(slug, "deployments", match?.domain ?? null);
+    },
+    [apps, openDrawerBySlug],
+  );
 
   useEffect(() => {
     const guard = pollGuardRef.current!;
@@ -368,33 +441,61 @@ export function AppsTab({
       return;
     }
     const guard = pollGuardRef.current!;
-    let pollingStopped = false;
     let inFlight = false;
+    // A new tracked deployment starts with a fresh list-status baseline.
+    lastListStatusRef.current = null;
 
     const pollOnce = () => {
-      if (pollingStopped || inFlight || document.hidden) return;
+      if (inFlight || document.hidden) return;
       inFlight = true;
       const seq = guard.beginPoll(trackedDeploymentId);
+      // When the deployments drawer is open for the tracked app, fetch the
+      // list in parallel with the deployment detail instead of serially —
+      // but only when the status changed since the last list fetch (or the
+      // deployment just reached a terminal state), so a long "building"
+      // phase no longer re-polls the list on every adaptive tick.
+      const wantList =
+        selectedDrawerRef.current.section === "deployments" &&
+        selectedDrawerRef.current.slug !== null &&
+        selectedDrawerRef.current.slug === trackedSlugRef.current;
+      const statusAtStart = trackedStatusRef.current;
+      const listNeededAtStart =
+        wantList && lastListStatusRef.current !== statusAtStart;
+      const listPromise = listNeededAtStart
+        ? api.listDeployments(trackedSlugRef.current!, 10).catch(() => null)
+        : null;
+      if (listNeededAtStart) {
+        lastListStatusRef.current = statusAtStart;
+      }
       void api
         .getDeployment(trackedDeploymentId)
         .then(async (res) => {
           if (!guard.canApplyReply(trackedDeploymentId, seq)) return;
           const terminal = !isDeploymentActive(res.deployment.status);
           if (terminal) {
-            pollingStopped = true;
-            window.clearInterval(timer);
+            timer.stop();
             guard.markTerminal(trackedDeploymentId);
           }
           setTrackedDeployment(res.deployment);
+          let list = listPromise ? await listPromise : null;
           if (
-            selectedDrawerRef.current.slug === res.deployment.slug &&
-            selectedDrawerRef.current.section === "deployments"
+            terminal &&
+            !list &&
+            selectedDrawerRef.current.section === "deployments" &&
+            selectedDrawerRef.current.slug === res.deployment.slug
           ) {
-            const list = await api.listDeployments(res.deployment.slug, 10);
+            // Final history refresh once the deployment settles.
+            list = await api
+              .listDeployments(res.deployment.slug, 10)
+              .catch(() => null);
+            lastListStatusRef.current = res.deployment.status;
+          }
+          {
             const stillValid = terminal
               ? guard.canFinishTerminal(trackedDeploymentId, seq)
               : guard.canApplyReply(trackedDeploymentId, seq);
             if (
+              list &&
               stillValid &&
               selectedDrawerRef.current.slug === res.deployment.slug &&
               selectedDrawerRef.current.section === "deployments"
@@ -417,6 +518,7 @@ export function AppsTab({
                   res.deployment.slug,
                   "env",
                   res.deployment.domain,
+                  { force: true },
                 );
               }
             } else {
@@ -433,7 +535,13 @@ export function AppsTab({
         });
     };
 
-    const timer = window.setInterval(pollOnce, 1500);
+    // Recursive setTimeout with adaptive backoff (1.5s -> 3s -> 5s); a new
+    // deployment re-runs this effect, which resets the backoff to 1.5s.
+    const timer = createDeploymentPollTimer(pollOnce, {
+      setTimeoutFn: (callback, delayMs) => window.setTimeout(callback, delayMs),
+      clearTimeoutFn: (handle) => window.clearTimeout(handle as number),
+    });
+    timer.start();
     const onVisibilityChange = () => {
       if (!document.hidden) {
         pollOnce();
@@ -441,8 +549,7 @@ export function AppsTab({
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
-      pollingStopped = true;
-      window.clearInterval(timer);
+      timer.stop();
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [trackedDeploymentActive, trackedDeploymentId]);
@@ -583,8 +690,23 @@ export function AppsTab({
     setBusySlug(targetSlug);
     setError(null);
     setNotice(null);
+    invalidateDrawerFresh();
+    const prevApp = apps.find((a) => a.slug === targetSlug) ?? null;
     try {
       const res = await api.appAction(targetSlug, action, action === "rebuild");
+      // Apply the returned app record (or an optimistic status transition)
+      // immediately so the UI feels instant; the background refresh reconciles.
+      if (res.app) {
+        onAppUpdated?.(res.app);
+      } else if (prevApp) {
+        const optimisticStatus: AppRecord["status"] =
+          action === "stop"
+            ? "stopped"
+            : action === "rebuild"
+              ? "building"
+              : "provisioning";
+        onAppUpdated?.({ ...prevApp, status: optimisticStatus });
+      }
       if (action === "rebuild" && res.deployment) {
         setTrackedDeployment(res.deployment);
         setNotice(`Rebuild started in the background for ${targetSlug}.`);
@@ -594,6 +716,8 @@ export function AppsTab({
       }
       await onRefresh();
     } catch (err) {
+      // Roll back any optimistic update.
+      if (prevApp) onAppUpdated?.(prevApp);
       setError(err instanceof Error ? err.message : `Failed to ${action} app.`);
     } finally {
       setBusySlug(null);
@@ -606,6 +730,7 @@ export function AppsTab({
     }
     setBusySlug(targetSlug);
     setError(null);
+    invalidateDrawerFresh();
     try {
       await api.deleteApp(targetSlug);
       if (selectedSlug === targetSlug) setSelectedSlug(null);
@@ -635,6 +760,7 @@ export function AppsTab({
     setBusySlug(app.slug);
     setError(null);
     setNotice(null);
+    invalidateDrawerFresh();
     try {
       await api.rollbackApp(app.slug);
       setNotice(`Rolled back "${app.name}" to ${targetLabel}.`);
@@ -670,6 +796,7 @@ export function AppsTab({
     setError(null);
     setNotice(null);
     setNeedsRebuildBanner(false);
+    invalidateDrawerFresh();
     try {
       const companions: CompanionService[] = [];
       if (editPostgres) {
@@ -726,6 +853,7 @@ export function AppsTab({
     setWebhookBusy(true);
     setError(null);
     setNotice(null);
+    invalidateDrawerFresh();
     try {
       const res = await api.enableAppWebhook(targetSlug);
       setWebhookSecretInfo({
@@ -757,6 +885,7 @@ export function AppsTab({
     }
     setWebhookBusy(true);
     setError(null);
+    invalidateDrawerFresh();
     try {
       await api.disableAppWebhook(targetSlug);
       setWebhookSecretInfo(null);
@@ -800,6 +929,7 @@ export function AppsTab({
     setError(null);
     setNotice(null);
     setCreating(true);
+    invalidateDrawerFresh();
     try {
       const companions: CompanionService[] = [];
       if (withPostgres) companions.push({ type: "postgres" });
@@ -890,6 +1020,7 @@ export function AppsTab({
     if (!selectedSlug || vars.length === 0) return false;
     setEnvSaving(true);
     setError(null);
+    invalidateDrawerFresh();
     try {
       const res = await api.updateAppEnv(selectedSlug, vars);
       setEnvVars(res.envVars);
@@ -925,6 +1056,7 @@ export function AppsTab({
   const handleDeleteEnv = async (key: string) => {
     if (!selectedSlug) return;
     setEnvSaving(true);
+    invalidateDrawerFresh();
     try {
       const res = await api.deleteAppEnv(selectedSlug, key);
       setEnvVars(res.envVars);
@@ -945,6 +1077,7 @@ export function AppsTab({
     if (!selectedSlug) return;
     setEnvSaving(true);
     setError(null);
+    invalidateDrawerFresh();
     try {
       const res = await api.setAppEnvVisibility(selectedSlug, key, isSecret);
       setEnvVars(res.envVars);
@@ -971,6 +1104,7 @@ export function AppsTab({
   const handleDismissEnvRequest = async () => {
     if (!selectedSlug) return;
     setEnvSaving(true);
+    invalidateDrawerFresh();
     try {
       await api.dismissAppEnvRequest(selectedSlug);
       setEnvRequest(null);
@@ -987,6 +1121,7 @@ export function AppsTab({
     if (!selectedSlug) return;
     setDrawerLoading(true);
     setError(null);
+    invalidateDrawerFresh();
     try {
       await api.setAppDomain(
         selectedSlug,
@@ -1095,7 +1230,7 @@ export function AppsTab({
           )}
           {trackedDeployment.buildLogs.length > 0 && (
             <pre className="surface-well max-h-48 overflow-auto rounded-lg p-3 text-xs font-mono text-fg-2 whitespace-pre-wrap">
-              {trackedDeployment.buildLogs.join("\n")}
+              {trackedBuildLogsText}
             </pre>
           )}
         </div>
@@ -1611,7 +1746,7 @@ export function AppsTab({
             <AppCard
               key={app.slug}
               app={app}
-              onOpen={() => void openDrawerBySlug(app.slug, "deployments", app.domain)}
+              onOpen={handleOpenAppCard}
             />
           ))}
         </div>
@@ -1888,6 +2023,7 @@ export function AppsTab({
                                 app.slug,
                                 "deployments",
                                 app.domain,
+                                { force: true },
                               )
                             }
                             className="btn-press text-xs font-medium link cursor-pointer"
@@ -1902,7 +2038,7 @@ export function AppsTab({
                         ) : (
                           <div className="divide-y divide-line border-t border-line">
                             {deployments.map((dep) => (
-                              <div key={dep.id} className="py-3.5 space-y-2">
+                              <div key={dep.id} className="cv-auto py-3.5 space-y-2">
                                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                                   <div className="flex flex-wrap items-center gap-2">
                                     <span
@@ -1926,7 +2062,7 @@ export function AppsTab({
                                     )}
                                   </div>
                                   <span className="text-subtle tabular-nums">
-                                    {new Date(dep.createdAt).toLocaleString()}
+                                    {formatFullTime(dep.createdAt)}
                                   </span>
                                 </div>
                                 {dep.phaseDetail && (
@@ -1959,7 +2095,9 @@ export function AppsTab({
                           <button
                             type="button"
                             onClick={() =>
-                              void openDrawerBySlug(app.slug, "logs", app.domain)
+                              void openDrawerBySlug(app.slug, "logs", app.domain, {
+                                force: true,
+                              })
                             }
                             className="btn-press text-xs font-medium link cursor-pointer"
                           >
@@ -2002,24 +2140,33 @@ export function AppsTab({
                         )}
                       </div>
                     ) : section === "env" ? (
-                      <AppEnvPanel
-                        app={app}
-                        envVars={envVars}
-                        missingEnvKeys={missingEnvKeys}
-                        envRequest={envRequest}
-                        busy={drawerLoading || envSaving || isBusy}
-                        envNeedsRebuild={envNeedsRebuild}
-                        changedBuildTimeKeys={changedBuildTimeKeys}
-                        onSaveVars={handleSaveEnvVars}
-                        onDeleteVar={handleDeleteEnv}
-                        onSetVarVisibility={handleSetEnvVisibility}
-                        onDismissRequest={handleDismissEnvRequest}
-                        onRebuild={() => handleAction(app.slug, "rebuild")}
-                        onClearRebuildBanner={() => {
-                          setEnvNeedsRebuild(false);
-                          setChangedBuildTimeKeys([]);
-                        }}
-                      />
+                      <Suspense
+                        fallback={
+                          <div className="space-y-2.5" aria-busy="true">
+                            <div className="h-4 w-48 rounded skeleton-bar" />
+                            <div className="h-24 w-full rounded-lg skeleton-bar" />
+                          </div>
+                        }
+                      >
+                        <AppEnvPanel
+                          app={app}
+                          envVars={envVars}
+                          missingEnvKeys={missingEnvKeys}
+                          envRequest={envRequest}
+                          busy={drawerLoading || envSaving || isBusy}
+                          envNeedsRebuild={envNeedsRebuild}
+                          changedBuildTimeKeys={changedBuildTimeKeys}
+                          onSaveVars={handleSaveEnvVars}
+                          onDeleteVar={handleDeleteEnv}
+                          onSetVarVisibility={handleSetEnvVisibility}
+                          onDismissRequest={handleDismissEnvRequest}
+                          onRebuild={() => handleAction(app.slug, "rebuild")}
+                          onClearRebuildBanner={() => {
+                            setEnvNeedsRebuild(false);
+                            setChangedBuildTimeKeys([]);
+                          }}
+                        />
+                      </Suspense>
                     ) : section === "security" ? (
                       <div className="space-y-3 text-xs">
                         {inspectData ? (
@@ -2347,7 +2494,7 @@ export function AppsTab({
                                   </code>
                                   .
                                   {app.webhookLastTriggeredAt
-                                    ? ` Last triggered ${new Date(app.webhookLastTriggeredAt).toLocaleString()}.`
+                                    ? ` Last triggered ${formatFullTime(app.webhookLastTriggeredAt)}.`
                                     : ""}
                                 </p>
                               </div>

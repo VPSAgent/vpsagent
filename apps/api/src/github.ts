@@ -226,9 +226,32 @@ export async function verifyGithubToken(
   };
 }
 
+/** Parses the `rel="last"` page number out of a GitHub `Link` header, if present. */
+function parseLastPageFromLinkHeader(link: string | null): number | null {
+  if (!link) {
+    return null;
+  }
+  for (const part of link.split(",")) {
+    if (!/rel="?last"?/i.test(part)) {
+      continue;
+    }
+    const pageMatch = part.match(/[?&]page=(\d+)/);
+    if (pageMatch) {
+      const page = Math.trunc(Number(pageMatch[1]));
+      if (Number.isFinite(page) && page >= 1) {
+        return page;
+      }
+    }
+  }
+  return null;
+}
+
 /**
- * Lists GitHub repositories visible to a single stored GitHub token,
- * following pagination up to MAX_GITHUB_REPO_PAGES when filtering or filling limit.
+ * Lists GitHub repositories visible to a single stored GitHub token.
+ * Fetches page 1 first; when page 1 is a full page and more results are
+ * needed, the remaining pages (bounded by the `Link` header's `rel="last"`
+ * page when present, otherwise MAX_GITHUB_REPO_PAGES) are fetched
+ * concurrently while preserving exact page ordering and `hasMore` semantics.
  */
 export async function listGithubReposForToken(
   token: string,
@@ -244,7 +267,9 @@ export async function listGithubReposForToken(
   const results: GithubRepoSummary[] = [];
   let hasMore = false;
 
-  for (let page = 1; page <= MAX_GITHUB_REPO_PAGES; page++) {
+  const fetchPage = async (
+    page: number,
+  ): Promise<{ items: GithubApiRepo[] | null; linkHeader: string | null }> => {
     const res = await githubApiRequest(
       `/user/repos?per_page=${GITHUB_REPOS_PER_PAGE}&page=${page}&sort=updated&affiliation=owner,collaborator,organization_member`,
       safeToken,
@@ -268,14 +293,18 @@ export async function listGithubReposForToken(
         `GitHub repository listing failed (HTTP ${res.status}).`,
       );
     }
-
     const rawList = (await res.json()) as unknown;
-    if (!Array.isArray(rawList)) {
-      break;
-    }
+    return {
+      items: Array.isArray(rawList) ? (rawList as GithubApiRepo[]) : null,
+      linkHeader: res.headers.get("link"),
+    };
+  };
 
-    for (let idx = 0; idx < rawList.length; idx++) {
-      const item = rawList[idx] as GithubApiRepo;
+  // Absorbs one page's repos in order; returns true once the limit is reached
+  // (with `hasMore` already set according to the original boundary rules).
+  const absorbPage = (items: GithubApiRepo[]): boolean => {
+    for (let idx = 0; idx < items.length; idx++) {
+      const item = items[idx] as GithubApiRepo | undefined;
       if (
         !item ||
         typeof item.full_name !== "string" ||
@@ -322,17 +351,53 @@ export async function listGithubReposForToken(
       });
       results.push(parsed);
       if (results.length >= limit) {
-        if (idx < rawList.length - 1 || rawList.length === GITHUB_REPOS_PER_PAGE) {
+        if (idx < items.length - 1 || items.length === GITHUB_REPOS_PER_PAGE) {
           hasMore = true;
         }
-        return { repos: results, hasMore };
+        return true;
       }
     }
+    return false;
+  };
 
-    if (rawList.length < GITHUB_REPOS_PER_PAGE) {
+  // Page 1 first so auth/permission errors surface exactly as before.
+  const first = await fetchPage(1);
+  if (first.items === null) {
+    return { repos: results, hasMore };
+  }
+  if (absorbPage(first.items)) {
+    return { repos: results, hasMore };
+  }
+  if (first.items.length < GITHUB_REPOS_PER_PAGE) {
+    return { repos: results, hasMore };
+  }
+
+  // Page 1 was full and the limit is not yet satisfied: fetch the remaining
+  // pages concurrently (bounded by Link rel="last" when the header is present).
+  const lastPage = parseLastPageFromLinkHeader(first.linkHeader);
+  const maxPage = Math.min(
+    lastPage ?? MAX_GITHUB_REPO_PAGES,
+    MAX_GITHUB_REPO_PAGES,
+  );
+  if (maxPage <= 1) {
+    return { repos: results, hasMore };
+  }
+  const pages = await Promise.all(
+    Array.from({ length: maxPage - 1 }, (_, i) => fetchPage(i + 2)),
+  );
+  for (let i = 0; i < pages.length; i++) {
+    const page = pages[i]!;
+    if (page.items === null) {
       break;
     }
-    if (page === MAX_GITHUB_REPO_PAGES) {
+    if (absorbPage(page.items)) {
+      return { repos: results, hasMore };
+    }
+    if (page.items.length < GITHUB_REPOS_PER_PAGE) {
+      break;
+    }
+    if (i === pages.length - 1 && maxPage === MAX_GITHUB_REPO_PAGES) {
+      // Mirrors the original "fetched the maximum number of full pages" case.
       hasMore = true;
     }
   }

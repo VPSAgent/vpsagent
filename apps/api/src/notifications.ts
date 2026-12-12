@@ -1,6 +1,7 @@
 import https from "node:https";
 import net from "node:net";
 import {
+  type AppRecord,
   type AppStatus,
   type ApprovalRequest,
   type DeploymentRecord,
@@ -441,6 +442,13 @@ export interface AppHealthAlerterOptions {
   notifier: NotificationService;
   pollIntervalMs?: number | undefined;
   cooldownMs?: number | undefined;
+  /**
+   * Optional status-sync override (e.g. a shared coalescer in app.ts) so the
+   * alerter rides the same in-flight host Docker query as dashboard polls
+   * instead of issuing a duplicate one. Defaults to a direct
+   * `syncAppStatuses(this.store, this.bridge)` call.
+   */
+  syncApps?: (() => Promise<AppRecord[]>) | undefined;
 }
 
 /**
@@ -457,6 +465,7 @@ export class AppHealthAlerter {
   private readonly downAlertedSlugs = new Set<string>();
   private readonly intentionallyStopped = new Set<string>();
   private readonly lastAlertAtBySlug = new Map<string, number>();
+  private readonly syncApps: () => Promise<AppRecord[]>;
   private seeded = false;
   private timer: NodeJS.Timeout | null = null;
   private running = false;
@@ -467,6 +476,8 @@ export class AppHealthAlerter {
     this.notifier = options.notifier;
     this.pollIntervalMs = options.pollIntervalMs ?? 30_000;
     this.cooldownMs = options.cooldownMs ?? 5 * 60_000;
+    this.syncApps =
+      options.syncApps ?? (() => syncAppStatuses(this.store, this.bridge));
   }
 
   markIntentionalStop(slug: string): void {
@@ -479,13 +490,14 @@ export class AppHealthAlerter {
   }
 
   async checkOnce(): Promise<void> {
-    const apps = await syncAppStatuses(this.store, this.bridge);
+    const apps = await this.syncApps();
     const activeSlugs = new Set(apps.map((a) => a.slug));
     for (const known of Array.from(this.lastStatusBySlug.keys())) {
       if (!activeSlugs.has(known)) {
         this.lastStatusBySlug.delete(known);
         this.downAlertedSlugs.delete(known);
         this.intentionallyStopped.delete(known);
+        this.lastAlertAtBySlug.delete(known);
       }
     }
 
@@ -533,6 +545,18 @@ export class AppHealthAlerter {
     }
     this.timer = setInterval(() => {
       if (this.running) return;
+      // Idle gating: skip the host Docker status sync entirely while app
+      // health alerts are off. Reads raw settings only (no AES decrypt), so a
+      // disabled alerter costs zero Docker calls. Direct checkOnce() callers
+      // (e.g. tests) are unaffected and always run the full sync.
+      const settings = this.store.getNotificationSettings();
+      if (
+        settings.channel === "none" ||
+        !settings.enabled ||
+        !settings.notifyOnAppDown
+      ) {
+        return;
+      }
       this.running = true;
       void this.checkOnce()
         .catch(() => {})

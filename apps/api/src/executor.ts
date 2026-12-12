@@ -1894,8 +1894,25 @@ export class AppExecutor {
         ? fs.readFileSync(probeConfigPath, "utf8")
         : null;
 
+      // Compute the change flags before any Docker calls so metadata-only
+      // updates (rename, branch change, etc.) can skip them entirely.
+      const runtimeSpecChanged =
+        nextImage !== current.image ||
+        nextInternalPort !== current.internalPort ||
+        nextCpuLimit !== current.cpuLimit ||
+        nextMemoryLimitMb !== current.memoryLimitMb ||
+        JSON.stringify(nextCompanions) !== JSON.stringify(current.companions);
+      const probeChanged =
+        nextProbeHttp !== current.probeHttp ||
+        nextProbePath !== current.probePath;
+      const metadataOnlyUpdate =
+        !runtimeSpecChanged && !probeChanged && nextInternalPort === current.internalPort;
+
       let hasRunningContainer = false;
-      if (current.status === "running" || current.status === "error") {
+      if (
+        !metadataOnlyUpdate &&
+        (current.status === "running" || current.status === "error")
+      ) {
         try {
           const live = await this.bridge.inspectWorkload(slug, {
             probeHttp: false,
@@ -1916,16 +1933,6 @@ export class AppExecutor {
         }
       }
 
-      const runtimeSpecChanged =
-        nextImage !== current.image ||
-        nextInternalPort !== current.internalPort ||
-        nextCpuLimit !== current.cpuLimit ||
-        nextMemoryLimitMb !== current.memoryLimitMb ||
-        JSON.stringify(nextCompanions) !== JSON.stringify(current.companions);
-      const probeChanged =
-        nextProbeHttp !== current.probeHttp ||
-        nextProbePath !== current.probePath;
-
       let lifecycleApplied = false;
       let nextStatus = current.status;
       try {
@@ -1935,7 +1942,7 @@ export class AppExecutor {
             const lifeRes = await this.bridge.lifecycle(slug, "start");
             lifecycleApplied = true;
             nextStatus = lifeRes.status;
-          } else {
+          } else if (!metadataOnlyUpdate) {
             const statusRes = await this.bridge.lifecycle(slug, "status");
             nextStatus = statusRes.status;
           }
