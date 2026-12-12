@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import {
   api,
   type ApprovalExecutionReview,
@@ -6,7 +6,8 @@ import {
   type AuditEvent,
 } from "../api";
 import { formatFullTime, formatRelativeTime, formatTimeLeft } from "../format";
-import { PageHeader } from "./PageHeader";
+import { ArrowRight, ShieldAlert } from "./Icons";
+import { buttonPrimary, buttonSecondary } from "./PageHeader";
 
 type Risk = ApprovalRequest["riskLevel"];
 
@@ -20,19 +21,17 @@ const risk = (level: Risk) => RISK[level] ?? RISK.medium;
 
 const STATUS_TEXT: Record<ApprovalRequest["status"], string> = {
   pending: "text-warn",
-  approved: "text-muted",
+  approved: "text-ok",
   executed: "text-ok",
-  rejected: "text-subtle",
+  rejected: "text-muted",
   failed: "text-bad",
 };
 
-/** "deploy_app" -> "Deploy app" */
 function humanize(action: string): string {
   const words = action.replace(/[_-]+/g, " ").trim();
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
-/** Cached humanizer so row formatting is memoized per action string. */
 function useHumanizedActions(): (action: string) => string {
   const cache = useMemo(() => new Map<string, string>(), []);
   return useCallback(
@@ -82,18 +81,18 @@ function RequestDetails({
   if (entries.length === 0 && !executionReview) return null;
 
   return (
-    <div className="space-y-2.5">
+    <div className="space-y-3">
       {executionReview && (
         <div className="space-y-2">
           {executionReview.containsPossibleSecrets && (
-            <div className="rounded-md border border-warn-line bg-warn-soft px-3.5 py-2.5 text-xs text-warn">
+            <div className="rounded-[8px] border border-warn-line bg-warn-soft px-3.5 py-2.5 text-xs text-warn">
               This request contains text that looks like a password, API key, or
               secret value. Review every character below carefully before
               approving — the exact unedited text shown here will run on your
               server.
             </div>
           )}
-          <div className="rounded-md bg-well border border-line overflow-hidden">
+          <div className="rounded-[8px] bg-well border border-line overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3.5 py-2 text-[11px] text-subtle">
               <span className="font-medium text-fg-2">
                 {executionReview.label}
@@ -113,10 +112,10 @@ function RequestDetails({
       )}
 
       {entries.length > 0 && (
-        <dl className="grid grid-cols-[max-content_1fr] gap-x-6 gap-y-1.5 rounded-md bg-well border border-line px-4 py-3 text-xs">
+        <dl className="grid grid-cols-[max-content_1fr] gap-x-6 gap-y-1.5 rounded-[8px] bg-well border border-line px-4 py-3 text-xs">
           {entries.map(([key, value]) => (
             <div key={key} className="contents">
-              <dt className="font-mono text-subtle">{key}</dt>
+              <dt className="font-mono text-muted">{key}</dt>
               <dd className="font-mono text-fg-2 break-all">
                 {formatValue(value)}
               </dd>
@@ -128,47 +127,6 @@ function RequestDetails({
   );
 }
 
-/**
- * Activity search box isolated in its own memoized component with local state:
- * typing re-renders only this small input, never the 100–500 audit rows below.
- */
-const ActivitySearch = memo(function ActivitySearch({
-  onSubmitQuery,
-  onQueryChange,
-}: {
-  onSubmitQuery: (query: string) => void;
-  onQueryChange?: (query: string) => void;
-}) {
-  const [query, setQuery] = useState("");
-  return (
-    <form
-      onSubmit={(e) => {
-        e.preventDefault();
-        onSubmitQuery(query);
-      }}
-      className="flex items-center gap-2"
-    >
-      <input
-        type="search"
-        value={query}
-        onChange={(e) => {
-          setQuery(e.target.value);
-          onQueryChange?.(e.target.value);
-        }}
-        placeholder="Search activity"
-        aria-label="Search activity"
-        className="field-input rounded-md px-3 py-1.5 text-xs w-48 sm:w-64"
-      />
-      <button
-        type="submit"
-        className="btn-press rounded-md border border-line-strong px-3 py-1.5 text-xs text-fg-2 hover:bg-fill cursor-pointer"
-      >
-        Search
-      </button>
-    </form>
-  );
-});
-
 interface ApprovalsTabProps {
   approvals: ApprovalRequest[];
   events: AuditEvent[];
@@ -176,20 +134,17 @@ interface ApprovalsTabProps {
   onSearchAudit?: (query?: string) => Promise<void>;
   onWatchDeployment?: (slug: string, deploymentId: string) => void;
   onApprovalDecided?: (approval: ApprovalRequest) => void;
+  onOpenActivity?: () => void;
 }
 
 export function ApprovalsTab({
   approvals,
-  events,
   onRefresh,
-  onSearchAudit,
   onWatchDeployment,
   onApprovalDecided,
+  onOpenActivity,
 }: ApprovalsTabProps) {
   const [busyId, setBusyId] = useState<string | null>(null);
-  // Live search text lives in the ActivitySearch child; this ref only mirrors
-  // it so a decision refresh can reuse the current query without re-rendering
-  // the audit list on every keystroke.
   const searchQueryRef = useRef("");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -227,8 +182,6 @@ export function ApprovalsTab({
           true,
           req.executionReview?.payloadSha256,
         );
-        // Reflect the resolved decision immediately; the background refresh
-        // in `finally` reconciles the full list afterwards.
         onApprovalDecided?.(res.approval);
         appliedDecision = true;
         if (res.deployment && onWatchDeployment) {
@@ -243,7 +196,6 @@ export function ApprovalsTab({
         setNotice("Request rejected.");
       }
     } catch (err) {
-      // Roll back the optimistic decision cleanly.
       if (appliedDecision) onApprovalDecided?.(req);
       setError(err instanceof Error ? err.message : "That didn’t work.");
     } finally {
@@ -252,202 +204,166 @@ export function ApprovalsTab({
     }
   };
 
-  const handleSearchQueryChange = useCallback((query: string) => {
-    searchQueryRef.current = query;
-  }, []);
-
-  const handleSearchSubmit = useCallback(
-    (query: string) => {
-      void (async () => {
-        if (onSearchAudit) {
-          await onSearchAudit(query);
-        } else {
-          await onRefresh(query);
-        }
-      })();
-    },
-    [onSearchAudit, onRefresh],
-  );
-
   return (
-    <div className="space-y-10">
-      <PageHeader
-        title="Approvals"
-        description="Changes your AI wants to make wait here until you decide."
-      />
-
+    <div className="space-y-5">
       {error && (
-        <div className="rounded-md border border-bad-line bg-bad-soft px-4 py-3 text-sm text-bad">
+        <div className="rounded-[10px] border border-bad-line bg-bad-soft px-4 py-3 text-sm text-bad">
           {error}
         </div>
       )}
       {notice && (
-        <div className="rounded-md border border-line bg-surface px-4 py-3 text-sm text-fg-2">
+        <div className="rounded-[10px] border border-ok-line bg-ok-soft px-4 py-3 text-sm text-fg">
           {notice}
         </div>
       )}
 
-      <section className="space-y-3">
-        <h2 className="text-[15px] font-semibold">
-          Waiting for you{" "}
-          <span className="text-muted font-normal tabular-nums">{pending.length}</span>
-        </h2>
-
-        {pending.length === 0 ? (
-          <p className="surface-panel rounded-lg px-5 py-5 text-sm text-muted">
-            Nothing waiting. New requests from your AI will show up here.
+      {/* Pending requests */}
+      {pending.length === 0 ? (
+        <section className="surface-panel px-6 py-12 text-center">
+          <h2 className="text-[17px] font-semibold text-fg">
+            No requests waiting
+          </h2>
+          <p className="mt-1.5 text-[14px] text-muted">
+            Changes your AI wants to make will wait here until you approve them.
           </p>
-        ) : (
-          <div className="space-y-3">
-            {pending.map((req) => {
-              const r = risk(req.riskLevel);
-              const busy = busyId === req.id;
-              return (
-                <article key={req.id} className="surface-panel rounded-lg p-5 space-y-4">
-                  <div className="flex flex-wrap items-start justify-between gap-4">
-                    <div className="min-w-0 space-y-1.5">
-                      <p className="text-[15px] font-medium leading-snug">{req.summary}</p>
-                      <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted">
-                        <span className={`inline-flex items-center gap-1.5 font-medium ${r.text}`}>
-                          <span className={`h-1.5 w-1.5 rounded-full ${r.dot}`} />
-                          {r.label}
-                        </span>
-                        <span className="text-faint">·</span>
-                        <span>{humanizeAction(req.action)}</span>
-                        <span className="text-faint">·</span>
-                        <span>
-                          from <span className="text-fg-2">{req.requestedBy}</span>
-                        </span>
-                        <span className="text-faint">·</span>
-                        <span title={formatFullTime(req.createdAt)}>
-                          {formatRelativeTime(req.createdAt)}
-                        </span>
-                        {req.expiresAt && (
-                          <>
-                            <span className="text-faint">·</span>
-                            <span title={formatFullTime(req.expiresAt)}>
-                              {formatTimeLeft(req.expiresAt)}
-                            </span>
-                          </>
-                        )}
-                      </p>
-                    </div>
-
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => handleDecision(req, false)}
-                        className="btn-press rounded-md border border-line-strong px-3.5 py-1.5 text-xs text-fg-2 hover:bg-fill disabled:opacity-50 cursor-pointer"
-                      >
-                        Reject
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => handleDecision(req, true)}
-                        className="btn-press rounded-md bg-primary px-3.5 py-1.5 text-xs font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
-                      >
-                        {busy ? "Running…" : "Approve"}
-                      </button>
-                    </div>
-                  </div>
-
-                  <RequestDetails
-                    payload={req.payload}
-                    executionReview={req.executionReview}
-                  />
-                </article>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      {resolved.length > 0 && (
-        <section className="space-y-3">
-          <h2 className="text-[15px] font-semibold">Recently decided</h2>
-          <ul className="surface-panel rounded-lg divide-y divide-line overflow-hidden">
-            {resolved.slice(0, 10).map((req) => (
-              <li
+        </section>
+      ) : (
+        <div className="space-y-4">
+          {pending.map((req) => {
+            const r = risk(req.riskLevel);
+            const busy = busyId === req.id;
+            return (
+              <article
                 key={req.id}
-                className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 px-5 py-3 text-sm"
+                className="surface-panel approval-notice p-5 sm:p-6 space-y-4"
               >
-                <div className="min-w-0">
-                  <p className="truncate">{req.summary}</p>
-                  {req.resultSummary && (
-                    <p className="text-xs text-muted mt-0.5">{req.resultSummary}</p>
-                  )}
-                </div>
-                <p className="text-xs shrink-0 tabular-nums">
-                  <span className={`capitalize ${STATUS_TEXT[req.status] ?? "text-muted"}`}>
-                    {req.status}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-2 text-[14px] font-medium text-warn">
+                    <ShieldAlert className="h-[18px] w-[18px]" />
+                    Waiting for approval
                   </span>
                   <span
-                    className="text-subtle"
-                    title={formatFullTime(req.decidedAt ?? req.createdAt)}
+                    className="text-[13px] text-muted tabular-nums"
+                    title={formatFullTime(req.createdAt)}
                   >
-                    {" "}
-                    · {formatRelativeTime(req.decidedAt ?? req.createdAt)}
+                    {formatRelativeTime(req.createdAt)}
+                    {req.expiresAt ? ` · ${formatTimeLeft(req.expiresAt)}` : ""}
                   </span>
-                </p>
+                </div>
+
+                <div>
+                  <h2 className="text-[22px] sm:text-[24px] font-medium tracking-[-0.03em] text-fg leading-snug">
+                    {req.summary}
+                  </h2>
+                  <p className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px] text-fg-2">
+                    <span
+                      className={`inline-flex items-center gap-1.5 font-medium ${r.text}`}
+                    >
+                      <span className={`h-1.5 w-1.5 rounded-full ${r.dot}`} />
+                      {r.label}
+                    </span>
+                    <span className="text-faint">&middot;</span>
+                    <span>{humanizeAction(req.action)}</span>
+                    <span className="text-faint">&middot;</span>
+                    <span>
+                      Requested by{" "}
+                      <strong className="font-medium text-fg">
+                        {req.requestedBy}
+                      </strong>
+                    </span>
+                    {req.targetSlug && (
+                      <>
+                        <span className="text-faint">&middot;</span>
+                        <span className="font-mono text-fg">
+                          {req.targetSlug}
+                        </span>
+                      </>
+                    )}
+                  </p>
+                </div>
+
+                <RequestDetails
+                  payload={req.payload}
+                  executionReview={req.executionReview}
+                />
+
+                <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleDecision(req, true)}
+                    className={buttonPrimary}
+                  >
+                    {busy ? "Running…" : "Approve"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleDecision(req, false)}
+                    className={buttonSecondary}
+                  >
+                    Reject
+                  </button>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Recently decided */}
+      <section className="surface-panel overflow-hidden">
+        <div className="flex items-center justify-between gap-3 px-4 sm:px-6 min-h-[64px]">
+          <h2 className="text-[17px] font-semibold tracking-[-0.025em] text-fg">
+            Recently decided
+          </h2>
+          {onOpenActivity && (
+            <button
+              type="button"
+              onClick={onOpenActivity}
+              className="btn-press inline-flex items-center gap-1.5 text-[13px] text-muted hover:text-fg cursor-pointer"
+            >
+              <span>Activity</span>
+              <ArrowRight className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+
+        {resolved.length === 0 ? (
+          <div className="border-t border-rule px-6 py-8 text-center text-[13px] text-muted">
+            No past approval decisions yet.
+          </div>
+        ) : (
+          <ul className="divide-y divide-rule border-t border-rule">
+            {resolved.slice(0, 12).map((req) => (
+              <li
+                key={req.id}
+                className="flex flex-wrap items-center justify-between gap-4 px-4 sm:px-6 py-4"
+              >
+                <div className="min-w-0">
+                  <p className="truncate text-[14px] font-medium text-fg">
+                    {req.summary}
+                  </p>
+                  <p className="mt-0.5 text-[13px] text-muted">
+                    {req.requestedBy} &middot;{" "}
+                    <span
+                      title={formatFullTime(req.decidedAt ?? req.createdAt)}
+                    >
+                      {formatRelativeTime(req.decidedAt ?? req.createdAt)}
+                    </span>
+                    {req.resultSummary ? ` · ${req.resultSummary}` : ""}
+                  </p>
+                </div>
+                <span
+                  className={`shrink-0 text-[13px] font-medium capitalize ${
+                    STATUS_TEXT[req.status] ?? "text-muted"
+                  }`}
+                >
+                  {req.status}
+                </span>
               </li>
             ))}
           </ul>
-        </section>
-      )}
-
-      <section className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-[15px] font-semibold">Activity</h2>
-          <ActivitySearch
-            onSubmitQuery={handleSearchSubmit}
-            onQueryChange={handleSearchQueryChange}
-          />
-        </div>
-
-        {events.length === 0 ? (
-          <p className="surface-panel rounded-lg px-5 py-5 text-sm text-muted">
-            No activity yet.
-          </p>
-        ) : (
-          <ol className="surface-panel rounded-lg divide-y divide-line overflow-hidden">
-            {events.map((ev) => {
-              const r = risk(ev.riskLevel);
-              return (
-                <li
-                  key={ev.id}
-                  className="cv-auto grid grid-cols-[auto_1fr_auto] items-baseline gap-x-4 px-5 py-3 text-xs"
-                >
-                  <span
-                    title={formatFullTime(ev.createdAt)}
-                    className="w-20 text-subtle tabular-nums"
-                  >
-                    {formatRelativeTime(ev.createdAt)}
-                  </span>
-                  <div className="min-w-0">
-                    <p className="text-sm text-fg-2">{ev.summary}</p>
-                    <p className="mt-0.5 text-subtle">
-                      <span className="capitalize">{ev.actor === "agent" ? "AI agent" : ev.actor}</span>
-                      {" · "}
-                      {humanizeAction(ev.action)}
-                      {ev.targetSlug && (
-                        <>
-                          {" · "}
-                          <span className="font-mono">{ev.targetSlug}</span>
-                        </>
-                      )}
-                    </p>
-                  </div>
-                  {ev.riskLevel !== "low" ? (
-                    <span className={`${r.text} whitespace-nowrap`}>{r.label}</span>
-                  ) : (
-                    <span />
-                  )}
-                </li>
-              );
-            })}
-          </ol>
         )}
       </section>
     </div>

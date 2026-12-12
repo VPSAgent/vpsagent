@@ -8,12 +8,18 @@ import {
   useState,
 } from "react";
 import {
+  ArrowLeft,
+  ArrowRight,
   Check,
+  CheckCircle2,
+  ChevronRight,
   Copy,
   Download,
   Loader2,
   RefreshCw,
+  Rocket,
   RotateCcw,
+  Search,
 } from "./Icons";
 import {
   api,
@@ -33,8 +39,9 @@ import {
   createDeploymentPollTimer,
 } from "../deployment-polling";
 import { formatSafetyCheckHealth, type HealthBadge } from "../health-display";
-import { formatFullTime } from "../format";
-import { AppCard, AppStatus } from "./AppCard";
+import { formatFullTime, formatRelativeTime } from "../format";
+import { AppStatus } from "./AppCard";
+import { AppIcon } from "./AppIcon";
 import { AppPreviewsPanel } from "./AppPreviewsPanel";
 import { PageHeader, buttonPrimary, buttonSecondary } from "./PageHeader";
 
@@ -129,6 +136,7 @@ type DrawerSection =
 
 interface AppsTabProps {
   apps: AppRecord[];
+  hostname?: string;
   appsBaseDomain: string | null;
   gitCredentials?: GitCredentialRecord[];
   deepLink?: {
@@ -136,8 +144,10 @@ interface AppsTabProps {
     section: DrawerSection;
     deploymentId?: string;
   } | null;
+  openCreateSignal?: number;
   onConsumeDeepLink?: () => void;
   onOpenGithubSettings?: () => void;
+  onNavigateMonitor?: () => void;
   onRefresh: () => Promise<void>;
   onInspectSync?: (inspect: InspectResult) => void;
   onAppUpdated?: (app: AppRecord) => void;
@@ -145,16 +155,22 @@ interface AppsTabProps {
 
 export function AppsTab({
   apps,
+  hostname,
   appsBaseDomain,
   gitCredentials = [],
   deepLink,
+  openCreateSignal = 0,
   onConsumeDeepLink,
   onOpenGithubSettings,
+  onNavigateMonitor,
   onRefresh,
   onInspectSync,
   onAppUpdated,
 }: AppsTabProps) {
   const [showCreate, setShowCreate] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"All" | "Running" | "Stopped" | "Error">("All");
+  const lastCreateSignalRef = useRef(openCreateSignal);
   const [busySlug, setBusySlug] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -1141,31 +1157,66 @@ export function AppsTab({
     }
   };
 
+  useEffect(() => {
+    if (openCreateSignal > lastCreateSignalRef.current) {
+      lastCreateSignalRef.current = openCreateSignal;
+      setSelectedSlug(null);
+      setShowCreate(true);
+    }
+  }, [openCreateSignal]);
+
+  const runningCount = useMemo(
+    () => apps.filter((a) => a.status === "running").length,
+    [apps],
+  );
+
+  const filteredApps = useMemo(() => {
+    const needle = searchQuery.trim().toLowerCase();
+    return apps.filter((app) => {
+      if (statusFilter === "Running" && app.status !== "running") return false;
+      if (statusFilter === "Stopped" && app.status !== "stopped") return false;
+      if (statusFilter === "Error" && app.status !== "error") return false;
+      if (!needle) return true;
+      const hay = `${app.name} ${app.slug} ${app.domain ?? ""} ${app.detectedRuntime ?? ""}`.toLowerCase();
+      return hay.includes(needle);
+    });
+  }, [apps, searchQuery, statusFilter]);
+
   const selectedApp = apps.find((a) => a.slug === selectedSlug) ?? null;
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       {!selectedApp && (
         <PageHeader
-          title="Apps"
-          description="Each app runs in its own isolated container."
+          title={hostname ? `Apps on ${hostname}` : "Apps"}
+          description={`${runningCount} of ${apps.length} running`}
           actions={
-            <button
-              type="button"
-              onClick={() => {
-                setShowCreate((v) => {
-                  if (v) {
+            <div className="flex items-center gap-3">
+              {onNavigateMonitor && (
+                <button
+                  type="button"
+                  onClick={onNavigateMonitor}
+                  className="btn-press inline-flex items-center gap-1.5 text-[13px] text-muted hover:text-fg cursor-pointer"
+                >
+                  <span>View usage</span>
+                  <ArrowRight className="h-4 w-4" />
+                </button>
+              )}
+              {showCreate && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowCreate(false);
                     setGitCredentialId("");
                     setRepoFilter("");
                     manualFieldsRef.current.clear();
-                  }
-                  return !v;
-                });
-              }}
-              className={showCreate ? buttonSecondary : buttonPrimary}
-            >
-              {showCreate ? "Cancel" : "New app"}
-            </button>
+                  }}
+                  className={buttonSecondary}
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
           }
         />
       )}
@@ -1726,29 +1777,123 @@ export function AppsTab({
       )}
 
       {apps.length === 0 ? (
-        <div className="surface-panel rounded-lg px-6 py-10 space-y-3">
-          <p className="text-sm font-medium">No apps yet.</p>
-          <p className="text-xs text-muted max-w-md">
+        <div className="surface-panel px-6 py-12 text-center space-y-3">
+          <p className="text-[16px] font-semibold text-fg">No apps yet</p>
+          <p className="text-[13px] text-muted max-w-md mx-auto">
             Deploy a GitHub repo or Docker image yourself, or create an access
-            key in Settings so your AI agent can deploy for you.
+            key so your AI agent can deploy for you.
           </p>
           <button
             type="button"
             onClick={() => setShowCreate(true)}
-            className="btn-press rounded-md bg-primary px-3.5 py-1.5 text-xs font-medium text-on-primary hover:bg-primary-hover cursor-pointer"
+            className={`${buttonPrimary} mt-1`}
           >
             Deploy your first app
           </button>
         </div>
       ) : !selectedApp ? (
-        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
-          {apps.map((app) => (
-            <AppCard
-              key={app.slug}
-              app={app}
-              onOpen={handleOpenAppCard}
-            />
-          ))}
+        <div className="space-y-4">
+          {/* Search and status filter */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <label className="relative flex-1 min-w-[200px] max-w-[380px]">
+              <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted" />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search apps"
+                aria-label="Search apps"
+                className="w-full min-h-[42px] rounded-[7px] border border-line bg-surface pl-10 pr-3.5 text-[14px] text-fg placeholder:text-muted focus:border-ram focus:outline-none"
+              />
+            </label>
+            <select
+              aria-label="Filter apps"
+              value={statusFilter}
+              onChange={(e) =>
+                setStatusFilter(
+                  e.target.value as "All" | "Running" | "Stopped" | "Error",
+                )
+              }
+              className="min-h-[42px] rounded-[7px] border border-line bg-surface px-3 text-[13px] text-fg focus:border-ram focus:outline-none cursor-pointer"
+            >
+              <option value="All">All</option>
+              <option value="Running">Running</option>
+              <option value="Stopped">Stopped</option>
+              <option value="Error">Error</option>
+            </select>
+          </div>
+
+          {/* Full-width inventory table */}
+          <section className="surface-panel overflow-hidden" aria-live="polite">
+            {filteredApps.length === 0 ? (
+              <div className="px-6 py-12 text-center">
+                <h3 className="text-[16px] font-semibold text-fg">
+                  No matches
+                </h3>
+                <p className="mt-1.5 text-[13px] text-muted">
+                  Try another search or clear the filter.
+                </p>
+              </div>
+            ) : (
+              <div>
+                <div className="grid grid-cols-[minmax(0,1fr)_88px_16px] md:grid-cols-[minmax(0,1.55fr)_104px_minmax(96px,1fr)_92px_104px_18px] items-center gap-3 md:gap-4 px-4 sm:px-6 py-3 text-[13px] text-muted bg-white/[0.015]">
+                  <span>Application</span>
+                  <span>Status</span>
+                  <span className="hidden md:inline">Runtime</span>
+                  <span className="hidden md:inline">Memory</span>
+                  <span className="hidden md:inline">Updated</span>
+                  <span />
+                </div>
+
+                {filteredApps.map((app) => (
+                  <button
+                    key={app.slug}
+                    type="button"
+                    onClick={() => handleOpenAppCard(app.slug)}
+                    className="btn-press grid w-full grid-cols-[minmax(0,1fr)_88px_16px] md:grid-cols-[minmax(0,1.55fr)_104px_minmax(96px,1fr)_92px_104px_18px] items-center gap-3 md:gap-4 border-t border-line px-4 sm:px-6 py-4 text-left text-fg-2 hover:bg-surface-2 cursor-pointer"
+                  >
+                    <span className="flex items-center gap-3 min-w-0">
+                      <AppIcon slug={app.slug} size="lg" />
+                      <span className="min-w-0 leading-[1.5]">
+                        <span className="flex items-center gap-2">
+                          <span className="block truncate text-[15px] font-medium text-fg">
+                            {app.name}
+                          </span>
+                          {app.previewOfSlug && (
+                            <span className="shrink-0 rounded-full border border-line-strong bg-surface-2 px-1.5 py-0.5 text-[10px] font-medium text-muted">
+                              Preview
+                            </span>
+                          )}
+                        </span>
+                        <span className="block truncate text-[13px] text-muted">
+                          {app.domain ?? "Private network"}
+                        </span>
+                      </span>
+                    </span>
+
+                    <AppStatus status={app.status} />
+
+                    <span className="hidden md:block truncate text-[13px] text-fg-2">
+                      {app.detectedRuntime ??
+                        (app.sourceType === "git" ? "GitHub" : "Docker")}
+                    </span>
+
+                    <span className="hidden md:block text-[13px] text-fg-2 tabular-nums">
+                      {app.status === "running"
+                        ? `${app.memoryLimitMb} MB`
+                        : "–"}
+                    </span>
+
+                    <span className="hidden md:block truncate text-[13px] text-muted tabular-nums">
+                      {formatRelativeTime(app.updatedAt)}
+                    </span>
+
+                    <ChevronRight className="h-4 w-4 text-muted" />
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
         </div>
       ) : (
         <div>
@@ -1763,46 +1908,79 @@ export function AppsTab({
                     setSelectedSlug(null);
                     setWebhookSecretInfo(null);
                   }}
-                  className="btn-press text-xs text-muted hover:text-fg cursor-pointer"
+                  className="btn-press inline-flex items-center gap-1.5 text-[13px] text-muted hover:text-fg cursor-pointer"
                 >
-                  ← All apps
+                  <ArrowLeft className="h-4 w-4" />
+                  <span>All apps</span>
                 </button>
 
-                <div className="flex flex-wrap items-end justify-between gap-4">
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-3">
-                      <h1 className="text-2xl font-semibold tracking-[-0.02em]">{app.name}</h1>
-                      <AppStatus status={app.status} />
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex items-center gap-4 min-w-0">
+                    <AppIcon slug={app.slug} size="xl" />
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <h2 className="text-[24px] font-medium tracking-[-0.035em] text-fg leading-tight">
+                          {app.name}
+                        </h2>
+                        <AppStatus status={app.status} />
+                      </div>
+                      <p className="mt-1 text-[13px] text-muted truncate">
+                        <span>
+                          {app.detectedRuntime ??
+                            (app.sourceType === "git" ? "GitHub" : "Docker")}
+                        </span>
+                        <span> &middot; </span>
+                        {app.domain ? (
+                          <a
+                            href={`https://${app.domain}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="hover:text-fg hover:underline underline-offset-2"
+                          >
+                            {app.domain}
+                          </a>
+                        ) : (
+                          "Private network"
+                        )}
+                      </p>
                     </div>
-                    <p className="mt-1.5 text-sm text-muted">
-                      {app.domain ? (
-                        <a
-                          href={`https://${app.domain}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="hover:text-fg hover:underline underline-offset-2"
-                        >
-                          {app.domain}
-                        </a>
-                      ) : (
-                        "No public address"
-                      )}
-                    </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => handleAction(app.slug, "restart")}
+                      className={buttonSecondary}
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      Restart
+                    </button>
                     {app.status === "running" ? (
-                      <button type="button" disabled={isBusy} onClick={() => handleAction(app.slug, "stop")} className={buttonSecondary}>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleAction(app.slug, "stop")}
+                        className={buttonSecondary}
+                      >
                         Stop
                       </button>
                     ) : (
-                      <button type="button" disabled={isBusy} onClick={() => handleAction(app.slug, "start")} className={buttonSecondary}>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleAction(app.slug, "start")}
+                        className={buttonSecondary}
+                      >
                         Start
                       </button>
                     )}
-                    <button type="button" disabled={isBusy} onClick={() => handleAction(app.slug, "restart")} className={buttonSecondary}>
-                      Restart
-                    </button>
-                    <button type="button" disabled={isBusy} onClick={() => handleAction(app.slug, "rebuild")} className={buttonPrimary}>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => handleAction(app.slug, "rebuild")}
+                      className={buttonPrimary}
+                    >
+                      <Rocket className="h-3.5 w-3.5" />
                       Rebuild
                     </button>
                     {app.rollbackAvailable && (
@@ -1975,8 +2153,10 @@ export function AppsTab({
                         onClick={() => {
                           if (!active) void openDrawerBySlug(app.slug, key, app.domain);
                         }}
-                        className={`btn-press -mb-px border-b-2 pb-2.5 text-sm cursor-pointer ${
-                          active ? "border-fg text-fg font-medium" : "border-transparent text-muted hover:text-fg"
+                        className={`btn-press -mb-px border-b-2 pb-3 text-[14px] font-medium cursor-pointer ${
+                          active
+                            ? "border-cpu text-fg"
+                            : "border-transparent text-muted hover:text-fg"
                         }`}
                       >
                         {label}
@@ -2010,7 +2190,96 @@ export function AppsTab({
                         }}
                       />
                     ) : section === "deployments" ? (
-                      <div className="space-y-3">
+                      <div className="space-y-5">
+                        {deployments[0] && (
+                          <section className="surface-panel overflow-hidden">
+                            <div className="flex flex-wrap items-center justify-between gap-2 px-5 min-h-[58px]">
+                              <h3 className="text-[16px] font-semibold tracking-[-0.02em] text-fg">
+                                Last deployment
+                              </h3>
+                              <span
+                                className={`text-[13px] font-medium capitalize ${deploymentToneClass(deployments[0].status)}`}
+                              >
+                                {deployments[0].status} &middot;{" "}
+                                {formatRelativeTime(deployments[0].createdAt)}
+                              </span>
+                            </div>
+                            <div className="flex border-t border-line px-3 sm:px-6 py-5">
+                              {(
+                                [
+                                  {
+                                    key: "queued",
+                                    label: "Queued",
+                                    rank: 0,
+                                  },
+                                  {
+                                    key: "cloning",
+                                    label:
+                                      app.sourceType === "image"
+                                        ? "Pulled"
+                                        : "Cloned",
+                                    rank: 1,
+                                  },
+                                  { key: "building", label: "Built", rank: 2 },
+                                  {
+                                    key: "starting",
+                                    label: "Started",
+                                    rank: 3,
+                                  },
+                                  {
+                                    key: "verifying",
+                                    label: "Verified",
+                                    rank: 4,
+                                  },
+                                ] as const
+                              ).map((step) => {
+                                const statusRank: Record<
+                                  DeploymentRecord["status"],
+                                  number
+                                > = {
+                                  queued: 0,
+                                  cloning: 1,
+                                  building: 2,
+                                  starting: 3,
+                                  verifying: 4,
+                                  succeeded: 5,
+                                  failed: 2,
+                                };
+                                const curRank =
+                                  statusRank[deployments[0]!.status] ?? 0;
+                                const done =
+                                  deployments[0]!.status === "succeeded" ||
+                                  curRank > step.rank;
+                                const activeStep =
+                                  deployments[0]!.status !== "succeeded" &&
+                                  deployments[0]!.status !== "failed" &&
+                                  curRank === step.rank;
+                                return (
+                                  <div
+                                    key={step.key}
+                                    data-done={done ? "true" : "false"}
+                                    className="pipeline-step grid justify-items-center gap-2 text-[12px] sm:text-[13px] text-fg-2"
+                                  >
+                                    <span className="relative z-10 flex h-[21px] w-[21px] items-center justify-center rounded-full bg-surface">
+                                      {activeStep ? (
+                                        <Loader2 className="h-[18px] w-[18px] animate-spin text-warn" />
+                                      ) : (
+                                        <CheckCircle2
+                                          className={`h-[20px] w-[20px] ${
+                                            done
+                                              ? "text-cpu"
+                                              : "text-line-strong"
+                                          }`}
+                                        />
+                                      )}
+                                    </span>
+                                    <span>{step.label}</span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </section>
+                        )}
                         <div className="flex items-center justify-between">
                           <span className="text-xs text-muted">
                             Recent builds &amp; deployments (secrets are

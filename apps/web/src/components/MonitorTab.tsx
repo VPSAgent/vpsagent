@@ -2,7 +2,6 @@ import {
   memo,
   useCallback,
   useEffect,
-  useId,
   useMemo,
   useRef,
   useState,
@@ -15,35 +14,19 @@ import {
   type TelemetryRange,
 } from "../api";
 import {
-  TELEMETRY_RANGE_MS,
-  buildTimeSeriesChartGeometry,
   clampPercent,
-  findNearestChartPoint,
+  mapServerTelemetryToResourceSamples,
   resolveCpuPercent,
 } from "../resource-display";
-import {
-  PageHeader,
-  SectionHeading,
-  buttonPrimary,
-  buttonSecondary,
-} from "./PageHeader";
+import { AppIcon } from "./AppIcon";
+import { RefreshCw } from "./Icons";
+import { buttonPrimary, buttonSecondary } from "./PageHeader";
+import { ResourceChartPanel } from "./ResourceChartPanel";
 
 interface MonitorTabProps {
   onOpenApp?: (slug: string) => void;
 }
 
-const RANGES: Array<{ id: TelemetryRange; label: string }> = [
-  { id: "15m", label: "15m" },
-  { id: "1h", label: "1h" },
-  { id: "6h", label: "6h" },
-  { id: "24h", label: "24h" },
-];
-
-/**
- * Freshness window shared across MonitorTab remounts: re-entering the tab
- * within this window reuses the last payload instead of firing a duplicate
- * request. Explicit range switches and Refresh clicks null/reset it.
- */
 const PERFORMANCE_FRESH_MS = 4_000;
 let lastPerformanceLoad: {
   range: TelemetryRange;
@@ -58,15 +41,6 @@ const ROLE_LABELS: Record<ContainerResourceStat["role"], string> = {
   other: "Other",
 };
 
-function formatUptime(seconds: number): string {
-  const days = Math.floor(seconds / 86400);
-  const hours = Math.floor((seconds % 86400) / 3600);
-  const mins = Math.floor((seconds % 3600) / 60);
-  if (days > 0) return `${days}d ${hours}h`;
-  if (hours > 0) return `${hours}h ${mins}m`;
-  return `${mins}m`;
-}
-
 function formatMb(mb: number): string {
   if (!Number.isFinite(mb)) return "0 MB";
   return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`;
@@ -79,408 +53,99 @@ function formatRateKb(kbps: number | null | undefined): string {
   return `${kbps.toFixed(1)} KB/s`;
 }
 
-// Hoisted so per-point hover labels don't construct a formatter per call.
 const timeShortFormatter = new Intl.DateTimeFormat([], {
   hour: "2-digit",
   minute: "2-digit",
-  second: "2-digit",
+  hour12: false,
 });
 
 function formatTimeShort(iso: string): string {
-  try {
-    return timeShortFormatter.format(new Date(iso));
-  } catch {
-    return iso;
-  }
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return timeShortFormatter.format(d);
 }
 
-const InteractiveAreaChart = memo(function InteractiveAreaChart({
-  values,
-  secondaryValues,
-  timestamps,
-  range,
-  windowEndMs,
-  maxY,
-  unit,
-  label,
-  secondaryLabel,
-  tight = false,
-  formatValue,
-  emptyMessage,
+const DualMiniChart = memo(function DualMiniChart({
+  primary,
+  secondary,
+  ariaLabel,
+  startLabel,
+  endLabel,
 }: {
-  values: Array<number | null>;
-  secondaryValues?: Array<number | null>;
-  timestamps: string[];
-  range: TelemetryRange;
-  windowEndMs: number;
-  maxY?: number;
-  unit: string;
-  label: string;
-  secondaryLabel?: string;
-  tight?: boolean;
-  formatValue?: (v: number) => string;
-  emptyMessage?: string;
+  primary: Array<number | null>;
+  secondary: Array<number | null>;
+  ariaLabel: string;
+  startLabel: string;
+  endLabel: string;
 }) {
-  const gradientId = useId();
-  const [hoverSourceIdx, setHoverSourceIdx] = useState<number | null>(null);
-  // rAF throttle for pointer hover: latest pointer position is stored here and
-  // the hover index is updated at most once per animation frame.
-  const svgRef = useRef<SVGSVGElement | null>(null);
-  const pendingPointerRef = useRef<{ x: number; y: number } | null>(null);
-  const hoverRafRef = useRef<number | null>(null);
-
-  const width = 440;
-  const height = 112;
-  const padding = 8;
-
-  // Geometry is memoized on the data props only, so pointermove hover state
-  // never invalidates (or recomputes) the chart geometry.
-  const primary = useMemo(
-    () =>
-      buildTimeSeriesChartGeometry(
-        timestamps.map((timestamp, idx) => ({
-          timestamp,
-          value: values[idx] ?? null,
-        })),
-        width,
-        height,
-        {
-          windowDurationMs: TELEMETRY_RANGE_MS[range],
-          windowEndMs,
-          padding,
-          ...(maxY !== undefined ? { maxY } : { minMaxY: 10 }),
-        },
-      ),
-    [values, timestamps, range, windowEndMs, maxY],
-  );
-
-  const secondary = useMemo(() => {
-    if (
-      !secondaryValues ||
-      !secondaryValues.some((v) => v !== null && v > 0)
-    ) {
-      return null;
-    }
-    return buildTimeSeriesChartGeometry(
-      timestamps.map((timestamp, idx) => ({
-        timestamp,
-        value: secondaryValues[idx] ?? null,
-      })),
-      width,
-      height,
-      {
-        windowDurationMs: TELEMETRY_RANGE_MS[range],
-        windowEndMs,
-        padding,
-        maxY: primary.maxY,
-      },
+  const { primaryPoints, secondaryPoints, hasData } = useMemo(() => {
+    const len = Math.max(primary.length, secondary.length);
+    const nums = [...primary, ...secondary].filter(
+      (v): v is number => v !== null && Number.isFinite(v) && v >= 0,
     );
-  }, [secondaryValues, timestamps, range, windowEndMs, primary.maxY]);
-
-  const hasSecondary = secondary !== null;
-
-  const fmt =
-    formatValue ?? ((v: number) => `${Math.round(v * 10) / 10}${unit}`);
-
-  const cancelPendingHoverRaf = useCallback(() => {
-    if (hoverRafRef.current !== null) {
-      cancelAnimationFrame(hoverRafRef.current);
-      hoverRafRef.current = null;
+    if (len === 0 || nums.length === 0) {
+      return { primaryPoints: "", secondaryPoints: "", hasData: false };
     }
-    pendingPointerRef.current = null;
-  }, []);
+    const maxVal = Math.max(10, ...nums) * 1.15;
+    const toPoints = (arr: Array<number | null>) => {
+      const effective: Array<number | null> =
+        arr.length === 1 ? [arr[0] ?? null, arr[0] ?? null] : arr;
+      const denom = Math.max(1, effective.length - 1);
+      return effective
+        .map((v, i) => {
+          const val = v !== null && Number.isFinite(v) ? Math.max(0, v) : 0;
+          const x = (i / denom) * 445;
+          const y = 90 - (val / maxVal) * 82;
+          return `${x.toFixed(1)},${y.toFixed(1)}`;
+        })
+        .join(" ");
+    };
+    return {
+      primaryPoints: toPoints(primary),
+      secondaryPoints: toPoints(secondary),
+      hasData: true,
+    };
+  }, [primary, secondary]);
 
-  // Cancel any pending hover rAF on unmount. Must stay above any early return
-  // so hook order never changes when a mounted chart switches between empty and
-  // populated series.
-  useEffect(() => cancelPendingHoverRaf, [cancelPendingHoverRaf]);
-
-  if (primary.points.length === 0) {
+  if (!hasData) {
     return (
-      <div className="flex h-[132px] items-center justify-center rounded-md border border-dashed border-line bg-well px-4 text-center text-xs text-subtle">
-        {emptyMessage ?? "No measurements available for this time range yet."}
+      <div className="mt-3 flex h-[96px] items-center justify-center rounded-[8px] border border-dashed border-line bg-well text-xs text-muted">
+        No throughput samples recorded yet.
       </div>
     );
   }
 
-  const hoveredPoint =
-    hoverSourceIdx !== null
-      ? primary.points.find((p) => p.sourceIndex === hoverSourceIdx) ?? null
-      : null;
-  const activePoint = hoveredPoint ?? primary.points[primary.points.length - 1]!;
-  const activePos = Math.max(
-    0,
-    primary.points.findIndex((p) => p.sourceIndex === activePoint.sourceIndex),
-  );
-  const activeSecondaryVal = secondaryValues
-    ? secondaryValues[activePoint.sourceIndex] ?? null
-    : null;
-  const activeAnnouncement = `${label}: ${fmt(activePoint.value)}${
-    hasSecondary && secondaryLabel && activeSecondaryVal !== null
-      ? `, ${secondaryLabel} ${fmt(activeSecondaryVal)}`
-      : ""
-  } at ${formatTimeShort(activePoint.timestamp)}`;
-
-  const stepSample = (delta: number) => {
-    if (primary.points.length === 0) return;
-    const nextPos = Math.min(
-      primary.points.length - 1,
-      Math.max(0, activePos + delta),
-    );
-    const target = primary.points[nextPos];
-    if (target) {
-      setHoverSourceIdx(target.sourceIndex);
-    }
-  };
-
-  const handleKeyDown = (e: React.KeyboardEvent<SVGSVGElement>) => {
-    if (primary.points.length === 0) return;
-    if (e.key === "ArrowLeft") {
-      e.preventDefault();
-      stepSample(-1);
-    } else if (e.key === "ArrowRight") {
-      e.preventDefault();
-      stepSample(1);
-    } else if (e.key === "Home") {
-      e.preventDefault();
-      const first = primary.points[0];
-      if (first) setHoverSourceIdx(first.sourceIndex);
-    } else if (e.key === "End") {
-      e.preventDefault();
-      const last = primary.points[primary.points.length - 1];
-      if (last) setHoverSourceIdx(last.sourceIndex);
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      setHoverSourceIdx(null);
-    }
-  };
-
-  const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    // Store the latest pointer position and schedule at most one hover update
-    // per animation frame, no matter how many pointermove events fire.
-    pendingPointerRef.current = { x: e.clientX, y: e.clientY };
-    if (hoverRafRef.current !== null) return;
-    hoverRafRef.current = requestAnimationFrame(() => {
-      hoverRafRef.current = null;
-      const pointer = pendingPointerRef.current;
-      const svg = svgRef.current;
-      if (!pointer || !svg || primary.points.length === 0) return;
-      let svgX: number | null = null;
-      const ctm = svg.getScreenCTM?.();
-      if (ctm && typeof svg.createSVGPoint === "function") {
-        try {
-          const pt = svg.createSVGPoint();
-          pt.x = pointer.x;
-          pt.y = pointer.y;
-          svgX = pt.matrixTransform(ctm.inverse()).x;
-        } catch {
-          svgX = null;
-        }
-      }
-      if (svgX === null) {
-        const rect = svg.getBoundingClientRect();
-        const relX = Math.max(
-          0,
-          Math.min(1, (pointer.x - rect.left) / Math.max(1, rect.width)),
-        );
-        svgX = relX * width;
-      }
-      const nearest = findNearestChartPoint(primary.points, svgX);
-      if (nearest) {
-        setHoverSourceIdx(nearest.sourceIndex);
-      }
-    });
-  };
-
   return (
-    <div
-      onBlur={(e) => {
-        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-          setHoverSourceIdx(null);
-        }
-      }}
-    >
-      <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] text-subtle tabular-nums min-h-[16px]">
-        <span aria-live="polite" aria-atomic="true">
-          {hoveredPoint ? (
-            <>
-              <span className="text-fg-2 font-medium">
-                {fmt(hoveredPoint.value)}
-              </span>
-              {hasSecondary &&
-                secondaryLabel &&
-                activeSecondaryVal !== null && (
-                  <span>
-                    {" "}· {secondaryLabel} {fmt(activeSecondaryVal)}
-                  </span>
-                )}
-              <span> · {formatTimeShort(hoveredPoint.timestamp)}</span>
-            </>
-          ) : (
-            <>
-              {primary.points.length === 1
-                ? "1 sample recorded"
-                : `${primary.points.length} samples`}
-            </>
-          )}
-        </span>
-        <div className="flex items-center gap-2">
-          {primary.points.length > 1 && (
-            <span className="sr-only focus-within:not-sr-only inline-flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => stepSample(-1)}
-                disabled={activePos <= 0}
-                aria-label={`Previous ${label} sample`}
-                className="rounded border border-line-strong bg-surface-2 px-1.5 py-0.5 text-[10px] text-fg disabled:opacity-40 cursor-pointer"
-              >
-                Prev
-              </button>
-              <button
-                type="button"
-                onClick={() => stepSample(1)}
-                disabled={activePos >= primary.points.length - 1}
-                aria-label={`Next ${label} sample`}
-                className="rounded border border-line-strong bg-surface-2 px-1.5 py-0.5 text-[10px] text-fg disabled:opacity-40 cursor-pointer"
-              >
-                Next
-              </button>
-            </span>
-          )}
-          <span>top {fmt(primary.maxY)}</span>
-        </div>
-      </div>
-
+    <>
       <svg
-        ref={svgRef}
-        viewBox={`0 0 ${width} ${height}`}
-        className="block h-28 w-full overflow-visible select-none touch-none cursor-crosshair rounded focus-visible:outline-2 focus-visible:outline-fg-2 focus-visible:outline-offset-2"
-        role="slider"
-        tabIndex={0}
-        aria-label={`${label} history`}
-        aria-valuemin={1}
-        aria-valuemax={primary.points.length}
-        aria-valuenow={activePos + 1}
-        aria-valuetext={activeAnnouncement}
-        onPointerMove={handlePointerMove}
-        onPointerLeave={() => {
-          cancelPendingHoverRaf();
-          setHoverSourceIdx(null);
-        }}
-        onFocus={() => {
-          if (hoverSourceIdx === null) {
-            setHoverSourceIdx(activePoint.sourceIndex);
-          }
-        }}
-        onKeyDown={handleKeyDown}
+        className="mt-3 block h-[96px] w-full border-b border-line"
+        viewBox="0 0 445 96"
+        preserveAspectRatio="none"
+        role="img"
+        aria-label={ariaLabel}
       >
-        <defs>
-          <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
-            <stop
-              offset="0%"
-              stopColor="var(--color-fg)"
-              stopOpacity={tight ? 0.24 : 0.14}
-            />
-            <stop offset="100%" stopColor="var(--color-fg)" stopOpacity="0" />
-          </linearGradient>
-        </defs>
-        <line
-          x1={padding}
-          y1={padding}
-          x2={width - padding}
-          y2={padding}
-          stroke="var(--color-line)"
-          strokeDasharray="2 3"
-          strokeWidth="1"
+        <polyline
+          points={primaryPoints}
+          fill="none"
+          stroke="var(--color-cpu)"
+          strokeWidth="1.75"
+          strokeLinejoin="round"
+          vectorEffect="non-scaling-stroke"
         />
-        <line
-          x1={padding}
-          y1={height / 2}
-          x2={width - padding}
-          y2={height / 2}
-          stroke="var(--color-line)"
-          strokeDasharray="2 3"
-          strokeWidth="1"
-        />
-        <line
-          x1={padding}
-          y1={height - padding}
-          x2={width - padding}
-          y2={height - padding}
-          stroke="var(--color-line)"
-          strokeWidth="1"
-        />
-        {primary.segments.map((seg, idx) =>
-          seg.areaPath ? (
-            <path
-              key={`area-${idx}`}
-              d={seg.areaPath}
-              fill={`url(#${gradientId})`}
-            />
-          ) : null,
-        )}
-        {secondary &&
-          secondary.segments.map((seg, idx) =>
-            seg.linePath ? (
-              <path
-                key={`sec-${idx}`}
-                d={seg.linePath}
-                fill="none"
-                stroke="var(--color-subtle)"
-                strokeWidth="1.25"
-                strokeDasharray="3 3"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            ) : seg.points[0] ? (
-              <circle
-                key={`sec-dot-${idx}`}
-                cx={seg.points[0].x}
-                cy={seg.points[0].y}
-                r="2.25"
-                fill="var(--color-subtle)"
-              />
-            ) : null,
-          )}
-        {primary.segments.map((seg, idx) =>
-          seg.linePath ? (
-            <path
-              key={`line-${idx}`}
-              d={seg.linePath}
-              fill="none"
-              stroke={tight ? "var(--color-fg)" : "var(--color-fg-2)"}
-              strokeWidth="1.75"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          ) : seg.points[0] ? (
-            <circle
-              key={`dot-${idx}`}
-              cx={seg.points[0].x}
-              cy={seg.points[0].y}
-              r="2.5"
-              fill={tight ? "var(--color-fg)" : "var(--color-fg-2)"}
-            />
-          ) : null,
-        )}
-        {hoveredPoint && (
-          <line
-            x1={hoveredPoint.x}
-            y1={padding}
-            x2={hoveredPoint.x}
-            y2={height - padding}
-            stroke="var(--color-line-strong)"
-            strokeWidth="1"
-          />
-        )}
-        <circle
-          cx={activePoint.x}
-          cy={activePoint.y}
-          r={hoveredPoint ? 3.75 : 3}
-          fill={tight || hoveredPoint ? "var(--color-fg)" : "var(--color-fg-2)"}
+        <polyline
+          points={secondaryPoints}
+          fill="none"
+          stroke="var(--color-ram)"
+          strokeWidth="1.75"
+          strokeLinejoin="round"
+          vectorEffect="non-scaling-stroke"
         />
       </svg>
-    </div>
+      <div className="mt-2 flex items-center justify-between text-[12px] text-muted tabular-nums">
+        <span>{startLabel}</span>
+        <span>{endLabel}</span>
+      </div>
+    </>
   );
 });
 
@@ -495,10 +160,10 @@ function InsightBanner({
   if (alerts.length === 0) {
     const ok = insights[0];
     return (
-      <div className="rounded-lg border border-line bg-surface px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+      <div className="surface-panel px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
-          <span className="h-2 w-2 shrink-0 rounded-full bg-ok" />
-          <p className="text-sm text-fg-2">
+          <span className="h-2 w-2 shrink-0 rounded-full bg-cpu" />
+          <p className="text-[14px] text-fg-2">
             <span className="font-medium text-fg">
               {ok?.title ?? "No active bottlenecks detected"}
             </span>
@@ -518,7 +183,7 @@ function InsightBanner({
         return (
           <div
             key={insight.id}
-            className={`rounded-lg border px-5 py-4 flex flex-wrap items-start justify-between gap-4 ${
+            className={`rounded-[12px] border px-5 py-4 flex flex-wrap items-center justify-between gap-4 ${
               isHigh
                 ? "border-bad-line bg-bad-soft"
                 : "border-warn-line bg-warn-soft"
@@ -529,15 +194,19 @@ function InsightBanner({
                 <span
                   className={
                     isHigh
-                      ? "rounded-sm bg-fg px-1.5 py-0.5 text-[11px] font-semibold text-canvas uppercase tracking-wide"
-                      : "rounded-sm border border-warn-line px-1.5 py-0.5 text-[11px] font-medium text-warn uppercase tracking-wide"
+                      ? "rounded-[5px] bg-bad/20 px-2 py-0.5 text-[11px] font-semibold text-bad uppercase tracking-wide"
+                      : "rounded-[5px] bg-[#383024] px-2 py-0.5 text-[11px] font-medium text-warn uppercase tracking-wide"
                   }
                 >
                   {isHigh ? "Bottleneck" : "Watch"}
                 </span>
-                <p className="text-sm font-medium text-fg">{insight.title}</p>
+                <p className="text-[14px] font-medium text-fg">
+                  {insight.title}
+                </p>
               </div>
-              <p className="text-xs text-fg-2 leading-relaxed">{insight.detail}</p>
+              <p className="text-[13px] text-fg-2 leading-relaxed">
+                {insight.detail}
+              </p>
             </div>
             {insight.appSlug && onOpenApp && (
               <button
@@ -557,17 +226,13 @@ function InsightBanner({
 
 function MonitorSkeleton() {
   return (
-    <div aria-busy="true" aria-label="Loading server performance">
-      <div className="mb-8 space-y-2">
-        <div className="h-7 w-44 rounded skeleton-bar" />
-        <div className="h-4 w-80 rounded skeleton-bar" />
-      </div>
-      <div className="space-y-6">
-        <div className="h-14 rounded-lg skeleton-bar" />
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {[0, 1, 2, 3].map((i) => (
-            <div key={i} className="h-56 rounded-lg skeleton-bar" />
-          ))}
+    <div aria-busy="true" aria-label="Loading server performance" className="space-y-5">
+      <div className="h-[320px] rounded-[12px] skeleton-bar" />
+      <div className="grid grid-cols-1 lg:grid-cols-[1.3fr_1fr] gap-5">
+        <div className="h-[340px] rounded-[12px] skeleton-bar" />
+        <div className="space-y-5">
+          <div className="h-[200px] rounded-[12px] skeleton-bar" />
+          <div className="h-[200px] rounded-[12px] skeleton-bar" />
         </div>
       </div>
     </div>
@@ -577,8 +242,8 @@ function MonitorSkeleton() {
 export function MonitorTab({ onOpenApp }: MonitorTabProps) {
   const [range, setRange] = useState<TelemetryRange>("1h");
   const [live, setLive] = useState(true);
-  const [ioView, setIoView] = useState<"disk" | "network">("disk");
-  const [containerSort, setContainerSort] = useState<"cpu" | "memory">("cpu");
+  const [ioView, setIoView] = useState<"network" | "disk">("network");
+  const [containerSort, setContainerSort] = useState<"memory" | "cpu">("memory");
   const [data, setData] = useState<PerformanceResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -615,8 +280,6 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
   );
 
   useEffect(() => {
-    // Reuse the cached payload when re-entering the tab within the freshness
-    // window; explicit range switches and Refresh clicks reset it.
     const cached = lastPerformanceLoad;
     if (
       cached &&
@@ -633,7 +296,6 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
     }
     void loadPerformance(range, false);
     return () => {
-      // Invalidate any in-flight request when switching ranges or unmounting
       requestSeqRef.current += 1;
     };
   }, [range, loadPerformance]);
@@ -653,8 +315,6 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
         timer = null;
       }
     };
-    // True pause: while hidden the interval is cleared entirely (zero
-    // background timer wakeups); returning restarts it and refreshes at once.
     const onVisibilityChange = () => {
       if (document.hidden) {
         stop();
@@ -686,96 +346,60 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
     return copy;
   }, [data, containerSort]);
 
-  // All telemetry chart series are derived once per data payload. The window
-  // end is anchored to the server's own timestamps (never Date.now()) so hover
-  // re-renders and memoized chart geometry stay stable.
-  const chartSeries = useMemo(() => {
-    if (!data) return null;
-    const { metrics, history } = data;
-    const cpuPct = resolveCpuPercent(metrics);
-    const breakdown = metrics.cpuBreakdown;
-    const swapTotal = metrics.swapTotalMb ?? 0;
-    const swapPct = clampPercent(metrics.swapUsagePercent ?? 0);
-    const timestamps =
-      history.length > 0 ? history.map((h) => h.collectedAt) : [metrics.collectedAt];
-    const collectedMs = Date.parse(data.collectedAt);
-    const metricsMs = Date.parse(metrics.collectedAt);
-    const lastHistoryMs =
-      history.length > 0
-        ? Date.parse(history[history.length - 1]!.collectedAt)
-        : Number.NaN;
-    const effectiveWindowEndMs = Number.isFinite(collectedMs)
-      ? collectedMs
-      : Number.isFinite(metricsMs)
-        ? metricsMs
-        : Number.isFinite(lastHistoryMs)
-          ? lastHistoryMs
-          : 0;
+  const resourceSamples = useMemo(() => {
+    if (!data) return [];
+    if (data.history.length > 0) {
+      return mapServerTelemetryToResourceSamples(data.history, 120);
+    }
+    return [
+      {
+        timestamp: data.metrics.collectedAt,
+        cpu: resolveCpuPercent(data.metrics),
+        memory: data.metrics.memoryUsagePercent,
+        disk: data.disk.usedPercent,
+      },
+    ];
+  }, [data]);
 
-    const cpuSeries: Array<number | null> =
-      history.length > 0 ? history.map((h) => h.cpuPercent) : [cpuPct];
-    const cpuWaitStealSeries: Array<number | null> =
-      history.length > 0
-        ? history.map((h) => {
-            if (h.cpuIowaitPercent === null && h.cpuStealPercent === null) return null;
-            return (h.cpuIowaitPercent ?? 0) + (h.cpuStealPercent ?? 0);
-          })
-        : [breakdown ? breakdown.iowaitPercent + breakdown.stealPercent : null];
-    const memSeries: Array<number | null> =
-      history.length > 0
-        ? history.map((h) => h.memoryPercent)
-        : [metrics.memoryUsagePercent];
-    const swapSeries: Array<number | null> =
-      history.length > 0
-        ? history.map((h) => h.swapPercent)
-        : [swapTotal > 0 ? swapPct : null];
-    const diskThroughputSeries: Array<number | null> =
-      history.length > 0
-        ? history.map((h) =>
-            h.diskReadKbPerSec === null && h.diskWriteKbPerSec === null
-              ? null
-              : (h.diskReadKbPerSec ?? 0) + (h.diskWriteKbPerSec ?? 0),
-          )
-        : [
-            metrics.io
-              ? metrics.io.diskReadKbPerSec + metrics.io.diskWriteKbPerSec
-              : null,
-          ];
-    const netThroughputSeries: Array<number | null> =
-      history.length > 0
-        ? history.map((h) =>
-            h.netRxKbPerSec === null && h.netTxKbPerSec === null
-              ? null
-              : (h.netRxKbPerSec ?? 0) + (h.netTxKbPerSec ?? 0),
-          )
-        : [
-            metrics.io
-              ? metrics.io.netRxKbPerSec + metrics.io.netTxKbPerSec
-              : null,
-          ];
-
+  const ioSeries = useMemo(() => {
+    if (!data) {
+      return {
+        netRx: [] as Array<number | null>,
+        netTx: [] as Array<number | null>,
+        diskRead: [] as Array<number | null>,
+        diskWrite: [] as Array<number | null>,
+        startLabel: "",
+        endLabel: "",
+      };
+    }
+    const h = data.history;
+    if (h.length > 0) {
+      return {
+        netRx: h.map((s) => s.netRxKbPerSec),
+        netTx: h.map((s) => s.netTxKbPerSec),
+        diskRead: h.map((s) => s.diskReadKbPerSec),
+        diskWrite: h.map((s) => s.diskWriteKbPerSec),
+        startLabel: formatTimeShort(h[0]!.collectedAt),
+        endLabel: formatTimeShort(h[h.length - 1]!.collectedAt),
+      };
+    }
     return {
-      cpuPct,
-      swapTotal,
-      swapPct,
-      timestamps,
-      effectiveWindowEndMs,
-      cpuSeries,
-      cpuWaitStealSeries,
-      memSeries,
-      swapSeries,
-      diskThroughputSeries,
-      netThroughputSeries,
+      netRx: [data.metrics.io?.netRxKbPerSec ?? null],
+      netTx: [data.metrics.io?.netTxKbPerSec ?? null],
+      diskRead: [data.metrics.io?.diskReadKbPerSec ?? null],
+      diskWrite: [data.metrics.io?.diskWriteKbPerSec ?? null],
+      startLabel: formatTimeShort(data.metrics.collectedAt),
+      endLabel: "Now",
     };
   }, [data]);
 
-  const formatRateValue = useCallback((v: number) => formatRateKb(v), []);
-
-  if (!data || !chartSeries) {
+  if (!data) {
     if (loading) return <MonitorSkeleton />;
     return (
-      <div className="rounded-lg border border-line bg-surface p-8 text-center space-y-3">
-        <p className="text-sm font-medium">Couldn’t load performance data.</p>
+      <div className="surface-panel p-8 text-center space-y-3">
+        <p className="text-sm font-medium text-fg">
+          Couldn’t load performance data.
+        </p>
         <p className="text-xs text-muted">
           {error ?? "Check that VPSAgent is running, then try again."}
         </p>
@@ -790,713 +414,377 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
     );
   }
 
-  const { metrics, disk, summary, insights, topProcesses } = data;
-  const {
-    cpuPct,
-    swapTotal,
-    swapPct,
-    timestamps,
-    effectiveWindowEndMs: windowEndMs,
-    cpuSeries,
-    cpuWaitStealSeries,
-    memSeries,
-    swapSeries,
-    diskThroughputSeries,
-    netThroughputSeries,
-  } = chartSeries;
+  const { metrics, disk, insights, topProcesses } = data;
+  const cpuPct = resolveCpuPercent(metrics);
   const breakdown = metrics.cpuBreakdown;
+  const availableMem =
+    metrics.memoryAvailableMb !== undefined
+      ? formatMb(metrics.memoryAvailableMb)
+      : formatMb(Math.max(0, metrics.memoryTotalMb - metrics.memoryUsedMb));
+  const swapTotal = metrics.swapTotalMb ?? 0;
   const swapUsed = metrics.swapUsedMb ?? 0;
 
-  const totalContainerCpu = data.containers.reduce((acc, c) => acc + c.cpuPercent, 0);
-  const totalContainerMemMb = data.containers.reduce((acc, c) => acc + c.memoryUsedMb, 0);
-
   return (
-    <div>
-      <PageHeader
-        title="Performance"
-        description={
-          <>
-            <span className="font-mono text-fg-2">{metrics.hostname}</span> ·{" "}
-            {metrics.cpuCount} CPU{metrics.cpuCount === 1 ? "" : "s"} ·{" "}
-            {formatMb(metrics.memoryTotalMb)} RAM · up{" "}
-            {formatUptime(metrics.uptimeSeconds)}
-          </>
-        }
-        actions={
-          <div className="flex flex-wrap items-center gap-2">
-            <div
-              role="group"
-              aria-label="Telemetry time range"
-              className="inline-flex rounded-md border border-line bg-well p-0.5"
-            >
-              {RANGES.map((item) => {
-                const active = range === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      // Explicit range switch always bypasses the freshness window.
-                      lastPerformanceLoad = null;
-                      setRange(item.id);
-                    }}
-                    className={`btn-press rounded px-2.5 py-1 text-xs cursor-pointer tabular-nums ${
-                      active
-                        ? "bg-surface-2 text-fg font-medium"
-                        : "text-muted hover:text-fg"
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                );
-              })}
-            </div>
-            <button
-              type="button"
-              onClick={() => setLive((v) => !v)}
-              aria-pressed={live}
-              className={`btn-press inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs cursor-pointer ${
-                live
-                  ? "border-line-strong bg-surface-2 text-fg"
-                  : "border-line bg-surface text-muted hover:text-fg"
-              }`}
-            >
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${live ? "bg-fg" : "bg-faint"}`}
-              />
-              {live ? "Live · 10s" : "Paused"}
-            </button>
-            <button
-              type="button"
-              onClick={() => void loadPerformance(range, false)}
-              disabled={loading}
-              className={buttonSecondary}
-            >
-              {loading ? "Refreshing…" : "Refresh"}
-            </button>
-          </div>
-        }
-      />
-
+    <div className="space-y-5">
       {error && (
         <div
           role="alert"
-          className="mb-6 rounded-lg border border-warn-line bg-warn-soft px-4 py-3 text-xs text-warn"
+          className="rounded-[10px] border border-warn-line bg-warn-soft px-4 py-3 text-xs text-warn"
         >
           Couldn’t refresh live metrics: {error}
         </div>
       )}
 
-      <div className="space-y-10">
-        <section>
-          <SectionHeading
-            title="Health diagnosis"
-            action={
-              <span className="text-[11px] text-subtle tabular-nums">
-                Updated {formatTimeShort(data.collectedAt)}
-              </span>
-            }
-          />
-          <InsightBanner insights={insights} onOpenApp={onOpenApp} />
+      {/* Unified Server Resources Chart */}
+      <ResourceChartPanel
+        cpuPercent={cpuPct}
+        cpuDetail={`${metrics.cpuCount} vCPU${metrics.cpuCount === 1 ? "" : "s"}`}
+        memoryPercent={metrics.memoryUsagePercent}
+        memoryDetail={`${formatMb(metrics.memoryUsedMb)} / ${formatMb(metrics.memoryTotalMb)}`}
+        diskPercent={disk.usedPercent}
+        diskDetail={`${disk.usedGb} / ${disk.totalGb} GB`}
+        samples={resourceSamples}
+        displayMode="chart"
+        range={range}
+        onRangeChange={(next) => {
+          lastPerformanceLoad = null;
+          setRange(next);
+        }}
+        rangeLoading={loading}
+        headerExtra={
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setLive((v) => !v)}
+              aria-pressed={live}
+              className={`btn-press inline-flex items-center gap-1.5 min-h-[34px] rounded-[7px] border px-2.5 text-[12px] font-medium cursor-pointer ${
+                live
+                  ? "border-ok-line bg-ok-soft text-cpu"
+                  : "border-line bg-well text-muted hover:text-fg"
+              }`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  live ? "bg-cpu" : "bg-faint"
+                }`}
+              />
+              {live ? "Live · 10s" : "Paused"}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                lastPerformanceLoad = null;
+                void loadPerformance(range, false);
+              }}
+              disabled={loading}
+              aria-label="Refresh performance data"
+              className="btn-press inline-flex h-[34px] w-[34px] items-center justify-center rounded-[7px] border border-line bg-well text-muted hover:bg-surface-2 hover:text-fg disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw
+                className={`h-4 w-4 ${loading ? "animate-spin" : ""}`}
+              />
+            </button>
+          </div>
+        }
+      />
+
+      {/* Health Diagnosis */}
+      <InsightBanner insights={insights} onOpenApp={onOpenApp} />
+
+      {/* Split Grid: App Usage + (Network/Disk I/O & Server Health) */}
+      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.3fr)_minmax(290px,1fr)] gap-5 items-start">
+        {/* App & Container Usage */}
+        <section className="surface-panel overflow-hidden">
+          <div className="flex items-center justify-between gap-3 px-4 sm:px-6 min-h-[64px]">
+            <h2 className="text-[17px] font-semibold tracking-[-0.025em] text-fg">
+              App usage
+            </h2>
+            <select
+              aria-label="Rank apps by"
+              value={containerSort}
+              onChange={(e) =>
+                setContainerSort(e.target.value as "memory" | "cpu")
+              }
+              className="min-h-[36px] rounded-[7px] border border-line-strong bg-nav px-3 text-[13px] text-fg focus:border-ram focus:outline-none cursor-pointer"
+            >
+              <option value="memory">Memory</option>
+              <option value="cpu">CPU</option>
+            </select>
+          </div>
+
+          {!data.dockerStatsAvailable ? (
+            <div className="border-t border-rule px-6 py-10 text-center text-[13px] text-muted">
+              Per-container resource metrics are unavailable right now.
+            </div>
+          ) : sortedContainers.length === 0 ? (
+            <div className="border-t border-rule px-6 py-10 text-center">
+              <h3 className="text-[15px] font-semibold text-fg">
+                No running containers
+              </h3>
+              <p className="mt-1 text-[13px] text-muted">
+                Start an app to see live CPU and memory usage here.
+              </p>
+            </div>
+          ) : (
+            <div className="px-4 sm:px-6 pt-2 pb-2 grid gap-4">
+              {sortedContainers.map((c) => {
+                const byMemory = containerSort === "memory";
+                const percent = byMemory
+                  ? c.memoryLimitMb && c.memoryLimitMb > 0
+                    ? clampPercent((c.memoryUsedMb / c.memoryLimitMb) * 100)
+                    : clampPercent(c.memoryPercent)
+                  : clampPercent(c.cpuPercent);
+                const readout = byMemory
+                  ? c.memoryLimitMb
+                    ? `${formatMb(c.memoryUsedMb)} / ${formatMb(c.memoryLimitMb)}`
+                    : formatMb(c.memoryUsedMb)
+                  : `${c.cpuPercent.toFixed(1)}%`;
+
+                const inner = (
+                  <>
+                    <div className="flex items-center justify-between gap-2.5 min-w-0">
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <AppIcon slug={c.appSlug ?? c.name} size="xs" />
+                        <span className="truncate text-[14px] font-medium text-fg">
+                          {c.appSlug ?? c.name}
+                        </span>
+                        <span className="shrink-0 rounded-[4px] bg-surface-2 px-1.5 py-0.5 text-[11px] text-muted">
+                          {ROLE_LABELS[c.role]}
+                        </span>
+                      </span>
+                      <span className="shrink-0 text-[13px] text-fg-2 tabular-nums">
+                        {readout}
+                      </span>
+                    </div>
+                    <span className="block h-[5px] w-full rounded-[2px] bg-line overflow-hidden">
+                      <span
+                        className="block h-full rounded-[inherit] meter-fill"
+                        style={{
+                          width: "100%",
+                          transform: `scaleX(${Math.max(0.01, percent / 100)})`,
+                          backgroundColor: byMemory
+                            ? "var(--color-ram)"
+                            : "var(--color-cpu)",
+                        }}
+                      />
+                    </span>
+                  </>
+                );
+
+                if (c.appSlug && onOpenApp) {
+                  return (
+                    <button
+                      key={c.id}
+                      type="button"
+                      onClick={() => onOpenApp(c.appSlug!)}
+                      className="btn-press grid gap-2 text-left rounded-[8px] -mx-2 px-2 py-1.5 hover:bg-surface-2/60 cursor-pointer"
+                    >
+                      {inner}
+                    </button>
+                  );
+                }
+
+                return (
+                  <div key={c.id} className="grid gap-2 py-1.5">
+                    {inner}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <p className="px-4 sm:px-6 py-4 text-[13px] text-muted">
+            {containerSort === "memory"
+              ? "Memory used per container, relative to its limit."
+              : "Share of host CPU used per container."}
+          </p>
         </section>
 
-        <section>
-          <SectionHeading
-            title={`Server telemetry · last ${data.range}`}
-            action={
-              <span className="text-[11px] text-subtle tabular-nums">
-                {range !== data.range
-                  ? loading
-                    ? `Loading ${range}… · `
-                    : `Showing ${data.range} (${range} unavailable) · `
-                  : ""}
-                {summary.sampleCount}{" "}
-                {summary.sampleCount === 1 ? "sample" : "samples"} stored
-              </span>
-            }
-          />
-
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            {/* Card 1: CPU & Breakdown */}
-            <div className="rounded-lg border border-line bg-surface p-5 space-y-4">
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <p className="text-xs text-muted">CPU usage</p>
-                  <p className="mt-1 flex items-baseline gap-2.5">
-                    <span className="text-2xl font-semibold tabular-nums tracking-[-0.02em]">
-                      {cpuPct}%
-                    </span>
-                    <span className="text-xs text-subtle tabular-nums">
-                      load {metrics.loadAverage1m.toFixed(2)}
-                      {metrics.loadAverage5m !== undefined &&
-                      metrics.loadAverage15m !== undefined
-                        ? ` / ${metrics.loadAverage5m.toFixed(2)} / ${metrics.loadAverage15m.toFixed(2)}`
-                        : ""}{" "}
-                      ({metrics.cpuCount} CPUs)
-                    </span>
-                  </p>
-                </div>
-                {summary.cpuPercent && (
-                  <div className="text-right text-[11px] text-subtle tabular-nums">
-                    <p>avg {summary.cpuPercent.avg}%</p>
-                    <p>peak {summary.cpuPercent.max}%</p>
-                  </div>
-                )}
+        {/* Right Stack: Network/Disk Throughput + Server Health */}
+        <div className="grid gap-5 min-w-0">
+          <section className="surface-panel p-5 sm:p-6">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-[17px] font-semibold tracking-[-0.025em] text-fg">
+                {ioView === "network" ? "Network traffic" : "Disk activity"}
+              </h2>
+              <div className="inline-flex rounded-[7px] border border-line bg-well p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setIoView("network")}
+                  className={`btn-press rounded-[5px] px-2.5 py-1 text-[12px] font-medium cursor-pointer ${
+                    ioView === "network"
+                      ? "bg-[#2c2e33] text-fg"
+                      : "text-muted hover:text-fg"
+                  }`}
+                >
+                  Network
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIoView("disk")}
+                  className={`btn-press rounded-[5px] px-2.5 py-1 text-[12px] font-medium cursor-pointer ${
+                    ioView === "disk"
+                      ? "bg-[#2c2e33] text-fg"
+                      : "text-muted hover:text-fg"
+                  }`}
+                >
+                  Disk I/O
+                </button>
               </div>
+            </div>
 
-              <InteractiveAreaChart
-                values={cpuSeries}
-                secondaryValues={cpuWaitStealSeries}
-                timestamps={timestamps}
-                range={data.range}
-                windowEndMs={windowEndMs}
-                maxY={100}
-                unit="%"
-                label="CPU usage"
-                secondaryLabel="wait+steal"
-                tight={cpuPct >= 80}
-              />
+            <p className="mt-2 flex flex-wrap items-center gap-4 text-[14px] tabular-nums">
+              {ioView === "network" ? (
+                <>
+                  <span className="text-cpu">
+                    In &nbsp;{formatRateKb(metrics.io?.netRxKbPerSec)}
+                  </span>
+                  <span className="text-ram">
+                    Out &nbsp;{formatRateKb(metrics.io?.netTxKbPerSec)}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="text-cpu">
+                    Read &nbsp;{formatRateKb(metrics.io?.diskReadKbPerSec)}
+                  </span>
+                  <span className="text-ram">
+                    Write &nbsp;{formatRateKb(metrics.io?.diskWriteKbPerSec)}
+                  </span>
+                </>
+              )}
+            </p>
 
+            <DualMiniChart
+              primary={ioView === "network" ? ioSeries.netRx : ioSeries.diskRead}
+              secondary={
+                ioView === "network" ? ioSeries.netTx : ioSeries.diskWrite
+              }
+              ariaLabel={
+                ioView === "network"
+                  ? "Incoming and outgoing network traffic"
+                  : "Disk read and write throughput"
+              }
+              startLabel={ioSeries.startLabel}
+              endLabel={ioSeries.endLabel}
+            />
+          </section>
+
+          <section className="surface-panel p-5 sm:p-6">
+            <h2 className="text-[17px] font-semibold tracking-[-0.025em] text-fg mb-2">
+              Server health
+            </h2>
+            <div className="divide-y divide-line text-[14px]">
+              <div className="flex items-center justify-between gap-3 py-3">
+                <span className="text-muted">Load average (1m)</span>
+                <b className="font-medium text-fg tabular-nums">
+                  {metrics.loadAverage1m.toFixed(2)}
+                  {metrics.loadAverage5m !== undefined
+                    ? ` / ${metrics.loadAverage5m.toFixed(2)}`
+                    : ""}
+                </b>
+              </div>
+              <div className="flex items-center justify-between gap-3 py-3">
+                <span className="text-muted">Available memory</span>
+                <b className="font-medium text-fg tabular-nums">
+                  {availableMem}
+                </b>
+              </div>
+              <div className="flex items-center justify-between gap-3 py-3">
+                <span className="text-muted">Free disk</span>
+                <b className="font-medium text-fg tabular-nums">
+                  {disk.freeGb} GB
+                </b>
+              </div>
               {breakdown && (
-                <div className="space-y-2.5 pt-1 border-t border-line">
-                  <div
-                    className="flex h-1.5 w-full overflow-hidden rounded-full bg-fill"
-                    title="CPU breakdown: Apps, System, Disk wait, Shared host steal"
-                  >
-                    <div
-                      className="bg-fg-2"
-                      style={{ width: `${Math.min(100, breakdown.userPercent)}%` }}
-                    />
-                    <div
-                      className="bg-muted"
-                      style={{ width: `${Math.min(100, breakdown.systemPercent)}%` }}
-                    />
-                    <div
-                      className="bg-warn"
-                      style={{ width: `${Math.min(100, breakdown.iowaitPercent)}%` }}
-                    />
-                    <div
-                      className="bg-fg"
-                      style={{ width: `${Math.min(100, breakdown.stealPercent)}%` }}
-                    />
+                <>
+                  <div className="flex items-center justify-between gap-3 py-3">
+                    <span className="text-muted">Disk wait</span>
+                    <b
+                      className={`font-medium tabular-nums ${
+                        breakdown.iowaitPercent >= 15
+                          ? "text-warn"
+                          : "text-fg"
+                      }`}
+                    >
+                      {breakdown.iowaitPercent.toFixed(1)}%
+                    </b>
                   </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] tabular-nums">
-                    <div>
-                      <span className="text-subtle block">Apps (user)</span>
-                      <span className="text-fg-2 font-medium">
-                        {breakdown.userPercent.toFixed(1)}%
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-subtle block">System</span>
-                      <span className="text-fg-2 font-medium">
-                        {breakdown.systemPercent.toFixed(1)}%
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-subtle block">Disk wait</span>
-                      <span
-                        className={
-                          breakdown.iowaitPercent >= 15
-                            ? "text-fg font-semibold"
-                            : "text-fg-2 font-medium"
-                        }
-                      >
-                        {breakdown.iowaitPercent.toFixed(1)}%
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-subtle block">Host steal</span>
-                      <span
-                        className={
+                  {breakdown.stealPercent >= 0.5 && (
+                    <div className="flex items-center justify-between gap-3 py-3">
+                      <span className="text-muted">Host CPU steal</span>
+                      <b
+                        className={`font-medium tabular-nums ${
                           breakdown.stealPercent >= 10
-                            ? "text-fg font-semibold"
-                            : "text-fg-2 font-medium"
-                        }
+                            ? "text-warn"
+                            : "text-fg"
+                        }`}
                       >
                         {breakdown.stealPercent.toFixed(1)}%
-                      </span>
+                      </b>
                     </div>
-                  </div>
+                  )}
+                </>
+              )}
+              {swapTotal > 0 && (
+                <div className="flex items-center justify-between gap-3 py-3">
+                  <span className="text-muted">Swap</span>
+                  <b className="font-medium text-fg tabular-nums">
+                    {formatMb(swapUsed)} / {formatMb(swapTotal)}
+                  </b>
+                </div>
+              )}
+              {metrics.pressure?.cpu && (
+                <div className="flex items-center justify-between gap-3 py-3">
+                  <span className="text-muted">CPU wait pressure (PSI)</span>
+                  <b className="font-medium text-fg tabular-nums">
+                    {metrics.pressure.cpu.someAvg10.toFixed(1)}%
+                  </b>
                 </div>
               )}
             </div>
-
-            {/* Card 2: Memory & Swap */}
-            <div className="rounded-lg border border-line bg-surface p-5 space-y-4">
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <p className="text-xs text-muted">Memory & swap</p>
-                  <p className="mt-1 flex items-baseline gap-2.5">
-                    <span className="text-2xl font-semibold tabular-nums tracking-[-0.02em]">
-                      {clampPercent(metrics.memoryUsagePercent)}%
-                    </span>
-                    <span className="text-xs text-subtle tabular-nums">
-                      {formatMb(metrics.memoryUsedMb)} /{" "}
-                      {formatMb(metrics.memoryTotalMb)}
-                    </span>
-                  </p>
-                </div>
-                {summary.memoryPercent && (
-                  <div className="text-right text-[11px] text-subtle tabular-nums">
-                    <p>avg {summary.memoryPercent.avg}%</p>
-                    <p>peak {summary.memoryPercent.max}%</p>
-                  </div>
-                )}
-              </div>
-
-              <InteractiveAreaChart
-                values={memSeries}
-                secondaryValues={swapTotal > 0 ? swapSeries : undefined}
-                timestamps={timestamps}
-                range={data.range}
-                windowEndMs={windowEndMs}
-                maxY={100}
-                unit="%"
-                label="Memory usage"
-                secondaryLabel="swap"
-                tight={metrics.memoryUsagePercent >= 85}
-              />
-
-              <div className="space-y-2.5 pt-1 border-t border-line text-[11px] tabular-nums">
-                <div className="grid grid-cols-3 gap-2">
-                  <div>
-                    <span className="text-subtle block">Available</span>
-                    <span className="text-fg-2 font-medium">
-                      {metrics.memoryAvailableMb !== undefined
-                        ? formatMb(metrics.memoryAvailableMb)
-                        : formatMb(Math.max(0, metrics.memoryTotalMb - metrics.memoryUsedMb))}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-subtle block">File cache</span>
-                    <span className="text-fg-2 font-medium">
-                      {metrics.memoryCachedMb !== undefined
-                        ? formatMb(metrics.memoryCachedMb)
-                        : "—"}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-subtle block">Disk swap</span>
-                    <span
-                      className={
-                        swapPct >= 25
-                          ? "text-fg font-semibold"
-                          : "text-fg-2 font-medium"
-                      }
-                    >
-                      {swapTotal > 0
-                        ? `${formatMb(swapUsed)} / ${formatMb(swapTotal)}`
-                        : "Not configured"}
-                    </span>
-                  </div>
-                </div>
-                {swapTotal > 0 && (
-                  <div className="h-1 w-full rounded-full bg-fill overflow-hidden">
-                    <div
-                      className={`h-full w-full rounded-full meter-fill ${
-                        swapPct >= 25 ? "bg-fg" : "bg-muted"
-                      }`}
-                      style={{ transform: `scaleX(${swapPct / 100})` }}
-                    />
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Card 3: Disk & Network Throughput */}
-            <div className="rounded-lg border border-line bg-surface p-5 space-y-4">
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <p className="text-xs text-muted">
-                    {ioView === "disk" ? "Disk activity" : "Network traffic"}
-                  </p>
-                  <p className="mt-1 flex items-baseline gap-2.5">
-                    <span className="text-2xl font-semibold tabular-nums tracking-[-0.02em]">
-                      {!metrics.io
-                        ? "Unavailable"
-                        : ioView === "disk"
-                          ? formatRateKb(
-                              metrics.io.diskReadKbPerSec +
-                                metrics.io.diskWriteKbPerSec,
-                            )
-                          : formatRateKb(
-                              metrics.io.netRxKbPerSec +
-                                metrics.io.netTxKbPerSec,
-                            )}
-                    </span>
-                    <span className="text-xs text-subtle tabular-nums">
-                      {!metrics.io
-                        ? "Update host Runtime Bridge"
-                        : ioView === "disk"
-                          ? `R ${formatRateKb(metrics.io.diskReadKbPerSec)} · W ${formatRateKb(metrics.io.diskWriteKbPerSec)}`
-                          : `In ${formatRateKb(metrics.io.netRxKbPerSec)} · Out ${formatRateKb(metrics.io.netTxKbPerSec)}`}
-                    </span>
-                  </p>
-                </div>
-                <div className="inline-flex rounded-md border border-line bg-well p-0.5">
-                  <button
-                    type="button"
-                    onClick={() => setIoView("disk")}
-                    className={`btn-press rounded px-2 py-0.5 text-[11px] cursor-pointer ${
-                      ioView === "disk"
-                        ? "bg-surface-2 text-fg font-medium"
-                        : "text-muted hover:text-fg"
-                    }`}
-                  >
-                    Disk I/O
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setIoView("network")}
-                    className={`btn-press rounded px-2 py-0.5 text-[11px] cursor-pointer ${
-                      ioView === "network"
-                        ? "bg-surface-2 text-fg font-medium"
-                        : "text-muted hover:text-fg"
-                    }`}
-                  >
-                    Network
-                  </button>
-                </div>
-              </div>
-
-              <InteractiveAreaChart
-                values={ioView === "disk" ? diskThroughputSeries : netThroughputSeries}
-                timestamps={timestamps}
-                range={data.range}
-                windowEndMs={windowEndMs}
-                unit=" KB/s"
-                label={ioView === "disk" ? "Disk throughput" : "Network throughput"}
-                formatValue={formatRateValue}
-                emptyMessage="Throughput metrics require an updated host Runtime Bridge."
-              />
-
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-line text-[11px] text-subtle tabular-nums">
-                <span>
-                  Disk space: <span className="text-fg-2">{disk.usedGb} / {disk.totalGb} GB</span> ({disk.usedPercent}%)
-                </span>
-                <span>{disk.freeGb} GB free</span>
-              </div>
-            </div>
-
-            {/* Card 4: Wait Pressure (Linux PSI) & Range Peaks */}
-            <div className="rounded-lg border border-line bg-surface p-5 flex flex-col justify-between gap-4">
-              <div className="space-y-3">
-                <div>
-                  <p className="text-xs text-muted">System wait pressure (PSI)</p>
-                  <p className="mt-1 text-xs text-subtle">
-                    How often tasks had to pause waiting for CPU, memory, or disk.
-                    Near 0% means no queuing.
-                  </p>
-                </div>
-
-                {metrics.pressure &&
-                (metrics.pressure.cpu ||
-                  metrics.pressure.memory ||
-                  metrics.pressure.io) ? (
-                  <div className="divide-y divide-line rounded-md border border-line bg-well text-xs tabular-nums">
-                    {(
-                      [
-                        { label: "CPU wait", metric: metrics.pressure.cpu },
-                        { label: "Memory wait", metric: metrics.pressure.memory },
-                        { label: "Disk wait", metric: metrics.pressure.io },
-                      ] as const
-                    ).map((row) => {
-                      const avg10 = row.metric?.someAvg10 ?? 0;
-                      const elevated = avg10 >= 15;
-                      return (
-                        <div
-                          key={row.label}
-                          className="flex items-center justify-between gap-3 px-3.5 py-2.5"
-                        >
-                          <span className="text-fg-2">{row.label}</span>
-                          {row.metric ? (
-                            <div className="flex items-center gap-3">
-                              <span
-                                className={
-                                  elevated
-                                    ? "font-semibold text-fg"
-                                    : "text-fg-2"
-                                }
-                              >
-                                10s: {row.metric.someAvg10.toFixed(1)}%
-                              </span>
-                              <span className="text-subtle">
-                                1m: {row.metric.someAvg60.toFixed(1)}%
-                              </span>
-                              <span className="text-subtle hidden sm:inline">
-                                5m: {row.metric.someAvg300.toFixed(1)}%
-                              </span>
-                            </div>
-                          ) : (
-                            <span className="text-subtle">Unavailable</span>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <p className="rounded-md border border-line bg-well px-3.5 py-3 text-xs text-subtle">
-                    Wait pressure counters are not exposed by this server’s kernel.
-                  </p>
-                )}
-              </div>
-
-              <div className="grid grid-cols-3 gap-2 pt-2 border-t border-line text-[11px] tabular-nums">
-                <div>
-                  <span className="text-subtle block">CPU p95 ({data.range})</span>
-                  <span className="text-fg-2 font-medium">
-                    {summary.cpuPercent ? `${summary.cpuPercent.p95}%` : "—"}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-subtle block">RAM p95 ({data.range})</span>
-                  <span className="text-fg-2 font-medium">
-                    {summary.memoryPercent ? `${summary.memoryPercent.p95}%` : "—"}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-subtle block">Peak steal ({data.range})</span>
-                  <span
-                    className={
-                      (summary.cpuStealPercent?.max ?? 0) >= 10
-                        ? "text-fg font-semibold"
-                        : "text-fg-2 font-medium"
-                    }
-                  >
-                    {summary.cpuStealPercent
-                      ? `${summary.cpuStealPercent.max}%`
-                      : "—"}
-                  </span>
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* Section 3: Per-container / Per-app resource breakdown */}
-        <section>
-          <SectionHeading
-            title={`Apps & containers · ${data.containers.length} running`}
-            action={
-              <div className="flex items-center gap-3">
-                <span className="hidden sm:inline text-[11px] text-subtle tabular-nums">
-                  Total: {totalContainerCpu.toFixed(1)}% CPU ·{" "}
-                  {formatMb(totalContainerMemMb)} RAM
-                </span>
-                <div className="inline-flex rounded-md border border-line bg-well p-0.5">
-                  <button
-                    type="button"
-                    onClick={() => setContainerSort("cpu")}
-                    className={`btn-press rounded px-2 py-0.5 text-[11px] cursor-pointer ${
-                      containerSort === "cpu"
-                        ? "bg-surface-2 text-fg font-medium"
-                        : "text-muted hover:text-fg"
-                    }`}
-                  >
-                    Sort by CPU
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setContainerSort("memory")}
-                    className={`btn-press rounded px-2 py-0.5 text-[11px] cursor-pointer ${
-                      containerSort === "memory"
-                        ? "bg-surface-2 text-fg font-medium"
-                        : "text-muted hover:text-fg"
-                    }`}
-                  >
-                    Sort by RAM
-                  </button>
-                </div>
-              </div>
-            }
-          />
-
-          {!data.dockerStatsAvailable ? (
-            <div className="rounded-lg border border-line bg-surface px-5 py-6 text-xs text-muted">
-              Live per-container resource stats aren’t available yet. Update the
-              host Runtime Bridge or check that Docker is responding.
-            </div>
-          ) : sortedContainers.length === 0 ? (
-            <div className="rounded-lg border border-line bg-surface px-5 py-6 text-xs text-muted">
-              No running containers detected right now.
-            </div>
-          ) : (
-            <div className="rounded-lg border border-line bg-surface overflow-x-auto">
-              <table className="w-full text-left text-xs border-collapse">
-                <thead>
-                  <tr className="border-b border-line text-[11px] text-subtle">
-                    <th className="py-2.5 pl-5 pr-3 font-medium">Container</th>
-                    <th className="py-2.5 px-3 font-medium text-right">CPU</th>
-                    <th className="py-2.5 px-3 font-medium">Memory</th>
-                    <th className="py-2.5 px-3 font-medium text-right hidden md:table-cell">
-                      Disk R / W
-                    </th>
-                    <th className="py-2.5 px-3 font-medium text-right hidden md:table-cell">
-                      Net In / Out
-                    </th>
-                    <th className="py-2.5 pl-3 pr-5 font-medium text-right hidden sm:table-cell">
-                      Tasks
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line tabular-nums">
-                  {sortedContainers.map((container) => {
-                    const memTight = container.memoryPercent >= 85;
-                    const cpuTight = container.cpuPercent >= 80;
-                    return (
-                      <tr key={container.id} className="cv-auto row-interactive">
-                        <td className="py-3 pl-5 pr-3">
-                          <div className="flex items-center gap-2 min-w-0">
-                            {container.appSlug && onOpenApp ? (
-                              <button
-                                type="button"
-                                onClick={() => onOpenApp(container.appSlug!)}
-                                className="link font-medium text-fg truncate cursor-pointer text-left"
-                              >
-                                {container.appSlug}
-                              </button>
-                            ) : (
-                              <span className="font-mono text-fg-2 truncate">
-                                {container.name}
-                              </span>
-                            )}
-                            <span className="shrink-0 rounded border border-line px-1.5 py-0.5 text-[10px] text-subtle">
-                              {ROLE_LABELS[container.role]}
-                            </span>
-                          </div>
-                          {container.appSlug && (
-                            <p className="mt-0.5 font-mono text-[11px] text-subtle truncate">
-                              {container.name}
-                            </p>
-                          )}
-                        </td>
-                        <td className="py-3 px-3 text-right whitespace-nowrap">
-                          <span
-                            className={
-                              cpuTight
-                                ? "rounded-sm bg-fg px-1.5 py-0.5 font-semibold text-canvas"
-                                : "text-fg-2"
-                            }
-                          >
-                            {container.cpuPercent.toFixed(1)}%
-                          </span>
-                        </td>
-                        <td className="py-3 px-3 min-w-[160px]">
-                          <div className="flex items-baseline justify-between gap-2">
-                            <span
-                              className={
-                                memTight ? "font-semibold text-fg" : "text-fg-2"
-                              }
-                            >
-                              {formatMb(container.memoryUsedMb)}
-                              {container.memoryLimitMb
-                                ? ` / ${formatMb(container.memoryLimitMb)}`
-                                : ""}
-                            </span>
-                            <span className="text-[11px] text-subtle">
-                              {Math.round(container.memoryPercent)}%
-                            </span>
-                          </div>
-                          <div className="mt-1.5 h-1 w-full rounded-full bg-fill overflow-hidden">
-                            <div
-                              className={`h-full w-full rounded-full meter-fill ${
-                                memTight ? "bg-fg" : "bg-muted"
-                              }`}
-                              style={{
-                                transform: `scaleX(${Math.min(1, container.memoryPercent / 100)})`,
-                              }}
-                            />
-                          </div>
-                        </td>
-                        <td className="py-3 px-3 text-right text-subtle whitespace-nowrap hidden md:table-cell">
-                          {formatMb(container.blockReadMb)} /{" "}
-                          {formatMb(container.blockWriteMb)}
-                        </td>
-                        <td className="py-3 px-3 text-right text-subtle whitespace-nowrap hidden md:table-cell">
-                          {formatMb(container.netRxMb)} /{" "}
-                          {formatMb(container.netTxMb)}
-                        </td>
-                        <td className="py-3 pl-3 pr-5 text-right text-subtle whitespace-nowrap hidden sm:table-cell">
-                          {container.pids}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
-
-        {/* Section 4: Top Host Processes */}
-        <section>
-          <SectionHeading
-            title="Busiest system processes"
-            action={
-              <span className="text-[11px] text-subtle">
-                Includes Docker, databases, and background tasks
-              </span>
-            }
-          />
-          {topProcesses.length === 0 ? (
-            <div className="rounded-lg border border-line bg-surface px-5 py-6 text-xs text-muted">
-              No active process data available.
-            </div>
-          ) : (
-            <div className="rounded-lg border border-line bg-surface overflow-x-auto">
-              <table className="w-full text-left text-xs border-collapse">
-                <thead>
-                  <tr className="border-b border-line text-[11px] text-subtle">
-                    <th className="py-2.5 pl-5 pr-3 font-medium">Process</th>
-                    <th className="py-2.5 px-3 font-medium text-right">PID</th>
-                    <th className="py-2.5 px-3 font-medium text-right">CPU</th>
-                    <th className="py-2.5 px-3 font-medium text-right">Memory</th>
-                    <th className="py-2.5 px-3 font-medium text-right hidden sm:table-cell">
-                      % RAM
-                    </th>
-                    <th className="py-2.5 pl-3 pr-5 font-medium text-right hidden sm:table-cell">
-                      State
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line tabular-nums">
-                  {topProcesses.map((proc) => (
-                    <tr key={proc.pid} className="cv-auto row-interactive">
-                      <td className="py-2.5 pl-5 pr-3 font-mono text-fg-2">
-                        {proc.name}
-                      </td>
-                      <td className="py-2.5 px-3 text-right text-subtle font-mono">
-                        {proc.pid}
-                      </td>
-                      <td className="py-2.5 px-3 text-right">
-                        <span
-                          className={
-                            proc.cpuPercent >= 50
-                              ? "font-semibold text-fg"
-                              : "text-fg-2"
-                          }
-                        >
-                          {proc.cpuPercent.toFixed(1)}%
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-3 text-right text-fg-2">
-                        {formatMb(proc.memoryMb)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right text-subtle hidden sm:table-cell">
-                        {proc.memoryPercent.toFixed(1)}%
-                      </td>
-                      <td className="py-2.5 pl-3 pr-5 text-right font-mono text-subtle hidden sm:table-cell">
-                        {proc.state || "—"}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
+          </section>
+        </div>
       </div>
+
+      {/* Busiest System Processes */}
+      <section className="surface-panel overflow-hidden">
+        <div className="flex items-center justify-between gap-3 px-4 sm:px-6 min-h-[64px]">
+          <h2 className="text-[17px] font-semibold tracking-[-0.025em] text-fg">
+            Busiest system processes
+          </h2>
+          <span className="text-[12px] text-muted tabular-nums">
+            Updated {formatTimeShort(data.collectedAt)}
+          </span>
+        </div>
+
+        {topProcesses.length === 0 ? (
+          <div className="border-t border-rule px-6 py-8 text-center text-[13px] text-muted">
+            Process list unavailable.
+          </div>
+        ) : (
+          <div className="divide-y divide-rule border-t border-rule">
+            {topProcesses.slice(0, 8).map((proc) => (
+              <div
+                key={proc.pid}
+                className="flex items-center justify-between gap-4 px-4 sm:px-6 py-3.5"
+              >
+                <div className="min-w-0">
+                  <span className="block truncate font-medium text-fg">
+                    {proc.name}
+                  </span>
+                  <p className="mt-0.5 text-[13px] text-muted tabular-nums">
+                    CPU {proc.cpuPercent.toFixed(1)}% &middot; PID {proc.pid}
+                  </p>
+                </div>
+                <span className="shrink-0 text-[14px] text-fg-2 tabular-nums">
+                  {formatMb(proc.memoryMb)}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
     </div>
   );
 }
