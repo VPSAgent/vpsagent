@@ -1301,7 +1301,7 @@ export class RegistryStore {
            SELECT id FROM deployments
            WHERE slug = ?
              AND status IN ('succeeded', 'failed')
-           ORDER BY created_at DESC, rowid DESC
+           ORDER BY COALESCE(finished_at, updated_at, created_at) DESC, rowid DESC
            LIMIT ?
          )`,
     ).run(slug, slug, keep);
@@ -1317,7 +1317,7 @@ export class RegistryStore {
            SELECT id FROM deployments
            WHERE status IN ('succeeded', 'failed')
              AND NOT EXISTS (SELECT 1 FROM apps WHERE apps.slug = deployments.slug)
-           ORDER BY created_at DESC, rowid DESC
+           ORDER BY COALESCE(finished_at, updated_at, created_at) DESC, rowid DESC
            LIMIT ?
          )`,
     ).run(keep);

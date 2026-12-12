@@ -905,7 +905,17 @@ describe("RegistryStore (SQLite WAL)", () => {
       expect(webDeps.some((d) => d.id === activeWebDep.id)).toBe(true);
 
       // Creating and deleting many unique preview apps bounds orphaned completed deployments
-      // while preserving recent failed first-deployment logs and registered apps' history
+      // while preserving recent failed first-deployment logs (even when started before the pool)
+      // and registered apps' history
+      makeApp("slow-preview", "Slow Preview");
+      const slowFirstDep = store.createDeployment({
+        slug: "slow-preview",
+        action: "deploy_app",
+        actor: "user",
+        sourceType: "git",
+      });
+      store.updateDeployment(slowFirstDep.id, { status: "building" });
+
       const previewDepIds: string[] = [];
       for (let i = 0; i < 60; i += 1) {
         const slug = `preview-${i}`;
@@ -916,30 +926,34 @@ describe("RegistryStore (SQLite WAL)", () => {
           actor: "user",
           sourceType: "image",
         });
-        store.updateDeployment(dep.id, { status: "succeeded" });
+        store.updateDeployment(dep.id, {
+          status: "succeeded",
+          finishedAt: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+        });
         previewDepIds.push(dep.id);
         store.deleteApp(slug);
       }
-      const failedFirstDep = store.createDeployment({
-        slug: "never-registered-app",
-        action: "deploy_app",
-        actor: "user",
-        sourceType: "git",
-      });
-      store.updateDeployment(failedFirstDep.id, {
+
+      // Now the earlier-started slow build fails with a newer finishedAt and its temp app is deleted
+      store.updateDeployment(slowFirstDep.id, {
         status: "failed",
         buildLogs: ["error: missing Dockerfile"],
+        finishedAt: new Date(Date.UTC(2026, 0, 1, 0, 5, 0)).toISOString(),
       });
-      // Oldest deleted-app deployments were pruned; newest failed first-deploy and docs remain intact
+      store.deleteApp("slow-preview");
+
+      // Oldest completed orphans were evicted; the newly failed slow build and docs remain readable
       expect(store.getDeployment(previewDepIds[0]!)).toBeNull();
-      expect(store.getDeployment(failedFirstDep.id)?.buildLogs).toEqual([
+      expect(store.getDeployment(previewDepIds[10]!)).toBeNull();
+      expect(store.getDeployment(slowFirstDep.id)?.status).toBe("failed");
+      expect(store.getDeployment(slowFirstDep.id)?.buildLogs).toEqual([
         "error: missing Dockerfile",
       ]);
       expect(store.getDeployment(docsDep.id)).not.toBeNull();
       const remainingOrphans = previewDepIds.filter(
         (id) => store.getDeployment(id) !== null,
       );
-      // 49 newest preview deployments + 1 failedFirstDep = 50 total orphaned completed rows
+      // 49 newest preview completions + 1 newly failed slow-preview = 50 total orphaned completed rows
       expect(remainingOrphans).toHaveLength(49);
 
       // Unicode case-insensitive audit search matches accented app names across all filter branches
