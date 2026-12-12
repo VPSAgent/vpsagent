@@ -24,6 +24,11 @@ services:
       - no-new-privileges:true
     networks:
       - vpsagent-core
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
       test: ["CMD", "caddy", "version"]
       interval: 30s
@@ -70,6 +75,11 @@ services:
       - no-new-privileges:true
     networks:
       - vpsagent-core
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3001/api/health"]
       interval: 30s

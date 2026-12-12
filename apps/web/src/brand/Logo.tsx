@@ -1,7 +1,8 @@
+import { memo } from "react";
 import { getMark } from "./mark";
 
 /** The pixel "V". Inherits colour from `currentColor`. */
-export function LogoMark({
+export const LogoMark = memo(function LogoMark({
   size = 20,
   small,
   className,
@@ -36,10 +37,10 @@ export function LogoMark({
       ))}
     </svg>
   );
-}
+});
 
 /** Mark + "VPSAGENT" set in the brand face. */
-export function Logo({
+export const Logo = memo(function Logo({
   markSize = 18,
   textClassName = "text-[17px]",
   className = "",
@@ -60,4 +61,4 @@ export function Logo({
       </span>
     </span>
   );
-}
+});

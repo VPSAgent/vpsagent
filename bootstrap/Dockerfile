@@ -14,24 +14,38 @@ RUN pnpm install --frozen-lockfile
 
 COPY packages/shared/src packages/shared/src
 COPY apps/api/src apps/api/src
+COPY apps/web/public apps/web/public
 COPY apps/web/src apps/web/src
 
 RUN pnpm --filter @vpsagent/shared build \
   && pnpm --filter @vpsagent/api build \
-  && pnpm --filter @vpsagent/web build
+  && pnpm --filter @vpsagent/web build \
+  && find /app/packages/shared/dist /app/apps/api/dist -type f \( -name '*.map' -o -name '*.d.ts' \) -delete
+
+FROM node:24-alpine AS prod-deps
+WORKDIR /app
+RUN corepack enable
+
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY packages/shared/package.json packages/shared/
+COPY apps/api/package.json apps/api/
+COPY apps/web/package.json apps/web/
+
+RUN pnpm --filter @vpsagent/api... install --prod --frozen-lockfile --ignore-scripts
 
 FROM node:24-alpine AS runtime
 WORKDIR /srv/vpsagent
 ENV NODE_ENV=production
+ENV NODE_OPTIONS="--max-old-space-size=192"
 
-COPY --from=builder /app/package.json /app/pnpm-workspace.yaml ./
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/packages/shared/package.json ./packages/shared/package.json
+COPY --from=prod-deps /app/package.json /app/pnpm-workspace.yaml ./
+COPY --from=prod-deps /app/node_modules ./node_modules
+COPY --from=prod-deps /app/packages/shared/package.json ./packages/shared/package.json
+COPY --from=prod-deps /app/packages/shared/node_modules ./packages/shared/node_modules
+COPY --from=prod-deps /app/apps/api/package.json ./apps/api/package.json
+COPY --from=prod-deps /app/apps/api/node_modules ./apps/api/node_modules
 COPY --from=builder /app/packages/shared/dist ./packages/shared/dist
-COPY --from=builder /app/packages/shared/node_modules ./packages/shared/node_modules
-COPY --from=builder /app/apps/api/package.json ./apps/api/package.json
 COPY --from=builder /app/apps/api/dist ./apps/api/dist
-COPY --from=builder /app/apps/api/node_modules ./apps/api/node_modules
 COPY --from=builder /app/apps/web/dist ./apps/web/dist
 
 USER node

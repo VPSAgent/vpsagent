@@ -704,17 +704,33 @@ export function formatGitTokenHint(rawToken: string): string {
  * including `vpsmcp_*`, and PEM private key blocks) before logging or returning to clients.
  */
 export function redactSecrets(input: string): string {
-  return input
-    .replace(PEM_KEY_PATTERN, "[REDACTED_PRIVATE_KEY]")
-    .replace(URL_CREDENTIALS_PATTERN, "$1$2:[REDACTED]@")
-    .replace(AUTH_HEADER_PATTERN, "$1 [REDACTED]")
-    .replace(JSON_SECRET_PATTERN, '"$1":"[REDACTED]"')
-    .replace(
+  if (!input || input.length < 5) {
+    return input;
+  }
+  let out = input;
+  if (out.includes("PRIVATE KEY")) {
+    out = out.replace(PEM_KEY_PATTERN, "[REDACTED_PRIVATE_KEY]");
+  }
+  if (out.includes("://") && out.includes("@")) {
+    out = out.replace(URL_CREDENTIALS_PATTERN, "$1$2:[REDACTED]@");
+  }
+  if (out.includes(" ")) {
+    out = out.replace(AUTH_HEADER_PATTERN, "$1 [REDACTED]");
+  }
+  if (out.includes('"') && out.includes(":")) {
+    out = out.replace(JSON_SECRET_PATTERN, '"$1":"[REDACTED]"');
+  }
+  if (out.includes("=") || out.includes(":")) {
+    out = out.replace(
       ENV_OR_YAML_SECRET_PATTERN,
       (_match, key: string, sep: string) =>
         `${key}${sep}${sep === ":" ? " " : ""}[REDACTED]`,
-    )
-    .replace(KNOWN_TOKEN_PREFIX_PATTERN, "[REDACTED]");
+    );
+  }
+  if (out.includes("-") || out.includes("_") || out.includes(":") || out.includes("AIza")) {
+    out = out.replace(KNOWN_TOKEN_PREFIX_PATTERN, "[REDACTED]");
+  }
+  return out;
 }
 
 /**

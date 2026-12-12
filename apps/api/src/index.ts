@@ -80,17 +80,18 @@ function startServerFromEnv(): void {
   }
 
   // 1. Primary Caddy-fronted server (strictly requires HTTPS via X-Forwarded-Proto)
-  const { app, generatedClaimToken } = createVpsAgentApp({
-    store,
-    bridge,
-    appsRoot,
-    sessionSecret,
-    claimToken: process.env.VPSAGENT_CLAIM_TOKEN,
-    webDistDir: process.env.VPSAGENT_WEB_DIST,
-    publicIp: process.env.VPSAGENT_PUBLIC_IP,
-    trustProxy: process.env.VPSAGENT_TRUST_PROXY === "true",
-    isLocalListener: false,
-  });
+  const { app, sessions, executor, mcpSessions, assetCache, generatedClaimToken } =
+    createVpsAgentApp({
+      store,
+      bridge,
+      appsRoot,
+      sessionSecret,
+      claimToken: process.env.VPSAGENT_CLAIM_TOKEN,
+      webDistDir: process.env.VPSAGENT_WEB_DIST,
+      publicIp: process.env.VPSAGENT_PUBLIC_IP,
+      trustProxy: process.env.VPSAGENT_TRUST_PROXY === "true",
+      isLocalListener: false,
+    });
 
   if (generatedClaimToken) {
     console.log(
@@ -103,6 +104,7 @@ function startServerFromEnv(): void {
   });
 
   // 2. Dedicated loopback-only local setup listener (published ONLY on host 127.0.0.1:3002)
+  // Shares sessions, deploy locks, MCP session store, and static cache to avoid duplicate RAM.
   if (Number.isFinite(localSetupPort) && localSetupPort > 0 && localSetupPort !== port) {
     const { app: localApp } = createVpsAgentApp({
       store,
@@ -114,6 +116,7 @@ function startServerFromEnv(): void {
       publicIp: process.env.VPSAGENT_PUBLIC_IP,
       trustProxy: false,
       isLocalListener: true,
+      shared: { sessions, executor, mcpSessions, assetCache },
     });
     serve({ fetch: localApp.fetch, port: localSetupPort }, (info) => {
       console.log(

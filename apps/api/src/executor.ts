@@ -247,14 +247,16 @@ export class AppExecutor {
    * Computes which `.env.example` keys detected for an app are not yet configured
    * (excluding keys auto-wired by VPSAgent or attached Postgres/Redis companions).
    */
-  getMissingEnvKeys(slug: string): string[] {
-    const app = this.store.getApp(slug);
+  getMissingEnvKeys(
+    slug: string,
+    preloadedApp?: AppRecord | null,
+  ): string[] {
+    const app =
+      preloadedApp !== undefined ? preloadedApp : this.store.getApp(slug);
     if (!app || app.envExampleKeys.length === 0) {
       return [];
     }
-    const configured = new Set(
-      this.store.listAppEnvVars(slug).map((entry) => entry.key),
-    );
+    const configured = new Set(this.store.listAppEnvKeys(slug));
     const hasPostgres = app.companions.some((c) => c.type === "postgres");
     const hasRedis = app.companions.some((c) => c.type === "redis");
     return app.envExampleKeys.filter((key) => {
@@ -432,8 +434,7 @@ export class AppExecutor {
       );
     }
 
-    const savedCount = this.store.listGitCredentials().length;
-    if (savedCount === 0) {
+    if (!this.store.hasGitCredentials()) {
       throw new RuntimeBridgeError(
         401,
         "This GitHub repository appears to be private (or was not found). Connect a GitHub access token in AI Keys & Settings → Private GitHub Repos, then try again.",
@@ -476,39 +477,53 @@ export class AppExecutor {
       [];
     let anyHasMore = false;
 
-    for (const cred of targets) {
-      const secret = this.store.getGitCredentialSecretForRuntime(cred.id);
-      if (!secret) {
+    const settled = await Promise.all(
+      targets.map(async (cred) => {
+        const secret = this.store.getGitCredentialSecretForRuntime(cred.id);
+        if (!secret) {
+          return null;
+        }
+        try {
+          const fetched = await listGithubReposForToken(
+            secret.token,
+            { credentialId: cred.id, credentialLabel: cred.label },
+            {
+              apiBaseUrl: this.githubApiBaseUrl,
+              fetchFn: this.githubFetchFn,
+              ...(options?.query ? { query: options.query } : {}),
+              limit: 100,
+            },
+          );
+          return { ok: true as const, fetched };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return {
+            ok: false as const,
+            error: {
+              credentialId: cred.id,
+              label: cred.label,
+              error: scrubTokenFromText(msg, secret.token),
+            },
+          };
+        }
+      }),
+    );
+
+    for (const item of settled) {
+      if (!item) continue;
+      if (!item.ok) {
+        errors.push(item.error);
         continue;
       }
-      try {
-        const fetched = await listGithubReposForToken(
-          secret.token,
-          { credentialId: cred.id, credentialLabel: cred.label },
-          {
-            apiBaseUrl: this.githubApiBaseUrl,
-            fetchFn: this.githubFetchFn,
-            ...(options?.query ? { query: options.query } : {}),
-            limit: 100,
-          },
-        );
-        if (fetched.hasMore) {
-          anyHasMore = true;
+      if (item.fetched.hasMore) {
+        anyHasMore = true;
+      }
+      for (const repo of item.fetched.repos) {
+        const key = repo.fullName.toLowerCase();
+        if (!seenFullNames.has(key)) {
+          seenFullNames.add(key);
+          repos.push(repo);
         }
-        for (const repo of fetched.repos) {
-          const key = repo.fullName.toLowerCase();
-          if (!seenFullNames.has(key)) {
-            seenFullNames.add(key);
-            repos.push(repo);
-          }
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        errors.push({
-          credentialId: cred.id,
-          label: cred.label,
-          error: scrubTokenFromText(msg, secret.token),
-        });
       }
     }
 

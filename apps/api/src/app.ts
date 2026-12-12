@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { z } from "zod";
@@ -62,6 +63,13 @@ export interface VpsAgentAppOptions {
   mcpDeployGraceMs?: number | undefined;
   githubApiBaseUrl?: string | undefined;
   githubFetchFn?: typeof fetch | undefined;
+  /** Optional shared instances when running both primary and local-setup listeners in one process. */
+  shared?: {
+    sessions?: SessionManager | undefined;
+    executor?: AppExecutor | undefined;
+    mcpSessions?: McpSessionStore | undefined;
+    assetCache?: Map<string, CachedStaticAsset> | undefined;
+  } | undefined;
 }
 
 const ClaimInputSchema = z.object({
@@ -120,6 +128,18 @@ const MIME_TYPES: Record<string, string> = {
   ".json": "application/json; charset=utf-8",
   ".woff2": "font/woff2",
 };
+
+const COMPRESSIBLE_EXTS = new Set([".html", ".js", ".css", ".svg", ".json"]);
+const STATIC_CACHE_MAX_ENTRIES = 64;
+
+interface CachedStaticAsset {
+  signature: string;
+  etag: string;
+  contentType: string;
+  /** Stored uncompressed ONLY when asset is not gzipped; otherwise decompressed on rare non-gzip requests. */
+  raw: Buffer | null;
+  gzip: Buffer | null;
+}
 
 function readInstalledPackageVersion(): string | null {
   const dir = path.dirname(fileURLToPath(import.meta.url));
@@ -187,6 +207,8 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   app: Hono;
   sessions: SessionManager;
   executor: AppExecutor;
+  mcpSessions: McpSessionStore;
+  assetCache: Map<string, CachedStaticAsset>;
   generatedClaimToken: string | null;
 } {
   const { store, bridge } = options;
@@ -197,33 +219,89 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     defaultPeerIp: options.defaultPeerIp,
   };
 
-  const sessions = new SessionManager({
-    store,
-    sessionSecret: options.sessionSecret,
-    claimToken: options.claimToken,
-  });
-  const generatedClaimToken = sessions.ensureClaimToken();
+  const sessions =
+    options.shared?.sessions ??
+    new SessionManager({
+      store,
+      sessionSecret: options.sessionSecret,
+      claimToken: options.claimToken,
+    });
+  const generatedClaimToken = options.shared?.sessions
+    ? null
+    : sessions.ensureClaimToken();
 
-  const executor = new AppExecutor({
-    store,
-    bridge,
-    appsRoot: options.appsRoot,
-    lookupFn: options.lookupFn,
-    readinessTimeoutSeconds: options.readinessTimeoutSeconds,
-    readinessPollIntervalMs: options.readinessPollIntervalMs,
-    buildTimeoutSeconds: options.buildTimeoutSeconds,
-    githubApiBaseUrl: options.githubApiBaseUrl,
-    githubFetchFn: options.githubFetchFn,
-  });
+  const executor =
+    options.shared?.executor ??
+    new AppExecutor({
+      store,
+      bridge,
+      appsRoot: options.appsRoot,
+      lookupFn: options.lookupFn,
+      readinessTimeoutSeconds: options.readinessTimeoutSeconds,
+      readinessPollIntervalMs: options.readinessPollIntervalMs,
+      buildTimeoutSeconds: options.buildTimeoutSeconds,
+      githubApiBaseUrl: options.githubApiBaseUrl,
+      githubFetchFn: options.githubFetchFn,
+    });
 
   const app = new Hono();
 
-  // Security headers on all responses
+  // Security headers + gzip compression for JSON API / MCP responses (>= 1 KiB)
   app.use("*", async (c, next) => {
     await next();
     c.header("X-Content-Type-Options", "nosniff");
     c.header("X-Frame-Options", "DENY");
     c.header("Referrer-Policy", "no-referrer");
+
+    const res = c.res;
+    if (
+      !res ||
+      res.status === 204 ||
+      res.status === 304 ||
+      res.headers.has("content-encoding")
+    ) {
+      return;
+    }
+    const acceptEncoding = c.req.header("accept-encoding") ?? "";
+    if (!/\bgzip\b/i.test(acceptEncoding)) {
+      return;
+    }
+    const contentType = res.headers.get("content-type") ?? "";
+    if (
+      !contentType.includes("application/json") &&
+      !contentType.startsWith("text/")
+    ) {
+      return;
+    }
+    const rawBuf = Buffer.from(await res.arrayBuffer());
+    if (rawBuf.length < 1024) {
+      const headers = new Headers(res.headers);
+      headers.set("content-length", String(rawBuf.length));
+      c.res = new Response(new Uint8Array(rawBuf), {
+        status: res.status,
+        statusText: res.statusText,
+        headers,
+      });
+      return;
+    }
+    const gz = zlib.gzipSync(rawBuf, { level: 6 });
+    const headers = new Headers(res.headers);
+    headers.set("content-encoding", "gzip");
+    headers.set("content-length", String(gz.length));
+    const existingVary = headers.get("vary");
+    headers.set(
+      "vary",
+      existingVary
+        ? existingVary.toLowerCase().includes("accept-encoding")
+          ? existingVary
+          : `${existingVary}, Accept-Encoding`
+        : "Accept-Encoding",
+    );
+    c.res = new Response(new Uint8Array(gz), {
+      status: res.status,
+      statusText: res.statusText,
+      headers,
+    });
   });
 
   // ---------------------------------------------------------------------------
@@ -367,7 +445,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   // Remote MCP Gateway (`POST /mcp` — bearer token auth + HTTPS/Host/Origin)
   // ---------------------------------------------------------------------------
 
-  const mcpSessions = new McpSessionStore();
+  const mcpSessions = options.shared?.mcpSessions ?? new McpSessionStore();
 
   app.post(
     "/mcp",
@@ -759,28 +837,47 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     return c.json({
       deployment,
       app: appRecord,
-      missingEnvKeys: executor.getMissingEnvKeys(deployment.slug),
+      missingEnvKeys: executor.getMissingEnvKeys(deployment.slug, appRecord),
     });
   });
+
+  // Coalesce concurrent in-flight host stats / status sync calls (0ms TTL — always live)
+  let inFlightHostStats: ReturnType<RuntimeBridge["getHostStats"]> | null =
+    null;
+  const getCoalescedHostStats = () => {
+    if (!inFlightHostStats) {
+      inFlightHostStats = bridge.getHostStats().finally(() => {
+        inFlightHostStats = null;
+      });
+    }
+    return inFlightHostStats;
+  };
+
+  let inFlightStatusSync: ReturnType<typeof syncAppStatuses> | null = null;
+  const getCoalescedAppStatuses = () => {
+    if (!inFlightStatusSync) {
+      inFlightStatusSync = syncAppStatuses(store, bridge).finally(() => {
+        inFlightStatusSync = null;
+      });
+    }
+    return inFlightStatusSync;
+  };
 
   // Tab 1 — Overview
   app.get("/api/overview", async (c) => {
     try {
       const [hostStats, apps] = await Promise.all([
-        bridge.getHostStats(),
-        syncAppStatuses(store, bridge),
+        getCoalescedHostStats(),
+        getCoalescedAppStatuses(),
       ]);
-      const pendingApprovals = store.listApprovals({
-        status: "pending",
-        limit: 50,
-      }).length;
-      const tokens = store.listMcpTokens().filter((t) => !t.revokedAt).length;
+      const pendingApprovals = store.countPendingApprovals();
+      const activeMcpTokens = store.countActiveMcpTokens();
       return c.json({
         ...hostStats,
         apps,
         pendingApprovals,
-        activeMcpTokens: tokens,
-        githubConnected: store.listGitCredentials().length > 0,
+        activeMcpTokens,
+        githubConnected: store.hasGitCredentials(),
         setup: store.getSetupState(),
       });
     } catch (err) {
@@ -791,7 +888,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
 
   // Tab 2 — Apps
   app.get("/api/apps", async (c) => {
-    const apps = await syncAppStatuses(store, bridge);
+    const apps = await getCoalescedAppStatuses();
     return c.json({ apps });
   });
 
@@ -953,12 +1050,13 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
 
   app.get("/api/apps/:slug/env", (c) => {
     const slug = c.req.param("slug");
-    if (!store.getApp(slug)) {
+    const appRecord = store.getApp(slug);
+    if (!appRecord) {
       return c.json({ error: "App not found." }, 404);
     }
     return c.json({
       envVars: store.listAppEnvVars(slug),
-      missingEnvKeys: executor.getMissingEnvKeys(slug),
+      missingEnvKeys: executor.getMissingEnvKeys(slug, appRecord),
     });
   });
 
@@ -970,7 +1068,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       return c.json({
         app: updated,
         envVars: store.listAppEnvVars(slug),
-        missingEnvKeys: executor.getMissingEnvKeys(slug),
+        missingEnvKeys: executor.getMissingEnvKeys(slug, updated),
       });
     } catch (err) {
       const { status, error } = handleError(err);
@@ -990,7 +1088,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       return c.json({
         app: updated,
         envVars: store.listAppEnvVars(slug),
-        missingEnvKeys: executor.getMissingEnvKeys(slug),
+        missingEnvKeys: executor.getMissingEnvKeys(slug, updated),
       });
     } catch (err) {
       const { status, error } = handleError(err);
@@ -1231,9 +1329,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       bridgeOk = false;
     }
 
-    const activeTokens = store
-      .listMcpTokens()
-      .filter((t) => !t.revokedAt).length;
+    const activeTokens = store.countActiveMcpTokens();
     const ok = bridgeOk && activeTokens > 0;
     const message = !bridgeOk
       ? "The server handyman (Runtime Bridge) is not responding right now."
@@ -1588,11 +1684,52 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   // Static Dashboard Serving (production single-container bundle)
   // ---------------------------------------------------------------------------
 
+  const assetCache =
+    options.shared?.assetCache ?? new Map<string, CachedStaticAsset>();
   const webDistDir = options.webDistDir
     ? path.resolve(options.webDistDir)
     : undefined;
   if (webDistDir && fs.existsSync(webDistDir)) {
-    app.get("*", (c) => {
+    const indexPath = path.join(webDistDir, "index.html");
+
+    const loadStaticAsset = async (
+      filePath: string,
+    ): Promise<CachedStaticAsset | null> => {
+      let stat: fs.Stats;
+      try {
+        stat = await fs.promises.stat(filePath);
+        if (!stat.isFile()) return null;
+      } catch {
+        return null;
+      }
+      const signature = `${stat.size}:${Math.trunc(stat.mtimeMs)}`;
+      const existing = assetCache.get(filePath);
+      if (existing && existing.signature === signature) {
+        return existing;
+      }
+      const raw = await fs.promises.readFile(filePath);
+      const ext = path.extname(filePath).toLowerCase();
+      const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
+      const gzip =
+        COMPRESSIBLE_EXTS.has(ext) && raw.length >= 1024
+          ? zlib.gzipSync(raw, { level: 6 })
+          : null;
+      const entry: CachedStaticAsset = {
+        signature,
+        etag: `W/"${stat.size.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}"`,
+        contentType,
+        raw: gzip ? null : raw,
+        gzip,
+      };
+      if (assetCache.size >= STATIC_CACHE_MAX_ENTRIES) {
+        const oldestKey = assetCache.keys().next().value;
+        if (oldestKey) assetCache.delete(oldestKey);
+      }
+      assetCache.set(filePath, entry);
+      return entry;
+    };
+
+    app.get("*", async (c) => {
       const reqPath = c.req.path;
       if (reqPath.startsWith("/api/") || reqPath === "/mcp") {
         return c.json({ error: "Not found." }, 404);
@@ -1604,21 +1741,54 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         candidate === webDistDir ||
         candidate.startsWith(`${webDistDir}${path.sep}`);
 
-      const fileToServe =
-        isInside && fs.existsSync(candidate) && fs.statSync(candidate).isFile()
-          ? candidate
-          : path.join(webDistDir, "index.html");
-
-      if (!fs.existsSync(fileToServe)) {
+      let asset = isInside ? await loadStaticAsset(candidate) : null;
+      let servedPath = candidate;
+      if (!asset) {
+        servedPath = indexPath;
+        asset = await loadStaticAsset(indexPath);
+      }
+      if (!asset) {
         return c.text("Dashboard build not found.", 404);
       }
 
-      const ext = path.extname(fileToServe).toLowerCase();
-      const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
-      const content = fs.readFileSync(fileToServe);
-      return c.body(content, 200, { "Content-Type": contentType });
+      const isHashedAsset =
+        servedPath !== indexPath && reqPath.startsWith("/assets/");
+      const cacheControl =
+        servedPath === indexPath
+          ? "no-cache"
+          : isHashedAsset
+            ? "public, max-age=31536000, immutable"
+            : "public, max-age=3600";
+
+      const ifNoneMatch = c.req.header("if-none-match");
+      if (ifNoneMatch && ifNoneMatch.includes(asset.etag)) {
+        return c.body(null, 304, {
+          ETag: asset.etag,
+          "Cache-Control": cacheControl,
+          Vary: "Accept-Encoding",
+        });
+      }
+
+      const acceptEncoding = c.req.header("accept-encoding") ?? "";
+      if (asset.gzip && /\bgzip\b/i.test(acceptEncoding)) {
+        return c.body(new Uint8Array(asset.gzip), 200, {
+          "Content-Type": asset.contentType,
+          "Content-Encoding": "gzip",
+          "Cache-Control": cacheControl,
+          ETag: asset.etag,
+          Vary: "Accept-Encoding",
+        });
+      }
+
+      const plainBytes = asset.raw ?? zlib.gunzipSync(asset.gzip!);
+      return c.body(new Uint8Array(plainBytes), 200, {
+        "Content-Type": asset.contentType,
+        "Cache-Control": cacheControl,
+        ETag: asset.etag,
+        Vary: "Accept-Encoding",
+      });
     });
   }
 
-  return { app, sessions, executor, generatedClaimToken };
+  return { app, sessions, executor, mcpSessions, assetCache, generatedClaimToken };
 }

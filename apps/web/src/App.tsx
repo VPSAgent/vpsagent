@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   type ApprovalRequest,
@@ -12,13 +12,51 @@ import {
   type SystemUpdateStatus,
 } from "./api";
 import { applyInspectStatusToApps } from "./health-display";
-import { ApprovalsTab } from "./components/ApprovalsTab";
-import { AppsTab } from "./components/AppsTab";
-import { KeysSettingsTab } from "./components/KeysSettingsTab";
-import { OverviewTab } from "./components/OverviewTab";
-import { SetupAndAuth } from "./components/SetupAndAuth";
-import { Boxes, Inbox, LayoutGrid, LogOut, Settings2, type LucideIcon } from "lucide-react";
+import { Boxes, Inbox, LayoutGrid, LogOut, Settings2, type IconComponent } from "./components/Icons";
 import { Logo } from "./brand/Logo";
+
+const loadSetupAndAuth = () => import("./components/SetupAndAuth");
+const loadOverviewTab = () => import("./components/OverviewTab");
+const loadAppsTab = () => import("./components/AppsTab");
+const loadApprovalsTab = () => import("./components/ApprovalsTab");
+const loadKeysSettingsTab = () => import("./components/KeysSettingsTab");
+
+const SetupAndAuth = lazy(() =>
+  loadSetupAndAuth().then((m) => ({ default: m.SetupAndAuth })),
+);
+const OverviewTab = lazy(() =>
+  loadOverviewTab().then((m) => ({ default: m.OverviewTab })),
+);
+const AppsTab = lazy(() =>
+  loadAppsTab().then((m) => ({ default: m.AppsTab })),
+);
+const ApprovalsTab = lazy(() =>
+  loadApprovalsTab().then((m) => ({ default: m.ApprovalsTab })),
+);
+const KeysSettingsTab = lazy(() =>
+  loadKeysSettingsTab().then((m) => ({ default: m.KeysSettingsTab })),
+);
+
+const TAB_PRELOADERS: Record<TabId, () => Promise<unknown>> = {
+  overview: loadOverviewTab,
+  apps: loadAppsTab,
+  approvals: loadApprovalsTab,
+  keys: loadKeysSettingsTab,
+};
+
+function TabFallback() {
+  return (
+    <div aria-busy="true" className="space-y-4">
+      <div className="h-7 w-40 rounded skeleton-bar" />
+      <div className="h-4 w-72 rounded skeleton-bar" />
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-4">
+        <div className="h-24 rounded-lg skeleton-bar" />
+        <div className="h-24 rounded-lg skeleton-bar" />
+        <div className="h-24 rounded-lg skeleton-bar" />
+      </div>
+    </div>
+  );
+}
 
 type TabId = "overview" | "apps" | "approvals" | "keys";
 type AppDrawerSection = "deployments" | "logs" | "domain" | "env" | "security";
@@ -77,6 +115,7 @@ export function App() {
   });
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
+  const [approvalsLoaded, setApprovalsLoaded] = useState(false);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [tokens, setTokens] = useState<McpTokenRecord[]>([]);
   const [gitCredentials, setGitCredentials] = useState<GitCredentialRecord[]>([]);
@@ -85,6 +124,11 @@ export function App() {
     null,
   );
   const [loading, setLoading] = useState(true);
+  const loadedTabsRef = useRef<{
+    approvals: boolean;
+    gitCredentials: boolean;
+    keys: boolean;
+  }>({ approvals: false, gitCredentials: false, keys: false });
 
   useEffect(() => {
     const syncFromHash = () => {
@@ -109,34 +153,100 @@ export function App() {
     return () => window.removeEventListener("hashchange", syncFromHash);
   }, []);
 
-  const loadAll = useCallback(async (auditQuery?: string) => {
+  const refreshOverview = useCallback(async () => {
+    setLoading(true);
+    setConnectError(null);
+    try {
+      const ov = await api.getOverview();
+      setOverview(ov);
+    } catch (err) {
+      setConnectError(
+        err instanceof Error ? err.message : "Could not reach your server.",
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const refreshAuditOnly = useCallback(async (auditQuery?: string) => {
+    setConnectError(null);
+    try {
+      const aud = await api.listAudit(auditQuery);
+      setAuditEvents(aud.events);
+    } catch (err) {
+      setConnectError(
+        err instanceof Error ? err.message : "Could not reach your server.",
+      );
+    }
+  }, []);
+
+  const refreshApprovals = useCallback(async (auditQuery?: string) => {
+    setConnectError(null);
+    try {
+      const [appr, aud, ov] = await Promise.all([
+        api.listApprovals(),
+        api.listAudit(auditQuery),
+        api.getOverview(),
+      ]);
+      setApprovals(appr.approvals);
+      setApprovalsLoaded(true);
+      loadedTabsRef.current.approvals = true;
+      setAuditEvents(aud.events);
+      setOverview(ov);
+    } catch (err) {
+      setConnectError(
+        err instanceof Error ? err.message : "Could not reach your server.",
+      );
+    }
+  }, []);
+
+  const refreshSettings = useCallback(async () => {
+    setConnectError(null);
+    try {
+      const [sess, toks, snips, gitCreds] = await Promise.all([
+        api.getSession(),
+        api.listTokens(),
+        api.getSnippets(),
+        api.listGitCredentials(),
+      ]);
+      setSession(sess);
+      setTokens(toks.tokens);
+      setSnippets(snips);
+      setGitCredentials(gitCreds.credentials);
+      loadedTabsRef.current.keys = true;
+      loadedTabsRef.current.gitCredentials = true;
+    } catch (err) {
+      setConnectError(
+        err instanceof Error ? err.message : "Could not reach your server.",
+      );
+    }
+  }, []);
+
+  const loadInitial = useCallback(async () => {
     setLoading(true);
     setConnectError(null);
     try {
       const sess = await api.getSession();
       setSession(sess);
       if (sess.claimed && sess.authenticated) {
-        const [ov, appr, aud, toks, snips, gitCreds, upd] = await Promise.all([
+        const [ov, upd] = await Promise.all([
           api.getOverview(),
-          api.listApprovals(),
-          api.listAudit(auditQuery),
-          api.listTokens(),
-          api.getSnippets(),
-          api.listGitCredentials(),
           api
             .getSystemUpdateStatus()
             .then((res) => res.status)
             .catch(() => null),
         ]);
         setOverview(ov);
-        setApprovals(appr.approvals);
-        setAuditEvents(aud.events);
-        setTokens(toks.tokens);
-        setSnippets(snips);
-        setGitCredentials(gitCreds.credentials);
         if (upd) {
           setSystemUpdate(upd);
         }
+      } else {
+        loadedTabsRef.current = {
+          approvals: false,
+          gitCredentials: false,
+          keys: false,
+        };
+        setApprovalsLoaded(false);
       }
     } catch (err) {
       setConnectError(
@@ -148,8 +258,50 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    void loadInitial();
+  }, [loadInitial]);
+
+  // Lazily fetch tab-specific data the first time a tab is opened
+  useEffect(() => {
+    if (!session?.claimed || !session.authenticated) return;
+    if (tab === "apps" && !loadedTabsRef.current.gitCredentials) {
+      loadedTabsRef.current.gitCredentials = true;
+      void api
+        .listGitCredentials()
+        .then((res) => setGitCredentials(res.credentials))
+        .catch(() => {
+          loadedTabsRef.current.gitCredentials = false;
+        });
+    } else if (tab === "approvals" && !loadedTabsRef.current.approvals) {
+      loadedTabsRef.current.approvals = true;
+      void Promise.all([api.listApprovals(), api.listAudit()])
+        .then(([appr, aud]) => {
+          setApprovals(appr.approvals);
+          setApprovalsLoaded(true);
+          setAuditEvents(aud.events);
+        })
+        .catch(() => {
+          loadedTabsRef.current.approvals = false;
+        });
+    } else if (tab === "keys" && !loadedTabsRef.current.keys) {
+      loadedTabsRef.current.keys = true;
+      loadedTabsRef.current.gitCredentials = true;
+      void Promise.all([
+        api.listTokens(),
+        api.getSnippets(),
+        api.listGitCredentials(),
+      ])
+        .then(([toks, snips, gitCreds]) => {
+          setTokens(toks.tokens);
+          setSnippets(snips);
+          setGitCredentials(gitCreds.credentials);
+        })
+        .catch(() => {
+          loadedTabsRef.current.keys = false;
+          loadedTabsRef.current.gitCredentials = false;
+        });
+    }
+  }, [session?.authenticated, session?.claimed, tab]);
 
   const handleInspectSync = useCallback((inspect: InspectResult) => {
     setOverview((prev) =>
@@ -159,10 +311,71 @@ export function App() {
     );
   }, []);
 
-  const handleLogout = async () => {
+  const handleLogout = useCallback(async () => {
     await api.logout();
-    await loadAll();
-  };
+    await loadInitial();
+  }, [loadInitial]);
+
+  const openUpdatesSection = useCallback(() => {
+    setKeysFocusSection("updates");
+    setTab("keys");
+  }, []);
+
+  const handleOpenApp = useCallback((slug: string) => {
+    setDeepLink({ slug, section: "deployments" });
+    setTab("apps");
+  }, []);
+
+  const handleConsumeDeepLink = useCallback(() => setDeepLink(null), []);
+  const handleOpenGithubSettings = useCallback(() => {
+    setKeysFocusSection("github");
+    setTab("keys");
+  }, []);
+  const handleWatchDeployment = useCallback(
+    (slug: string, deploymentId: string) => {
+      setDeepLink({ slug, section: "deployments", deploymentId });
+      setTab("apps");
+    },
+    [],
+  );
+  const handleConsumeFocusSection = useCallback(
+    () => setKeysFocusSection(null),
+    [],
+  );
+
+  const pendingCount = useMemo(
+    () =>
+      approvalsLoaded
+        ? approvals.filter((a) => a.status === "pending").length
+        : (overview?.pendingApprovals ?? 0),
+    [approvals, approvalsLoaded, overview?.pendingApprovals],
+  );
+  const hasReadyUpdate = Boolean(
+    systemUpdate?.updateAvailable && systemUpdate.canUpdate,
+  );
+
+  const tabs = useMemo<
+    Array<{
+      id: TabId;
+      label: string;
+      icon: IconComponent;
+      count?: number;
+      dot?: boolean;
+    }>
+  >(
+    () => [
+      { id: "overview", label: "Overview", icon: LayoutGrid },
+      { id: "apps", label: "Apps", icon: Boxes },
+      {
+        id: "approvals",
+        label: "Approvals",
+        icon: Inbox,
+        count: pendingCount > 0 ? pendingCount : undefined,
+      },
+      { id: "keys", label: "Settings", icon: Settings2, dot: hasReadyUpdate },
+    ],
+    [pendingCount, hasReadyUpdate],
+  );
 
   if (!session) {
     return (
@@ -177,7 +390,7 @@ export function App() {
               <p className="text-xs text-muted">{connectError}</p>
               <button
                 type="button"
-                onClick={() => void loadAll()}
+                onClick={() => void loadInitial()}
                 className="btn-press inline-flex items-center gap-1.5 rounded-lg bg-primary px-3.5 py-2 text-xs font-semibold text-on-primary hover:bg-primary-hover cursor-pointer"
               >
                 Try again
@@ -192,36 +405,18 @@ export function App() {
   }
 
   if (!session.claimed || !session.authenticated) {
-    return <SetupAndAuth session={session} onAuthenticated={() => loadAll()} />;
+    return (
+      <Suspense
+        fallback={
+          <div className="min-h-screen flex items-center justify-center bg-canvas px-4">
+            <p className="text-sm text-muted">Loading…</p>
+          </div>
+        }
+      >
+        <SetupAndAuth session={session} onAuthenticated={loadInitial} />
+      </Suspense>
+    );
   }
-
-  const pendingCount = approvals.filter((a) => a.status === "pending").length;
-  const hasReadyUpdate = Boolean(
-    systemUpdate?.updateAvailable && systemUpdate.canUpdate,
-  );
-
-  const tabs: Array<{
-    id: TabId;
-    label: string;
-    icon: LucideIcon;
-    count?: number;
-    dot?: boolean;
-  }> = [
-    { id: "overview", label: "Overview", icon: LayoutGrid },
-    { id: "apps", label: "Apps", icon: Boxes },
-    {
-      id: "approvals",
-      label: "Approvals",
-      icon: Inbox,
-      count: pendingCount > 0 ? pendingCount : undefined,
-    },
-    { id: "keys", label: "Settings", icon: Settings2, dot: hasReadyUpdate },
-  ];
-
-  const openUpdatesSection = () => {
-    setKeysFocusSection("updates");
-    setTab("keys");
-  };
 
   const hostname = overview?.metrics.hostname;
 
@@ -241,6 +436,8 @@ export function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setTab(item.id)}
+                onMouseEnter={() => void TAB_PRELOADERS[item.id]()}
+                onFocus={() => void TAB_PRELOADERS[item.id]()}
                 aria-current={active ? "page" : undefined}
                 className={`btn-press w-full flex items-center gap-3 rounded-md px-3 py-2 text-sm cursor-pointer ${
                   active
@@ -347,66 +544,60 @@ export function App() {
             </span>
             <button
               type="button"
-              onClick={() => void loadAll()}
+              onClick={() => void loadInitial()}
               className="btn-press inline-flex items-center gap-1.5 rounded-lg bg-warn px-3 py-1.5 text-xs font-semibold text-on-warn hover:opacity-90 cursor-pointer"
             >
               Retry
             </button>
           </div>
         )}
-        {tab === "overview" && (
-          <OverviewTab
-            data={overview}
-            loading={loading}
-            onRefresh={() => void loadAll()}
-            onNavigateTab={setTab}
-            onOpenApp={(slug) => {
-              setDeepLink({ slug, section: "deployments" });
-              setTab("apps");
-            }}
-          />
-        )}
-        {tab === "apps" && (
-          <AppsTab
-            apps={overview?.apps ?? []}
-            appsBaseDomain={session.setup.appsBaseDomain}
-            gitCredentials={gitCredentials}
-            deepLink={deepLink}
-            onConsumeDeepLink={() => setDeepLink(null)}
-            onOpenGithubSettings={() => {
-              setKeysFocusSection("github");
-              setTab("keys");
-            }}
-            onRefresh={() => loadAll()}
-            onInspectSync={handleInspectSync}
-          />
-        )}
-        {tab === "approvals" && (
-          <ApprovalsTab
-            approvals={approvals}
-            events={auditEvents}
-            onRefresh={(q) => loadAll(q)}
-            onWatchDeployment={(slug, deploymentId) => {
-              setDeepLink({ slug, section: "deployments", deploymentId });
-              setTab("apps");
-            }}
-          />
-        )}
-        {tab === "keys" && (
-          <KeysSettingsTab
-            tokens={tokens}
-            apps={overview?.apps ?? []}
-            gitCredentials={gitCredentials}
-            snippets={snippets}
-            setup={session.setup}
-            publicIp={session.publicIp}
-            focusSection={keysFocusSection}
-            onConsumeFocusSection={() => setKeysFocusSection(null)}
-            initialUpdateStatus={systemUpdate}
-            onUpdateStatusChange={setSystemUpdate}
-            onRefresh={() => loadAll()}
-          />
-        )}
+        <Suspense fallback={<TabFallback />}>
+          {tab === "overview" && (
+            <OverviewTab
+              data={overview}
+              loading={loading}
+              onRefresh={refreshOverview}
+              onNavigateTab={setTab}
+              onOpenApp={handleOpenApp}
+            />
+          )}
+          {tab === "apps" && (
+            <AppsTab
+              apps={overview?.apps ?? []}
+              appsBaseDomain={session.setup.appsBaseDomain}
+              gitCredentials={gitCredentials}
+              deepLink={deepLink}
+              onConsumeDeepLink={handleConsumeDeepLink}
+              onOpenGithubSettings={handleOpenGithubSettings}
+              onRefresh={refreshOverview}
+              onInspectSync={handleInspectSync}
+            />
+          )}
+          {tab === "approvals" && (
+            <ApprovalsTab
+              approvals={approvals}
+              events={auditEvents}
+              onRefresh={refreshApprovals}
+              onSearchAudit={refreshAuditOnly}
+              onWatchDeployment={handleWatchDeployment}
+            />
+          )}
+          {tab === "keys" && (
+            <KeysSettingsTab
+              tokens={tokens}
+              apps={overview?.apps ?? []}
+              gitCredentials={gitCredentials}
+              snippets={snippets}
+              setup={session.setup}
+              publicIp={session.publicIp}
+              focusSection={keysFocusSection}
+              onConsumeFocusSection={handleConsumeFocusSection}
+              initialUpdateStatus={systemUpdate}
+              onUpdateStatusChange={setSystemUpdate}
+              onRefresh={refreshSettings}
+            />
+          )}
+        </Suspense>
       </main>
       </div>
     </div>

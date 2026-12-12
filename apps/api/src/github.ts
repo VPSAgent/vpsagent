@@ -142,7 +142,14 @@ export async function verifyGithubToken(
   const safeToken = validateGitAccessToken(token);
 
   let accountLogin: string | null = null;
-  const userRes = await githubApiRequest("/user", safeToken, options);
+  const [userRes, reposRes] = await Promise.all([
+    githubApiRequest("/user", safeToken, options),
+    githubApiRequest(
+      "/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member",
+      safeToken,
+      options,
+    ),
+  ]);
   if (userRes.status === 401) {
     throw new RuntimeBridgeError(
       401,
@@ -165,11 +172,6 @@ export async function verifyGithubToken(
     );
   }
 
-  const reposRes = await githubApiRequest(
-    "/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member",
-    safeToken,
-    options,
-  );
   if (reposRes.status === 401) {
     throw new RuntimeBridgeError(
       401,

@@ -861,7 +861,7 @@ function jsonRpcError(
 function toolOk(data: unknown) {
   const safe = redactStructuredValue(data);
   return {
-    content: [{ type: "text", text: JSON.stringify(safe, null, 2) }],
+    content: [{ type: "text", text: JSON.stringify(safe) }],
     isError: false,
   };
 }
@@ -952,30 +952,41 @@ function budgetWireLogsResponse(
   alreadyTruncated: boolean,
   maxWireBytes = MAX_MCP_LOG_REPLY_BYTES,
 ): { slug: string; lines: string[]; truncated: boolean } {
+  const safeSlug = redactSecrets(slug);
+  const safeLines = lines.map((line) => redactSecrets(line));
   const measureWireBytes = (
     candidateLines: string[],
     truncated: boolean,
   ): number =>
     Buffer.byteLength(
       JSON.stringify(
-        jsonRpcResult(
-          rpcId,
-          toolOk({ slug, lines: candidateLines, truncated }),
-        ),
+        jsonRpcResult(rpcId, {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                slug: safeSlug,
+                lines: candidateLines,
+                truncated,
+              }),
+            },
+          ],
+          isError: false,
+        }),
       ),
       "utf8",
     );
 
-  if (measureWireBytes(lines, alreadyTruncated) <= maxWireBytes) {
-    return { slug, lines, truncated: alreadyTruncated };
+  if (measureWireBytes(safeLines, alreadyTruncated) <= maxWireBytes) {
+    return { slug: safeSlug, lines: safeLines, truncated: alreadyTruncated };
   }
 
   // Binary search for the largest suffix (newest lines) that fits within maxWireBytes
   let lo = 0;
-  let hi = lines.length;
+  let hi = safeLines.length;
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
-    const slice = lines.slice(lines.length - mid);
+    const slice = safeLines.slice(safeLines.length - mid);
     if (measureWireBytes(slice, true) <= maxWireBytes) {
       lo = mid;
     } else {
@@ -984,11 +995,15 @@ function budgetWireLogsResponse(
   }
 
   if (lo > 0) {
-    return { slug, lines: lines.slice(lines.length - lo), truncated: true };
+    return {
+      slug: safeSlug,
+      lines: safeLines.slice(safeLines.length - lo),
+      truncated: true,
+    };
   }
 
   // Even the single newest line exceeds the budget once JSON-escaped -> trim it safely
-  const newest = lines.at(-1) ?? "";
+  const newest = safeLines.at(-1) ?? "";
   let charLo = 0;
   let charHi = newest.length;
   while (charLo < charHi) {
@@ -1007,7 +1022,7 @@ function budgetWireLogsResponse(
     );
   }
   return {
-    slug,
+    slug: safeSlug,
     lines: finalLines,
     truncated: true,
   };
@@ -1104,7 +1119,13 @@ export class McpSessionStore {
   }
 
   isValid(sessionId: string, tokenId: string): boolean {
-    return this.sessions.get(sessionId) === tokenId;
+    if (this.sessions.get(sessionId) !== tokenId) {
+      return false;
+    }
+    // Refresh insertion order so active sessions stay hot under LRU eviction
+    this.sessions.delete(sessionId);
+    this.sessions.set(sessionId, tokenId);
+    return true;
   }
 
   close(sessionId: string, tokenId: string): boolean {
@@ -1409,7 +1430,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
     if (failedExit || failedOk) {
       const safe = redactStructuredValue({ status: "failed", result });
       return {
-        content: [{ type: "text", text: JSON.stringify(safe, null, 2) }],
+        content: [{ type: "text", text: JSON.stringify(safe) }],
         isError: true,
       };
     }
@@ -1544,10 +1565,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
             setup: store.getSetupState(),
             appCount: apps.length,
             runningApps: apps.filter((a) => a.status === "running").length,
-            pendingApprovals: store.listApprovals({
-              status: "pending",
-              limit: 50,
-            }).length,
+            pendingApprovals: store.countPendingApprovals(),
           };
         } else if (uri === "vpsagent://apps/list") {
           const apps = await syncAppStatuses(store, bridge);
@@ -1567,7 +1585,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
               {
                 uri,
                 mimeType: "application/json",
-                text: JSON.stringify(redactStructuredValue(data), null, 2),
+                text: JSON.stringify(redactStructuredValue(data)),
               },
             ],
           }),
@@ -1811,7 +1829,10 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
             break;
           }
           const app = store.getApp(deployment.slug);
-          const missingEnvKeys = executor.getMissingEnvKeys(deployment.slug);
+          const missingEnvKeys = executor.getMissingEnvKeys(
+            deployment.slug,
+            app,
+          );
           callResult = toolOk({
             deployment,
             app,
@@ -1896,7 +1917,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
                 : (app?.probePath ?? "/"),
           });
           const envVars = store.listAppEnvVars(slug);
-          const missingEnvKeys = executor.getMissingEnvKeys(slug);
+          const missingEnvKeys = executor.getMissingEnvKeys(slug, app);
           callResult = toolOk({
             app,
             inspect,
@@ -2306,7 +2327,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
             if (!res.ok) {
               const safe = redactStructuredValue(res);
               callResult = {
-                content: [{ type: "text", text: JSON.stringify(safe, null, 2) }],
+                content: [{ type: "text", text: JSON.stringify(safe) }],
                 isError: true,
               };
             } else {
@@ -2345,24 +2366,61 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
               ? Math.min(Math.max(Math.trunc(args.timeoutSeconds), 1), 60)
               : 30;
           const deadline = Date.now() + timeoutSeconds * 1000;
-          let approval = store.getApproval(approvalId);
-          if (!approval || approval.tokenId !== token.id) {
+          const initialApproval = store.getApproval(approvalId);
+          if (!initialApproval || initialApproval.tokenId !== token.id) {
             callResult = toolErr(`Approval request "${approvalId}" not found.`);
             break;
           }
-          while (
-            (approval.status === "pending" || approval.status === "approved") &&
-            Date.now() < deadline
-          ) {
-            await new Promise((resolve) => setTimeout(resolve, 400));
-            const latest = store.getApproval(approvalId);
-            if (!latest || latest.tokenId !== token.id) break;
-            approval = latest;
+          let approval = initialApproval;
+          const isTerminal = (status: string): boolean =>
+            status === "executed" || status === "rejected" || status === "failed";
+          if (!isTerminal(approval.status)) {
+            approval = await new Promise<typeof initialApproval>((resolve) => {
+              let settled = false;
+              let unsubscribe: (() => void) | null = null;
+              let timer: ReturnType<typeof setTimeout> | null = null;
+              let latestKnown = initialApproval;
+
+              const finish = (latest: typeof initialApproval) => {
+                if (settled) return;
+                settled = true;
+                if (unsubscribe) unsubscribe();
+                if (timer) clearTimeout(timer);
+                resolve(latest);
+              };
+
+              unsubscribe = store.onApprovalUpdated(approvalId, (updated) => {
+                if (updated.tokenId !== token.id) {
+                  finish(latestKnown);
+                  return;
+                }
+                latestKnown = updated;
+                if (isTerminal(updated.status)) {
+                  finish(updated);
+                }
+              });
+
+              // Re-check immediately after subscribing so a concurrent transition is never missed
+              const rechecked = store.getApproval(approvalId);
+              if (!rechecked || rechecked.tokenId !== token.id) {
+                finish(latestKnown);
+                return;
+              }
+              latestKnown = rechecked;
+              if (isTerminal(rechecked.status)) {
+                finish(rechecked);
+                return;
+              }
+
+              const remainingMs = Math.max(0, deadline - Date.now());
+              timer = setTimeout(() => {
+                const latest = store.getApproval(approvalId);
+                finish(latest && latest.tokenId === token.id ? latest : latestKnown);
+              }, remainingMs);
+              timer.unref();
+            });
           }
-          const done =
-            approval.status === "executed" ||
-            approval.status === "rejected" ||
-            approval.status === "failed";
+          const done = isTerminal(approval.status);
           const safeOutcome = redactStructuredValue({
             done,
             status: approval.status,
@@ -2376,7 +2434,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
               : `Approval ${approval.id} is still "${approval.status}" after waiting ${timeoutSeconds}s. Ask the server owner to approve it in the dashboard and call wait_for_approval again.`,
           });
           callResult = {
-            content: [{ type: "text", text: JSON.stringify(safeOutcome, null, 2) }],
+            content: [{ type: "text", text: JSON.stringify(safeOutcome) }],
             isError: approval.status === "failed",
           };
           break;

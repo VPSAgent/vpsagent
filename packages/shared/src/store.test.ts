@@ -448,4 +448,121 @@ describe("RegistryStore (SQLite WAL)", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("supports fast count/existence queries, key-only env reads, and SQL-level audit search with LIKE escaping", () => {
+    expect(store.countPendingApprovals()).toBe(0);
+    expect(store.countActiveMcpTokens()).toBe(0);
+    expect(store.hasGitCredentials()).toBe(false);
+
+    const { record: tok } = store.createMcpToken({
+      name: "Agent 1",
+      scope: "approval-required",
+    });
+    expect(store.countActiveMcpTokens()).toBe(1);
+
+    const apr = store.createApproval({
+      action: "deploy_app",
+      targetSlug: "demo",
+      summary: "Deploy demo",
+      payload: { slug: "demo" },
+      requestedBy: "Agent 1",
+      tokenScope: "approval-required",
+    });
+    expect(store.countPendingApprovals()).toBe(1);
+    store.decideApproval(apr.id, "rejected", "owner");
+    expect(store.countPendingApprovals()).toBe(0);
+
+    store.revokeMcpToken(tok.id);
+    expect(store.countActiveMcpTokens()).toBe(0);
+
+    store.upsertApp({
+      slug: "fast-app",
+      name: "Fast App",
+      sourceType: "image",
+      image: "nginx:alpine",
+      gitRepoUrl: null,
+      gitBranch: null,
+      dockerfilePath: "Dockerfile",
+      domain: null,
+      folderPath: "/apps/fast-app",
+      internalPort: 8080,
+      status: "running",
+      cpuLimit: "0.5",
+      memoryLimitMb: 256,
+      companions: [],
+    });
+    store.setAppEnvVars("fast-app", [
+      { key: "SECRET_TOKEN", value: "top-secret-value", isSecret: true },
+      { key: "PUBLIC_FLAG", value: "enabled", isSecret: false },
+    ]);
+    expect(store.listAppEnvKeys("fast-app")).toEqual([
+      "PUBLIC_FLAG",
+      "SECRET_TOKEN",
+    ]);
+
+    // Verify SQL audit search finds older matching rows even when limit < total rows
+    // and properly escapes SQL LIKE wildcards (% and _)
+    store.recordAudit({
+      actor: "user",
+      action: "custom.needle",
+      targetSlug: "fast-app",
+      summary: "Matched 100%_exact literal needle",
+      riskLevel: "low",
+    });
+    for (let i = 0; i < 5; i++) {
+      store.recordAudit({
+        actor: "system",
+        action: "noise.event",
+        targetSlug: "fast-app",
+        summary: `Noise entry ${i}`,
+        riskLevel: "low",
+      });
+    }
+    const found = store.listAuditEvents({ query: "100%_exact", limit: 2 });
+    expect(found).toHaveLength(1);
+    expect(found[0]?.action).toBe("custom.needle");
+    expect(store.listAuditEvents({ query: "100X_exact", limit: 5 })).toHaveLength(0);
+  });
+
+  it("caches setup_state cleanly and stays consistent across separate SQLite connections", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-cache-"));
+    const dbFile = path.join(tmpDir, "registry.db");
+    const s1 = new RegistryStore(dbFile);
+    const s2 = new RegistryStore(dbFile);
+    try {
+      expect(s1.getSetupState().claimed).toBe(false);
+      expect(s2.getSetupState().claimed).toBe(false);
+
+      // Update via s2 and ensure s1 immediately sees the new state via PRAGMA data_version
+      s2.updateSetupState({
+        claimed: true,
+        domain: "panel.example.com",
+        claimedAt: new Date().toISOString(),
+      });
+      const fromS1 = s1.getSetupState();
+      expect(fromS1.claimed).toBe(true);
+      expect(fromS1.domain).toBe("panel.example.com");
+
+      // Event-driven approval listener fires immediately on decision
+      const apr = s1.createApproval({
+        action: "restart_app",
+        targetSlug: "demo",
+        summary: "Restart demo",
+        payload: { slug: "demo" },
+        requestedBy: "Agent",
+        tokenScope: "approval-required",
+      });
+      const observed: string[] = [];
+      const unsubscribe = s1.onApprovalUpdated(apr.id, (updated) => {
+        observed.push(updated.status);
+      });
+      s1.decideApproval(apr.id, "rejected", "owner");
+      unsubscribe();
+      expect(observed).toEqual(["rejected"]);
+    } finally {
+      s1.close();
+      s2.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

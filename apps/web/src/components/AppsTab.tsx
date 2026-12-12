@@ -1,8 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import {
-  Loader2,
-  RefreshCw,
-} from "lucide-react";
+import { Loader2, RefreshCw } from "./Icons";
 import {
   api,
   type AppEnvEntry,
@@ -162,9 +159,22 @@ export function AppsTab({
   const [newEnvVal, setNewEnvVal] = useState("");
   const [editDomain, setEditDomain] = useState("");
   const [drawerLoading, setDrawerLoading] = useState(false);
+  const drawerAbortRef = useRef<AbortController | null>(null);
+  const reposAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      drawerAbortRef.current?.abort();
+      reposAbortRef.current?.abort();
+    };
+  }, []);
 
   const openDrawerBySlug = useCallback(
     async (targetSlug: string, sec: DrawerSection, currentDomain?: string | null) => {
+      drawerAbortRef.current?.abort();
+      const controller = new AbortController();
+      drawerAbortRef.current = controller;
+
       setSelectedSlug(targetSlug);
       setSection(sec);
       setEditDomain(currentDomain ?? "");
@@ -172,24 +182,27 @@ export function AppsTab({
       setError(null);
       try {
         if (sec === "deployments") {
-          const res = await api.listDeployments(targetSlug, 10);
+          const res = await api.listDeployments(targetSlug, 10, controller.signal);
           setDeployments(res.deployments);
         } else if (sec === "logs") {
-          const res = await api.getAppLogs(targetSlug, 120);
+          const res = await api.getAppLogs(targetSlug, 120, controller.signal);
           setLogs(res.lines);
         } else if (sec === "env") {
-          const res = await api.getAppEnv(targetSlug);
+          const res = await api.getAppEnv(targetSlug, controller.signal);
           setEnvVars(res.envVars);
           setMissingEnvKeys(res.missingEnvKeys ?? []);
         } else if (sec === "security") {
-          const res = await api.inspectApp(targetSlug);
+          const res = await api.inspectApp(targetSlug, controller.signal);
           setInspectData(res.inspect);
           onInspectSync?.(res.inspect);
         }
       } catch (err) {
+        if (controller.signal.aborted) return;
         setError(err instanceof Error ? err.message : "Could not load details.");
       } finally {
-        setDrawerLoading(false);
+        if (drawerAbortRef.current === controller) {
+          setDrawerLoading(false);
+        }
       }
     },
     [onInspectSync],
@@ -210,22 +223,35 @@ export function AppsTab({
     onConsumeDeepLink?.();
   }, [apps, deepLink, onConsumeDeepLink, openDrawerBySlug]);
 
+  const trackedDeploymentId = trackedDeployment?.id ?? null;
+  const trackedDeploymentActive = trackedDeployment
+    ? isDeploymentActive(trackedDeployment.status)
+    : false;
+
   useEffect(() => {
-    if (!trackedDeployment || !isDeploymentActive(trackedDeployment.status)) {
+    if (!trackedDeploymentId || !trackedDeploymentActive) {
       return;
     }
-    const id = trackedDeployment.id;
-    const timer = window.setInterval(() => {
+    let cancelled = false;
+    let inFlight = false;
+
+    const pollOnce = () => {
+      if (cancelled || inFlight || document.hidden) return;
+      inFlight = true;
       void api
-        .getDeployment(id)
+        .getDeployment(trackedDeploymentId)
         .then(async (res) => {
+          if (cancelled) return;
           setTrackedDeployment(res.deployment);
           if (selectedSlug === res.deployment.slug && section === "deployments") {
             const list = await api.listDeployments(res.deployment.slug, 10);
-            setDeployments(list.deployments);
+            if (!cancelled) {
+              setDeployments(list.deployments);
+            }
           }
           if (!isDeploymentActive(res.deployment.status)) {
             await onRefresh();
+            if (cancelled) return;
             if (res.deployment.status === "succeeded") {
               setNotice(
                 res.deployment.domain
@@ -248,38 +274,68 @@ export function AppsTab({
             }
           }
         })
-        .catch(() => {});
-    }, 1500);
-    return () => window.clearInterval(timer);
-  }, [onRefresh, openDrawerBySlug, section, selectedSlug, trackedDeployment]);
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+
+    const timer = window.setInterval(pollOnce, 1500);
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        pollOnce();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [
+    onRefresh,
+    openDrawerBySlug,
+    section,
+    selectedSlug,
+    trackedDeploymentActive,
+    trackedDeploymentId,
+  ]);
 
   const loadGithubRepos = useCallback(
     async (queryText?: string) => {
+      reposAbortRef.current?.abort();
       if (gitCredentials.length === 0) {
         setGithubRepos([]);
         setReposHasMore(false);
         return;
       }
+      const controller = new AbortController();
+      reposAbortRef.current = controller;
       setReposLoading(true);
       setReposError(null);
       try {
         const res = await api.listGithubRepos({
           ...(queryText?.trim() ? { query: queryText.trim() } : {}),
           limit: 50,
+          signal: controller.signal,
         });
+        if (controller.signal.aborted) return;
         setGithubRepos(res.repos);
         setReposHasMore(Boolean(res.hasMore));
         if (res.errors.length > 0 && res.repos.length === 0) {
           setReposError(res.errors[0]!.error);
         }
       } catch (err) {
+        if (controller.signal.aborted) return;
         setReposError(
           err instanceof Error
             ? err.message
             : "Could not load your GitHub repositories.",
         );
       } finally {
-        setReposLoading(false);
+        if (reposAbortRef.current === controller) {
+          setReposLoading(false);
+        }
       }
     },
     [gitCredentials.length],

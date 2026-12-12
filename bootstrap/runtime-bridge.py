@@ -418,15 +418,25 @@ class BridgeRequestError(Exception):
 def redact_secrets(text: str) -> str:
     if not text:
         return ""
-    result = PEM_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", text)
-    result = URL_CREDS_RE.sub(r"\1\2:[REDACTED]@", result)
-    result = AUTH_HEADER_RE.sub(r"\1 [REDACTED]", result)
-    result = JSON_SECRET_RE.sub(r'"\1":"[REDACTED]"', result)
-    result = ENV_OR_YAML_SECRET_RE.sub(
-        lambda m: f"{m.group(1)}{m.group(2)}{' ' if m.group(2) == ':' else ''}[REDACTED]",
-        result,
-    )
-    return KNOWN_TOKEN_RE.sub("[REDACTED]", result)
+    if len(text) < 5:
+        return text
+    result = text
+    if "PRIVATE KEY" in result:
+        result = PEM_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", result)
+    if "://" in result and "@" in result:
+        result = URL_CREDS_RE.sub(r"\1\2:[REDACTED]@", result)
+    if " " in result:
+        result = AUTH_HEADER_RE.sub(r"\1 [REDACTED]", result)
+    if '"' in result and ":" in result:
+        result = JSON_SECRET_RE.sub(r'"\1":"[REDACTED]"', result)
+    if "=" in result or ":" in result:
+        result = ENV_OR_YAML_SECRET_RE.sub(
+            lambda m: f"{m.group(1)}{m.group(2)}{' ' if m.group(2) == ':' else ''}[REDACTED]",
+            result,
+        )
+    if "-" in result or "_" in result or ":" in result or "AIza" in result:
+        result = KNOWN_TOKEN_RE.sub("[REDACTED]", result)
+    return result
 
 
 def _scrub_secret_values(text: str, secret_values: list[str] | None = None) -> str:
@@ -2411,6 +2421,11 @@ def _extract_domains_from_caddy_text(text: str) -> set[str]:
     return domains
 
 
+_HOST_PLATFORM = f"{platform.system().lower()}-{platform.machine()}"
+_HOST_CPU_COUNT = max(1, os.cpu_count() or 1)
+_MEMINFO_NEEDED_KEYS = frozenset({"MemTotal", "MemAvailable", "MemFree", "Buffers", "Cached"})
+
+
 def collect_host_stats(disk_mount: str = "/") -> dict[str, Any]:
     """Collects host CPU, RAM, uptime, and disk metrics using Python stdlib only."""
     uptime_seconds = 0.0
@@ -2433,12 +2448,17 @@ def collect_host_stats(disk_mount: str = "/") -> dict[str, Any]:
         meminfo: dict[str, int] = {}
         with open("/proc/meminfo", "r", encoding="utf-8") as fh:
             for line in fh:
-                parts = line.split(":")
-                if len(parts) == 2:
-                    key = parts[0].strip()
-                    val_tokens = parts[1].strip().split()
-                    if val_tokens and val_tokens[0].isdigit():
-                        meminfo[key] = int(val_tokens[0])
+                key, sep, rest = line.partition(":")
+                if not sep:
+                    continue
+                key = key.strip()
+                if key not in _MEMINFO_NEEDED_KEYS:
+                    continue
+                val_tokens = rest.strip().split()
+                if val_tokens and val_tokens[0].isdigit():
+                    meminfo[key] = int(val_tokens[0])
+                if "MemTotal" in meminfo and "MemAvailable" in meminfo:
+                    break
         mem_total_kb = meminfo.get("MemTotal", 0)
         if "MemAvailable" in meminfo:
             mem_avail_kb = meminfo["MemAvailable"]
@@ -2474,9 +2494,9 @@ def collect_host_stats(disk_mount: str = "/") -> dict[str, Any]:
     return {
         "metrics": {
             "hostname": socket.gethostname(),
-            "platform": f"{platform.system().lower()}-{platform.machine()}",
+            "platform": _HOST_PLATFORM,
             "uptimeSeconds": round(uptime_seconds, 1),
-            "cpuCount": max(1, os.cpu_count() or 1),
+            "cpuCount": _HOST_CPU_COUNT,
             "loadAverage1m": load_1m,
             "memoryTotalMb": mem_total_mb,
             "memoryUsedMb": mem_used_mb,
@@ -2494,6 +2514,8 @@ def collect_host_stats(disk_mount: str = "/") -> dict[str, Any]:
 
 
 class _SlugLockEntry:
+    __slots__ = ("lock", "refs")
+
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.refs = 0
@@ -3243,6 +3265,7 @@ class RuntimeService:
             },
             timeout_budget_s=min(10.0, self.status_deadline_s),
             _apply_host_health=False,
+            _skip_caddy=True,
         )
         containers = inspected.get("containers") or []
         primary = self._select_primary_container(safe_slug, containers)
@@ -3266,6 +3289,7 @@ class RuntimeService:
             entries = sorted(os.listdir(self.apps_root))
         except OSError:
             return results
+        targets: list[str] = []
         for name in entries:
             if not SLUG_PATTERN.match(name):
                 continue
@@ -3274,12 +3298,30 @@ class RuntimeService:
                 continue
             if not os.path.lexists(os.path.join(app_dir, "probe.json")):
                 continue
+            targets.append(name)
+
+        if not targets:
+            return results
+
+        if len(targets) == 1:
             try:
-                res = self.run_recurring_health_check_once(name)
+                res = self.run_recurring_health_check_once(targets[0])
                 if res is not None:
-                    results[name] = res
+                    results[targets[0]] = res
             except (BridgeRequestError, OSError):
-                continue
+                pass
+            return results
+
+        def _probe_one(slug_name: str) -> tuple[str, dict[str, Any] | None]:
+            try:
+                return slug_name, self.run_recurring_health_check_once(slug_name)
+            except (BridgeRequestError, OSError):
+                return slug_name, None
+
+        with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+            for slug_name, res in pool.map(_probe_one, targets):
+                if res is not None:
+                    results[slug_name] = res
         return results
 
     def start_health_monitor(self) -> None:
@@ -3363,7 +3405,7 @@ class RuntimeService:
             )
             tmp_compose_path = os.path.join(tmp_dir, "docker-compose.json")
             with open(tmp_compose_path, "w", encoding="utf-8") as fh:
-                json.dump(rendered_doc, fh, indent=2)
+                json.dump(rendered_doc, fh, separators=(",", ":"))
             os.chmod(tmp_compose_path, 0o600)
             yield tmp_compose_path, tmp_dir
         finally:
@@ -4320,12 +4362,16 @@ class RuntimeService:
                 400, f"At most {MAX_STATUS_SLUGS} slugs may be queried at once."
             )
 
-        validated_slugs = [validate_slug(item) for item in raw_slugs]
+        validated_slugs = list(dict.fromkeys(validate_slug(item) for item in raw_slugs))
         if not validated_slugs:
             return {"statuses": {}}
 
+        if len(validated_slugs) == 1:
+            resolved_slug, status = self._single_status(validated_slugs[0])
+            return {"statuses": {resolved_slug: status}}
+
         out: dict[str, str] = {}
-        pool = ThreadPoolExecutor(max_workers=4)
+        pool = ThreadPoolExecutor(max_workers=min(4, len(validated_slugs)))
         pending_or_timed_out = True
         try:
             futures = {pool.submit(self._single_status, s): s for s in validated_slugs}
@@ -4371,6 +4417,7 @@ class RuntimeService:
         *,
         timeout_budget_s: float | None = None,
         _apply_host_health: bool = True,
+        _skip_caddy: bool = False,
     ) -> dict[str, Any]:
         slug = validate_slug(payload.get("slug"))
         raw_probe_http = payload.get("probeHttp", False)
@@ -4399,17 +4446,19 @@ class RuntimeService:
         workspace_exists = os.path.isdir(app_dir)
         compose_exists = os.path.lexists(os.path.join(app_dir, "docker-compose.yml"))
 
-        route_path = self._resolve_caddy_route_path(slug)
-        caddy_route_configured = os.path.isfile(route_path)
+        caddy_route_configured = False
         caddy_domains: list[str] = []
-        if caddy_route_configured:
-            try:
-                route_text = _read_regular_file_nofollow(
-                    route_path, MAX_BODY_BYTES, f'Caddy route for "{slug}"'
-                )
-                caddy_domains = sorted(_extract_domains_from_caddy_text(route_text))
-            except BridgeRequestError:
-                caddy_domains = []
+        if not _skip_caddy:
+            route_path = self._resolve_caddy_route_path(slug)
+            caddy_route_configured = os.path.isfile(route_path)
+            if caddy_route_configured:
+                try:
+                    route_text = _read_regular_file_nofollow(
+                        route_path, MAX_BODY_BYTES, f'Caddy route for "{slug}"'
+                    )
+                    caddy_domains = sorted(_extract_domains_from_caddy_text(route_text))
+                except BridgeRequestError:
+                    caddy_domains = []
 
         ps_proc = self._run_docker(
             [
@@ -8828,6 +8877,9 @@ class RuntimeService:
                 self._persist_update_state(self._update_state)
 
 
+_HEALTH_RESPONSE_BYTES = b'{"ok":true,"service":"vpsagent-runtime"}'
+
+
 def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
     class RuntimeBridgeHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -8845,8 +8897,7 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
             message = redact_secrets(format % args)
             sys.stderr.write(f"[vpsagent-runtime] {self.address_string()} {message}\n")
 
-        def _send_json(self, status_code: int, body: dict[str, Any]) -> None:
-            raw = json.dumps(body).encode("utf-8")
+        def _send_raw_json(self, status_code: int, raw: bytes) -> None:
             self.send_response(status_code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
@@ -8854,6 +8905,10 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(raw)
+
+        def _send_json(self, status_code: int, body: dict[str, Any]) -> None:
+            raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
+            self._send_raw_json(status_code, raw)
 
         def _require_auth(self) -> bool:
             expected = service.runtime_token
@@ -8904,7 +8959,7 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:
             if self.path == "/health":
-                self._send_json(200, {"ok": True, "service": "vpsagent-runtime"})
+                self._send_raw_json(200, _HEALTH_RESPONSE_BYTES)
                 return
             if self.path == "/v1/host/stats":
                 if not self._require_auth():

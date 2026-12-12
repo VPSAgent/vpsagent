@@ -1702,14 +1702,16 @@ export async function syncAppStatuses(
         ? provider
         : (ids: string[]) => provider.getStatuses(ids);
     const liveStatuses = await fetchStatuses(targetSlugs);
+    let changed = false;
     for (const app of existingApps) {
       if (!isSyncEligible(app)) continue;
       const live = liveStatuses[app.slug];
       if (live && live !== app.status) {
         store.updateAppStatus(app.slug, live);
+        changed = true;
       }
     }
-    return store.listApps();
+    return changed ? store.listApps() : existingApps;
   } catch {
     return existingApps;
   }

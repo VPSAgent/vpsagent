@@ -387,17 +387,38 @@ export class SessionManager {
     return parts.join("; ");
   }
 
+  private pruneExpiredLoginFailures(now: number): void {
+    if (this.loginFailures.size <= 500) {
+      return;
+    }
+    for (const [key, timestamps] of this.loginFailures) {
+      const recent = timestamps.filter((ts) => now - ts < LOGIN_WINDOW_MS);
+      if (recent.length === 0) {
+        this.loginFailures.delete(key);
+      } else {
+        this.loginFailures.set(key, recent);
+      }
+    }
+  }
+
   checkLoginRateLimit(clientKey: string): boolean {
     const now = Date.now();
-    const recent = (this.loginFailures.get(clientKey) ?? []).filter(
-      (ts) => now - ts < LOGIN_WINDOW_MS,
-    );
+    const existing = this.loginFailures.get(clientKey);
+    if (!existing || existing.length === 0) {
+      return true;
+    }
+    const recent = existing.filter((ts) => now - ts < LOGIN_WINDOW_MS);
+    if (recent.length === 0) {
+      this.loginFailures.delete(clientKey);
+      return true;
+    }
     this.loginFailures.set(clientKey, recent);
     return recent.length < MAX_FAILED_LOGINS;
   }
 
   recordLoginFailure(clientKey: string): void {
     const now = Date.now();
+    this.pruneExpiredLoginFailures(now);
     const recent = (this.loginFailures.get(clientKey) ?? []).filter(
       (ts) => now - ts < LOGIN_WINDOW_MS,
     );
