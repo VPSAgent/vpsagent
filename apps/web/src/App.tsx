@@ -158,7 +158,6 @@ export function App() {
     );
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
-  const [approvalsLoaded, setApprovalsLoaded] = useState(false);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [tokens, setTokens] = useState<McpTokenRecord[]>([]);
   const [hostAdminEnabled, setHostAdminEnabled] = useState(false);
@@ -270,7 +269,6 @@ export function App() {
         api.getOverview(),
       ]);
       setApprovals(appr.approvals);
-      setApprovalsLoaded(true);
       setAuditEvents(aud.events);
       setOverview(ov);
       recordOverviewSample(ov);
@@ -329,7 +327,6 @@ export function App() {
           gitCredentials: false,
           keys: false,
         };
-        setApprovalsLoaded(false);
       }
     } catch (err) {
       setConnectError(
@@ -428,11 +425,11 @@ export function App() {
       .then(([appr, aud]) => {
         if (cancelled) return;
         setApprovals(appr.approvals);
-        setApprovalsLoaded(true);
         setAuditEvents(aud.events);
-        const pending = appr.approvals.filter(
-          (a) => a.status === "pending",
-        ).length;
+        const pending =
+          typeof appr.pendingApprovals === "number"
+            ? appr.pendingApprovals
+            : appr.approvals.filter((a) => a.status === "pending").length;
         setOverview((prev) =>
           prev ? { ...prev, pendingApprovals: pending } : prev,
         );
@@ -508,13 +505,7 @@ export function App() {
     [],
   );
 
-  const pendingCount = useMemo(
-    () =>
-      approvalsLoaded
-        ? approvals.filter((a) => a.status === "pending").length
-        : (overview?.pendingApprovals ?? 0),
-    [approvals, approvalsLoaded, overview?.pendingApprovals],
-  );
+  const pendingCount = overview?.pendingApprovals ?? 0;
   const hasReadyUpdate = Boolean(
     systemUpdate?.updateAvailable && systemUpdate.canUpdate,
   );

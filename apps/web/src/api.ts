@@ -1018,7 +1018,9 @@ export const api = {
     ),
 
   listApprovals: () =>
-    apiFetch<{ approvals: ApprovalRequest[] }>("/api/approvals"),
+    apiFetch<{ approvals: ApprovalRequest[]; pendingApprovals?: number }>(
+      "/api/approvals",
+    ),
   approveRequest: (
     id: string,
     note?: string,

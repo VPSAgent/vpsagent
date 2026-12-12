@@ -289,4 +289,76 @@ describe("Static dashboard asset serving optimization", () => {
     // Woke up well below the old 400ms polling interval!
     expect(elapsedMs).toBeLessThan(350);
   });
+
+  it("returns exact pendingApprovals total across overview, metrics, and approvals when >50 pending sit behind 100 newer decisions", async () => {
+    store.updateSetupState({ claimed: true, claimedAt: new Date().toISOString() });
+    const { record: token } = store.createMcpToken({
+      name: "QueueAgent",
+      scope: "approval-required",
+    });
+
+    // Seed 51 pending approvals first, then 100 newer decided approvals
+    for (let i = 0; i < 51; i += 1) {
+      store.createApproval({
+        action: "restart_app",
+        targetSlug: "demo-app",
+        summary: `Pending restart ${i}`,
+        payload: { slug: "demo-app" },
+        requestedBy: token.name,
+        tokenId: token.id,
+        tokenScope: token.scope,
+      });
+    }
+    for (let i = 0; i < 100; i += 1) {
+      const apr = store.createApproval({
+        action: "restart_app",
+        targetSlug: "demo-app",
+        summary: `Decided restart ${i}`,
+        payload: { slug: "demo-app" },
+        requestedBy: token.name,
+        tokenId: token.id,
+        tokenScope: token.scope,
+      });
+      store.decideApproval(apr.id, "rejected", "owner", "Older batch");
+    }
+
+    const { app, sessions } = createVpsAgentApp({
+      store,
+      bridge: createStubBridge(),
+      appsRoot: path.join(tmpDir, "apps"),
+      sessionSecret: "test-session-secret-32-bytes-long",
+      isLocalListener: true,
+    });
+    const sessionToken = sessions.createSessionToken();
+    const authHeaders = {
+      Cookie: `vpsagent_session=${encodeURIComponent(sessionToken)}`,
+    };
+
+    const [ovRes, metRes, apprRes] = await Promise.all([
+      app.request("http://127.0.0.1:3002/api/overview", { headers: authHeaders }),
+      app.request("http://127.0.0.1:3002/api/metrics", { headers: authHeaders }),
+      app.request("http://127.0.0.1:3002/api/approvals", { headers: authHeaders }),
+    ]);
+
+    expect(ovRes.status).toBe(200);
+    expect(metRes.status).toBe(200);
+    expect(apprRes.status).toBe(200);
+
+    const ov = (await ovRes.json()) as { pendingApprovals: number };
+    const met = (await metRes.json()) as {
+      pendingApprovals: number;
+      approvals: unknown[];
+    };
+    const appr = (await apprRes.json()) as {
+      pendingApprovals: number;
+      approvals: unknown[];
+    };
+
+    expect(ov.pendingApprovals).toBe(51);
+    expect(met.pendingApprovals).toBe(51);
+    expect(appr.pendingApprovals).toBe(51);
+    // List endpoints remain bounded (<= 50 pending + 100 recent = 150)
+    expect(met.approvals.length).toBeLessThanOrEqual(150);
+    expect(appr.approvals.length).toBeLessThanOrEqual(150);
+  });
 });

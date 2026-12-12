@@ -304,7 +304,7 @@ function listApprovalsWithPending(store: RegistryStore): {
       ...pendingList.filter((a) => !seenIds.has(a.id)),
       ...recentApprovals,
     ],
-    pendingApprovals: pendingList.length,
+    pendingApprovals: store.countPendingApprovals(),
   };
 }
 
@@ -575,9 +575,14 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       return;
     }
     const contentType = res.headers.get("content-type") ?? "";
+    const isStreaming =
+      contentType.includes("text/event-stream") ||
+      (res.headers.get("cache-control")?.toLowerCase().includes("no-transform") ??
+        false);
     if (
-      !contentType.includes("application/json") &&
-      !contentType.startsWith("text/")
+      isStreaming ||
+      (!contentType.includes("application/json") &&
+        !contentType.startsWith("text/"))
     ) {
       return;
     }
@@ -2084,7 +2089,10 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       ? store.listApprovals({ status, limit: 100 })
       : listApprovalsWithPending(store).approvals;
     const approvals = attachOwnerApprovalExecutionReviews(store, rawApprovals);
-    return c.json({ approvals });
+    return c.json({
+      approvals,
+      pendingApprovals: store.countPendingApprovals(),
+    });
   });
 
   app.post("/api/approvals/:id/approve", async (c) => {

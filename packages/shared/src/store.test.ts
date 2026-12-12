@@ -963,4 +963,51 @@ describe("RegistryStore (SQLite WAL)", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("preserves full audit history by default and applies explicit maxAuditEvents when configured", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-audit-cap-"));
+    const defaultDb = path.join(tmpDir, "default.db");
+    const cappedDb = path.join(tmpDir, "capped.db");
+    const defaultStore = new RegistryStore(defaultDb);
+    const cappedStore = new RegistryStore(cappedDb, { maxAuditEvents: 10 });
+    try {
+      const first = defaultStore.recordAudit({
+        actor: "user",
+        action: "setup.claimed",
+        summary: "Very first audit record stays preserved",
+      });
+      for (let i = 0; i < 120; i += 1) {
+        defaultStore.recordAudit({
+          actor: "user",
+          action: "app.restart",
+          summary: `Event ${i}`,
+        });
+      }
+      expect(
+        defaultStore.listAuditEvents({
+          query: "Very first audit record stays preserved",
+        }),
+      ).toHaveLength(1);
+      expect(
+        defaultStore.listAuditEvents({
+          query: "Very first audit record stays preserved",
+        })[0]?.id,
+      ).toBe(first.id);
+
+      for (let i = 0; i < 25; i += 1) {
+        cappedStore.recordAudit({
+          actor: "user",
+          action: "app.restart",
+          summary: `Capped event ${i}`,
+        });
+      }
+      const cappedRows = cappedStore.listAuditEvents({ limit: 50 });
+      expect(cappedRows).toHaveLength(10);
+      expect(cappedRows[0]?.summary).toBe("Capped event 24");
+    } finally {
+      defaultStore.close();
+      cappedStore.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

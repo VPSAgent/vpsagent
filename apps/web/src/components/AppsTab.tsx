@@ -20,6 +20,7 @@ import {
   type InspectResult,
 } from "../api";
 import { parseEnvBlock } from "../env-utils";
+import { createDeploymentPollGuard } from "../deployment-polling";
 import { formatSafetyCheckHealth, type HealthBadge } from "../health-display";
 import { AppCard, AppStatus } from "./AppCard";
 import { AppEnvPanel } from "./AppEnvPanel";
@@ -335,19 +336,28 @@ export function AppsTab({
   const trackedDeploymentActive = trackedDeployment
     ? isDeploymentActive(trackedDeployment.status)
     : false;
-  const mountedRef = useRef(true);
-  const activeTrackedIdRef = useRef<string | null>(null);
+  const pollGuardRef = useRef<ReturnType<typeof createDeploymentPollGuard> | null>(
+    null,
+  );
+  if (!pollGuardRef.current) {
+    pollGuardRef.current = createDeploymentPollGuard();
+  }
+  const onRefreshRef = useRef(onRefresh);
+  const openDrawerBySlugRef = useRef(openDrawerBySlug);
   const selectedDrawerRef = useRef<{ slug: string | null; section: DrawerSection }>({
     slug: selectedSlug,
     section,
   });
-  activeTrackedIdRef.current = trackedDeploymentId;
+  pollGuardRef.current.setTrackedId(trackedDeploymentId);
+  onRefreshRef.current = onRefresh;
+  openDrawerBySlugRef.current = openDrawerBySlug;
   selectedDrawerRef.current = { slug: selectedSlug, section };
 
   useEffect(() => {
-    mountedRef.current = true;
+    const guard = pollGuardRef.current!;
+    guard.setMounted(true);
     return () => {
-      mountedRef.current = false;
+      guard.setMounted(false);
     };
   }, []);
 
@@ -355,22 +365,23 @@ export function AppsTab({
     if (!trackedDeploymentId || !trackedDeploymentActive) {
       return;
     }
+    const guard = pollGuardRef.current!;
     let pollingStopped = false;
     let inFlight = false;
-    const isStillCurrent = () =>
-      mountedRef.current && activeTrackedIdRef.current === trackedDeploymentId;
 
     const pollOnce = () => {
       if (pollingStopped || inFlight || document.hidden) return;
       inFlight = true;
+      const seq = guard.beginPoll(trackedDeploymentId);
       void api
         .getDeployment(trackedDeploymentId)
         .then(async (res) => {
-          if (!isStillCurrent()) return;
+          if (!guard.canApplyReply(trackedDeploymentId, seq)) return;
           const terminal = !isDeploymentActive(res.deployment.status);
           if (terminal) {
             pollingStopped = true;
             window.clearInterval(timer);
+            guard.markTerminal(trackedDeploymentId);
           }
           setTrackedDeployment(res.deployment);
           if (
@@ -378,8 +389,11 @@ export function AppsTab({
             selectedDrawerRef.current.section === "deployments"
           ) {
             const list = await api.listDeployments(res.deployment.slug, 10);
+            const stillValid = terminal
+              ? guard.canFinishTerminal(trackedDeploymentId, seq)
+              : guard.canApplyReply(trackedDeploymentId, seq);
             if (
-              isStillCurrent() &&
+              stillValid &&
               selectedDrawerRef.current.slug === res.deployment.slug &&
               selectedDrawerRef.current.section === "deployments"
             ) {
@@ -387,8 +401,8 @@ export function AppsTab({
             }
           }
           if (terminal) {
-            await onRefresh();
-            if (!isStillCurrent()) return;
+            await onRefreshRef.current();
+            if (!guard.canFinishTerminal(trackedDeploymentId, seq)) return;
             if (res.deployment.status === "succeeded") {
               setNotice(
                 res.deployment.domain
@@ -397,7 +411,7 @@ export function AppsTab({
               );
               if (res.missingEnvKeys.length > 0) {
                 setMissingEnvKeys(res.missingEnvKeys);
-                void openDrawerBySlug(
+                void openDrawerBySlugRef.current(
                   res.deployment.slug,
                   "env",
                   res.deployment.domain,
@@ -429,12 +443,7 @@ export function AppsTab({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [
-    onRefresh,
-    openDrawerBySlug,
-    trackedDeploymentActive,
-    trackedDeploymentId,
-  ]);
+  }, [trackedDeploymentActive, trackedDeploymentId]);
 
   const loadGithubRepos = useCallback(
     async (queryText?: string) => {
