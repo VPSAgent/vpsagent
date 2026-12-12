@@ -178,11 +178,6 @@ export interface RegistryStoreOptions {
   encryptionSecret?: string;
   /** How long a pending approval stays decidable before it auto-expires (default 24 hours). */
   approvalTtlMs?: number;
-  /**
-   * Optional cap on stored audit_events rows. Defaults to `null` (unlimited — all
-   * audit history is preserved unless explicitly configured).
-   */
-  maxAuditEvents?: number | null;
 }
 
 /** Thrown when someone tries to decide an approval that already auto-expired. */
@@ -345,9 +340,7 @@ export class RegistryStore {
     string,
     Set<(approval: ApprovalRequest) => void>
   >();
-  private auditWriteCount = 0;
   private readonly approvalTtlMs: number;
-  private readonly maxAuditEvents: number | null;
 
   constructor(dbPath: string, options?: RegistryStoreOptions) {
     if (dbPath !== ":memory:") {
@@ -360,13 +353,6 @@ export class RegistryStore {
       options?.approvalTtlMs ?? DEFAULT_APPROVAL_TTL_MS,
       1000,
     );
-    const rawAuditCap = options?.maxAuditEvents;
-    this.maxAuditEvents =
-      typeof rawAuditCap === "number" &&
-      Number.isFinite(rawAuditCap) &&
-      rawAuditCap > 0
-        ? Math.floor(rawAuditCap)
-        : null;
     this.db = new DatabaseSync(dbPath);
     this.db.function("unicode_lower", { deterministic: true }, (value) =>
       typeof value === "string" ? value.toLowerCase() : "",
@@ -2191,18 +2177,6 @@ export class RegistryStore {
       event.createdAt,
     );
 
-    if (this.maxAuditEvents !== null) {
-      this.auditWriteCount += 1;
-      if (this.auditWriteCount % 100 === 0 || this.auditWriteCount >= this.maxAuditEvents) {
-        this.stmt(
-          `DELETE FROM audit_events
-           WHERE id NOT IN (
-             SELECT id FROM audit_events ORDER BY created_at DESC, rowid DESC LIMIT ?
-           )`,
-        ).run(this.maxAuditEvents);
-      }
-    }
-
     return event;
   }
 
@@ -2231,7 +2205,7 @@ export class RegistryStore {
           `SELECT * FROM audit_events
            WHERE target_slug = ?
              AND (unicode_lower(summary) LIKE ? ESCAPE '\\' OR unicode_lower(action) LIKE ? ESCAPE '\\' OR unicode_lower(COALESCE(target_slug, '')) LIKE ? ESCAPE '\\')
-           ORDER BY created_at DESC LIMIT ?`,
+           ORDER BY created_at DESC, rowid DESC LIMIT ?`,
         ).all(
           options.targetSlug,
           pattern,
@@ -2246,7 +2220,7 @@ export class RegistryStore {
             `SELECT * FROM audit_events
              WHERE target_slug IN (${placeholders})
                AND (unicode_lower(summary) LIKE ? ESCAPE '\\' OR unicode_lower(action) LIKE ? ESCAPE '\\' OR unicode_lower(COALESCE(target_slug, '')) LIKE ? ESCAPE '\\')
-             ORDER BY created_at DESC LIMIT ?`,
+             ORDER BY created_at DESC, rowid DESC LIMIT ?`,
           )
           .all(
             ...allowedSlugs,
@@ -2261,23 +2235,23 @@ export class RegistryStore {
            WHERE unicode_lower(summary) LIKE ? ESCAPE '\\'
               OR unicode_lower(action) LIKE ? ESCAPE '\\'
               OR unicode_lower(COALESCE(target_slug, '')) LIKE ? ESCAPE '\\'
-           ORDER BY created_at DESC LIMIT ?`,
+           ORDER BY created_at DESC, rowid DESC LIMIT ?`,
         ).all(pattern, pattern, pattern, limit) as unknown as AuditRow[];
       }
     } else if (options?.targetSlug) {
       rows = this.stmt(
-        "SELECT * FROM audit_events WHERE target_slug = ? ORDER BY created_at DESC LIMIT ?",
+        "SELECT * FROM audit_events WHERE target_slug = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
       ).all(options.targetSlug, limit) as unknown as AuditRow[];
     } else if (allowedSlugs) {
       const placeholders = allowedSlugs.map(() => "?").join(", ");
       rows = this.db
         .prepare(
-          `SELECT * FROM audit_events WHERE target_slug IN (${placeholders}) ORDER BY created_at DESC LIMIT ?`,
+          `SELECT * FROM audit_events WHERE target_slug IN (${placeholders}) ORDER BY created_at DESC, rowid DESC LIMIT ?`,
         )
         .all(...allowedSlugs, limit) as unknown as AuditRow[];
     } else {
       rows = this.stmt(
-        "SELECT * FROM audit_events ORDER BY created_at DESC LIMIT ?",
+        "SELECT * FROM audit_events ORDER BY created_at DESC, rowid DESC LIMIT ?",
       ).all(limit) as unknown as AuditRow[];
     }
 

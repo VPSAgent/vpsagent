@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   hashMcpToken,
   isSlugAllowedForToken,
@@ -978,49 +978,39 @@ describe("RegistryStore (SQLite WAL)", () => {
     }
   });
 
-  it("preserves full audit history by default and applies explicit maxAuditEvents when configured", () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-audit-cap-"));
-    const defaultDb = path.join(tmpDir, "default.db");
-    const cappedDb = path.join(tmpDir, "capped.db");
-    const defaultStore = new RegistryStore(defaultDb);
-    const cappedStore = new RegistryStore(cappedDb, { maxAuditEvents: 10 });
+  it("preserves full audit history and orders equal-timestamp events deterministically newest-first", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-audit-order-"));
+    const dbPath = path.join(tmpDir, "registry.db");
+    const store = new RegistryStore(dbPath);
     try {
-      const first = defaultStore.recordAudit({
+      const first = store.recordAudit({
         actor: "user",
         action: "setup.claimed",
         summary: "Very first audit record stays preserved",
       });
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date());
       for (let i = 0; i < 120; i += 1) {
-        defaultStore.recordAudit({
+        store.recordAudit({
           actor: "user",
           action: "app.restart",
           summary: `Event ${i}`,
         });
       }
-      expect(
-        defaultStore.listAuditEvents({
-          query: "Very first audit record stays preserved",
-        }),
-      ).toHaveLength(1);
-      expect(
-        defaultStore.listAuditEvents({
-          query: "Very first audit record stays preserved",
-        })[0]?.id,
-      ).toBe(first.id);
+      const preserved = store.listAuditEvents({
+        query: "Very first audit record stays preserved",
+      });
+      expect(preserved).toHaveLength(1);
+      expect(preserved[0]?.id).toBe(first.id);
 
-      for (let i = 0; i < 25; i += 1) {
-        cappedStore.recordAudit({
-          actor: "user",
-          action: "app.restart",
-          summary: `Capped event ${i}`,
-        });
-      }
-      const cappedRows = cappedStore.listAuditEvents({ limit: 50 });
-      expect(cappedRows).toHaveLength(10);
-      expect(cappedRows[0]?.summary).toBe("Capped event 24");
+      // Even with identical millisecond timestamps, listAuditEvents returns newest insertion first
+      const newest = store.listAuditEvents({ limit: 5 });
+      expect(newest[0]?.summary).toBe("Event 119");
+      expect(newest[1]?.summary).toBe("Event 118");
+      expect(new Set(newest.map((event) => event.createdAt)).size).toBe(1);
     } finally {
-      defaultStore.close();
-      cappedStore.close();
+      vi.useRealTimers();
+      store.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
