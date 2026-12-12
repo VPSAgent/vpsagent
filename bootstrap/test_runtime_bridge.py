@@ -6960,5 +6960,254 @@ sys.exit(0)
             srv.server_close()
 
 
+class TestCaddyAppNetworkReconnect(unittest.TestCase):
+    """Recreating Caddy via core `compose up` must re-attach every routed app network."""
+
+    ROUTED = {
+        "shop": "running",
+        "blog": "already",
+        "paused-app": "missing",
+        "flaky": "error",
+    }
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="vpsagent-caddy-net-test-")
+        self.root = os.path.join(self.tmp, "root")
+        self.apps_root = os.path.join(self.root, "apps")
+        self.caddy_dir = os.path.join(self.root, "caddy", "apps.d")
+        self.repo_dir = os.path.join(self.tmp, "src")
+        for d in (self.apps_root, self.caddy_dir, self.repo_dir):
+            os.makedirs(d, exist_ok=True)
+        Path(os.path.join(self.root, "docker-compose.yml")).write_text("services: {}\n", encoding="utf-8")
+        Path(os.path.join(self.root, ".env")).write_text("VPSAGENT_RUNTIME_TOKEN=tok\n", encoding="utf-8")
+        for slug in self.ROUTED:
+            Path(os.path.join(self.caddy_dir, f"{slug}.caddy")).write_text(
+                f"# Managed by VPSAgent Runtime Bridge for app: {slug}\n"
+                f"{slug}.example.com {{\n\tencode zstd gzip\n\treverse_proxy vpsagent-app-{slug}:8080\n}}\n",
+                encoding="utf-8",
+            )
+        # Placeholder/non-route files must never trigger a network connect.
+        Path(os.path.join(self.caddy_dir, "00-default.caddy")).write_text(
+            "# Managed by VPSAgent Host Runtime Bridge.\n", encoding="utf-8"
+        )
+        Path(os.path.join(self.caddy_dir, "notes.txt")).write_text(
+            "reverse_proxy vpsagent-app-notes:1\n", encoding="utf-8"
+        )
+        self.events: list[str] = []
+        self.svc = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=self.caddy_dir,
+            caddy_container="vpsagent-caddy",
+            vpsagent_root=self.root,
+            repo_dir=self.repo_dir,
+            runtime_token="caddy-net-test-token-1234",
+        )
+
+    def tearDown(self) -> None:
+        self.svc.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _fake_run_docker(self, args: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ["network", "connect"]:
+            network, container = args[2], args[3]
+            self.events.append(f"connect:{network}:{container}")
+            slug = network[len("vpsagent-"):-len("_app_net")]
+            mode = self.ROUTED.get(slug, "running")
+            if mode == "already":
+                stderr = f"Error response from daemon: endpoint with name {container} already exists in network {network}"
+                return subprocess.CompletedProcess(["docker", *args], 1, stdout="", stderr=stderr)
+            if mode == "missing":
+                stderr = f"Error response from daemon: network {network} not found"
+                return subprocess.CompletedProcess(["docker", *args], 1, stdout="", stderr=stderr)
+            if mode == "error":
+                return subprocess.CompletedProcess(
+                    ["docker", *args], 1, stdout="", stderr="Error response from daemon: daemon busy token=vpsmcp_abcdefghij1234567890"
+                )
+        return subprocess.CompletedProcess(["docker", *args], 0, stdout="", stderr="")
+
+    def _fake_subprocess_run(self, args: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "compose" in args:
+            self.events.append(f"compose:{_kwargs.get('env', {}).get('VPSAGENT_REPO_DIR', '')}")
+        return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
+
+    def _patched(self) -> Any:
+        from contextlib import ExitStack
+        from unittest import mock
+
+        stack = ExitStack()
+        stack.enter_context(mock.patch.object(self.svc, "_run_docker", side_effect=self._fake_run_docker))
+        stack.enter_context(mock.patch.object(self.svc, "_host_has_buildx", return_value=False))
+        stack.enter_context(mock.patch.object(rb.subprocess, "run", side_effect=self._fake_subprocess_run))
+        stack.enter_context(mock.patch.object(self.svc, "_sync_core_configs", return_value=[]))
+        stack.enter_context(mock.patch.object(self.svc, "_schedule_bridge_restart"))
+        return stack
+
+    def _expected_connects(self) -> list[str]:
+        return [f"connect:vpsagent-{slug}_app_net:vpsagent-caddy" for slug in sorted(self.ROUTED)]
+
+    def _assert_reconnected_after_compose(self, repo_dir: str, *, compose_runs: int = 1) -> None:
+        expected: list[str] = []
+        for _ in range(compose_runs):
+            expected.append(f"compose:{repo_dir}")
+            expected.extend(self._expected_connects())
+        self.assertEqual(self.events, expected)
+
+    def test_reconnect_is_idempotent_and_skips_stopped_apps_without_failing(self) -> None:
+        with self._patched():
+            first = self.svc._reconnect_caddy_app_networks()
+            second = self.svc._reconnect_caddy_app_networks()
+        self.assertEqual(first, second)
+        self.assertEqual(first["connected"], ["shop"])
+        self.assertEqual(first["alreadyConnected"], ["blog"])
+        self.assertEqual(first["skipped"], ["paused-app"])
+        self.assertEqual(first["failed"], ["flaky"])
+        self.assertEqual(self.events, self._expected_connects() * 2)
+        logs = "\n".join(self.svc._update_state.get("logs") or [])
+        self.assertIn("vpsagent-paused-app_app_net does not exist (app is not running)", logs)
+        self.assertIn("could not re-attach Caddy to vpsagent-flaky_app_net", logs)
+        self.assertIn("2 of 4 routed app(s) attached", logs)
+        self.assertNotIn("vpsmcp_abcdefghij1234567890", logs)
+
+    def test_reconnect_ignores_unrelated_route_files_and_missing_dir(self) -> None:
+        Path(os.path.join(self.caddy_dir, "core.caddy")).write_text(
+            "reverse_proxy vpsagent-app-core:3000\n", encoding="utf-8"
+        )
+        Path(os.path.join(self.caddy_dir, "Bad_Slug.caddy")).write_text(
+            "reverse_proxy vpsagent-app-Bad_Slug:3000\n", encoding="utf-8"
+        )
+        Path(os.path.join(self.caddy_dir, "other.caddy")).write_text(
+            "reverse_proxy vpsagent-app-shop:8080\n", encoding="utf-8"
+        )
+        self.assertEqual(self.svc._caddy_routed_app_slugs(), sorted(self.ROUTED))
+
+        shutil.rmtree(self.caddy_dir)
+        with self._patched():
+            res = self.svc._reconnect_caddy_app_networks()
+        self.assertEqual(res, {"connected": [], "alreadyConnected": [], "skipped": [], "failed": []})
+        self.assertEqual(self.events, [])
+
+    def test_core_compose_up_reconnects_and_survives_reconnect_errors(self) -> None:
+        from unittest import mock
+
+        with self._patched():
+            proc = self.svc._run_core_compose_up(self.repo_dir)
+        self.assertEqual(proc.returncode, 0)
+        self._assert_reconnected_after_compose(self.repo_dir)
+
+        with self._patched(), mock.patch.object(
+            self.svc, "_caddy_routed_app_slugs", side_effect=RuntimeError("boom")
+        ):
+            proc = self.svc._run_core_compose_up(self.repo_dir)
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn(
+            "Warning: could not re-attach Caddy to app networks: boom",
+            self.svc._update_state.get("logs") or [],
+        )
+
+    def test_local_rebuild_reconnects_caddy_networks(self) -> None:
+        from unittest import mock
+
+        with self._patched(), \
+             mock.patch.object(self.svc, "_install_bridge_script_if_changed", return_value=(False, None)), \
+             mock.patch.object(self.svc, "_inspect_core_repo", return_value={"currentVersion": "2.0.0"}):
+            self.svc._run_core_rebuild_local_worker(self.repo_dir)
+        self.assertEqual(self.svc._update_state["state"], "succeeded")
+        self._assert_reconnected_after_compose(self.repo_dir)
+
+    def test_local_rebuild_rollback_reconnects_caddy_networks_again(self) -> None:
+        from unittest import mock
+
+        with self._patched(), mock.patch.object(
+            self.svc, "_install_bridge_script_if_changed", side_effect=RuntimeError("bridge install failed")
+        ):
+            self.svc._run_core_rebuild_local_worker(self.repo_dir)
+        self.assertEqual(self.svc._update_state["state"], "failed")
+        self._assert_reconnected_after_compose(self.repo_dir, compose_runs=2)
+
+    def test_git_update_reconnects_caddy_networks(self) -> None:
+        from unittest import mock
+
+        def fake_git(_repo: str, args: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            out = "" if args[:1] == ["status"] else "abc1234567890\n"
+            return subprocess.CompletedProcess(["git", *args], 0, stdout=out, stderr="")
+
+        with self._patched(), \
+             mock.patch.object(self.svc, "_run_repo_git", side_effect=fake_git), \
+             mock.patch.object(self.svc, "_install_bridge_script_if_changed", return_value=(False, None)), \
+             mock.patch.object(
+                 self.svc,
+                 "_inspect_core_repo",
+                 return_value={"currentCommit": "abc1234567890", "currentVersion": "2.0.0"},
+             ):
+            self.svc._run_core_update_worker(self.repo_dir, "main")
+        self.assertEqual(self.svc._update_state["state"], "succeeded")
+        self._assert_reconnected_after_compose(self.repo_dir)
+
+    def _release_target(self) -> tuple[dict[str, Any], bytes]:
+        import io
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name, content in {
+                "vpsagent-v2.1.0/package.json": b'{"name":"vpsagent","version":"2.1.0"}',
+                "vpsagent-v2.1.0/bootstrap/Dockerfile": b"FROM node:24-alpine\n",
+                "vpsagent-v2.1.0/bootstrap/docker-compose.core.yml": b"services: {}\n",
+                "vpsagent-v2.1.0/bootstrap/Caddyfile": b"# caddy\n",
+                "vpsagent-v2.1.0/bootstrap/runtime-bridge.py": b"# bridge\n",
+            }.items():
+                ti = tarfile.TarInfo(name=name)
+                ti.size = len(content)
+                ti.mode = 0o644
+                tf.addfile(ti, io.BytesIO(content))
+        target = {
+            "tag": "v2.1.0",
+            "downloadUrl": "https://example.invalid/vpsagent-v2.1.0.tar.gz",
+            "assetName": "vpsagent-v2.1.0.tar.gz",
+        }
+        return target, buf.getvalue()
+
+    def _fake_fetch(self, tar_bytes: bytes) -> Any:
+        import hashlib
+
+        def fetch(_url: str, *, stream_to_file: str | None = None, **_kwargs: Any) -> tuple[int, dict[str, str], bytes | None, str | None]:
+            assert stream_to_file
+            Path(stream_to_file).write_bytes(tar_bytes)
+            return 200, {}, None, hashlib.sha256(tar_bytes).hexdigest()
+
+        return fetch
+
+    def test_release_update_reconnects_caddy_networks(self) -> None:
+        from unittest import mock
+
+        target, tar_bytes = self._release_target()
+        release_dir = os.path.join(self.root, "releases", "v2.1.0")
+        with self._patched(), \
+             mock.patch.object(self.svc, "_fetch_release_http", side_effect=self._fake_fetch(tar_bytes)), \
+             mock.patch.object(self.svc, "_install_bridge_script_if_changed", return_value=(False, None)), \
+             mock.patch.object(self.svc, "_inspect_core_repo", return_value={"currentVersion": "2.0.0"}):
+            self.svc._run_core_update_release_worker(target)
+        self.assertEqual(self.svc._update_state["state"], "succeeded", self.svc._update_state.get("logs"))
+        self._assert_reconnected_after_compose(release_dir)
+
+    def test_release_update_rollback_reconnects_caddy_networks_for_previous_source(self) -> None:
+        from unittest import mock
+
+        target, tar_bytes = self._release_target()
+        release_dir = os.path.join(self.root, "releases", "v2.1.0")
+        with self._patched(), \
+             mock.patch.object(self.svc, "_fetch_release_http", side_effect=self._fake_fetch(tar_bytes)), \
+             mock.patch.object(
+                 self.svc, "_install_bridge_script_if_changed", side_effect=RuntimeError("bridge install failed")
+             ), \
+             mock.patch.object(self.svc, "_inspect_core_repo", return_value={"currentVersion": "2.0.0"}):
+            self.svc._run_core_update_release_worker(target)
+        self.assertEqual(self.svc._update_state["state"], "failed")
+        connects = self._expected_connects()
+        self.assertEqual(
+            self.events,
+            [f"compose:{release_dir}", *connects, f"compose:{os.path.abspath(self.repo_dir)}", *connects],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
