@@ -744,11 +744,15 @@ export interface RuntimeBridge {
   /** Streaming variants (same 100 MB cap); keep RAM flat instead of buffering the archive. */
   downloadAppBackupStream?(
     slug: string,
-    options?: { idleTimeoutMs?: number | undefined },
+    options?: {
+      idleTimeoutMs?: number | undefined;
+      signal?: AbortSignal | undefined;
+    },
   ): Promise<RuntimeStreamedBinaryDownloadResult>;
   downloadCoreBackupStream?(options?: {
     includeAppData?: boolean | undefined;
     idleTimeoutMs?: number | undefined;
+    signal?: AbortSignal | undefined;
   }): Promise<RuntimeStreamedBinaryDownloadResult>;
 }
 
@@ -1698,17 +1702,27 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
 
   async downloadAppBackupStream(
     slug: string,
-    options?: { idleTimeoutMs?: number },
+    options?: {
+      idleTimeoutMs?: number | undefined;
+      signal?: AbortSignal | undefined;
+    },
   ): Promise<RuntimeStreamedBinaryDownloadResult> {
     const safeSlug = validateAppSlug(slug);
-    return this.requestBinaryStream("POST", "/v1/apps/backup", {
-      slug: safeSlug,
-    }, 180_000, undefined, options?.idleTimeoutMs);
+    return this.requestBinaryStream(
+      "POST",
+      "/v1/apps/backup",
+      { slug: safeSlug },
+      180_000,
+      undefined,
+      options?.idleTimeoutMs,
+      options?.signal,
+    );
   }
 
   async downloadCoreBackupStream(options?: {
     includeAppData?: boolean | undefined;
     idleTimeoutMs?: number | undefined;
+    signal?: AbortSignal | undefined;
   }): Promise<RuntimeStreamedBinaryDownloadResult> {
     return this.requestBinaryStream(
       "POST",
@@ -1717,6 +1731,7 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       240_000,
       undefined,
       options?.idleTimeoutMs,
+      options?.signal,
     );
   }
 
@@ -2089,7 +2104,15 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
     timeoutMs: number,
     maxBytes = 100 * 1024 * 1024,
     idleTimeoutMs = 60_000,
+    signal?: AbortSignal,
   ): Promise<RuntimeStreamedBinaryDownloadResult> {
+    if (signal?.aborted) {
+      throw new RuntimeBridgeError(
+        499,
+        "Backup download was cancelled by the client.",
+      );
+    }
+
     const payload = JSON.stringify(body);
     const headers: Record<string, string> = {
       accept: "application/gzip, application/octet-stream, application/json",
@@ -2103,6 +2126,26 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
     return new Promise((resolve, reject) => {
       let settled = false;
       let req: http.ClientRequest | undefined;
+      let abortActiveStream: (() => void) | undefined;
+
+      const onAbort = () => {
+        if (abortActiveStream) {
+          abortActiveStream();
+          return;
+        }
+        req?.destroy();
+        fail(
+          new RuntimeBridgeError(
+            499,
+            "Backup download was cancelled by the client.",
+          ),
+        );
+      };
+      const detachAbort = () => {
+        signal?.removeEventListener("abort", onAbort);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+
       const timer = setTimeout(() => {
         // Destroy first so a handed-over stream surfaces the abort through
         // its error handler; otherwise reject the pending promise with 504.
@@ -2120,6 +2163,7 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        detachAbort();
         reject(err);
       };
 
@@ -2220,7 +2264,35 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
         const finishStream = () => {
           streamDone = true;
           clearIdleTimer();
+          detachAbort();
         };
+        abortActiveStream = () => {
+          if (streamDone) return;
+          errored = true;
+          try {
+            streamController?.error(
+              new RuntimeBridgeError(
+                499,
+                "Backup download was cancelled by the client.",
+              ),
+            );
+          } catch {
+            // Already errored or closed; nothing to do.
+          }
+          finishStream();
+          req?.destroy();
+          res.destroy();
+        };
+        if (signal?.aborted) {
+          abortActiveStream();
+          fail(
+            new RuntimeBridgeError(
+              499,
+              "Backup download was cancelled by the client.",
+            ),
+          );
+          return;
+        }
         // Progress-based idle timeout: reset on every chunk, paused while
         // the socket is paused for downstream backpressure, and fired as a
         // stream ERROR (never a normal close) so a truncated archive can

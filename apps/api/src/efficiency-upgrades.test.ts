@@ -1,10 +1,12 @@
 import fs from "node:fs";
+import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { serve } from "@hono/node-server";
 import {
+  HttpRuntimeBridgeClient,
   RegistryStore,
   type AppRecord,
   RuntimeBridgeError,
@@ -512,6 +514,104 @@ describe("Streaming backup endpoints", () => {
       );
       server.closeAllConnections();
       await closed;
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("propagates client disconnect before bridge headers so abandoned backups close the bridge connection", async () => {
+    let resolveBridgeSeen!: () => void;
+    const bridgeSeen = new Promise<void>((r) => {
+      resolveBridgeSeen = r;
+    });
+    let resolveBridgeClosed!: () => void;
+    const bridgeClosed = new Promise<void>((r) => {
+      resolveBridgeClosed = r;
+    });
+
+    // Mock bridge HTTP server that stalls during archive generation (never
+    // sending headers) until the client aborts and tears down the socket.
+    const bridgeServer = http.createServer((req, res) => {
+      req.resume();
+      req.on("close", () => {
+        if (!res.writableEnded) {
+          resolveBridgeClosed();
+        }
+      });
+      res.on("close", () => {
+        if (!res.writableEnded) {
+          resolveBridgeClosed();
+        }
+      });
+      resolveBridgeSeen();
+    });
+
+    await new Promise<void>((resolve) =>
+      bridgeServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const bridgePort = (bridgeServer.address() as AddressInfo).port;
+    const realBridge = new HttpRuntimeBridgeClient({
+      baseUrl: `http://127.0.0.1:${bridgePort}`,
+    });
+
+    const { tmp, store, app, claimToken } = createHarness(realBridge);
+    const apiServer = serve({
+      fetch: app.fetch,
+      port: 0,
+      hostname: "127.0.0.1",
+    });
+
+    try {
+      seedApp(store, "demo");
+      const cookie = await claimOwnerSession(app, store, claimToken);
+      const apiPort = (apiServer.address() as AddressInfo).port;
+
+      const ac = new AbortController();
+      const pendingFetch = fetch(
+        `http://127.0.0.1:${apiPort}/api/apps/demo/backup`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: `http://127.0.0.1:${apiPort}`,
+            cookie,
+          },
+          signal: ac.signal,
+        },
+      ).catch(() => {
+        // Expected abort error.
+      });
+
+      await bridgeSeen;
+      // Disconnect the browser-facing request while the bridge is still
+      // preparing the archive; the bridge-side socket must close promptly.
+      ac.abort();
+      await pendingFetch;
+
+      await Promise.race([
+        bridgeClosed,
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () =>
+              reject(
+                new Error(
+                  "Timed out waiting for bridge connection to close after client disconnect.",
+                ),
+              ),
+            3_000,
+          ),
+        ),
+      ]);
+    } finally {
+      realBridge.close();
+      await new Promise<void>((resolve) => {
+        apiServer.close(() => resolve());
+        apiServer.closeAllConnections();
+      });
+      await new Promise<void>((resolve) => {
+        bridgeServer.close(() => resolve());
+        bridgeServer.closeAllConnections();
+      });
       store.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     }

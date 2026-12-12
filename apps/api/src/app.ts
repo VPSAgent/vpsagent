@@ -453,12 +453,25 @@ function handleError(err: unknown): {
  */
 async function createSafeStreamedBackupResponse(
   result: RuntimeStreamedBinaryDownloadResult,
+  signal?: AbortSignal,
 ): Promise<Response> {
   const reader = result.stream.getReader();
   let firstDone = false;
   let firstValue: Uint8Array | undefined;
   try {
+    if (signal?.aborted) {
+      throw new RuntimeBridgeError(
+        499,
+        "Backup download was cancelled by the client.",
+      );
+    }
     const first = await reader.read();
+    if (signal?.aborted) {
+      throw new RuntimeBridgeError(
+        499,
+        "Backup download was cancelled by the client.",
+      );
+    }
     firstDone = first.done;
     firstValue = first.value;
   } catch (err) {
@@ -2040,13 +2053,17 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       }
       // Prefer the streaming bridge download (flat ~64 KB RAM); the buffered
       // method stays as a fallback for older bridges and test stubs.
+      const reqSignal = c.req.raw.signal;
       const streamed = bridge.downloadAppBackupStream
-        ? await bridge.downloadAppBackupStream(slug)
+        ? await bridge.downloadAppBackupStream(slug, { signal: reqSignal })
         : null;
       if (streamed) {
         // Pre-reads the first chunk so a bridge failure before any data
         // becomes a proper error status instead of a fake `200` empty body.
-        const response = await createSafeStreamedBackupResponse(streamed);
+        const response = await createSafeStreamedBackupResponse(
+          streamed,
+          reqSignal,
+        );
         store.recordAudit({
           actor: "user",
           action: "app.backup_downloaded",
@@ -2900,13 +2917,20 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       }
       // Prefer the streaming bridge download (flat ~64 KB RAM); the buffered
       // method stays as a fallback for older bridges and test stubs.
+      const reqSignal = c.req.raw.signal;
       const streamed = bridge.downloadCoreBackupStream
-        ? await bridge.downloadCoreBackupStream({ includeAppData })
+        ? await bridge.downloadCoreBackupStream({
+            includeAppData,
+            signal: reqSignal,
+          })
         : null;
       if (streamed) {
         // Pre-reads the first chunk so a bridge failure before any data
         // becomes a proper error status instead of a fake `200` empty body.
-        const response = await createSafeStreamedBackupResponse(streamed);
+        const response = await createSafeStreamedBackupResponse(
+          streamed,
+          reqSignal,
+        );
         store.recordAudit({
           actor: "user",
           action: "system.backup_downloaded",

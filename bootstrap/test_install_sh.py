@@ -285,6 +285,7 @@ start_core_stack
         apt_log = Path(self.tmp) / "buildx-apt.log"
         buildx_flag = Path(self.tmp) / "buildx-installed"
         fail_apt_flag = Path(self.tmp) / "buildx-apt-fail"
+        ubuntu_pkg_only_flag = Path(self.tmp) / "buildx-ubuntu-only"
 
         (bin_dir / "apt-get").write_text(
             f"""#!/usr/bin/env bash
@@ -292,7 +293,10 @@ echo "$*" >> "{apt_log}"
 if [[ -f "{fail_apt_flag}" && "$1" == "install" ]]; then
   exit 1
 fi
-if [[ "$1" == "install" && "$*" == *"docker-buildx-plugin"* ]]; then
+if [[ -f "{ubuntu_pkg_only_flag}" && "$1" == "install" && "$*" == *"docker-buildx-plugin"* ]]; then
+  exit 100
+fi
+if [[ "$1" == "install" && ( "$*" == *"docker-buildx-plugin"* || "$*" == *"docker-buildx"* ) ]]; then
   touch "{buildx_flag}"
 fi
 exit 0
@@ -331,7 +335,19 @@ ensure_docker
             ["update -y", "install -y docker-buildx-plugin"],
         )
 
-        # 2. When buildx is already installed, apt-get is not called again
+        # 2. Ubuntu docker.io hosts lacking docker-buildx-plugin fall back cleanly to docker-buildx
+        buildx_flag.unlink()
+        apt_log.unlink()
+        ubuntu_pkg_only_flag.write_text("1", encoding="utf-8")
+        proc_ubuntu = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+        self.assertEqual(proc_ubuntu.returncode, 0, msg=proc_ubuntu.stderr)
+        self.assertEqual(
+            apt_log.read_text(encoding="utf-8").splitlines(),
+            ["update -y", "install -y docker-buildx-plugin", "install -y docker-buildx"],
+        )
+        ubuntu_pkg_only_flag.unlink()
+
+        # 3. When buildx is already installed, apt-get is not called again
         apt_log.unlink()
         proc_present = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
         self.assertEqual(proc_present.returncode, 0, msg=proc_present.stderr)

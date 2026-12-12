@@ -168,6 +168,7 @@ export function App() {
         : null,
     );
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [apps, setApps] = useState<AppRecord[]>([]);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [tokens, setTokens] = useState<McpTokenRecord[]>([]);
@@ -191,6 +192,10 @@ export function App() {
   // reset it (see refreshApprovals / refreshAuditOnly).
   const approvalsFreshAtRef = useRef(0);
   const appsFreshAtRef = useRef(0);
+  // Monotonic generation counter for the app registry so stale async
+  // `listApps()` replies started before a mutation or full refresh never
+  // overwrite newer state (e.g. restoring a deleted app).
+  const appsGenerationRef = useRef(0);
 
   const handleResourceDisplayChange = useCallback(
     (mode: ResourceDisplayMode) => {
@@ -251,11 +256,18 @@ export function App() {
   const refreshOverview = useCallback(async () => {
     setLoading(true);
     setConnectError(null);
+    // Invalidate any earlier in-flight listApps() request before starting an
+    // authoritative refresh (e.g. post-delete onRefresh) so a late reply can
+    // never overwrite newer state.
+    const gen = ++appsGenerationRef.current;
     try {
       const ov = await api.getOverview();
       setOverview(ov);
       recordOverviewSample(ov);
-      appsFreshAtRef.current = Date.now();
+      if (appsGenerationRef.current === gen) {
+        setApps(ov.apps);
+        appsFreshAtRef.current = Date.now();
+      }
     } catch (err) {
       setConnectError(
         err instanceof Error ? err.message : "Could not reach your server.",
@@ -340,11 +352,15 @@ export function App() {
       const sess = await api.getSession();
       setSession(sess);
       if (sess.claimed && sess.authenticated) {
+        const gen = ++appsGenerationRef.current;
         try {
           const ov = await api.getOverview();
           setOverview(ov);
           recordOverviewSample(ov);
-          appsFreshAtRef.current = Date.now();
+          if (appsGenerationRef.current === gen) {
+            setApps(ov.apps);
+            appsFreshAtRef.current = Date.now();
+          }
         } catch (ovErr) {
           setConnectError(
             ovErr instanceof Error ? ovErr.message : "Could not reach your server.",
@@ -360,7 +376,9 @@ export function App() {
             });
         }, 150);
       } else {
+        appsGenerationRef.current += 1;
         appsFreshAtRef.current = 0;
+        setApps([]);
         loadedTabsRef.current = {
           gitCredentials: false,
           keys: false,
@@ -394,10 +412,13 @@ export function App() {
           });
       }
       if (Date.now() - appsFreshAtRef.current >= 4_000) {
+        const gen = ++appsGenerationRef.current;
         void api
           .listApps()
           .then((res) => {
+            if (appsGenerationRef.current !== gen) return;
             appsFreshAtRef.current = Date.now();
+            setApps(res.apps);
             setOverview((prev) => (prev ? { ...prev, apps: res.apps } : prev));
           })
           .catch(() => {
@@ -465,10 +486,13 @@ export function App() {
           // Ignore background poll errors; manual refresh surfaces connectivity issues.
         });
       if (pollCount % 3 === 0) {
+        const gen = ++appsGenerationRef.current;
         void api
           .listApps()
           .then((res) => {
+            if (appsGenerationRef.current !== gen) return;
             appsFreshAtRef.current = Date.now();
+            setApps(res.apps);
             setOverview((prev) => (prev ? { ...prev, apps: res.apps } : prev));
           })
           .catch(() => {
@@ -544,6 +568,8 @@ export function App() {
   }, [session?.claimed, session?.authenticated, tab]);
 
   const handleInspectSync = useCallback((inspect: InspectResult) => {
+    appsGenerationRef.current += 1;
+    setApps((prev) => applyInspectStatusToApps(prev, inspect));
     setOverview((prev) =>
       prev
         ? { ...prev, apps: applyInspectStatusToApps(prev.apps, inspect) }
@@ -554,6 +580,12 @@ export function App() {
   // Applies an app record returned by a mutation immediately, before the
   // background overview refresh lands.
   const handleAppUpdated = useCallback((app: AppRecord) => {
+    appsGenerationRef.current += 1;
+    setApps((prev) =>
+      prev.some((a) => a.slug === app.slug)
+        ? prev.map((a) => (a.slug === app.slug ? app : a))
+        : [app, ...prev],
+    );
     setOverview((prev) =>
       prev
         ? {
@@ -601,10 +633,14 @@ export function App() {
     (slug: string) => {
       setDeepLink({ slug, section: "deployments" });
       setTab("apps");
-      if (!overview?.apps.some((a) => a.slug === slug)) {
+      if (!apps.some((a) => a.slug === slug)) {
+        const gen = ++appsGenerationRef.current;
         void api
           .listApps()
           .then((res) => {
+            if (appsGenerationRef.current !== gen) return;
+            appsFreshAtRef.current = Date.now();
+            setApps(res.apps);
             setOverview((prev) => (prev ? { ...prev, apps: res.apps } : prev));
           })
           .catch(() => {
@@ -612,7 +648,7 @@ export function App() {
           });
       }
     },
-    [overview?.apps],
+    [apps],
   );
 
   const handleOpenAccessSettings = useCallback(() => {
@@ -858,7 +894,7 @@ export function App() {
           )}
           {tab === "apps" && (
             <AppsTab
-              apps={overview?.apps ?? []}
+              apps={apps}
               appsBaseDomain={session.setup.appsBaseDomain}
               gitCredentials={gitCredentials}
               deepLink={deepLink}
@@ -883,7 +919,7 @@ export function App() {
             <KeysSettingsTab
               tokens={tokens}
               hostAdminEnabled={hostAdminEnabled}
-              apps={overview?.apps ?? []}
+              apps={apps}
               gitCredentials={gitCredentials}
               snippets={snippets}
               setup={session.setup}

@@ -165,13 +165,17 @@ ensure_docker() {
       log "Docker Engine, Compose v2, and Buildx already installed."
       return
     fi
-    log "Docker Engine and Compose v2 found, but Docker Buildx is missing; installing docker-buildx-plugin..."
+    log "Docker Engine and Compose v2 found, but Docker Buildx is missing; installing Buildx..."
     if ! command -v apt-get >/dev/null 2>&1; then
-      echo "Error: Docker Buildx is missing and apt-get is unavailable to install docker-buildx-plugin." >&2
+      echo "Error: Docker Buildx is missing and apt-get is unavailable to install Buildx." >&2
       exit 1
     fi
-    if ! apt-get update -y || ! apt-get install -y docker-buildx-plugin || ! docker buildx version >/dev/null 2>&1; then
-      echo "Error: Docker Buildx is required for BuildKit builds, and installing docker-buildx-plugin failed." >&2
+    if ! apt-get update -y; then
+      echo "Error: Docker Buildx is required for BuildKit builds, and apt-get update failed." >&2
+      exit 1
+    fi
+    if ! (apt-get install -y docker-buildx-plugin || apt-get install -y docker-buildx) || ! docker buildx version >/dev/null 2>&1; then
+      echo "Error: Docker Buildx is required for BuildKit builds, and installing Buildx (docker-buildx-plugin / docker-buildx) failed." >&2
       exit 1
     fi
     log "Docker Buildx installed successfully."
