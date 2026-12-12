@@ -20,6 +20,7 @@ import {
   type RegistryStore,
   type RuntimeBridge,
   RuntimeBridgeError,
+  type RuntimeStreamedBinaryDownloadResult,
   type RuntimeTailscaleStatus,
   type SetupState,
   TelemetryRangeSchema,
@@ -438,6 +439,78 @@ function handleError(err: unknown): {
       ? 400
       : 500;
   return { status, error: message };
+}
+
+/**
+ * Builds the `200` download Response for a streamed bridge backup WITHOUT ever
+ * emitting a misleading `200` + `Content-Length: 0`: `@hono/node-server` reads
+ * the first chunks of a ReadableStream body before writing headers, so we
+ * pre-read the first chunk here. A stream that errors before producing data
+ * throws to the route's `catch` (which returns a proper error status, e.g.
+ * 502), and a known `contentLength` is set explicitly so any mid-stream
+ * truncation surfaces as a content-length mismatch rather than a
+ * complete-looking HTTP 200.
+ */
+async function createSafeStreamedBackupResponse(
+  result: RuntimeStreamedBinaryDownloadResult,
+): Promise<Response> {
+  const reader = result.stream.getReader();
+  let firstDone = false;
+  let firstValue: Uint8Array | undefined;
+  try {
+    const first = await reader.read();
+    firstDone = first.done;
+    firstValue = first.value;
+  } catch (err) {
+    // Clean up the bridge transfer, then let the route's catch return the
+    // error status — never a fake empty 200.
+    try {
+      await reader.cancel(err);
+    } catch {
+      // The bridge stream is already dead; nothing to do.
+    }
+    throw err;
+  }
+
+  const headers = new Headers({
+    "Content-Type": result.contentType,
+    "Content-Disposition": `attachment; filename="${result.filename}"`,
+    "X-VPSAgent-Backup-Filename": result.filename,
+    "Cache-Control": "no-store",
+  });
+  if (result.contentLength !== undefined) {
+    headers.set("content-length", String(result.contentLength));
+  }
+
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      if (firstDone) {
+        controller.close();
+        return;
+      }
+      // Not done implies a chunk was produced by the pre-read above.
+      controller.enqueue(firstValue as Uint8Array);
+    },
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(value);
+      } catch (err) {
+        // Mid-stream failure: error the Web stream so the client observes a
+        // truncated transfer (content-length mismatch), never a clean EOF.
+        controller.error(err);
+      }
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
+
+  return new Response(body, { status: 200, headers });
 }
 
 interface AcceptEncodingQualities {
@@ -1971,6 +2044,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         ? await bridge.downloadAppBackupStream(slug)
         : null;
       if (streamed) {
+        // Pre-reads the first chunk so a bridge failure before any data
+        // becomes a proper error status instead of a fake `200` empty body.
+        const response = await createSafeStreamedBackupResponse(streamed);
         store.recordAudit({
           actor: "user",
           action: "app.backup_downloaded",
@@ -1978,12 +2054,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           summary: `Downloaded backup archive for "${slug}" (${streamed.filename}, excludes secrets)`,
           riskLevel: "medium",
         });
-        return c.body(streamed.stream, 200, {
-          "Content-Type": streamed.contentType,
-          "Content-Disposition": `attachment; filename="${streamed.filename}"`,
-          "X-VPSAgent-Backup-Filename": streamed.filename,
-          "Cache-Control": "no-store",
-        });
+        return response;
       }
       const bak = await bridge.downloadAppBackup!(slug);
       store.recordAudit({
@@ -2833,18 +2904,16 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         ? await bridge.downloadCoreBackupStream({ includeAppData })
         : null;
       if (streamed) {
+        // Pre-reads the first chunk so a bridge failure before any data
+        // becomes a proper error status instead of a fake `200` empty body.
+        const response = await createSafeStreamedBackupResponse(streamed);
         store.recordAudit({
           actor: "user",
           action: "system.backup_downloaded",
           summary: `Downloaded server backup (${streamed.filename}, includeAppData=${String(includeAppData)}, excludes secrets)`,
           riskLevel: "high",
         });
-        return c.body(streamed.stream, 200, {
-          "Content-Type": streamed.contentType,
-          "Content-Disposition": `attachment; filename="${streamed.filename}"`,
-          "X-VPSAgent-Backup-Filename": streamed.filename,
-          "Cache-Control": "no-store",
-        });
+        return response;
       }
       const bak = await bridge.downloadCoreBackup!({ includeAppData });
       store.recordAudit({

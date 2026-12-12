@@ -935,6 +935,117 @@ describe("RegistryStore (SQLite WAL)", () => {
     expect(store.getAppSecretValuesForScrubbing("scrub-demo")).toEqual([]);
   });
 
+  it("invalidates the scrub cache on a same-millisecond secret rotation", () => {
+    store.upsertApp({
+      slug: "same-ms-rotate",
+      name: "Same MS Rotate",
+      sourceType: "image",
+      image: "nginx:1.27",
+      gitRepoUrl: null,
+      gitBranch: null,
+      domain: null,
+      folderPath: "/tmp/same-ms-rotate",
+      internalPort: 80,
+      status: "stopped",
+      cpuLimit: "0.5",
+      memoryLimitMb: 256,
+    });
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+    try {
+      store.setAppEnvVars("same-ms-rotate", [
+        { key: "API_TOKEN", value: "oldsecret000000", isSecret: true },
+      ]);
+      expect(store.getAppSecretValuesForScrubbing("same-ms-rotate")).toContain(
+        "oldsecret000000",
+      );
+
+      // Rotate within the exact same frozen millisecond: COUNT(*) and
+      // MAX(updated_at) are identical, so the fingerprint alone would serve
+      // the stale secret. The explicit eviction must prevent that.
+      store.setAppEnvVars("same-ms-rotate", [
+        { key: "API_TOKEN", value: "newsecret111111", isSecret: true },
+      ]);
+      const afterRotate = store.getAppSecretValuesForScrubbing("same-ms-rotate");
+      expect(afterRotate).toContain("newsecret111111");
+      expect(afterRotate).not.toContain("oldsecret000000");
+
+      // Flipping the secret flag (same count, same frozen timestamp) must also
+      // evict: the value must drop out of the scrub list when it stops being
+      // secret, and return when flipped back.
+      expect(
+        store.setAppEnvVarSecretFlag("same-ms-rotate", "API_TOKEN", false),
+      ).toBe(true);
+      expect(store.getAppSecretValuesForScrubbing("same-ms-rotate")).toEqual([]);
+      expect(
+        store.setAppEnvVarSecretFlag("same-ms-rotate", "API_TOKEN", true),
+      ).toBe(true);
+      expect(store.getAppSecretValuesForScrubbing("same-ms-rotate")).toContain(
+        "newsecret111111",
+      );
+
+      // Same-ms delete must evict as well.
+      expect(store.deleteAppEnvVar("same-ms-rotate", "API_TOKEN")).toBe(true);
+      expect(store.getAppSecretValuesForScrubbing("same-ms-rotate")).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("invalidates the scrub cache on an external-connection rotation via data_version", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-scrub-"));
+    const dbFile = path.join(tmpDir, "registry.db");
+    const s1 = new RegistryStore(dbFile, {
+      encryptionSecret: "test-encryption-secret-32-bytes-long",
+    });
+    const s2 = new RegistryStore(dbFile, {
+      encryptionSecret: "test-encryption-secret-32-bytes-long",
+    });
+    try {
+      s1.upsertApp({
+        slug: "xconn-rotate",
+        name: "XConn Rotate",
+        sourceType: "image",
+        image: "nginx:1.27",
+        gitRepoUrl: null,
+        gitBranch: null,
+        domain: null,
+        folderPath: "/tmp/xconn-rotate",
+        internalPort: 80,
+        status: "stopped",
+        cpuLimit: "0.5",
+        memoryLimitMb: 256,
+      });
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+      try {
+        s1.setAppEnvVars("xconn-rotate", [
+          { key: "API_TOKEN", value: "oldsecret000000", isSecret: true },
+        ]);
+        // Populate s1's memoized scrub cache.
+        expect(s1.getAppSecretValuesForScrubbing("xconn-rotate")).toContain(
+          "oldsecret000000",
+        );
+
+        // A second connection rotates the secret within the same frozen
+        // millisecond: the fingerprint stays identical, but PRAGMA data_version
+        // bumps and must invalidate s1's cache on the very next read.
+        s2.setAppEnvVars("xconn-rotate", [
+          { key: "API_TOKEN", value: "newsecret111111", isSecret: true },
+        ]);
+        const after = s1.getAppSecretValuesForScrubbing("xconn-rotate");
+        expect(after).toContain("newsecret111111");
+        expect(after).not.toContain("oldsecret000000");
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      s1.close();
+      s2.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("memoizes session version against data_version and refreshes instantly after bump", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-session-"));
     const dbFile = path.join(tmpDir, "registry.db");

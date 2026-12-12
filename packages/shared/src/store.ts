@@ -340,7 +340,7 @@ export class RegistryStore {
     null;
   private readonly appSecretScrubCache = new Map<
     string,
-    { fingerprint: string; value: string[] }
+    { fingerprint: string; dataVersion: number; value: string[] }
   >();
   private telemetryWriteVersion = 0;
   private lastExpireStaleApprovalsAtMs = 0;
@@ -1510,6 +1510,10 @@ export class RegistryStore {
       throw err;
     }
 
+    // Evict immediately: a same-millisecond rotation would leave an identical
+    // COUNT/MAX(updated_at) fingerprint but must never serve stale secrets.
+    this.appSecretScrubCache.delete(slug);
+
     return this.listAppEnvVars(slug);
   }
 
@@ -1518,7 +1522,11 @@ export class RegistryStore {
     const res = this.stmt(
       "DELETE FROM app_env_vars WHERE app_slug = ? AND key = ?",
     ).run(slug, safeKey);
-    return Number(res.changes) > 0;
+    const deleted = Number(res.changes) > 0;
+    if (deleted) {
+      this.appSecretScrubCache.delete(slug);
+    }
+    return deleted;
   }
 
   /** Returns configured env variable names without decrypting values. */
@@ -1544,7 +1552,11 @@ export class RegistryStore {
     const res = this.stmt(
       "UPDATE app_env_vars SET is_secret = ?, updated_at = ? WHERE app_slug = ? AND key = ?",
     ).run(isSecret ? 1 : 0, now, slug, safeKey);
-    return Number(res.changes) > 0;
+    const updated = Number(res.changes) > 0;
+    if (updated) {
+      this.appSecretScrubCache.delete(slug);
+    }
+    return updated;
   }
 
   /** Returns masked env metadata safe for Dashboard and MCP responses (never plaintext). */
@@ -1584,14 +1596,22 @@ export class RegistryStore {
    * so logs, exec output, inspect output, and build logs never leak app secrets.
    */
   getAppSecretValuesForScrubbing(slug: string): string[] {
-    // Memoize the expensive decrypt pass keyed on (slug, COUNT(*), MAX(updated_at))
-    // so any env add/update/delete invalidates the memo on the very next call.
+    // Memoize the expensive decrypt pass keyed on (slug, COUNT(*), MAX(updated_at),
+    // PRAGMA data_version) so any env add/update/delete invalidates the memo on the
+    // very next call. `PRAGMA data_version` covers external-connection mutations;
+    // the timestamp/count fingerprint alone misses same-millisecond rotations, so
+    // every same-connection env mutation also evicts the slug explicitly.
     const fingerprintRow = this.stmt(
       "SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), '') AS max_updated_at FROM app_env_vars WHERE app_slug = ?",
     ).get(slug) as { cnt: number; max_updated_at: string };
     const fingerprint = `${Number(fingerprintRow.cnt)}:${fingerprintRow.max_updated_at}`;
+    const dataVersion = this.getDataVersion();
     const cached = this.appSecretScrubCache.get(slug);
-    if (cached && cached.fingerprint === fingerprint) {
+    if (
+      cached &&
+      cached.fingerprint === fingerprint &&
+      cached.dataVersion === dataVersion
+    ) {
       return cached.value;
     }
     const rows = this.stmt(
@@ -1622,7 +1642,7 @@ export class RegistryStore {
       }
     }
     const value = collectScrubbableSecretValues(entries);
-    this.appSecretScrubCache.set(slug, { fingerprint, value });
+    this.appSecretScrubCache.set(slug, { fingerprint, dataVersion, value });
     return value;
   }
 

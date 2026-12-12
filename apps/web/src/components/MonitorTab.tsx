@@ -182,6 +182,19 @@ const InteractiveAreaChart = memo(function InteractiveAreaChart({
   const fmt =
     formatValue ?? ((v: number) => `${Math.round(v * 10) / 10}${unit}`);
 
+  const cancelPendingHoverRaf = useCallback(() => {
+    if (hoverRafRef.current !== null) {
+      cancelAnimationFrame(hoverRafRef.current);
+      hoverRafRef.current = null;
+    }
+    pendingPointerRef.current = null;
+  }, []);
+
+  // Cancel any pending hover rAF on unmount. Must stay above any early return
+  // so hook order never changes when a mounted chart switches between empty and
+  // populated series.
+  useEffect(() => cancelPendingHoverRaf, [cancelPendingHoverRaf]);
+
   if (primary.points.length === 0) {
     return (
       <div className="flex h-[132px] items-center justify-center rounded-md border border-dashed border-line bg-well px-4 text-center text-xs text-subtle">
@@ -241,17 +254,6 @@ const InteractiveAreaChart = memo(function InteractiveAreaChart({
       setHoverSourceIdx(null);
     }
   };
-
-  const cancelPendingHoverRaf = useCallback(() => {
-    if (hoverRafRef.current !== null) {
-      cancelAnimationFrame(hoverRafRef.current);
-      hoverRafRef.current = null;
-    }
-    pendingPointerRef.current = null;
-  }, []);
-
-  // Cancel any pending hover rAF on unmount.
-  useEffect(() => cancelPendingHoverRaf, [cancelPendingHoverRaf]);
 
   const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
     // Store the latest pointer position and schedule at most one hover update

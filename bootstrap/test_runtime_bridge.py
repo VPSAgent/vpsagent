@@ -6267,8 +6267,11 @@ sys.exit(0)
         self.assertIn("not running yet", str(ctx.exception))
         self.assertEqual(seen_calls, [["network", "connect", "vpsagent-demo-net_app_net", "vpsagent-caddy"]])
 
-        # BuildKit env vars are set in sanitized subprocess env
-        env = rb._sanitized_subprocess_env()
+        # BuildKit env vars are only set in sanitized subprocess env when explicitly enabled
+        env_default = rb._sanitized_subprocess_env()
+        self.assertNotIn("DOCKER_BUILDKIT", env_default)
+        self.assertNotIn("COMPOSE_DOCKER_CLI_BUILD", env_default)
+        env = rb._sanitized_subprocess_env(enable_buildkit=True)
         self.assertEqual(env.get("DOCKER_BUILDKIT"), "1")
         self.assertEqual(env.get("COMPOSE_DOCKER_CLI_BUILD"), "1")
 
@@ -6488,27 +6491,58 @@ sys.exit(0)
 
     def test_auto_dockerfiles_cache_pip_and_prune_nextjs_cache(self) -> None:
         with tempfile.TemporaryDirectory(dir=self.tmp) as tmp:
-            # Python with requirements.txt only
+            # 1. Self-contained requirements.txt -> layer-cached COPY requirements.txt before COPY . .
             py_req = os.path.join(tmp, "py-req")
             os.makedirs(py_req)
-            Path(os.path.join(py_req, "requirements.txt")).write_text("fastapi\nuvicorn\n", encoding="utf-8")
+            Path(os.path.join(py_req, "requirements.txt")).write_text(
+                "fastapi\nuvicorn\n# comment referencing ./dev.txt\n", encoding="utf-8"
+            )
             Path(os.path.join(py_req, "main.py")).write_text("app = None\n", encoding="utf-8")
             req_info = rb._inspect_cloned_repo(py_req, "https://github.com/acme/py-req", "main", "abc", "auto")
             req_df = req_info["generatedDockerfile"]
             self.assertIn("COPY requirements.txt ./\n", req_df)
+            self.assertIn("--mount=type=cache,id=pip,target=/root/.cache/pip", req_df)
             self.assertLess(req_df.index("pip install -r requirements.txt"), req_df.index("COPY . ."))
 
-            # Python with pyproject.toml only
+            # 2. requirements.txt referencing -r requirements/base.txt -> COPY . . before pip install
+            py_nested = os.path.join(tmp, "py-nested")
+            os.makedirs(py_nested)
+            Path(os.path.join(py_nested, "requirements.txt")).write_text(
+                "-r requirements/base.txt\ngunicorn\n", encoding="utf-8"
+            )
+            Path(os.path.join(py_nested, "app.py")).write_text("app = None\n", encoding="utf-8")
+            nested_info = rb._inspect_cloned_repo(py_nested, "https://github.com/acme/py-nested", "main", "abc2", "auto")
+            nested_df = nested_info["generatedDockerfile"]
+            self.assertNotIn("COPY requirements.txt ./", nested_df)
+            self.assertIn("--mount=type=cache,id=pip,target=/root/.cache/pip", nested_df)
+            self.assertLess(nested_df.index("COPY . ."), nested_df.index("pip install -r requirements.txt"))
+
+            # 2b. requirements.txt with editable/local references (-e ., ../shared, file:...) -> COPY . . first
+            for idx, bad_req in enumerate(("-e .\n", "../shared_pkg\n", "pkg @ file:///tmp/pkg.whl\n")):
+                py_local = os.path.join(tmp, f"py-local-{idx}")
+                os.makedirs(py_local)
+                Path(os.path.join(py_local, "requirements.txt")).write_text(bad_req, encoding="utf-8")
+                local_df = rb._inspect_cloned_repo(
+                    py_local, "https://github.com/acme/py-local", "main", "abc3", "auto"
+                )["generatedDockerfile"]
+                self.assertLess(
+                    local_df.index("COPY . ."),
+                    local_df.index("pip install -r requirements.txt"),
+                    msg=f"Expected COPY . . before pip install for {bad_req!r}:\n{local_df}",
+                )
+
+            # 3. Python with pyproject.toml only -> COPY . . before pip install . (for src/ layouts)
             py_proj = os.path.join(tmp, "py-proj")
             os.makedirs(py_proj)
             Path(os.path.join(py_proj, "pyproject.toml")).write_text("[project]\nname='demo'\n", encoding="utf-8")
             Path(os.path.join(py_proj, "app.py")).write_text("print('hi')\n", encoding="utf-8")
             proj_info = rb._inspect_cloned_repo(py_proj, "https://github.com/acme/py-proj", "main", "def", "auto")
             proj_df = proj_info["generatedDockerfile"]
-            self.assertIn("COPY pyproject.toml ./\n", proj_df)
-            self.assertLess(proj_df.index("pip install ."), proj_df.index("COPY . ."))
+            self.assertNotIn("COPY pyproject.toml ./", proj_df)
+            self.assertIn("--mount=type=cache,id=pip,target=/root/.cache/pip", proj_df)
+            self.assertLess(proj_df.index("COPY . ."), proj_df.index("pip install ."))
 
-            # Next.js prunes .next/cache in build step
+            # 4. Next.js prunes .next/cache in build step
             next_dir = os.path.join(tmp, "next-cache")
             os.makedirs(next_dir)
             Path(os.path.join(next_dir, "package.json")).write_text(
@@ -6571,7 +6605,7 @@ sys.exit(0)
         finally:
             svc.close()
 
-    def test_core_compose_up_prunes_dangling_images_and_container_limits_present(self) -> None:
+    def test_core_compose_up_removes_only_superseded_core_image_and_limits_present(self) -> None:
         from unittest import mock
 
         vpsagent_root = os.path.join(self.tmp, "core-root")
@@ -6587,17 +6621,43 @@ sys.exit(0)
             runtime_token="prune-test-token-1234",
         )
         try:
-            prune_calls: list[list[str]] = []
+            docker_calls: list[list[str]] = []
+            inspect_seq = ["sha256:core-old-111", "sha256:core-new-222"]
 
             def fake_run_docker(args: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-                prune_calls.append(list(args))
-                return subprocess.CompletedProcess(["docker", *args], 1, stdout="", stderr="unsupported")
+                docker_calls.append(list(args))
+                if args[:2] == ["image", "inspect"]:
+                    out = inspect_seq.pop(0) if inspect_seq else ""
+                    return subprocess.CompletedProcess(["docker", *args], 0, stdout=out + "\n", stderr="")
+                return subprocess.CompletedProcess(["docker", *args], 0, stdout="", stderr="")
 
-            with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["docker"], 0, stdout="", stderr="")), \
+            with mock.patch.object(svc, "_host_has_buildx", return_value=True), \
+                 mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["docker"], 0, stdout="", stderr="")) as sub_run, \
                  mock.patch.object(svc, "_run_docker", side_effect=fake_run_docker):
                 proc = svc._run_core_compose_up(self.tmp)
             self.assertEqual(proc.returncode, 0)
-            self.assertEqual(prune_calls, [["image", "prune", "-f"]])
+            self.assertEqual(
+                docker_calls,
+                [
+                    ["image", "inspect", "--format", "{{.Id}}", "vpsagent/core:local"],
+                    ["image", "inspect", "--format", "{{.Id}}", "vpsagent/core:local"],
+                    ["image", "rm", "sha256:core-old-111"],
+                ],
+            )
+            self.assertNotIn(["image", "prune", "-f"], docker_calls)
+            self.assertEqual(sub_run.call_args.kwargs["env"].get("DOCKER_BUILDKIT"), "1")
+
+            # Unchanged image ID must NOT remove the image
+            docker_calls.clear()
+            inspect_seq = ["sha256:core-same", "sha256:core-same"]
+            with mock.patch.object(svc, "_host_has_buildx", return_value=False), \
+                 mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["docker"], 0, stdout="", stderr="")) as sub_run_nobx, \
+                 mock.patch.object(svc, "_run_docker", side_effect=fake_run_docker):
+                proc2 = svc._run_core_compose_up(self.tmp)
+            self.assertEqual(proc2.returncode, 0)
+            self.assertFalse(any(c[:2] == ["image", "rm"] for c in docker_calls))
+            self.assertNotIn("DOCKER_BUILDKIT", sub_run_nobx.call_args.kwargs["env"])
+            self.assertNotIn("COMPOSE_DOCKER_CLI_BUILD", sub_run_nobx.call_args.kwargs["env"])
         finally:
             svc.close()
 
@@ -6612,6 +6672,292 @@ sys.exit(0)
         self.assertIn('mem_limit: "256m"', compose_text)
         self.assertIn("pids_limit: 128", compose_text)
         self.assertEqual(compose_text.count("interval: 60s"), 2)
+
+    def test_no_buildx_fallback_skips_buildkit_env_and_cache_mounts(self) -> None:
+        nb_dir = tempfile.mkdtemp(dir=self.tmp)
+        git_py = os.path.join(nb_dir, "nb_git.py")
+        Path(git_py).write_text(
+            """import os, sys
+args = sys.argv[1:]
+if "clone" in args:
+    dst = args[-1]
+    os.makedirs(dst, exist_ok=True)
+    with open(os.path.join(dst, "requirements.txt"), "w", encoding="utf-8") as fh:
+        fh.write("fastapi\\n")
+    with open(os.path.join(dst, "main.py"), "w", encoding="utf-8") as fh:
+        fh.write("app = None\\n")
+    sys.exit(0)
+if "rev-parse" in args:
+    print("0123456789abcdef0123456789abcdef01234567")
+    print("main")
+    sys.exit(0)
+sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+        git_sh = os.path.join(nb_dir, "nb-git")
+        Path(git_sh).write_text(
+            f'#!/usr/bin/env sh\nexec "{sys.executable}" "{git_py}" "$@"\n',
+            encoding="utf-8",
+        )
+        os.chmod(git_sh, 0o755)
+
+        seen_file = os.path.join(nb_dir, "docker-seen.json")
+        buildx_calls_file = os.path.join(nb_dir, "buildx-calls.log")
+        docker_py = os.path.join(nb_dir, "nb_docker.py")
+        Path(docker_py).write_text(
+            f"""import json, os, sys
+args = sys.argv[1:]
+if args == ["buildx", "version"]:
+    with open({buildx_calls_file!r}, "a", encoding="utf-8") as fh:
+        fh.write("buildx\\n")
+    sys.stderr.write("docker: 'buildx' is not a docker command.\\n")
+    sys.exit(1)
+if args[:1] == ["build"]:
+    df = args[args.index("-f") + 1]
+    with open({seen_file!r}, "w", encoding="utf-8") as fh:
+        json.dump({{
+            "DOCKER_BUILDKIT": os.environ.get("DOCKER_BUILDKIT"),
+            "COMPOSE_DOCKER_CLI_BUILD": os.environ.get("COMPOSE_DOCKER_CLI_BUILD"),
+            "dockerfile": open(df, encoding="utf-8").read(),
+        }}, fh)
+    sys.exit(0)
+sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+        docker_sh = os.path.join(nb_dir, "nb-docker")
+        Path(docker_sh).write_text(
+            f'#!/usr/bin/env sh\nexec "{sys.executable}" "{docker_py}" "$@"\n',
+            encoding="utf-8",
+        )
+        os.chmod(docker_sh, 0o755)
+
+        svc = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=self.caddy_dir,
+            caddy_container="vpsagent-caddy",
+            docker_bin=docker_sh,
+            git_bin=git_sh,
+            runtime_token="nobx-token-123456",
+            dns_resolver=lambda _host, _port: ["140.82.121.4"],
+        )
+        try:
+            self.assertFalse(svc._host_has_buildx())
+            self.assertFalse(svc._host_has_buildx())
+            self.assertEqual(len(Path(buildx_calls_file).read_text(encoding="utf-8").splitlines()), 1)
+
+            built = svc.build_git(
+                {
+                    "slug": "nobx-py",
+                    "gitRepoUrl": "https://github.com/acme/nobx-py",
+                    "dockerfilePath": "auto",
+                }
+            )
+            self.assertTrue(built["ok"])
+            captured = json.loads(Path(seen_file).read_text(encoding="utf-8"))
+            self.assertIsNone(captured["DOCKER_BUILDKIT"])
+            self.assertIsNone(captured["COMPOSE_DOCKER_CLI_BUILD"])
+            self.assertNotIn("--mount=type=cache", captured["dockerfile"])
+        finally:
+            svc.close()
+
+    def test_inspect_workload_id_matching_and_speculative_failure_fallback(self) -> None:
+        from unittest import mock
+
+        svc = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=self.caddy_dir,
+            caddy_container="vpsagent-caddy",
+            runtime_token="inspect-spec-token-1234",
+        )
+        try:
+            # (a) Mismatched container ID during replacement is NOT reused
+            calls: list[list[str]] = []
+
+            def fake_docker_mismatch(args: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+                calls.append(list(args))
+                if args[:1] == ["ps"]:
+                    return subprocess.CompletedProcess(["docker", *args], 0, stdout="newcid123456\n", stderr="")
+                if args == ["inspect", "vpsagent-app-swap-app"]:
+                    return subprocess.CompletedProcess(
+                        ["docker", *args],
+                        0,
+                        stdout=json.dumps([
+                            {
+                                "Id": "oldcid9999990000000000000000000000000000000000000000000000000000",
+                                "Name": "/vpsagent-app-swap-app",
+                                "State": {"Status": "exited", "Running": False, "ExitCode": 1},
+                                "HostConfig": {},
+                                "Config": {"Image": "old:img"},
+                                "NetworkSettings": {"Networks": {}},
+                            }
+                        ]),
+                        stderr="",
+                    )
+                if args == ["inspect", "newcid123456"]:
+                    return subprocess.CompletedProcess(
+                        ["docker", *args],
+                        0,
+                        stdout=json.dumps([
+                            {
+                                "Id": "newcid1234560000000000000000000000000000000000000000000000000000",
+                                "Name": "/vpsagent-app-swap-app",
+                                "State": {"Status": "running", "Running": True, "ExitCode": 0},
+                                "HostConfig": {},
+                                "Config": {"Image": "new:img"},
+                                "NetworkSettings": {"Networks": {"vpsagent-swap-app_app_net": {"IPAddress": "172.18.0.5"}}},
+                            }
+                        ]),
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(["docker", *args], 1, stdout="", stderr="")
+
+            with mock.patch.object(svc, "_run_docker", side_effect=fake_docker_mismatch):
+                res = svc.inspect_workload({"slug": "swap-app", "probeHttp": False}, timeout_budget_s=5.0)
+            self.assertEqual(res["status"], "running")
+            self.assertEqual(res["containers"][0]["id"], "newcid123456")
+            self.assertIn(["inspect", "newcid123456"], calls)
+
+            # (b) Speculative primary lookup failure/timeout does NOT abort authoritative ID inspection
+            calls.clear()
+
+            def fake_docker_spec_fail(args: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+                calls.append(list(args))
+                if args[:1] == ["ps"]:
+                    return subprocess.CompletedProcess(["docker", *args], 0, stdout="authcid12345\n", stderr="")
+                if args == ["inspect", "vpsagent-app-spec-app"]:
+                    raise rb.BridgeRequestError(504, "speculative timeout")
+                if args == ["inspect", "authcid12345"]:
+                    return subprocess.CompletedProcess(
+                        ["docker", *args],
+                        0,
+                        stdout=json.dumps([
+                            {
+                                "Id": "authcid123450000000000000000000000000000000000000000000000000000",
+                                "Name": "/vpsagent-app-spec-app",
+                                "State": {"Status": "running", "Running": True, "ExitCode": 0},
+                                "HostConfig": {},
+                                "Config": {"Image": "auth:img"},
+                                "NetworkSettings": {"Networks": {"vpsagent-spec-app_app_net": {"IPAddress": "172.18.0.6"}}},
+                            }
+                        ]),
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(["docker", *args], 1, stdout="", stderr="")
+
+            with mock.patch.object(svc, "_run_docker", side_effect=fake_docker_spec_fail):
+                res2 = svc.inspect_workload({"slug": "spec-app", "probeHttp": False}, timeout_budget_s=5.0)
+            self.assertEqual(res2["status"], "running")
+            self.assertEqual(res2["containers"][0]["id"], "authcid12345")
+            self.assertIn(["inspect", "authcid12345"], calls)
+
+            # (c) Worker-queue saturation honors absolute deadline and skips expired subprocesses
+            release_pool = threading.Event()
+            blockers = [svc._io_pool.submit(release_pool.wait, 2.0) for _ in range(4)]
+            queued_calls: list[list[str]] = []
+            try:
+                with mock.patch.object(
+                    svc,
+                    "_run_docker",
+                    side_effect=lambda args, **_kw: queued_calls.append(list(args))
+                    or subprocess.CompletedProcess(["docker", *args], 0, stdout="", stderr=""),
+                ):
+                    with self.assertRaises(rb.BridgeRequestError) as qctx:
+                        svc.inspect_workload({"slug": "queue-app", "probeHttp": False}, timeout_budget_s=0.1)
+                self.assertEqual(qctx.exception.status_code, 504)
+            finally:
+                release_pool.set()
+                for b in blockers:
+                    b.result(timeout=2.0)
+            self.assertEqual(queued_calls, [])
+        finally:
+            svc.close()
+
+    def test_check_readiness_rechecks_companion_health_before_cached_ip_200(self) -> None:
+        from unittest import mock
+
+        probe_calls = {"count": 0}
+        inspect_calls = {"count": 0}
+
+        class _CachedIpHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                probe_calls["count"] += 1
+                code = 503 if probe_calls["count"] <= 2 else 200
+                self.send_response(code)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CachedIpHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        svc = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=self.caddy_dir,
+            caddy_container="vpsagent-caddy",
+            runtime_token="companion-health-token-123",
+        )
+        try:
+            def fake_docker(args: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+                if args[:1] == ["ps"]:
+                    return subprocess.CompletedProcess(["docker", *args], 0, stdout="appcid111\npgcid222\n", stderr="")
+                if args[:1] == ["inspect"]:
+                    if "appcid111" not in args or "pgcid222" not in args:
+                        return subprocess.CompletedProcess(["docker", *args], 1, stdout="", stderr="")
+                    inspect_calls["count"] += 1
+                    pg_health = "healthy" if inspect_calls["count"] == 1 else "unhealthy"
+                    return subprocess.CompletedProcess(
+                        ["docker", *args],
+                        0,
+                        stdout=json.dumps([
+                            {
+                                "Id": "appcid1110000000000000000000000000000000000000000000000000000000",
+                                "Name": "/vpsagent-app-comp-app",
+                                "State": {"Status": "running", "Running": True, "ExitCode": 0},
+                                "HostConfig": {},
+                                "Config": {"Image": "app:latest"},
+                                "NetworkSettings": {"Networks": {"vpsagent-comp-app_app_net": {"IPAddress": "127.0.0.1"}}},
+                            },
+                            {
+                                "Id": "pgcid22200000000000000000000000000000000000000000000000000000000",
+                                "Name": "/vpsagent-comp-app-postgres-1",
+                                "State": {
+                                    "Status": "running",
+                                    "Running": True,
+                                    "ExitCode": 0,
+                                    "Health": {"Status": pg_health},
+                                },
+                                "HostConfig": {},
+                                "Config": {"Image": "postgres:16"},
+                                "NetworkSettings": {"Networks": {"vpsagent-comp-app_app_net": {"IPAddress": "172.18.0.9"}}},
+                            },
+                        ]),
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(["docker", *args], 1, stdout="", stderr="")
+
+            with mock.patch.object(svc, "_run_docker", side_effect=fake_docker):
+                res = svc.check_readiness(
+                    {
+                        "slug": "comp-app",
+                        "internalPort": port,
+                        "probeHttp": True,
+                        "timeoutSeconds": 3.0,
+                        "pollIntervalMs": 20,
+                    }
+                )
+            self.assertFalse(res["ready"])
+            self.assertIn("unhealthy=true", res["reason"])
+            # Attempt 1 inspected, attempt 2 used cached IP (503 -> no inspect), attempt 3 got 200 and re-inspected
+            self.assertEqual(inspect_calls["count"], 2)
+        finally:
+            svc.close()
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

@@ -24,7 +24,12 @@ from __future__ import annotations
 
 import argparse
 import base64
-from concurrent.futures import ALL_COMPLETED, ThreadPoolExecutor, wait as wait_futures
+from concurrent.futures import (
+    ALL_COMPLETED,
+    ThreadPoolExecutor,
+    TimeoutError as FuturesTimeoutError,
+    wait as wait_futures,
+)
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import errno
@@ -43,6 +48,7 @@ except ImportError:  # pragma: no cover - non-POSIX
     pwd = None  # type: ignore[assignment]
 import re
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -819,22 +825,120 @@ def _detect_dockerfile_exposed_port(dockerfile_text: str) -> int:
     return 8080
 
 
-def _build_node_install_lines(pkg_manager: str) -> list[str]:
+_LOCAL_ARCHIVE_RE = re.compile(
+    r"\.(?:whl|tar\.gz|tgz|tar\.bz2|tar\.xz|zip)(?:$|[;#\s])", re.IGNORECASE
+)
+_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+
+
+def _token_references_local_path(token: str) -> bool:
+    t = token.strip()
+    if not t:
+        return False
+    low = t.lower()
+    if "file:" in low:
+        return True
+    if t in (".", "..") or t.startswith(("./", "../", "/", "~/")):
+        return True
+    if "\\" in t:
+        return True
+    target = t.split("@", 1)[1].strip() if "@" in t else t
+    target_low = target.lower()
+    if (
+        "file:" in target_low
+        or target in (".", "..")
+        or target.startswith(("./", "../", "/", "~/"))
+    ):
+        return True
+    has_url_scheme = bool(_URL_SCHEME_RE.match(target))
+    if "/" in target and not has_url_scheme:
+        return True
+    if _LOCAL_ARCHIVE_RE.search(target) and not has_url_scheme:
+        return True
+    return False
+
+
+def _is_self_contained_requirements_txt(req_text: str) -> bool:
+    """Return True only when requirements.txt has no local includes, constraints, editables, or path refs."""
+    joined = re.sub(r"\\\r?\n", " ", req_text)
+    for raw_line in joined.splitlines():
+        cleaned = re.sub(r"(?:^|\s)#.*$", "", raw_line).strip()
+        if not cleaned:
+            continue
+        try:
+            tokens = shlex.split(cleaned)
+        except ValueError:
+            return False
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            low = tok.lower()
+            if (
+                tok == "-r"
+                or tok.startswith("-r")
+                or tok == "--requirement"
+                or low.startswith("--requirement=")
+                or tok == "-c"
+                or tok.startswith("-c")
+                or tok == "--constraint"
+                or low.startswith("--constraint=")
+                or tok == "-e"
+                or tok.startswith("-e")
+                or tok == "--editable"
+                or low.startswith("--editable=")
+            ):
+                return False
+            if tok in ("-f", "--find-links"):
+                if idx + 1 >= len(tokens):
+                    return False
+                next_val = tokens[idx + 1]
+                if not next_val.lower().startswith(("http://", "https://")):
+                    return False
+                idx += 2
+                continue
+            if low.startswith(("-f", "--find-links=")):
+                val = tok.split("=", 1)[1] if "=" in tok else tok[2:]
+                if not val.lower().startswith(("http://", "https://")):
+                    return False
+            if "=" in tok and tok.startswith("--"):
+                _, opt_val = tok.split("=", 1)
+                if _token_references_local_path(opt_val):
+                    return False
+            elif _token_references_local_path(tok):
+                return False
+            idx += 1
+    return True
+
+
+def _build_node_install_lines(
+    pkg_manager: str, *, use_buildkit_cache: bool = True
+) -> list[str]:
     if pkg_manager == "pnpm":
+        mount = (
+            "--mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store "
+            if use_buildkit_cache
+            else ""
+        )
         return [
             "RUN corepack enable",
             "COPY package.json pnpm-lock.yaml* ./",
-            "RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store pnpm install --frozen-lockfile || pnpm install",
+            f"RUN {mount}pnpm install --frozen-lockfile || pnpm install",
         ]
     if pkg_manager == "yarn":
+        mount = (
+            "--mount=type=cache,id=yarn,target=/usr/local/share/.cache/yarn "
+            if use_buildkit_cache
+            else ""
+        )
         return [
             "RUN corepack enable",
             "COPY package.json yarn.lock* ./",
-            "RUN --mount=type=cache,id=yarn,target=/usr/local/share/.cache/yarn yarn install --frozen-lockfile || yarn install",
+            f"RUN {mount}yarn install --frozen-lockfile || yarn install",
         ]
+    mount = "--mount=type=cache,id=npm,target=/root/.npm " if use_buildkit_cache else ""
     return [
         "COPY package.json package-lock.json* ./",
-        "RUN --mount=type=cache,id=npm,target=/root/.npm if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi",
+        f"RUN {mount}if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi",
     ]
 
 
@@ -845,6 +949,8 @@ def _inspect_cloned_repo(
     commit_sha: str | None,
     dockerfile_rel: str,
     build_arg_keys: list[str] | None = None,
+    *,
+    use_buildkit_cache: bool = True,
 ) -> dict[str, Any]:
     """
     Safely inspects a cloned public repository (strictly no symlink escapes, bounded reads,
@@ -954,7 +1060,9 @@ def _inspect_cloned_repo(
             pkg_manager = "npm"
             run_prefix = "npm run"
 
-        install_lines = _build_node_install_lines(pkg_manager)
+        install_lines = _build_node_install_lines(
+            pkg_manager, use_buildkit_cache=use_buildkit_cache
+        )
 
         if "next" in deps:
             build_cmd = f"{run_prefix} build" if "build" in scripts else "npx next build"
@@ -1148,20 +1256,32 @@ def _inspect_cloned_repo(
             "ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PORT=8000",
             "RUN useradd --create-home --uid 10001 appuser",
         ]
+        pip_mount = (
+            "--mount=type=cache,id=pip,target=/root/.cache/pip "
+            if use_buildkit_cache
+            else ""
+        )
         if req_text:
-            py_lines.extend(
-                [
-                    "COPY requirements.txt ./",
-                    "RUN --mount=type=cache,id=pip,target=/root/.cache/pip pip install -r requirements.txt",
-                    "COPY . .",
-                ]
-            )
+            if _is_self_contained_requirements_txt(req_text):
+                py_lines.extend(
+                    [
+                        "COPY requirements.txt ./",
+                        f"RUN {pip_mount}pip install -r requirements.txt",
+                        "COPY . .",
+                    ]
+                )
+            else:
+                py_lines.extend(
+                    [
+                        "COPY . .",
+                        f"RUN {pip_mount}pip install -r requirements.txt",
+                    ]
+                )
         elif pyproject_text:
             py_lines.extend(
                 [
-                    "COPY pyproject.toml ./",
-                    "RUN --mount=type=cache,id=pip,target=/root/.cache/pip pip install .",
                     "COPY . .",
+                    f"RUN {pip_mount}pip install .",
                 ]
             )
         else:
@@ -1632,7 +1752,9 @@ def _probe_container_http(
                 pass
 
 
-def _sanitized_subprocess_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+def _sanitized_subprocess_env(
+    extra: dict[str, str] | None = None, *, enable_buildkit: bool = False
+) -> dict[str, str]:
     """Never inherit core secrets from systemd EnvironmentFile into docker/git subprocesses."""
     allowlist = [
         "PATH",
@@ -1648,8 +1770,9 @@ def _sanitized_subprocess_env(extra: dict[str, str] | None = None) -> dict[str, 
     if sys.platform == "win32":
         allowlist.extend(["SYSTEMROOT", "PATHEXT", "COMSPEC", "TEMP", "TMP"])
     env = {k: os.environ[k] for k in allowlist if k in os.environ}
-    env.setdefault("DOCKER_BUILDKIT", "1")
-    env.setdefault("COMPOSE_DOCKER_CLI_BUILD", "1")
+    if enable_buildkit:
+        env.setdefault("DOCKER_BUILDKIT", "1")
+        env.setdefault("COMPOSE_DOCKER_CLI_BUILD", "1")
     if extra:
         env.update(extra)
     return env
@@ -4198,6 +4321,8 @@ class RuntimeService:
         self._perf_lock = threading.Lock()
         self._perf_cache: tuple[float, dict[str, Any]] | None = None
         self._perf_cache_ttl_s = 5.0
+        self._buildx_lock = threading.Lock()
+        self._has_buildx_cache: bool | None = None
         self._io_pool = ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="vpsagent-io"
         )
@@ -4710,6 +4835,33 @@ class RuntimeService:
             raise BridgeRequestError(502, redact_secrets(detail))
         return proc
 
+    def _host_has_buildx(self) -> bool:
+        """Check once whether host Docker has Buildx so BuildKit is only forced when supported."""
+        with self._buildx_lock:
+            cached = self._has_buildx_cache
+        if cached is not None:
+            return cached
+        has_buildx = False
+        try:
+            proc = subprocess.run(
+                [self.docker_bin, "buildx", "version"],
+                shell=False,
+                env=_sanitized_subprocess_env(),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+            has_buildx = proc.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            has_buildx = False
+        with self._buildx_lock:
+            if self._has_buildx_cache is None:
+                self._has_buildx_cache = has_buildx
+            return self._has_buildx_cache
+
     def _run_docker(
         self,
         args: list[str],
@@ -4718,12 +4870,28 @@ class RuntimeService:
         check: bool = True,
         cwd: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        is_build_cmd = bool(
+            args
+            and (
+                args[0] == "build"
+                or (
+                    args[0] == "compose"
+                    and any(a in ("build", "--build") for a in args)
+                )
+            )
+        )
+        extra_env = (
+            {"DOCKER_BUILDKIT": "1", "COMPOSE_DOCKER_CLI_BUILD": "1"}
+            if is_build_cmd and self._host_has_buildx()
+            else None
+        )
         return self._run_cmd(
             [self.docker_bin, *args],
             label="Docker",
             timeout=timeout,
             check=check,
             cwd=cwd,
+            extra_env=extra_env,
         )
 
     def _run_git(
@@ -5333,6 +5501,7 @@ class RuntimeService:
                     commit_sha,
                     dockerfile_rel,
                     build_arg_keys=list(build_args.keys()),
+                    use_buildkit_cache=self._host_has_buildx(),
                 )
                 real_clone_dir = os.path.realpath(clone_dir)
                 used_auto_dockerfile = False
@@ -6713,9 +6882,29 @@ class RuntimeService:
                     caddy_domains = []
 
         primary_name = f"vpsagent-app-{slug}"
-        initial_budget = _budget(15.0)
+
+        def _remaining_wait() -> float | None:
+            if deadline is None:
+                return None
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise BridgeRequestError(504, "Readiness timeout budget exhausted.")
+            return rem
+
+        def _run_docker_with_deadline(
+            args: list[str], default_s: float = 15.0
+        ) -> subprocess.CompletedProcess[str]:
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise BridgeRequestError(504, "Readiness timeout budget exhausted.")
+                cmd_timeout = min(default_s, rem)
+            else:
+                cmd_timeout = default_s
+            return self._run_docker(args, timeout=cmd_timeout, check=False)
+
         ps_fut = self._io_pool.submit(
-            self._run_docker,
+            _run_docker_with_deadline,
             [
                 "ps",
                 "-a",
@@ -6724,54 +6913,100 @@ class RuntimeService:
                 "--format",
                 "{{.ID}}",
             ],
-            timeout=initial_budget,
-            check=False,
         )
         primary_inspect_fut = self._io_pool.submit(
-            self._run_docker,
+            _run_docker_with_deadline,
             ["inspect", primary_name],
-            timeout=initial_budget,
-            check=False,
         )
-        ps_proc = ps_fut.result()
-        primary_inspect_proc = primary_inspect_fut.result()
+        try:
+            ps_proc = ps_fut.result(timeout=_remaining_wait())
+        except FuturesTimeoutError as exc:
+            ps_fut.cancel()
+            primary_inspect_fut.cancel()
+            raise BridgeRequestError(504, "Readiness timeout budget exhausted.") from exc
+        except Exception:
+            primary_inspect_fut.cancel()
+            raise
 
-        targets: list[str] = []
+        listed_ids: list[str] = []
         if ps_proc.returncode == 0 and ps_proc.stdout.strip():
             seen_ids: set[str] = set()
             for raw_line in ps_proc.stdout.splitlines():
                 cid = raw_line.strip()
                 if cid and cid not in seen_ids:
                     seen_ids.add(cid)
-                    targets.append(cid)
-                    if len(targets) >= 4:
+                    listed_ids.append(cid)
+                    if len(listed_ids) >= 4:
                         break
 
         inspect_proc: subprocess.CompletedProcess[str] | None = None
-        if primary_inspect_proc.returncode == 0 and primary_inspect_proc.stdout.strip():
+        if len(listed_ids) > 1:
+            primary_inspect_fut.cancel()
+        else:
+            primary_inspect_proc: subprocess.CompletedProcess[str] | None = None
             try:
-                parsed_primary = json.loads(primary_inspect_proc.stdout)
-            except json.JSONDecodeError:
-                parsed_primary = []
-            if (
-                isinstance(parsed_primary, list)
-                and len(parsed_primary) == 1
-                and isinstance(parsed_primary[0], dict)
-            ):
-                item_id = str(parsed_primary[0].get("Id") or "")
-                item_name = str(parsed_primary[0].get("Name") or "").lstrip("/")
-                if not targets or (
-                    len(targets) == 1
-                    and (
-                        item_name == primary_name
-                        or (targets[0] and item_id.startswith(targets[0]))
-                    )
+                primary_inspect_proc = primary_inspect_fut.result(
+                    timeout=_remaining_wait()
+                )
+            except FuturesTimeoutError as exc:
+                primary_inspect_fut.cancel()
+                if not listed_ids or (
+                    deadline is not None and deadline - time.monotonic() <= 0
                 ):
-                    inspect_proc = primary_inspect_proc
+                    raise BridgeRequestError(
+                        504, "Readiness timeout budget exhausted."
+                    ) from exc
+            except BridgeRequestError:
+                primary_inspect_fut.cancel()
+                if not listed_ids or (
+                    deadline is not None and deadline - time.monotonic() <= 0
+                ):
+                    raise
+            except (OSError, subprocess.SubprocessError):
+                primary_inspect_fut.cancel()
+                if not listed_ids or (
+                    deadline is not None and deadline - time.monotonic() <= 0
+                ):
+                    raise
+
+            if (
+                primary_inspect_proc is not None
+                and primary_inspect_proc.returncode == 0
+                and primary_inspect_proc.stdout.strip()
+            ):
+                try:
+                    parsed_primary = json.loads(primary_inspect_proc.stdout)
+                except json.JSONDecodeError:
+                    parsed_primary = []
+                if (
+                    isinstance(parsed_primary, list)
+                    and len(parsed_primary) == 1
+                    and isinstance(parsed_primary[0], dict)
+                ):
+                    item_id = str(parsed_primary[0].get("Id") or "").strip()
+                    item_name = str(parsed_primary[0].get("Name") or "").lstrip("/")
+                    if listed_ids:
+                        listed_id = listed_ids[0]
+                        if (
+                            item_id
+                            and listed_id
+                            and (
+                                item_id.startswith(listed_id)
+                                or listed_id.startswith(item_id)
+                            )
+                        ):
+                            inspect_proc = primary_inspect_proc
+                    elif item_name == primary_name:
+                        inspect_proc = primary_inspect_proc
+            elif (
+                not listed_ids
+                and primary_inspect_proc is not None
+                and primary_inspect_proc.returncode != 0
+            ):
+                inspect_proc = primary_inspect_proc
 
         if inspect_proc is None:
-            if not targets:
-                targets = [primary_name]
+            targets = listed_ids if listed_ids else [primary_name]
             inspect_proc = self._run_docker(
                 ["inspect", *targets], timeout=_budget(15.0), check=False
             )
@@ -7157,6 +7392,19 @@ class RuntimeService:
                         probe_path,
                         timeout_s=min(DEFAULT_PROBE_TIMEOUT_S, max(0.05, remaining_before)),
                     )
+                    code = (
+                        last_probe.get("statusCode")
+                        if isinstance(last_probe, dict)
+                        else None
+                    )
+                    probe_ok = bool(
+                        isinstance(last_probe, dict)
+                        and last_probe.get("attempted")
+                        and (
+                            last_probe.get("ok")
+                            or (isinstance(code, int) and 100 <= code < 500)
+                        )
+                    )
                     conn_err = (
                         isinstance(last_probe, dict)
                         and last_probe.get("attempted")
@@ -7164,7 +7412,13 @@ class RuntimeService:
                         and bool(last_probe.get("error"))
                     )
                     rem_mid = deadline - time.monotonic()
-                    if conn_err and rem_mid > 0.05:
+                    if probe_ok:
+                        if rem_mid <= 0:
+                            raise BridgeRequestError(
+                                504, "Readiness timeout budget exhausted."
+                            )
+                        _run_inspect(rem_mid)
+                    elif conn_err and rem_mid > 0.05:
                         _run_inspect(rem_mid)
                 else:
                     _run_inspect(remaining_before)
@@ -10392,6 +10646,19 @@ class RuntimeService:
         except OSError:
             pass
 
+    def _inspect_core_image_id(self) -> str | None:
+        try:
+            proc = self._run_docker(
+                ["image", "inspect", "--format", "{{.Id}}", "vpsagent/core:local"],
+                timeout=15,
+                check=False,
+            )
+        except (BridgeRequestError, OSError, subprocess.SubprocessError):
+            return None
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip().splitlines()[0].strip() or None
+        return None
+
     def _run_core_compose_up(
         self,
         source_dir: str,
@@ -10405,6 +10672,16 @@ class RuntimeService:
             raise RuntimeError(
                 f"Core stack files not found in {self.vpsagent_root} (expected docker-compose.yml and .env)."
             )
+        old_image_id = self._inspect_core_image_id() if log_output else None
+        compose_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("DOCKER_BUILDKIT", "COMPOSE_DOCKER_CLI_BUILD")
+        }
+        compose_env["VPSAGENT_REPO_DIR"] = source_dir
+        if self._host_has_buildx():
+            compose_env["DOCKER_BUILDKIT"] = "1"
+            compose_env["COMPOSE_DOCKER_CLI_BUILD"] = "1"
         proc = subprocess.run(
             [
                 self.docker_bin,
@@ -10423,12 +10700,7 @@ class RuntimeService:
             text=True,
             timeout=timeout,
             check=False,
-            env={
-                **os.environ,
-                "VPSAGENT_REPO_DIR": source_dir,
-                "DOCKER_BUILDKIT": "1",
-                "COMPOSE_DOCKER_CLI_BUILD": "1",
-            },
+            env=compose_env,
         )
         if log_output:
             combined_out = (
@@ -10437,11 +10709,15 @@ class RuntimeService:
             for line in combined_out[-40:]:
                 if line.strip():
                     self._append_update_log(line)
-        if proc.returncode == 0 and log_output:
-            try:
-                self._run_docker(["image", "prune", "-f"], timeout=30, check=False)
-            except (BridgeRequestError, OSError, subprocess.SubprocessError):
-                pass
+        if proc.returncode == 0 and log_output and old_image_id:
+            new_image_id = self._inspect_core_image_id()
+            if new_image_id and new_image_id != old_image_id:
+                try:
+                    self._run_docker(
+                        ["image", "rm", old_image_id], timeout=30, check=False
+                    )
+                except (BridgeRequestError, OSError, subprocess.SubprocessError):
+                    pass
         return proc
 
     def _install_bridge_script_if_changed(

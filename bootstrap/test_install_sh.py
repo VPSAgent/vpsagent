@@ -279,6 +279,72 @@ start_core_stack
         self.assertIn("DOCKER_BUILDKIT=1\n", bk_text)
         self.assertIn("COMPOSE_DOCKER_CLI_BUILD=1\n", bk_text)
 
+    def test_ensure_docker_requires_and_installs_missing_buildx(self) -> None:
+        bin_dir = Path(self.tmp) / "bin-buildx"
+        bin_dir.mkdir()
+        apt_log = Path(self.tmp) / "buildx-apt.log"
+        buildx_flag = Path(self.tmp) / "buildx-installed"
+        fail_apt_flag = Path(self.tmp) / "buildx-apt-fail"
+
+        (bin_dir / "apt-get").write_text(
+            f"""#!/usr/bin/env bash
+echo "$*" >> "{apt_log}"
+if [[ -f "{fail_apt_flag}" && "$1" == "install" ]]; then
+  exit 1
+fi
+if [[ "$1" == "install" && "$*" == *"docker-buildx-plugin"* ]]; then
+  touch "{buildx_flag}"
+fi
+exit 0
+""",
+            encoding="utf-8",
+        )
+        os.chmod(bin_dir / "apt-get", 0o755)
+
+        (bin_dir / "docker").write_text(
+            f"""#!/usr/bin/env bash
+if [[ "$1" == "compose" && "$2" == "version" ]]; then
+  exit 0
+fi
+if [[ "$1" == "buildx" && "$2" == "version" ]]; then
+  [[ -f "{buildx_flag}" ]]
+  exit $?
+fi
+exit 0
+""",
+            encoding="utf-8",
+        )
+        os.chmod(bin_dir / "docker", 0o755)
+
+        script = f"""
+set -euo pipefail
+export PATH="{bin_dir}:$PATH"
+export VPSAGENT_INSTALL_LIBRARY_ONLY=true
+source "{INSTALL_SH}"
+ensure_docker
+"""
+        # 1. Missing buildx triggers apt-get install -y docker-buildx-plugin and succeeds
+        proc_install = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+        self.assertEqual(proc_install.returncode, 0, msg=proc_install.stderr)
+        self.assertEqual(
+            apt_log.read_text(encoding="utf-8").splitlines(),
+            ["update -y", "install -y docker-buildx-plugin"],
+        )
+
+        # 2. When buildx is already installed, apt-get is not called again
+        apt_log.unlink()
+        proc_present = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+        self.assertEqual(proc_present.returncode, 0, msg=proc_present.stderr)
+        self.assertFalse(apt_log.exists())
+        self.assertIn("Buildx already installed", proc_present.stdout)
+
+        # 3. Missing buildx when apt-get install fails exits non-zero with clear error
+        buildx_flag.unlink()
+        fail_apt_flag.write_text("1", encoding="utf-8")
+        proc_fail = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+        self.assertNotEqual(proc_fail.returncode, 0)
+        self.assertIn("Docker Buildx", proc_fail.stderr)
+
     def test_tailscale_install_configures_serve_banner_and_never_leaks_authkey(
         self,
     ) -> None:

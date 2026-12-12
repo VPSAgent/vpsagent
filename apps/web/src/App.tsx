@@ -190,6 +190,7 @@ export function App() {
   // window skips the duplicate list fetch. Explicit refreshes and mutations
   // reset it (see refreshApprovals / refreshAuditOnly).
   const approvalsFreshAtRef = useRef(0);
+  const appsFreshAtRef = useRef(0);
 
   const handleResourceDisplayChange = useCallback(
     (mode: ResourceDisplayMode) => {
@@ -254,6 +255,7 @@ export function App() {
       const ov = await api.getOverview();
       setOverview(ov);
       recordOverviewSample(ov);
+      appsFreshAtRef.current = Date.now();
     } catch (err) {
       setConnectError(
         err instanceof Error ? err.message : "Could not reach your server.",
@@ -333,22 +335,20 @@ export function App() {
     setLoading(true);
     setConnectError(null);
     try {
-      const sessionPromise = api.getSession();
-      // Fire the overview request concurrently with the session check instead
-      // of waiting for it. When the session is not claimed/authenticated the
-      // resulting 401 is discarded so it never flashes an error banner.
-      const overviewPromise = sessionPromise.then((sess) =>
-        api.getOverview().catch((err) => {
-          if (!sess.claimed || !sess.authenticated) return null;
-          throw err;
-        }),
-      );
-      const [sess, ov] = await Promise.all([sessionPromise, overviewPromise]);
+      // Commit the authenticated session independently of Overview so an
+      // Overview/bridge outage never locks out Settings, Approvals, or Monitor.
+      const sess = await api.getSession();
       setSession(sess);
       if (sess.claimed && sess.authenticated) {
-        if (ov) {
+        try {
+          const ov = await api.getOverview();
           setOverview(ov);
           recordOverviewSample(ov);
+          appsFreshAtRef.current = Date.now();
+        } catch (ovErr) {
+          setConnectError(
+            ovErr instanceof Error ? ovErr.message : "Could not reach your server.",
+          );
         }
         // Keep the update-status check off the critical first-paint path.
         scheduleIdleTask(() => {
@@ -360,6 +360,7 @@ export function App() {
             });
         }, 150);
       } else {
+        appsFreshAtRef.current = 0;
         loadedTabsRef.current = {
           gitCredentials: false,
           keys: false,
@@ -378,17 +379,31 @@ export function App() {
     void loadInitial();
   }, [loadInitial]);
 
-  // Lazily fetch tab-specific data the first time a tab is opened
+  // Lazily fetch tab-specific data and keep the app registry fresh when
+  // navigating to Apps (since Overview's light metrics poll omits apps).
   useEffect(() => {
     if (!session?.claimed || !session.authenticated) return;
-    if (tab === "apps" && !loadedTabsRef.current.gitCredentials) {
-      loadedTabsRef.current.gitCredentials = true;
-      void api
-        .listGitCredentials()
-        .then((res) => setGitCredentials(res.credentials))
-        .catch(() => {
-          loadedTabsRef.current.gitCredentials = false;
-        });
+    if (tab === "apps") {
+      if (!loadedTabsRef.current.gitCredentials) {
+        loadedTabsRef.current.gitCredentials = true;
+        void api
+          .listGitCredentials()
+          .then((res) => setGitCredentials(res.credentials))
+          .catch(() => {
+            loadedTabsRef.current.gitCredentials = false;
+          });
+      }
+      if (Date.now() - appsFreshAtRef.current >= 4_000) {
+        void api
+          .listApps()
+          .then((res) => {
+            appsFreshAtRef.current = Date.now();
+            setOverview((prev) => (prev ? { ...prev, apps: res.apps } : prev));
+          })
+          .catch(() => {
+            // Non-fatal; existing registry state remains visible.
+          });
+      }
     } else if (tab === "keys" && !loadedTabsRef.current.keys) {
       loadedTabsRef.current.keys = true;
       // Skip the git-credentials fetch when the Apps tab already loaded them;
@@ -421,12 +436,14 @@ export function App() {
     ) {
       return;
     }
-    // Light poll: only metrics/disk/telemetry/insights/pendingApprovals are
-    // consumed, so the cheaper /api/metrics?light=1 endpoint is used and the
-    // app registry in `overview.apps` is never overwritten (a light response
-    // may not carry it).
+    // Light poll: metrics/disk/telemetry/insights/pendingApprovals refresh
+    // every 10s via /api/metrics?light=1, while the app registry refreshes at
+    // a lower cadence (every 3rd poll = 30s) so agent deployments still appear
+    // on Overview without fetching full approvals/apps on every 10s tick.
     let timer: number | null = null;
+    let pollCount = 0;
     const poll = () => {
+      pollCount += 1;
       void api
         .getMetrics({ light: true })
         .then((sample) => {
@@ -447,6 +464,17 @@ export function App() {
         .catch(() => {
           // Ignore background poll errors; manual refresh surfaces connectivity issues.
         });
+      if (pollCount % 3 === 0) {
+        void api
+          .listApps()
+          .then((res) => {
+            appsFreshAtRef.current = Date.now();
+            setOverview((prev) => (prev ? { ...prev, apps: res.apps } : prev));
+          })
+          .catch(() => {
+            // Non-fatal; next tick or Apps tab entry will retry.
+          });
+      }
     };
     const start = () => {
       if (timer !== null || document.hidden) return;

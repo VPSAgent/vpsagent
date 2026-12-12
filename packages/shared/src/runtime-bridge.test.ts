@@ -1174,4 +1174,124 @@ describe("HttpRuntimeBridgeClient streaming backups", () => {
       await new Promise<void>((resolve) => mockServer.close(() => resolve()));
     }
   });
+
+  it("does not fire the idle timeout while the stream is paused for backpressure, and errors the stream (never EOF) on a mid-stream stall", async () => {
+    const idleTimeoutMs = 300;
+    const firstChunk = Buffer.alloc(16 * 1024, 1);
+    let serverClosed = false;
+    const mockServer = http.createServer((req, res) => {
+      expect(req.url).toBe("/v1/apps/backup");
+      res.writeHead(200, {
+        "content-type": "application/gzip",
+        "x-vpsagent-backup-filename": "stall-me.tar.gz",
+      });
+      // Send one chunk, then stall forever (never end the response).
+      res.write(firstChunk);
+      res.on("close", () => {
+        serverClosed = true;
+      });
+    });
+    await new Promise<void>((resolve) =>
+      mockServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const port = (mockServer.address() as AddressInfo).port;
+    const client = new HttpRuntimeBridgeClient({
+      baseUrl: `http://127.0.0.1:${port}`,
+    });
+    try {
+      const result = await client.downloadAppBackupStream("my-app", {
+        idleTimeoutMs,
+      });
+      // The first chunk enqueues and immediately pauses the socket for
+      // backpressure while no consumer reads. The idle clock must NOT tick
+      // during that pause: staying unread well past the idle timeout must
+      // leave the stream unerrored.
+      await new Promise((r) => setTimeout(r, idleTimeoutMs * 3));
+      const reader = result.stream.getReader();
+      const first = await reader.read();
+      expect(first.done).toBe(false);
+      expect(Buffer.from(first.value!).equals(firstChunk)).toBe(true);
+
+      // Now the consumer reads, the socket resumes, and the stalled upstream
+      // makes no progress: the idle timeout must fire and ERROR the Web
+      // stream rather than close it with a truncated-looking EOF.
+      await expect(reader.read()).rejects.toMatchObject({
+        name: "RuntimeBridgeError",
+        statusCode: 504,
+      });
+      // The failed transfer must tear the underlying socket down.
+      const deadline = Date.now() + 2000;
+      while (!serverClosed && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(serverClosed).toBe(true);
+    } finally {
+      client.close();
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+    }
+  });
+
+  it("forwards the upstream content-length and completes cleanly when the transfer finishes in time", async () => {
+    const payload = Buffer.alloc(64 * 1024, 9);
+    const mockServer = http.createServer((req, res) => {
+      expect(req.url).toBe("/v1/apps/backup");
+      res.writeHead(200, {
+        "content-type": "application/gzip",
+        "x-vpsagent-backup-filename": "sized.tar.gz",
+        "content-length": String(payload.length),
+      });
+      res.end(payload);
+    });
+    await new Promise<void>((resolve) =>
+      mockServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const port = (mockServer.address() as AddressInfo).port;
+    const client = new HttpRuntimeBridgeClient({
+      baseUrl: `http://127.0.0.1:${port}`,
+    });
+    try {
+      const result = await client.downloadAppBackupStream("my-app", {
+        idleTimeoutMs: 5_000,
+      });
+      expect(result.contentLength).toBe(payload.length);
+      const chunks: Uint8Array[] = [];
+      const reader = result.stream.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+      }
+      const total = chunks.reduce((n, c) => n + c.byteLength, 0);
+      expect(total).toBe(payload.length);
+    } finally {
+      client.close();
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+    }
+  });
+
+  it("omits contentLength when the bridge does not send a valid integer content-length", async () => {
+    const mockServer = http.createServer((req, res) => {
+      res.writeHead(200, {
+        "content-type": "application/gzip",
+        "x-vpsagent-backup-filename": "chunked.tar.gz",
+      });
+      res.end(Buffer.alloc(1024, 3));
+    });
+    await new Promise<void>((resolve) =>
+      mockServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const port = (mockServer.address() as AddressInfo).port;
+    const client = new HttpRuntimeBridgeClient({
+      baseUrl: `http://127.0.0.1:${port}`,
+    });
+    try {
+      const result = await client.downloadAppBackupStream("my-app", {
+        idleTimeoutMs: 5_000,
+      });
+      expect(result.contentLength).toBeUndefined();
+    } finally {
+      client.close();
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+    }
+  });
 });

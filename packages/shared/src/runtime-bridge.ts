@@ -189,6 +189,8 @@ export interface RuntimeBinaryDownloadResult {
 export interface RuntimeStreamedBinaryDownloadResult {
   filename: string;
   contentType: string;
+  /** Upstream `Content-Length` in bytes when the bridge sent a valid non-negative integer. */
+  contentLength?: number | undefined;
   stream: ReadableStream<Uint8Array>;
 }
 
@@ -742,9 +744,11 @@ export interface RuntimeBridge {
   /** Streaming variants (same 100 MB cap); keep RAM flat instead of buffering the archive. */
   downloadAppBackupStream?(
     slug: string,
+    options?: { idleTimeoutMs?: number | undefined },
   ): Promise<RuntimeStreamedBinaryDownloadResult>;
   downloadCoreBackupStream?(options?: {
     includeAppData?: boolean | undefined;
+    idleTimeoutMs?: number | undefined;
   }): Promise<RuntimeStreamedBinaryDownloadResult>;
 }
 
@@ -1694,21 +1698,25 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
 
   async downloadAppBackupStream(
     slug: string,
+    options?: { idleTimeoutMs?: number },
   ): Promise<RuntimeStreamedBinaryDownloadResult> {
     const safeSlug = validateAppSlug(slug);
     return this.requestBinaryStream("POST", "/v1/apps/backup", {
       slug: safeSlug,
-    }, 180_000);
+    }, 180_000, undefined, options?.idleTimeoutMs);
   }
 
   async downloadCoreBackupStream(options?: {
     includeAppData?: boolean | undefined;
+    idleTimeoutMs?: number | undefined;
   }): Promise<RuntimeStreamedBinaryDownloadResult> {
     return this.requestBinaryStream(
       "POST",
       "/v1/core/backup",
       { includeAppData: Boolean(options?.includeAppData) },
       240_000,
+      undefined,
+      options?.idleTimeoutMs,
     );
   }
 
@@ -2066,6 +2074,13 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
    * out) and pipes the body through a Web ReadableStream with backpressure and
    * the same `maxBytes` cap, so backup RAM stays flat (~64 KB) instead of
    * buffering the whole archive. Cancelling the stream destroys the socket.
+   *
+   * `timeoutMs` only guards archive generation (until response headers
+   * arrive); the body transfer is guarded by a progress-based `idleTimeoutMs`
+   * (default 60s) that resets on every chunk and is paused while the socket is
+   * paused for downstream backpressure. Any timeout or upstream truncation
+   * errors the Web stream instead of closing it, so a truncated archive can
+   * never look like a completed download.
    */
   private async requestBinaryStream(
     method: "POST",
@@ -2073,6 +2088,7 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
     body: Record<string, unknown>,
     timeoutMs: number,
     maxBytes = 100 * 1024 * 1024,
+    idleTimeoutMs = 60_000,
   ): Promise<RuntimeStreamedBinaryDownloadResult> {
     const payload = JSON.stringify(body);
     const headers: Record<string, string> = {
@@ -2110,8 +2126,9 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       const succeed = (value: RuntimeStreamedBinaryDownloadResult) => {
         if (settled) return;
         settled = true;
-        // Keep the timer armed: it guards the transfer itself and is cleared
-        // by the stream's end/error/cancel handlers.
+        // The header deadline is cleared once response headers arrive; the
+        // body transfer is guarded by the stream's own progress-based idle
+        // timer instead.
         resolve(value);
       };
 
@@ -2169,20 +2186,80 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
           typeof res.headers["content-type"] === "string"
             ? res.headers["content-type"]
             : "application/gzip";
+        const rawContentLength = Array.isArray(
+          res.headers["content-length"],
+        )
+          ? res.headers["content-length"][0]
+          : res.headers["content-length"];
+        const parsedContentLength = /^\d+$/.test(String(rawContentLength ?? ""))
+          ? Number(rawContentLength)
+          : NaN;
+        const contentLength = Number.isSafeInteger(parsedContentLength)
+          ? parsedContentLength
+          : undefined;
+
+        // The header deadline has served its purpose: archive generation
+        // finished and headers arrived. From here on, progress (not wall
+        // clock) guards the transfer so a slow consumer download cannot be
+        // killed by the generation deadline.
+        clearTimeout(timer);
 
         let streamDone = false;
+        let errored = false;
+        let streamController:
+          | ReadableStreamDefaultController<Uint8Array>
+          | undefined;
+        let idleTimer: NodeJS.Timeout | undefined;
+
+        const clearIdleTimer = () => {
+          if (idleTimer !== undefined) {
+            clearTimeout(idleTimer);
+            idleTimer = undefined;
+          }
+        };
         const finishStream = () => {
           streamDone = true;
-          clearTimeout(timer);
+          clearIdleTimer();
+        };
+        // Progress-based idle timeout: reset on every chunk, paused while
+        // the socket is paused for downstream backpressure, and fired as a
+        // stream ERROR (never a normal close) so a truncated archive can
+        // never masquerade as a completed download.
+        const armIdleTimer = () => {
+          if (streamDone || idleTimeoutMs <= 0) return;
+          clearIdleTimer();
+          idleTimer = setTimeout(() => {
+            if (streamDone) return;
+            errored = true;
+            const timeoutErr = new RuntimeBridgeError(
+              504,
+              `Host runtime bridge streaming stalled for ${idleTimeoutMs}ms without progress.`,
+            );
+            // Error the Web stream FIRST so the consumer observes a stream
+            // failure rather than a silent EOF, then tear the transfer down.
+            try {
+              streamController?.error(timeoutErr);
+            } catch {
+              // Already errored or closed; nothing to do.
+            }
+            finishStream();
+            req?.destroy();
+            res.destroy();
+          }, idleTimeoutMs);
+          idleTimer.unref();
         };
 
         const stream = new ReadableStream<Uint8Array>({
           start(controller) {
+            streamController = controller;
             let totalBytes = 0;
             res.on("data", (chunk: Buffer) => {
               if (streamDone) return;
+              // Progress resets the idle deadline.
+              armIdleTimer();
               totalBytes += chunk.length;
               if (totalBytes > maxBytes) {
+                errored = true;
                 finishStream();
                 res.destroy();
                 controller.error(
@@ -2200,13 +2277,16 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
                   chunk.byteLength,
                 ),
               );
-              // Backpressure: pause the socket until the consumer reads again.
+              // Backpressure: pause the socket until the consumer reads
+              // again. The idle clock must not tick while paused.
               if ((controller.desiredSize ?? 1) <= 0) {
+                clearIdleTimer();
                 res.pause();
               }
             });
             res.on("error", (err) => {
               if (streamDone) return;
+              errored = true;
               finishStream();
               controller.error(
                 new RuntimeBridgeError(
@@ -2216,16 +2296,33 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
               );
             });
             res.on("end", () => {
-              if (streamDone) return;
+              if (streamDone || errored) return;
               finishStream();
-              try {
-                controller.close();
-              } catch {
-                // Already errored or closed; nothing to do.
+              if (res.complete) {
+                try {
+                  controller.close();
+                } catch {
+                  // Already errored or closed; nothing to do.
+                }
+              } else {
+                // Truncated upstream body: never deliver a normal EOF.
+                errored = true;
+                try {
+                  controller.error(
+                    new RuntimeBridgeError(
+                      502,
+                      "Runtime bridge stream ended before the full archive was received.",
+                    ),
+                  );
+                } catch {
+                  // Already errored or closed; nothing to do.
+                }
               }
             });
           },
           pull() {
+            if (streamDone) return;
+            armIdleTimer();
             res.resume();
           },
           cancel() {
@@ -2234,7 +2331,10 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
           },
         });
 
-        succeed({ filename, contentType, stream });
+        // Guard the body transfer even before the first chunk arrives.
+        armIdleTimer();
+
+        succeed({ filename, contentType, contentLength, stream });
       };
 
       if (this.socketPath) {

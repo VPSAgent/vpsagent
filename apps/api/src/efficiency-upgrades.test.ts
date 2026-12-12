@@ -1,10 +1,13 @@
 import fs from "node:fs";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { serve } from "@hono/node-server";
 import {
   RegistryStore,
   type AppRecord,
+  RuntimeBridgeError,
   type RuntimeBridge,
 } from "@vpsagent/shared";
 import { createVpsAgentApp } from "./app.js";
@@ -363,6 +366,152 @@ describe("Streaming backup endpoints", () => {
       );
       expect(await res.text()).toBe("core-bytes");
     } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("returns a 502 error (never a fake 200 empty body) when the bridge stream errors before its first chunk", async () => {
+    const { bridge } = createCountingBridge();
+    (bridge as unknown as Record<string, unknown>).downloadAppBackupStream =
+      async () => ({
+        filename: "boom.tar.gz",
+        contentType: "application/gzip",
+        stream: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.error(
+              new RuntimeBridgeError(
+                502,
+                "Bridge stream failed before producing any data.",
+              ),
+            );
+          },
+        }),
+      });
+
+    const { tmp, store, app, claimToken } = createHarness(bridge);
+    try {
+      seedApp(store, "demo");
+      const cookie = await claimOwnerSession(app, store, claimToken);
+
+      const res = await app.request(
+        "https://vps.example.com/api/apps/demo/backup",
+        ownerPost(cookie),
+      );
+      // The pre-read turns a stream that dies before its first chunk into a
+      // proper error status instead of `200` with `Content-Length: 0`.
+      expect(res.status).toBe(502);
+      const body = (await res.json()) as { error: string };
+      expect(body.error).toContain("Bridge stream failed");
+      expect(res.headers.get("x-vpsagent-backup-filename")).toBeNull();
+
+      // No audit event may claim a completed download.
+      const audits = store.listAuditEvents({ limit: 5 });
+      expect(
+        audits.some((a) => a.action === "app.backup_downloaded"),
+      ).toBe(false);
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("forwards contentLength as the response content-length and surfaces mid-stream failures as body errors, not clean EOF", async () => {
+    const { bridge } = createCountingBridge();
+    const firstChunk = new Uint8Array(16 * 1024).fill(7);
+    let pulls = 0;
+    (bridge as unknown as Record<string, unknown>).downloadAppBackupStream =
+      async () => ({
+        filename: "partial.tar.gz",
+        contentType: "application/gzip",
+        contentLength: 64 * 1024,
+        stream: new ReadableStream<Uint8Array>({
+          pull(controller) {
+            pulls += 1;
+            if (pulls === 1) {
+              controller.enqueue(firstChunk);
+            } else {
+              controller.error(
+                new RuntimeBridgeError(
+                  504,
+                  "Bridge stream stalled mid-transfer.",
+                ),
+              );
+            }
+          },
+        }),
+      });
+
+    const { tmp, store, app, claimToken } = createHarness(bridge);
+    try {
+      seedApp(store, "demo");
+      const cookie = await claimOwnerSession(app, store, claimToken);
+
+      const res = await app.request(
+        "https://vps.example.com/api/apps/demo/backup",
+        ownerPost(cookie),
+      );
+      // The first chunk was produced, so the download response starts as 200
+      // with the full declared length; the mid-stream failure must then make
+      // the body read error (a content-length mismatch), never resolve as a
+      // complete-looking EOF.
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-length")).toBe(String(64 * 1024));
+      await expect(res.arrayBuffer()).rejects.toThrow(/stalled mid-transfer/);
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("serves the 502 error (not 200 Content-Length: 0) over a real @hono/node-server loopback when the stream errors before its first chunk", async () => {
+    const { bridge } = createCountingBridge();
+    (bridge as unknown as Record<string, unknown>).downloadAppBackupStream =
+      async () => ({
+        filename: "boom.tar.gz",
+        contentType: "application/gzip",
+        stream: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.error(
+              new RuntimeBridgeError(
+                502,
+                "Bridge stream failed before producing any data.",
+              ),
+            );
+          },
+        }),
+      });
+
+    const { tmp, store, app, claimToken } = createHarness(bridge);
+    const server = serve({
+      fetch: app.fetch,
+      port: 0,
+      hostname: "127.0.0.1",
+    });
+    try {
+      seedApp(store, "demo");
+      const cookie = await claimOwnerSession(app, store, claimToken);
+      const port = (server.address() as AddressInfo).port;
+
+      const res = await fetch(`http://127.0.0.1:${port}/api/apps/demo/backup`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: `http://127.0.0.1:${port}`,
+          cookie,
+        },
+      });
+      // Through the real node server the client must see the error status,
+      // never a valid-looking `200` with `Content-Length: 0`.
+      expect(res.status).toBe(502);
+      const body = (await res.json()) as { error: string };
+      expect(body.error).toContain("Bridge stream failed");
+    } finally {
+      const closed = new Promise<void>((resolve) =>
+        server.close(() => resolve()),
+      );
+      server.closeAllConnections();
+      await closed;
       store.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
