@@ -38,13 +38,13 @@ export const AppCard = memo(function AppCard({
   onOpen,
 }: {
   app: AppRecord;
-  onOpen: () => void;
+  onOpen: (slug: string) => void;
 }) {
   const failing = app.status === "error";
   return (
     <button
       type="button"
-      onClick={onOpen}
+      onClick={() => onOpen(app.slug)}
       className={`group w-full text-left rounded-lg border bg-surface px-4 py-3.5 transition-colors hover:bg-surface-2 cursor-pointer ${
         failing ? "border-bad-line" : "border-line hover:border-line-strong"
       }`}

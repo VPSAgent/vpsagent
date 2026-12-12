@@ -209,6 +209,76 @@ start_core_stack
         self.assertIn(f"VPSAGENT_REPO_DIR={home_checkout}\n", docker_call)
         self.assertIn("up -d --build", docker_call)
 
+    def test_apt_prereq_deduplication_and_buildkit_env(self) -> None:
+        bin_dir = Path(self.tmp) / "bin-dedup"
+        bin_dir.mkdir()
+        apt_log = Path(self.tmp) / "apt-calls.log"
+        dpkg_flag = Path(self.tmp) / "dpkg-installed"
+        docker_env_log = Path(self.tmp) / "docker-buildkit.log"
+
+        (bin_dir / "apt-get").write_text(
+            f"""#!/usr/bin/env bash
+echo "$*" >> "{apt_log}"
+if [[ "$1" == "install" && "$*" == *"ca-certificates"* ]]; then
+  touch "{dpkg_flag}"
+fi
+exit 0
+""",
+            encoding="utf-8",
+        )
+        os.chmod(bin_dir / "apt-get", 0o755)
+
+        (bin_dir / "dpkg").write_text(
+            f"""#!/usr/bin/env bash
+if [[ "$1" == "-s" ]]; then
+  [[ -f "{dpkg_flag}" ]]
+  exit $?
+fi
+if [[ "$1" == "--print-architecture" ]]; then
+  echo "amd64"
+  exit 0
+fi
+exit 0
+""",
+            encoding="utf-8",
+        )
+        os.chmod(bin_dir / "dpkg", 0o755)
+
+        (bin_dir / "docker").write_text(
+            f"""#!/usr/bin/env bash
+if [[ "$1" == "network" && "$2" == "inspect" ]]; then
+  exit 0
+fi
+printf 'DOCKER_BUILDKIT=%s\\nCOMPOSE_DOCKER_CLI_BUILD=%s\\n' "${{DOCKER_BUILDKIT:-}}" "${{COMPOSE_DOCKER_CLI_BUILD:-}}" > "{docker_env_log}"
+exit 0
+""",
+            encoding="utf-8",
+        )
+        os.chmod(bin_dir / "docker", 0o755)
+
+        vpsagent_root = Path(self.tmp) / "vpsagent-bk"
+        vpsagent_root.mkdir(parents=True)
+        (vpsagent_root / ".env").write_text("VPSAGENT_RUNTIME_TOKEN=tok\n", encoding="utf-8")
+        (vpsagent_root / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+
+        script = f"""
+set -euo pipefail
+export PATH="{bin_dir}:$PATH"
+export VPSAGENT_ROOT="{vpsagent_root}"
+export VPSAGENT_INSTALL_LIBRARY_ONLY=true
+source "{INSTALL_SH}"
+ensure_base_apt_prereqs
+ensure_base_apt_prereqs
+start_core_stack
+"""
+        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        apt_lines = apt_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(apt_lines, ["update -y", "install -y ca-certificates curl gnupg"])
+        bk_text = docker_env_log.read_text(encoding="utf-8")
+        self.assertIn("DOCKER_BUILDKIT=1\n", bk_text)
+        self.assertIn("COMPOSE_DOCKER_CLI_BUILD=1\n", bk_text)
+
     def test_tailscale_install_configures_serve_banner_and_never_leaks_authkey(
         self,
     ) -> None:
@@ -1017,6 +1087,55 @@ prepare_state_and_secrets
         conflict = self._run_prepare(["--enable-host-admin", "--disable-host-admin"])
         self.assertNotEqual(conflict.returncode, 0)
         self.assertIn("cannot use --enable-host-admin and --disable-host-admin together", conflict.stderr)
+
+
+class TestInstallScriptAptCleanupAndResourceLimits(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="vpsagent-install-cleanup-")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_cleanup_apt_cache_and_main_invocation(self) -> None:
+        bin_dir = Path(self.tmp) / "bin"
+        bin_dir.mkdir()
+        apt_log = Path(self.tmp) / "apt-calls.log"
+        lists_dir = Path(self.tmp) / "apt-lists"
+        lists_dir.mkdir()
+        (lists_dir / "archive.ubuntu.com_Packages").write_text("pkgdata", encoding="utf-8")
+        (lists_dir / "partial").mkdir()
+        (lists_dir / "partial" / "tmp").write_text("part", encoding="utf-8")
+
+        (bin_dir / "apt-get").write_text(
+            f'#!/usr/bin/env bash\necho "$*" >> "{apt_log}"\nexit 0\n',
+            encoding="utf-8",
+        )
+        os.chmod(bin_dir / "apt-get", 0o755)
+
+        script = f"""
+set -euo pipefail
+export PATH="{bin_dir}:$PATH"
+export VPSAGENT_APT_LISTS_DIR="{lists_dir}"
+export VPSAGENT_INSTALL_LIBRARY_ONLY=true
+source "{INSTALL_SH}"
+cleanup_apt_cache
+"""
+        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(apt_log.read_text(encoding="utf-8").splitlines(), ["clean"])
+        self.assertEqual(list(lists_dir.iterdir()), [])
+
+        install_text = INSTALL_SH.read_text(encoding="utf-8")
+        self.assertIn("cleanup_apt_cache", install_text)
+        main_section = install_text.split("main() {", 1)[1]
+        self.assertLess(
+            main_section.index("ensure_tailscale"),
+            main_section.index("cleanup_apt_cache"),
+        )
+        self.assertLess(
+            main_section.index("cleanup_apt_cache"),
+            main_section.index("ensure_swap"),
+        )
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
 import {
   api,
   type ApprovalExecutionReview,
@@ -30,6 +30,22 @@ const STATUS_TEXT: Record<ApprovalRequest["status"], string> = {
 function humanize(action: string): string {
   const words = action.replace(/[_-]+/g, " ").trim();
   return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+/** Cached humanizer so row formatting is memoized per action string. */
+function useHumanizedActions(): (action: string) => string {
+  const cache = useMemo(() => new Map<string, string>(), []);
+  return useCallback(
+    (action: string) => {
+      let label = cache.get(action);
+      if (label === undefined) {
+        label = humanize(action);
+        cache.set(action, label);
+      }
+      return label;
+    },
+    [cache],
+  );
 }
 
 function formatValue(value: unknown): string {
@@ -112,12 +128,54 @@ function RequestDetails({
   );
 }
 
+/**
+ * Activity search box isolated in its own memoized component with local state:
+ * typing re-renders only this small input, never the 100–500 audit rows below.
+ */
+const ActivitySearch = memo(function ActivitySearch({
+  onSubmitQuery,
+  onQueryChange,
+}: {
+  onSubmitQuery: (query: string) => void;
+  onQueryChange?: (query: string) => void;
+}) {
+  const [query, setQuery] = useState("");
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        onSubmitQuery(query);
+      }}
+      className="flex items-center gap-2"
+    >
+      <input
+        type="search"
+        value={query}
+        onChange={(e) => {
+          setQuery(e.target.value);
+          onQueryChange?.(e.target.value);
+        }}
+        placeholder="Search activity"
+        aria-label="Search activity"
+        className="field-input rounded-md px-3 py-1.5 text-xs w-48 sm:w-64"
+      />
+      <button
+        type="submit"
+        className="btn-press rounded-md border border-line-strong px-3 py-1.5 text-xs text-fg-2 hover:bg-fill cursor-pointer"
+      >
+        Search
+      </button>
+    </form>
+  );
+});
+
 interface ApprovalsTabProps {
   approvals: ApprovalRequest[];
   events: AuditEvent[];
   onRefresh: (query?: string) => Promise<void>;
   onSearchAudit?: (query?: string) => Promise<void>;
   onWatchDeployment?: (slug: string, deploymentId: string) => void;
+  onApprovalDecided?: (approval: ApprovalRequest) => void;
 }
 
 export function ApprovalsTab({
@@ -126,11 +184,16 @@ export function ApprovalsTab({
   onRefresh,
   onSearchAudit,
   onWatchDeployment,
+  onApprovalDecided,
 }: ApprovalsTabProps) {
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [searchQuery, setSearchQuery] = useState("");
+  // Live search text lives in the ActivitySearch child; this ref only mirrors
+  // it so a decision refresh can reuse the current query without re-rendering
+  // the audit list on every keystroke.
+  const searchQueryRef = useRef("");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const humanizeAction = useHumanizedActions();
 
   const { pending, resolved } = useMemo(() => {
     const pendingItems: ApprovalRequest[] = [];
@@ -155,6 +218,7 @@ export function ApprovalsTab({
     setBusyId(req.id);
     setError(null);
     setNotice(null);
+    let appliedDecision = false;
     try {
       if (approve) {
         const res = await api.approveRequest(
@@ -163,31 +227,47 @@ export function ApprovalsTab({
           true,
           req.executionReview?.payloadSha256,
         );
+        // Reflect the resolved decision immediately; the background refresh
+        // in `finally` reconciles the full list afterwards.
+        onApprovalDecided?.(res.approval);
+        appliedDecision = true;
         if (res.deployment && onWatchDeployment) {
           onWatchDeployment(res.deployment.slug, res.deployment.id);
           return;
         }
         setNotice(`Approved and done: ${res.summary}`);
       } else {
-        await api.rejectRequest(req.id);
+        const res = await api.rejectRequest(req.id);
+        onApprovalDecided?.(res.approval);
+        appliedDecision = true;
         setNotice("Request rejected.");
       }
     } catch (err) {
+      // Roll back the optimistic decision cleanly.
+      if (appliedDecision) onApprovalDecided?.(req);
       setError(err instanceof Error ? err.message : "That didn’t work.");
     } finally {
-      await onRefresh(searchQuery);
+      await onRefresh(searchQueryRef.current);
       setBusyId(null);
     }
   };
 
-  const handleSearch = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (onSearchAudit) {
-      await onSearchAudit(searchQuery);
-    } else {
-      await onRefresh(searchQuery);
-    }
-  };
+  const handleSearchQueryChange = useCallback((query: string) => {
+    searchQueryRef.current = query;
+  }, []);
+
+  const handleSearchSubmit = useCallback(
+    (query: string) => {
+      void (async () => {
+        if (onSearchAudit) {
+          await onSearchAudit(query);
+        } else {
+          await onRefresh(query);
+        }
+      })();
+    },
+    [onSearchAudit, onRefresh],
+  );
 
   return (
     <div className="space-y-10">
@@ -233,7 +313,7 @@ export function ApprovalsTab({
                           {r.label}
                         </span>
                         <span className="text-faint">·</span>
-                        <span>{humanize(req.action)}</span>
+                        <span>{humanizeAction(req.action)}</span>
                         <span className="text-faint">·</span>
                         <span>
                           from <span className="text-fg-2">{req.requestedBy}</span>
@@ -320,22 +400,10 @@ export function ApprovalsTab({
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-[15px] font-semibold">Activity</h2>
-          <form onSubmit={handleSearch} className="flex items-center gap-2">
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search activity"
-              aria-label="Search activity"
-              className="field-input rounded-md px-3 py-1.5 text-xs w-48 sm:w-64"
-            />
-            <button
-              type="submit"
-              className="btn-press rounded-md border border-line-strong px-3 py-1.5 text-xs text-fg-2 hover:bg-fill cursor-pointer"
-            >
-              Search
-            </button>
-          </form>
+          <ActivitySearch
+            onSubmitQuery={handleSearchSubmit}
+            onQueryChange={handleSearchQueryChange}
+          />
         </div>
 
         {events.length === 0 ? (
@@ -349,7 +417,7 @@ export function ApprovalsTab({
               return (
                 <li
                   key={ev.id}
-                  className="grid grid-cols-[auto_1fr_auto] items-baseline gap-x-4 px-5 py-3 text-xs"
+                  className="cv-auto grid grid-cols-[auto_1fr_auto] items-baseline gap-x-4 px-5 py-3 text-xs"
                 >
                   <span
                     title={formatFullTime(ev.createdAt)}
@@ -362,7 +430,7 @@ export function ApprovalsTab({
                     <p className="mt-0.5 text-subtle">
                       <span className="capitalize">{ev.actor === "agent" ? "AI agent" : ev.actor}</span>
                       {" · "}
-                      {humanize(ev.action)}
+                      {humanizeAction(ev.action)}
                       {ev.targetSlug && (
                         <>
                           {" · "}

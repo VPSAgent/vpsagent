@@ -336,6 +336,14 @@ export class RegistryStore {
   private readonly stmts = new Map<string, StatementSync>();
   private setupStateCache: { dataVersion: number; value: SetupState } | null =
     null;
+  private sessionVersionMemo: { dataVersion: number; value: number } | null =
+    null;
+  private readonly appSecretScrubCache = new Map<
+    string,
+    { fingerprint: string; value: string[] }
+  >();
+  private telemetryWriteVersion = 0;
+  private lastExpireStaleApprovalsAtMs = 0;
   private readonly approvalListeners = new Map<
     string,
     Set<(approval: ApprovalRequest) => void>
@@ -362,8 +370,8 @@ export class RegistryStore {
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec("PRAGMA temp_store = MEMORY;");
-    this.db.exec("PRAGMA cache_size = -2000;");
-    this.db.exec("PRAGMA mmap_size = 0;");
+    this.db.exec("PRAGMA cache_size = -8000;");
+    this.db.exec("PRAGMA mmap_size = 67108864;");
     this.migrate();
   }
 
@@ -865,9 +873,27 @@ export class RegistryStore {
 
   close(): void {
     this.setupStateCache = null;
+    this.sessionVersionMemo = null;
+    this.appSecretScrubCache.clear();
     this.approvalListeners.clear();
     this.stmts.clear();
+    try {
+      // Best-effort query-planner refresh on shutdown; harmless if the DB is
+      // already closed or unhealthy.
+      this.db.exec("PRAGMA optimize;");
+    } catch {
+      // Ignore — shutdown must stay non-throwing.
+    }
     this.db.close();
+  }
+
+  /**
+   * Monotonic counter bumped by every telemetry history write (record + prune)
+   * so cache holders (e.g. TelemetryCollector) can invalidate instantly and
+   * direct `recordTelemetrySample` calls are always visible on the next read.
+   */
+  getTelemetryWriteVersion(): number {
+    return this.telemetryWriteVersion;
   }
 
   /** Subscribes to status updates for a specific approval ID; returns an unsubscribe callback. */
@@ -1157,6 +1183,8 @@ export class RegistryStore {
   deleteApp(slug: string): boolean {
     const res = this.stmt("DELETE FROM apps WHERE slug = ?").run(slug);
     const deleted = Number(res.changes) > 0;
+    // Evict any memoized secret values immediately (RAM + secret hygiene).
+    this.appSecretScrubCache.delete(slug);
     if (deleted) {
       this.pruneOrphanedCompletedDeployments();
     }
@@ -1556,18 +1584,23 @@ export class RegistryStore {
    * so logs, exec output, inspect output, and build logs never leak app secrets.
    */
   getAppSecretValuesForScrubbing(slug: string): string[] {
-    const rows = this.db
-      .prepare(
-        "SELECT key, value_enc, is_secret FROM app_env_vars WHERE app_slug = ?",
-      )
-      .all(slug) as unknown as Array<{
+    // Memoize the expensive decrypt pass keyed on (slug, COUNT(*), MAX(updated_at))
+    // so any env add/update/delete invalidates the memo on the very next call.
+    const fingerprintRow = this.stmt(
+      "SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), '') AS max_updated_at FROM app_env_vars WHERE app_slug = ?",
+    ).get(slug) as { cnt: number; max_updated_at: string };
+    const fingerprint = `${Number(fingerprintRow.cnt)}:${fingerprintRow.max_updated_at}`;
+    const cached = this.appSecretScrubCache.get(slug);
+    if (cached && cached.fingerprint === fingerprint) {
+      return cached.value;
+    }
+    const rows = this.stmt(
+      "SELECT key, value_enc, is_secret FROM app_env_vars WHERE app_slug = ?",
+    ).all(slug) as unknown as Array<{
       key: string;
       value_enc: string;
       is_secret: number;
     }>;
-    if (rows.length === 0) {
-      return [];
-    }
     const entries: Array<{ key: string; value: string; isSecret: boolean }> = [];
     for (const row of rows) {
       const isSecret = row.is_secret === 1;
@@ -1588,7 +1621,9 @@ export class RegistryStore {
         // Skip undecryptable rows gracefully
       }
     }
-    return collectScrubbableSecretValues(entries);
+    const value = collectScrubbableSecretValues(entries);
+    this.appSecretScrubCache.set(slug, { fingerprint, value });
+    return value;
   }
 
   /**
@@ -1857,7 +1892,7 @@ export class RegistryStore {
   peekApprovalExecutionPayload(
     id: string,
   ): { payload: Record<string, unknown>; sha256: string } | null {
-    this.expireStaleApprovals();
+    this.expireStaleApprovalsThrottled();
     const meta = this.stmt(
       "SELECT status, execution_payload_sha256 FROM approval_requests WHERE id = ?",
     ).get(id) as
@@ -1917,6 +1952,21 @@ export class RegistryStore {
     return JSON.parse(serialized) as Record<string, unknown>;
   }
 
+  /**
+   * ~1s monotonic throttle for read-only expiry checks (list/count/peek paths).
+   * `decideApproval` / `consumeApprovalExecutionPayload` (via `getApproval`)
+   * and direct `expireStaleApprovals` calls always run the full unthrottled
+   * check so the 24h TTL is strictly enforced on every decision.
+   */
+  private expireStaleApprovalsThrottled(): void {
+    const nowMs = Date.now();
+    if (nowMs - this.lastExpireStaleApprovalsAtMs < 1000) {
+      return;
+    }
+    this.lastExpireStaleApprovalsAtMs = nowMs;
+    this.expireStaleApprovals();
+  }
+
   /** Rejects pending approvals older than the TTL so stale requests can never be approved and run. */
   expireStaleApprovals(now: Date = new Date()): number {
     const cutoff = new Date(now.getTime() - this.approvalTtlMs).toISOString();
@@ -1949,7 +1999,7 @@ export class RegistryStore {
   }
 
   countPendingApprovals(): number {
-    this.expireStaleApprovals();
+    this.expireStaleApprovalsThrottled();
     const row = this.stmt(
       "SELECT COUNT(*) AS cnt FROM approval_requests WHERE status = 'pending'",
     ).get() as { cnt: number };
@@ -1969,7 +2019,7 @@ export class RegistryStore {
     limit?: number;
   }): ApprovalRequest[] {
     const limit = Math.min(Math.max(options?.limit ?? 50, 1), 200);
-    this.expireStaleApprovals();
+    this.expireStaleApprovalsThrottled();
     const rows = options?.status
       ? (this.stmt(
           "SELECT * FROM approval_requests WHERE status = ? ORDER BY created_at DESC LIMIT ?",
@@ -2371,9 +2421,9 @@ export class RegistryStore {
   }
 
   isMcpTokenActive(id: string): boolean {
-    const row = this.db
-      .prepare("SELECT revoked_at FROM mcp_tokens WHERE id = ?")
-      .get(id) as { revoked_at: string | null } | undefined;
+    const row = this.stmt(
+      "SELECT revoked_at FROM mcp_tokens WHERE id = ?",
+    ).get(id) as { revoked_at: string | null } | undefined;
     return Boolean(row && row.revoked_at === null);
   }
 
@@ -2539,11 +2589,9 @@ export class RegistryStore {
   }
 
   private getStoredAdminPassphrase(): { salt: string; hash: string } | null {
-    const row = this.db
-      .prepare(
-        "SELECT value_json FROM system_settings WHERE key = 'admin_passphrase'",
-      )
-      .get() as { value_json: string } | undefined;
+    const row = this.stmt(
+      "SELECT value_json FROM system_settings WHERE key = 'admin_passphrase'",
+    ).get() as { value_json: string } | undefined;
     if (!row) {
       return null;
     }
@@ -2814,12 +2862,24 @@ export class RegistryStore {
   // ---------------------------------------------------------------------------
 
   getSessionVersion(): number {
+    // Memoize against PRAGMA data_version so cross-connection bumps invalidate
+    // the memo automatically; bumpSessionVersion() also clears it explicitly
+    // so logout-all and password changes take effect instantly in-process.
+    const dataVersion = this.getDataVersion();
+    if (
+      this.sessionVersionMemo &&
+      this.sessionVersionMemo.dataVersion === dataVersion
+    ) {
+      return this.sessionVersionMemo.value;
+    }
     const stored = this.getSetting<{ version?: unknown }>("session_version");
     const ver = stored?.version;
-    if (typeof ver === "number" && Number.isInteger(ver) && ver >= 1) {
-      return ver;
-    }
-    return 1;
+    const value =
+      typeof ver === "number" && Number.isInteger(ver) && ver >= 1
+        ? ver
+        : 1;
+    this.sessionVersionMemo = { dataVersion, value };
+    return value;
   }
 
   bumpSessionVersion(): number {
@@ -2841,6 +2901,7 @@ export class RegistryStore {
       this.db.exec("ROLLBACK;");
       throw err;
     }
+    this.sessionVersionMemo = null;
     return nextVersion;
   }
 
@@ -3163,9 +3224,8 @@ export class RegistryStore {
 
   recordTelemetrySample(sample: TelemetrySample): void {
     const parsed = TelemetrySampleSchema.parse(sample);
-    this.db
-      .prepare(
-        `INSERT OR REPLACE INTO telemetry_samples (
+    this.stmt(
+      `INSERT OR REPLACE INTO telemetry_samples (
           collected_at,
           cpu_percent, cpu_user_percent, cpu_system_percent, cpu_iowait_percent, cpu_steal_percent,
           load_1m, load_5m, load_15m,
@@ -3177,8 +3237,7 @@ export class RegistryStore {
         ) VALUES (
           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         )`,
-      )
-      .run(
+    ).run(
         parsed.collectedAt,
         parsed.cpuPercent,
         parsed.cpuUserPercent,
@@ -3205,6 +3264,7 @@ export class RegistryStore {
         parsed.psiMemorySome10,
         parsed.psiIoSome10,
       );
+    this.telemetryWriteVersion += 1;
   }
 
   listTelemetrySamples(options?: {
@@ -3216,74 +3276,76 @@ export class RegistryStore {
       Math.max(Math.trunc(options?.limit ?? defaultLimit), 1),
       25_000,
     );
-    const rows = options?.sinceIso
-      ? (this.db
-          .prepare(
+    const rows = (
+      options?.sinceIso
+        ? this.stmt(
             `SELECT * FROM (
               SELECT * FROM telemetry_samples
               WHERE collected_at >= ?
               ORDER BY collected_at DESC
               LIMIT ?
             ) ORDER BY collected_at ASC`,
-          )
-          .all(options.sinceIso, limit) as Array<Record<string, unknown>>)
-      : (this.db
-          .prepare(
+          ).all(options.sinceIso, limit)
+        : this.stmt(
             `SELECT * FROM (
               SELECT * FROM telemetry_samples
               ORDER BY collected_at DESC
               LIMIT ?
             ) ORDER BY collected_at ASC`,
-          )
-          .all(limit) as Array<Record<string, unknown>>);
+          ).all(limit)
+    ) as Array<Record<string, unknown>>;
 
-    return rows.map((row) =>
-      TelemetrySampleSchema.parse({
-        collectedAt: String(row.collected_at),
-        cpuPercent: Number(row.cpu_percent),
-        cpuUserPercent:
-          row.cpu_user_percent === null ? null : Number(row.cpu_user_percent),
-        cpuSystemPercent:
-          row.cpu_system_percent === null ? null : Number(row.cpu_system_percent),
-        cpuIowaitPercent:
-          row.cpu_iowait_percent === null ? null : Number(row.cpu_iowait_percent),
-        cpuStealPercent:
-          row.cpu_steal_percent === null ? null : Number(row.cpu_steal_percent),
-        load1m: Number(row.load_1m),
-        load5m: row.load_5m === null ? null : Number(row.load_5m),
-        load15m: row.load_15m === null ? null : Number(row.load_15m),
-        memoryUsedMb: Number(row.memory_used_mb),
-        memoryTotalMb: Number(row.memory_total_mb),
-        memoryPercent: Number(row.memory_percent),
-        swapUsedMb: row.swap_used_mb === null ? null : Number(row.swap_used_mb),
-        swapTotalMb:
-          row.swap_total_mb === null ? null : Number(row.swap_total_mb),
-        swapPercent: row.swap_percent === null ? null : Number(row.swap_percent),
-        diskUsedGb: Number(row.disk_used_gb),
-        diskTotalGb: Number(row.disk_total_gb),
-        diskPercent: Number(row.disk_percent),
-        diskReadKbPerSec:
-          row.disk_read_kbps === null ? null : Number(row.disk_read_kbps),
-        diskWriteKbPerSec:
-          row.disk_write_kbps === null ? null : Number(row.disk_write_kbps),
-        netRxKbPerSec:
-          row.net_rx_kbps === null ? null : Number(row.net_rx_kbps),
-        netTxKbPerSec:
-          row.net_tx_kbps === null ? null : Number(row.net_tx_kbps),
-        psiCpuSome10:
-          row.psi_cpu_some10 === null ? null : Number(row.psi_cpu_some10),
-        psiMemorySome10:
-          row.psi_memory_some10 === null ? null : Number(row.psi_memory_some10),
-        psiIoSome10:
-          row.psi_io_some10 === null ? null : Number(row.psi_io_some10),
-      }),
-    );
+    // Rows are schema-validated on write in recordTelemetrySample, so skip the
+    // per-row zod parse and map columns straight into the TelemetrySample shape.
+    return rows.map((row) => ({
+      collectedAt: String(row.collected_at),
+      cpuPercent: Number(row.cpu_percent),
+      cpuUserPercent:
+        row.cpu_user_percent === null ? null : Number(row.cpu_user_percent),
+      cpuSystemPercent:
+        row.cpu_system_percent === null ? null : Number(row.cpu_system_percent),
+      cpuIowaitPercent:
+        row.cpu_iowait_percent === null ? null : Number(row.cpu_iowait_percent),
+      cpuStealPercent:
+        row.cpu_steal_percent === null ? null : Number(row.cpu_steal_percent),
+      load1m: Number(row.load_1m),
+      load5m: row.load_5m === null ? null : Number(row.load_5m),
+      load15m: row.load_15m === null ? null : Number(row.load_15m),
+      memoryUsedMb: Number(row.memory_used_mb),
+      memoryTotalMb: Number(row.memory_total_mb),
+      memoryPercent: Number(row.memory_percent),
+      swapUsedMb: row.swap_used_mb === null ? null : Number(row.swap_used_mb),
+      swapTotalMb:
+        row.swap_total_mb === null ? null : Number(row.swap_total_mb),
+      swapPercent: row.swap_percent === null ? null : Number(row.swap_percent),
+      diskUsedGb: Number(row.disk_used_gb),
+      diskTotalGb: Number(row.disk_total_gb),
+      diskPercent: Number(row.disk_percent),
+      diskReadKbPerSec:
+        row.disk_read_kbps === null ? null : Number(row.disk_read_kbps),
+      diskWriteKbPerSec:
+        row.disk_write_kbps === null ? null : Number(row.disk_write_kbps),
+      netRxKbPerSec:
+        row.net_rx_kbps === null ? null : Number(row.net_rx_kbps),
+      netTxKbPerSec:
+        row.net_tx_kbps === null ? null : Number(row.net_tx_kbps),
+      psiCpuSome10:
+        row.psi_cpu_some10 === null ? null : Number(row.psi_cpu_some10),
+      psiMemorySome10:
+        row.psi_memory_some10 === null ? null : Number(row.psi_memory_some10),
+      psiIoSome10:
+        row.psi_io_some10 === null ? null : Number(row.psi_io_some10),
+    }));
   }
 
   pruneTelemetrySamples(olderThanIso: string): number {
-    const res = this.db
-      .prepare("DELETE FROM telemetry_samples WHERE collected_at < ?")
-      .run(olderThanIso);
-    return Number(res.changes ?? 0);
+    const res = this.stmt(
+      "DELETE FROM telemetry_samples WHERE collected_at < ?",
+    ).run(olderThanIso);
+    const pruned = Number(res.changes ?? 0);
+    if (pruned > 0) {
+      this.telemetryWriteVersion += 1;
+    }
+    return pruned;
   }
 }

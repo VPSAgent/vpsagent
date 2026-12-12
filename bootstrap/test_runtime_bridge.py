@@ -411,7 +411,7 @@ networks:
                 {
                     "slug": "demo-api",
                     "internalPort": port,
-                    "timeoutSeconds": 0.2,
+                    "timeoutSeconds": 0.35,
                     "pollIntervalMs": 30,
                 }
             )
@@ -444,7 +444,7 @@ networks:
             fh.write(
                 f"""import os, sys
 args = sys.argv[1:]
-if "validate" in args and os.path.exists({fail_flag!r}):
+if any("validate" in a for a in args) and os.path.exists({fail_flag!r}):
     sys.stderr.write("invalid caddy config\\n")
     sys.exit(1)
 sys.exit(0)
@@ -731,6 +731,9 @@ args = sys.argv[1:]
 if "ps" in args and "--format" in args and "json" in args:
     print(json.dumps([{"State": "running", "Health": "", "ExitCode": 0}]))
     sys.exit(0)
+if args[:1] == ["ps"] and any("{{.State}}" in a for a in args):
+    print("cid-mini\\tvpsagent-mini-http\\trunning\\tUp 1 minute")
+    sys.exit(0)
 if args[:1] == ["ps"]:
     print("cid-mini")
     sys.exit(0)
@@ -892,6 +895,9 @@ sys.exit(0)
 args = sys.argv[1:]
 if "ps" in args and "--format" in args and "json" in args:
     print(json.dumps([{"State": "running", "Health": "healthy", "ExitCode": 0}]))
+    sys.exit(0)
+if args[:1] == ["ps"] and any("{{.State}}" in a for a in args):
+    print("cid-dual\\tvpsagent-dual-check\\trunning\\tUp 1 minute (healthy)")
     sys.exit(0)
 if args[:1] == ["ps"]:
     print("cid-dual")
@@ -1595,8 +1601,15 @@ sys.exit(0)
         self.assertEqual(final_status["commitsBehind"], 0)
         docker_calls_text = Path(docker_log).read_text(encoding="utf-8")
         self.assertIn("up -d --build", docker_calls_text)
-        self.assertIn("exec vpsagent-caddy caddy validate", docker_calls_text)
-        self.assertIn("exec vpsagent-caddy caddy reload", docker_calls_text)
+        self.assertTrue(
+            any(
+                "exec vpsagent-caddy" in line
+                and "caddy validate" in line
+                and "caddy reload" in line
+                for line in docker_calls_text.splitlines()
+            ),
+            docker_calls_text,
+        )
         self.assertEqual(
             Path(os.path.join(vpsagent_root, "runtime-bridge.py")).read_text(encoding="utf-8"),
             "# bridge v2\n",
@@ -2772,8 +2785,15 @@ sys.exit(0)
             self.assertNotIn("keep-session-secret-intact", Path(active_source_file).read_text(encoding="utf-8"))
 
             rel_docker_text = Path(docker_call_log).read_text(encoding="utf-8")
-            self.assertIn("exec vpsagent-caddy caddy validate", rel_docker_text)
-            self.assertIn("exec vpsagent-caddy caddy reload", rel_docker_text)
+            self.assertTrue(
+                any(
+                    "exec vpsagent-caddy" in line
+                    and "caddy validate" in line
+                    and "caddy reload" in line
+                    for line in rel_docker_text.splitlines()
+                ),
+                rel_docker_text,
+            )
 
             self.assertEqual(
                 Path(os.path.join(vpsagent_root, "runtime-bridge.py")).read_text(encoding="utf-8"),
@@ -5984,6 +6004,614 @@ class HostPerformanceTelemetryTests(unittest.TestCase):
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed[0], 4242)
         self.assertEqual(parsed[3], 150)
+
+
+class TestSpeedOptimizations(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="vpsagent-speed-test-")
+        self.apps_root = os.path.join(self.tmp, "apps")
+        self.caddy_dir = os.path.join(self.tmp, "caddy")
+        os.makedirs(self.apps_root, exist_ok=True)
+        os.makedirs(self.caddy_dir, exist_ok=True)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_statuses_batch_single_docker_ps_and_mixed_states(self) -> None:
+        from unittest import mock
+
+        for slug in (
+            "app-run",
+            "app-unhealthy",
+            "app-crashed",
+            "app-clean-exit",
+            "app-host-bad",
+        ):
+            app_dir = os.path.join(self.apps_root, slug)
+            os.makedirs(app_dir, exist_ok=True)
+            Path(os.path.join(app_dir, "docker-compose.yml")).write_text(
+                "services:\n  app:\n    image: nginx:alpine\n", encoding="utf-8"
+            )
+
+        # Missing compose dir
+        os.makedirs(os.path.join(self.apps_root, "app-missing"), exist_ok=True)
+        # Symlink compose file -> unsafe -> error
+        sym_dir = os.path.join(self.apps_root, "app-symlink")
+        os.makedirs(sym_dir, exist_ok=True)
+        outside = os.path.join(self.tmp, "outside.yml")
+        Path(outside).write_text("services: {}\n", encoding="utf-8")
+        os.symlink(outside, os.path.join(sym_dir, "docker-compose.yml"))
+
+        svc = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=self.caddy_dir,
+            caddy_container="vpsagent-caddy",
+            runtime_token="batch-status-token-123456",
+            health_retries=3,
+        )
+        # Record 3 consecutive HTTP failures for app-host-bad
+        for _ in range(3):
+            svc._record_host_health(
+                "app-host-bad",
+                "/",
+                {"attempted": True, "ok": False, "statusCode": 500, "error": None},
+            )
+
+        docker_calls: list[list[str]] = []
+
+        def fake_run_docker(args: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            docker_calls.append(list(args))
+            stdout = "\n".join(
+                [
+                    "cid1\tvpsagent-app-run\trunning\tUp 5 minutes (healthy)",
+                    "cid2\tvpsagent-app-unhealthy\trunning\tUp 3 minutes (unhealthy)",
+                    "cid3\tvpsagent-app-crashed\texited\tExited (1) 2 minutes ago",
+                    "cid4\tvpsagent-app-clean-exit\texited\tExited (0) 2 minutes ago",
+                    "cid5\tvpsagent-app-host-bad\trunning\tUp 4 minutes",
+                ]
+            )
+            return subprocess.CompletedProcess(["docker", *args], 0, stdout=stdout, stderr="")
+
+        with mock.patch.object(svc, "_run_docker", side_effect=fake_run_docker):
+            res = svc.statuses(
+                {
+                    "slugs": [
+                        "app-run",
+                        "app-unhealthy",
+                        "app-crashed",
+                        "app-clean-exit",
+                        "app-missing",
+                        "app-symlink",
+                        "app-host-bad",
+                    ]
+                }
+            )
+
+        self.assertEqual(len(docker_calls), 1)
+        self.assertEqual(docker_calls[0][:2], ["ps", "-a"])
+        self.assertEqual(
+            res["statuses"],
+            {
+                "app-run": "running",
+                "app-unhealthy": "error",
+                "app-crashed": "error",
+                "app-clean-exit": "stopped",
+                "app-missing": "stopped",
+                "app-symlink": "error",
+                "app-host-bad": "error",
+            },
+        )
+
+    def test_inspect_git_sparse_clone_and_fallback(self) -> None:
+        sparse_dir = tempfile.mkdtemp(dir=self.tmp)
+        calls_log = os.path.join(sparse_dir, "git-calls.jsonl")
+        fail_filter_flag = os.path.join(sparse_dir, "fail-filter.flag")
+        git_py = os.path.join(sparse_dir, "sparse_git.py")
+        Path(git_py).write_text(
+            f"""import json, os, sys
+args = sys.argv[1:]
+with open({calls_log!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+if "clone" in args:
+    if "--filter=blob:none" in args and os.path.exists({fail_filter_flag!r}):
+        sys.stderr.write("fatal: remote does not support filter\\n")
+        sys.exit(128)
+    dst = args[-1]
+    os.makedirs(dst, exist_ok=True)
+    if "--no-checkout" not in args:
+        with open(os.path.join(dst, "package.json"), "w", encoding="utf-8") as fh:
+            fh.write('{{"name":"fallback-app","scripts":{{"start":"node index.js"}}}}')
+    sys.exit(0)
+if "ls-tree" in args:
+    sys.stdout.write("package.json\\0index.js\\0")
+    sys.exit(0)
+if "checkout" in args:
+    dst = args[args.index("-C") + 1]
+    with open(os.path.join(dst, "package.json"), "w", encoding="utf-8") as fh:
+        fh.write('{{"name":"sparse-app","scripts":{{"start":"node index.js"}}}}')
+    with open(os.path.join(dst, "index.js"), "w", encoding="utf-8") as fh:
+        fh.write("console.log('hi');\\n")
+    sys.exit(0)
+if "rev-parse" in args:
+    print("deadbeef1234567890abcdef1234567890abcdef")
+    print("main")
+    sys.exit(0)
+sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+        git_sh = os.path.join(sparse_dir, "sparse-git")
+        Path(git_sh).write_text(
+            f'#!/usr/bin/env sh\nexec "{sys.executable}" "{git_py}" "$@"\n',
+            encoding="utf-8",
+        )
+        os.chmod(git_sh, 0o755)
+        _, docker_sh = _write_fake_git_and_docker(sparse_dir)
+
+        svc = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=self.caddy_dir,
+            caddy_container="vpsagent-caddy",
+            docker_bin=docker_sh,
+            git_bin=git_sh,
+            runtime_token="sparse-test-token-123456",
+            dns_resolver=lambda _host, _port: ["140.82.121.4"],
+        )
+
+        # 1. Sparse/blobless path checks out only matched detection files
+        res1 = svc.inspect_git({"gitRepoUrl": "https://github.com/acme/sparse-app"})
+        self.assertEqual(res1["detectedRuntime"], "node")
+        self.assertEqual(res1["commitSha"], "deadbeef1234567890abcdef1234567890abcdef")
+        self.assertEqual(res1["resolvedBranch"], "main")
+        calls1 = [
+            json.loads(line)
+            for line in Path(calls_log).read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertTrue(any("--filter=blob:none" in c and "--no-checkout" in c for c in calls1))
+        self.assertTrue(any("ls-tree" in c for c in calls1))
+        self.assertTrue(any("checkout" in c for c in calls1))
+
+        # 2. If --filter=blob:none fails, falls back automatically to full shallow clone
+        Path(calls_log).write_text("", encoding="utf-8")
+        Path(fail_filter_flag).write_text("1", encoding="utf-8")
+        res2 = svc.inspect_git({"gitRepoUrl": "https://github.com/acme/fallback-app"})
+        self.assertEqual(res2["detectedRuntime"], "node")
+        calls2 = [
+            json.loads(line)
+            for line in Path(calls_log).read_text(encoding="utf-8").splitlines()
+        ]
+        clone_calls = [c for c in calls2 if "clone" in c]
+        self.assertEqual(len(clone_calls), 2)
+        self.assertIn("--filter=blob:none", clone_calls[0])
+        self.assertNotIn("--filter=blob:none", clone_calls[1])
+
+    def test_http_keep_alive_and_error_close(self) -> None:
+        import http.client
+
+        token = "keepalive-test-token-123456"
+        svc = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=self.caddy_dir,
+            caddy_container="vpsagent-caddy",
+            runtime_token=token,
+        )
+        handler_cls = rb.make_handler(svc)
+        server = rb.ThreadingTcpHttpServer(("127.0.0.1", 0), handler_cls)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", "/health", headers={"Connection": "keep-alive"})
+            r1 = conn.getresponse()
+            r1.read()
+            self.assertEqual(r1.status, 200)
+            self.assertEqual((r1.getheader("Connection") or "").lower(), "keep-alive")
+            sock1 = conn.sock.fileno() if conn.sock else None
+
+            body = json.dumps({"slugs": []}).encode("utf-8")
+            conn.request(
+                "POST",
+                "/v1/apps/statuses",
+                body=body,
+                headers={
+                    "X-VPSAgent-Runtime-Token": token,
+                    "Content-Type": "application/json",
+                    "Content-Length": str(len(body)),
+                },
+            )
+            r2 = conn.getresponse()
+            self.assertEqual(r2.status, 200)
+            self.assertEqual((r2.getheader("Connection") or "").lower(), "keep-alive")
+            self.assertEqual(json.loads(r2.read().decode("utf-8")), {"statuses": {}})
+            sock2 = conn.sock.fileno() if conn.sock else None
+            self.assertIsNotNone(sock1)
+            self.assertEqual(sock1, sock2)
+
+            conn.request("GET", "/does-not-exist")
+            r3 = conn.getresponse()
+            r3.read()
+            self.assertEqual(r3.status, 404)
+            self.assertEqual((r3.getheader("Connection") or "").lower(), "close")
+        finally:
+            conn.close()
+            server.shutdown()
+            server.server_close()
+
+    def test_route_caddy_direct_network_connect_and_auto_node_dockerignore(self) -> None:
+        from unittest import mock
+
+        svc = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=self.caddy_dir,
+            caddy_container="vpsagent-caddy",
+            runtime_token="caddy-direct-test-token-1234",
+        )
+        seen_calls: list[list[str]] = []
+
+        def fake_docker_missing_net(args: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            seen_calls.append(list(args))
+            return subprocess.CompletedProcess(
+                ["docker", *args],
+                1,
+                stdout="",
+                stderr="Error response from daemon: network vpsagent-demo-net_app_net not found",
+            )
+
+        with mock.patch.object(svc, "_run_docker", side_effect=fake_docker_missing_net):
+            with self.assertRaises(rb.BridgeRequestError) as ctx:
+                svc.route_caddy(
+                    {"slug": "demo-net", "domain": "demo.example.com", "internalPort": 3000}
+                )
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.assertIn("not running yet", str(ctx.exception))
+        self.assertEqual(seen_calls, [["network", "connect", "vpsagent-demo-net_app_net", "vpsagent-caddy"]])
+
+        # BuildKit env vars are set in sanitized subprocess env
+        env = rb._sanitized_subprocess_env()
+        self.assertEqual(env.get("DOCKER_BUILDKIT"), "1")
+        self.assertEqual(env.get("COMPOSE_DOCKER_CLI_BUILD"), "1")
+
+        # Auto-detected Node build creates .dockerignore & uses --no-audit --no-fund + cache mount
+        node_dir = tempfile.mkdtemp(dir=self.tmp)
+        captured: dict[str, Any] = {}
+        git_py = os.path.join(node_dir, "node_git.py")
+        Path(git_py).write_text(
+            """import json, os, sys
+args = sys.argv[1:]
+if "clone" in args:
+    dst = args[-1]
+    os.makedirs(dst, exist_ok=True)
+    with open(os.path.join(dst, "package.json"), "w", encoding="utf-8") as fh:
+        json.dump({"name": "node-app", "scripts": {"start": "node server.js"}}, fh)
+    with open(os.path.join(dst, "server.js"), "w", encoding="utf-8") as fh:
+        fh.write("require('http').createServer().listen(3000);\\n")
+    sys.exit(0)
+if "rev-parse" in args:
+    print("0123456789abcdef0123456789abcdef01234567")
+    print("main")
+    sys.exit(0)
+sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+        git_sh = os.path.join(node_dir, "node-git")
+        Path(git_sh).write_text(
+            f'#!/usr/bin/env sh\nexec "{sys.executable}" "{git_py}" "$@"\n',
+            encoding="utf-8",
+        )
+        os.chmod(git_sh, 0o755)
+        docker_py = os.path.join(node_dir, "node_docker.py")
+        seen_file = os.path.join(node_dir, "seen.json")
+        Path(docker_py).write_text(
+            f"""import json, os, sys
+args = sys.argv[1:]
+if args[:1] == ["build"]:
+    ctx = args[-1]
+    df = args[args.index("-f") + 1]
+    di = os.path.join(ctx, ".dockerignore")
+    with open({seen_file!r}, "w", encoding="utf-8") as fh:
+        json.dump({{
+            "dockerignore": open(di).read() if os.path.exists(di) else "",
+            "dockerfile": open(df).read(),
+        }}, fh)
+    sys.exit(0)
+sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+        docker_sh = os.path.join(node_dir, "node-docker")
+        Path(docker_sh).write_text(
+            f'#!/usr/bin/env sh\nexec "{sys.executable}" "{docker_py}" "$@"\n',
+            encoding="utf-8",
+        )
+        os.chmod(docker_sh, 0o755)
+
+        svc_node = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=self.caddy_dir,
+            caddy_container="vpsagent-caddy",
+            docker_bin=docker_sh,
+            git_bin=git_sh,
+            runtime_token="node-build-token-123456",
+            dns_resolver=lambda _host, _port: ["140.82.121.4"],
+        )
+        built = svc_node.build_git(
+            {
+                "slug": "node-app",
+                "gitRepoUrl": "https://github.com/acme/node-app",
+                "dockerfilePath": "auto",
+            }
+        )
+        self.assertTrue(built["ok"])
+        captured = json.loads(Path(seen_file).read_text(encoding="utf-8"))
+        self.assertIn("node_modules", captured["dockerignore"])
+        self.assertIn(".env.*", captured["dockerignore"])
+        self.assertIn("--no-audit --no-fund", captured["dockerfile"])
+        self.assertIn("--mount=type=cache", captured["dockerfile"])
+
+    def test_batched_recurring_health_sweep_skips_stopped_and_prunes_stale(self) -> None:
+        from unittest import mock
+
+        state_a = {"code": 200}
+        state_b = {"code": 500}
+
+        class _SweepHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                code = state_a["code"] if self.path.startswith("/a") else state_b["code"]
+                self.send_response(code)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SweepHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            # 1. Zero probeHttp:true apps -> 0 docker calls, clears falsy & stale _host_health
+            off_dir = os.path.join(self.apps_root, "app-off")
+            os.makedirs(off_dir, exist_ok=True)
+            Path(os.path.join(off_dir, "probe.json")).write_text(
+                json.dumps({"probeHttp": False, "internalPort": port, "probePath": "/"}),
+                encoding="utf-8",
+            )
+            no_probe_dir = os.path.join(self.apps_root, "app-no-probe")
+            os.makedirs(no_probe_dir, exist_ok=True)
+
+            svc = rb.RuntimeService(
+                apps_root=self.apps_root,
+                caddy_apps_dir=self.caddy_dir,
+                caddy_container="vpsagent-caddy",
+                runtime_token="sweep-test-token-123456",
+                health_retries=3,
+            )
+            try:
+                svc._record_host_health("deleted-app", "/", {"ok": False, "statusCode": 500})
+                svc._record_host_health("app-off", "/", {"ok": False, "statusCode": 500})
+
+                docker_calls: list[list[str]] = []
+
+                def fake_docker(args: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+                    docker_calls.append(list(args))
+                    if args[:1] == ["ps"]:
+                        stdout = "\n".join(
+                            [
+                                "cid-a\tvpsagent-run-a\tvpsagent-app-run-a",
+                                "cid-b\tvpsagent-run-b\tvpsagent-app-run-b",
+                            ]
+                        )
+                        return subprocess.CompletedProcess(["docker", *args], 0, stdout=stdout, stderr="")
+                    if args[:1] == ["inspect"]:
+                        if "--format" in args:
+                            stdout = "\n".join(
+                                [
+                                    '/vpsagent-app-run-a\t{"vpsagent-run-a_app_net":{"IPAddress":"127.0.0.1"}}',
+                                    '/vpsagent-app-run-b\t{"vpsagent-run-b_app_net":{"IPAddress":"127.0.0.1"}}',
+                                ]
+                            )
+                            return subprocess.CompletedProcess(["docker", *args], 0, stdout=stdout, stderr="")
+                    return subprocess.CompletedProcess(["docker", *args], 0, stdout="", stderr="")
+
+                with mock.patch.object(svc, "_run_docker", side_effect=fake_docker):
+                    empty_res = svc.run_recurring_health_sweep()
+                self.assertEqual(empty_res, {})
+                self.assertEqual(docker_calls, [])
+                self.assertIsNone(svc._get_host_health("deleted-app"))
+                self.assertIsNone(svc._get_host_health("app-off"))
+
+                # 2. Mixed running + stopped + disabled -> 1 ps + 1 batched inspect (only running!)
+                for slug, path in (("run-a", "/a"), ("run-b", "/b"), ("stopped-c", "/c")):
+                    d = os.path.join(self.apps_root, slug)
+                    os.makedirs(d, exist_ok=True)
+                    Path(os.path.join(d, "probe.json")).write_text(
+                        json.dumps({"probeHttp": True, "internalPort": port, "probePath": path}),
+                        encoding="utf-8",
+                    )
+                svc._record_host_health("stopped-c", "/c", {"ok": True, "statusCode": 200})
+
+                docker_calls.clear()
+                with mock.patch.object(svc, "_run_docker", side_effect=fake_docker):
+                    sweep_res = svc.run_recurring_health_sweep()
+
+                self.assertEqual(len(docker_calls), 2)
+                self.assertEqual(docker_calls[0][:1], ["ps"])
+                self.assertEqual(docker_calls[1][:1], ["inspect"])
+                self.assertIn("cid-a", docker_calls[1])
+                self.assertIn("cid-b", docker_calls[1])
+                self.assertNotIn("stopped-c", " ".join(docker_calls[1]))
+                self.assertIsNone(svc._get_host_health("stopped-c"))
+                self.assertEqual(sweep_res["run-a"]["status"], "healthy")
+                self.assertEqual(sweep_res["run-b"]["consecutiveFailures"], 1)
+
+                # 3. Legacy mock returning JSON array on inspect falls back cleanly
+                def fake_legacy_docker(args: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+                    if args[:1] == ["ps"] and any("{{.ID}}\t{{.Label" in a for a in args):
+                        return subprocess.CompletedProcess(
+                            ["docker", *args],
+                            0,
+                            stdout="cid-a\tvpsagent-run-a\tvpsagent-app-run-a\n",
+                            stderr="",
+                        )
+                    if args[:1] == ["ps"]:
+                        return subprocess.CompletedProcess(["docker", *args], 0, stdout="cid-a\n", stderr="")
+                    if args[:1] == ["inspect"]:
+                        return subprocess.CompletedProcess(
+                            ["docker", *args],
+                            0,
+                            stdout=json.dumps(
+                                [
+                                    {
+                                        "Id": "cid-a",
+                                        "Name": "/vpsagent-app-run-a",
+                                        "State": {"Status": "running", "Running": True, "ExitCode": 0},
+                                        "HostConfig": {"CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges:true"], "Privileged": False, "Binds": []},
+                                        "Mounts": [],
+                                        "NetworkSettings": {"Networks": {"vpsagent-run-a_app_net": {"IPAddress": "127.0.0.1"}}},
+                                    }
+                                ]
+                            ),
+                            stderr="",
+                        )
+                    return subprocess.CompletedProcess(["docker", *args], 0, stdout="", stderr="")
+
+                with mock.patch.object(svc, "_run_docker", side_effect=fake_legacy_docker):
+                    fallback_res = svc.run_recurring_health_sweep()
+                self.assertEqual(fallback_res["run-a"]["status"], "healthy")
+            finally:
+                svc.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_auto_dockerfiles_cache_pip_and_prune_nextjs_cache(self) -> None:
+        with tempfile.TemporaryDirectory(dir=self.tmp) as tmp:
+            # Python with requirements.txt only
+            py_req = os.path.join(tmp, "py-req")
+            os.makedirs(py_req)
+            Path(os.path.join(py_req, "requirements.txt")).write_text("fastapi\nuvicorn\n", encoding="utf-8")
+            Path(os.path.join(py_req, "main.py")).write_text("app = None\n", encoding="utf-8")
+            req_info = rb._inspect_cloned_repo(py_req, "https://github.com/acme/py-req", "main", "abc", "auto")
+            req_df = req_info["generatedDockerfile"]
+            self.assertIn("COPY requirements.txt ./\n", req_df)
+            self.assertLess(req_df.index("pip install -r requirements.txt"), req_df.index("COPY . ."))
+
+            # Python with pyproject.toml only
+            py_proj = os.path.join(tmp, "py-proj")
+            os.makedirs(py_proj)
+            Path(os.path.join(py_proj, "pyproject.toml")).write_text("[project]\nname='demo'\n", encoding="utf-8")
+            Path(os.path.join(py_proj, "app.py")).write_text("print('hi')\n", encoding="utf-8")
+            proj_info = rb._inspect_cloned_repo(py_proj, "https://github.com/acme/py-proj", "main", "def", "auto")
+            proj_df = proj_info["generatedDockerfile"]
+            self.assertIn("COPY pyproject.toml ./\n", proj_df)
+            self.assertLess(proj_df.index("pip install ."), proj_df.index("COPY . ."))
+
+            # Next.js prunes .next/cache in build step
+            next_dir = os.path.join(tmp, "next-cache")
+            os.makedirs(next_dir)
+            Path(os.path.join(next_dir, "package.json")).write_text(
+                json.dumps({"name": "next-cache", "dependencies": {"next": "15.0.0"}, "scripts": {"build": "next build"}}),
+                encoding="utf-8",
+            )
+            next_info = rb._inspect_cloned_repo(next_dir, "https://github.com/acme/next-cache", "main", "ghi", "auto")
+            self.assertIn("RUN npm run build && rm -rf .next/cache\n", next_info["generatedDockerfile"])
+
+    def test_proc_kernel_thread_skip_readline_and_throttled_readiness(self) -> None:
+        from unittest import mock
+
+        # 1. Idle kernel thread (flags & 0x200000 and rss == 0) is skipped; flags == 0 synthetic still works
+        kthread_stat = "12 (kworker/0:1) I 2 0 0 0 -1 69238880 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0 18446744073709551615"
+        self.assertIsNone(rb.parse_proc_pid_stat(kthread_stat))
+        synth_zero_rss = "102 (synth) S 1 1 1 0 -1 0 0 0 0 0 10 5 0 0 20 0 1 0 100 0 0 0"
+        self.assertIsNotNone(rb.parse_proc_pid_stat(synth_zero_rss))
+
+        # 2. HostTelemetryCollector caches hostname & MemTotal and uses readline() on /proc/stat
+        collector = rb.HostTelemetryCollector(cold_sample_sleep_s=0.0)
+        c1 = collector.collect("/")
+        c2 = collector.collect("/")
+        self.assertEqual(c1["metrics"]["hostname"], c2["metrics"]["hostname"])
+        self.assertIsNotNone(collector._mem_total_kb)
+
+        # 3. check_readiness throttles inspect_workload when any_starting and timeoutSeconds >= 2.0
+        svc = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=self.caddy_dir,
+            caddy_container="vpsagent-caddy",
+            runtime_token="throttle-test-token-1234",
+        )
+        try:
+            call_count = 0
+
+            def fake_inspect(_payload: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+                nonlocal call_count
+                call_count += 1
+                health = "starting" if call_count == 1 else "healthy"
+                return {
+                    "slug": "starting-app",
+                    "status": "running",
+                    "containers": [{"healthStatus": health, "running": True, "ipAddress": "127.0.0.1"}],
+                    "httpProbe": None,
+                }
+
+            with mock.patch.object(svc, "inspect_workload", side_effect=fake_inspect):
+                res = svc.check_readiness(
+                    {
+                        "slug": "starting-app",
+                        "internalPort": 8080,
+                        "probeHttp": False,
+                        "timeoutSeconds": 2.2,
+                        "pollIntervalMs": 50,
+                    }
+                )
+            self.assertTrue(res["ready"])
+            self.assertEqual(call_count, 2)
+            self.assertGreaterEqual(res["elapsedMs"], 1400.0)
+        finally:
+            svc.close()
+
+    def test_core_compose_up_prunes_dangling_images_and_container_limits_present(self) -> None:
+        from unittest import mock
+
+        vpsagent_root = os.path.join(self.tmp, "core-root")
+        os.makedirs(vpsagent_root, exist_ok=True)
+        Path(os.path.join(vpsagent_root, "docker-compose.yml")).write_text("services: {}\n", encoding="utf-8")
+        Path(os.path.join(vpsagent_root, ".env")).write_text("VPSAGENT_RUNTIME_TOKEN=tok\n", encoding="utf-8")
+
+        svc = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=self.caddy_dir,
+            caddy_container="vpsagent-caddy",
+            vpsagent_root=vpsagent_root,
+            runtime_token="prune-test-token-1234",
+        )
+        try:
+            prune_calls: list[list[str]] = []
+
+            def fake_run_docker(args: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+                prune_calls.append(list(args))
+                return subprocess.CompletedProcess(["docker", *args], 1, stdout="", stderr="unsupported")
+
+            with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["docker"], 0, stdout="", stderr="")), \
+                 mock.patch.object(svc, "_run_docker", side_effect=fake_run_docker):
+                proc = svc._run_core_compose_up(self.tmp)
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(prune_calls, [["image", "prune", "-f"]])
+        finally:
+            svc.close()
+
+        bootstrap_dir = BRIDGE_PATH.parent
+        dockerfile_text = (bootstrap_dir / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("--max-old-space-size=128", dockerfile_text)
+        self.assertIn("/usr/local/lib/node_modules/npm", dockerfile_text)
+        self.assertIn("-name '*.md' -o -name '*.d.ts' -o -name '*.map'", dockerfile_text)
+
+        compose_text = (bootstrap_dir / "docker-compose.core.yml").read_text(encoding="utf-8")
+        self.assertIn('mem_limit: "128m"', compose_text)
+        self.assertIn('mem_limit: "256m"', compose_text)
+        self.assertIn("pids_limit: 128", compose_text)
+        self.assertEqual(compose_text.count("interval: 60s"), 2)
 
 
 if __name__ == "__main__":

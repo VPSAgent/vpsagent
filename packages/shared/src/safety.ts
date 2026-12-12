@@ -1000,12 +1000,29 @@ export function formatGitTokenHint(rawToken: string): string {
   return `••••${last4}`;
 }
 
+// Strictly inert value shapes that can never match any secret pattern below:
+// they contain no secret keywords, quotes, "://", " bearer/basic ", "eyJ", or
+// any known token prefix characters (only digits, ISO-8601 punctuation, and
+// hex). Used as a fast-path before the regex battery.
+const INERT_NUMBER_PATTERN = /^\d+(?:\.\d+)?$/;
+const INERT_ISO8601_PATTERN =
+  /^\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:[Zz]|[+-]\d{2}:?\d{2})?)?$/;
+const INERT_UUID_PATTERN =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
 /**
  * Redacts common secret patterns (env/YAML/JSON keys, auth headers, URL credentials, bearer tokens
  * including `vpsmcp_*`, and PEM private key blocks) before logging or returning to clients.
  */
 export function redactSecrets(input: string): string {
   if (!input || input.length < 5) {
+    return input;
+  }
+  if (
+    INERT_NUMBER_PATTERN.test(input) ||
+    INERT_ISO8601_PATTERN.test(input) ||
+    INERT_UUID_PATTERN.test(input)
+  ) {
     return input;
   }
   let out = input;

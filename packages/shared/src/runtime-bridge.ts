@@ -185,6 +185,19 @@ export interface RuntimeBinaryDownloadResult {
   sizeBytes: number;
 }
 
+/** Same as `RuntimeBinaryDownloadResult` but streams the archive instead of buffering it in RAM. */
+export interface RuntimeStreamedBinaryDownloadResult {
+  filename: string;
+  contentType: string;
+  stream: ReadableStream<Uint8Array>;
+}
+
+function sanitizeBackupFilename(rawName: string | undefined): string {
+  const cleaned = (rawName ?? "").trim().replace(/["\\/]/g, "");
+  const base = cleaned.replace(/[^A-Za-z0-9._-]/g, "_");
+  return base || "vpsagent-backup.tar.gz";
+}
+
 export const GitEnvExampleKeySchema = z.object({
   key: z.string().min(1).max(128),
   isSecret: z.boolean(),
@@ -726,6 +739,13 @@ export interface RuntimeBridge {
   downloadCoreBackup?(options?: {
     includeAppData?: boolean | undefined;
   }): Promise<RuntimeBinaryDownloadResult>;
+  /** Streaming variants (same 100 MB cap); keep RAM flat instead of buffering the archive. */
+  downloadAppBackupStream?(
+    slug: string,
+  ): Promise<RuntimeStreamedBinaryDownloadResult>;
+  downloadCoreBackupStream?(options?: {
+    includeAppData?: boolean | undefined;
+  }): Promise<RuntimeStreamedBinaryDownloadResult>;
 }
 
 export class RuntimeBridgeError extends Error {
@@ -769,6 +789,12 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
   private readonly runtimeToken: string | undefined;
   private readonly defaultTimeoutMs: number;
   private readonly maxResponseBytes: number;
+  // Reusable keep-alive pools so repeated bridge RPCs reuse open sockets.
+  // Free sockets are unref'd (and re-ref'd on reuse) so idle keep-alive
+  // connections never keep Node/Vitest from exiting cleanly; close() destroys
+  // the pools for explicit shutdown.
+  private readonly httpAgent: http.Agent;
+  private readonly httpsAgent: https.Agent;
 
   constructor(options: HttpRuntimeBridgeClientOptions) {
     const socket = options.socketPath?.trim() || undefined;
@@ -792,6 +818,28 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       4096,
       options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES,
     );
+    const agentOptions = {
+      keepAlive: true,
+      maxSockets: 16,
+      keepAliveMsecs: 15_000,
+    } as const;
+    this.httpAgent = new http.Agent(agentOptions);
+    this.httpsAgent = new https.Agent(agentOptions);
+    for (const agent of [this.httpAgent, this.httpsAgent]) {
+      agent.on("free", (socket) => {
+        socket.unref();
+      });
+    }
+  }
+
+  /** Destroys the keep-alive socket pools; safe to call once on shutdown. */
+  close(): void {
+    this.httpAgent.destroy();
+    this.httpsAgent.destroy();
+  }
+
+  private agentForRequest(protocol: string): http.Agent {
+    return protocol === "https:" ? this.httpsAgent : this.httpAgent;
   }
 
   async health(): Promise<RuntimeHealthResult> {
@@ -1644,6 +1692,26 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
     );
   }
 
+  async downloadAppBackupStream(
+    slug: string,
+  ): Promise<RuntimeStreamedBinaryDownloadResult> {
+    const safeSlug = validateAppSlug(slug);
+    return this.requestBinaryStream("POST", "/v1/apps/backup", {
+      slug: safeSlug,
+    }, 180_000);
+  }
+
+  async downloadCoreBackupStream(options?: {
+    includeAppData?: boolean | undefined;
+  }): Promise<RuntimeStreamedBinaryDownloadResult> {
+    return this.requestBinaryStream(
+      "POST",
+      "/v1/core/backup",
+      { includeAppData: Boolean(options?.includeAppData) },
+      240_000,
+    );
+  }
+
   private async requestBinary(
     method: "POST",
     routePath: string,
@@ -1689,11 +1757,7 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
         resolve(value);
       };
 
-      const sanitizeFilename = (rawName: string | undefined): string => {
-        const cleaned = (rawName ?? "").trim().replace(/["\\/]/g, "");
-        const base = cleaned.replace(/[^A-Za-z0-9._-]/g, "_");
-        return base || "vpsagent-backup.tar.gz";
-      };
+      const sanitizeFilename = sanitizeBackupFilename;
 
       const onResponse = (res: http.IncomingMessage) => {
         const chunks: Buffer[] = [];
@@ -1775,9 +1839,13 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
             path: routePath,
             method,
             headers,
+            agent: this.httpAgent,
           },
           onResponse,
         );
+        req.on("socket", (socket) => {
+          socket.ref();
+        });
       } else if (this.parsedBaseUrl) {
         const basePath = this.parsedBaseUrl.pathname.replace(/\/+$/, "");
         const transport =
@@ -1790,9 +1858,13 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
             path: `${basePath}${routePath}`,
             method,
             headers,
+            agent: this.agentForRequest(this.parsedBaseUrl.protocol),
           },
           onResponse,
         );
+        req.on("socket", (socket) => {
+          socket.ref();
+        });
       } else {
         fail(
           new RuntimeBridgeError(500, "Runtime bridge transport is unconfigured."),
@@ -1939,9 +2011,13 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
             path: routePath,
             method,
             headers,
+            agent: this.httpAgent,
           },
           onResponse,
         );
+        req.on("socket", (socket) => {
+          socket.ref();
+        });
       } else if (this.parsedBaseUrl) {
         const basePath = this.parsedBaseUrl.pathname.replace(/\/+$/, "");
         const transport =
@@ -1954,9 +2030,13 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
             path: `${basePath}${routePath}`,
             method,
             headers,
+            agent: this.agentForRequest(this.parsedBaseUrl.protocol),
           },
           onResponse,
         );
+        req.on("socket", (socket) => {
+          socket.ref();
+        });
       } else {
         fail(
           new RuntimeBridgeError(500, "Runtime bridge transport is unconfigured."),
@@ -1976,6 +2056,237 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       if (payload !== undefined) {
         req.write(payload);
       }
+      req.end();
+    });
+  }
+
+  /**
+   * Streaming variant of `requestBinary`: resolves as soon as the response
+   * headers arrive (rejecting cleanly on non-2xx before any stream is handed
+   * out) and pipes the body through a Web ReadableStream with backpressure and
+   * the same `maxBytes` cap, so backup RAM stays flat (~64 KB) instead of
+   * buffering the whole archive. Cancelling the stream destroys the socket.
+   */
+  private async requestBinaryStream(
+    method: "POST",
+    routePath: string,
+    body: Record<string, unknown>,
+    timeoutMs: number,
+    maxBytes = 100 * 1024 * 1024,
+  ): Promise<RuntimeStreamedBinaryDownloadResult> {
+    const payload = JSON.stringify(body);
+    const headers: Record<string, string> = {
+      accept: "application/gzip, application/octet-stream, application/json",
+      "content-type": "application/json",
+      "content-length": String(Buffer.byteLength(payload, "utf8")),
+    };
+    if (this.runtimeToken) {
+      headers["x-vpsagent-runtime-token"] = this.runtimeToken;
+    }
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let req: http.ClientRequest | undefined;
+      const timer = setTimeout(() => {
+        // Destroy first so a handed-over stream surfaces the abort through
+        // its error handler; otherwise reject the pending promise with 504.
+        req?.destroy();
+        fail(
+          new RuntimeBridgeError(
+            504,
+            `Host runtime bridge timed out after ${timeoutMs}ms.`,
+          ),
+        );
+      }, timeoutMs);
+      timer.unref();
+
+      const fail = (err: RuntimeBridgeError) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      };
+
+      const succeed = (value: RuntimeStreamedBinaryDownloadResult) => {
+        if (settled) return;
+        settled = true;
+        // Keep the timer armed: it guards the transfer itself and is cleared
+        // by the stream's end/error/cancel handlers.
+        resolve(value);
+      };
+
+      const onResponse = (res: http.IncomingMessage) => {
+        const status = res.statusCode ?? 502;
+        if (status >= 400) {
+          // Error bodies are small JSON; buffer them (bounded) to reject with
+          // the bridge's message before any stream reaches the consumer.
+          const chunks: Buffer[] = [];
+          let errorBytes = 0;
+          res.on("data", (chunk: Buffer) => {
+            errorBytes += chunk.length;
+            if (errorBytes <= 64 * 1024) {
+              chunks.push(chunk);
+            }
+          });
+          res.on("end", () => {
+            const buf = Buffer.concat(chunks);
+            let msg = `Runtime bridge failed with HTTP ${status}.`;
+            try {
+              const parsed = JSON.parse(buf.toString("utf8")) as {
+                error?: unknown;
+              };
+              if (typeof parsed.error === "string" && parsed.error.trim()) {
+                msg = parsed.error;
+              }
+            } catch {
+              const txt = buf.toString("utf8").trim();
+              if (txt) msg = txt.slice(0, 300);
+            }
+            fail(new RuntimeBridgeError(status, msg));
+          });
+          res.on("error", (err) => {
+            fail(
+              new RuntimeBridgeError(
+                502,
+                `Runtime bridge stream error: ${err.message}`,
+              ),
+            );
+          });
+          return;
+        }
+
+        const headerFilename =
+          typeof res.headers["x-vpsagent-backup-filename"] === "string"
+            ? res.headers["x-vpsagent-backup-filename"]
+            : undefined;
+        const disp =
+          typeof res.headers["content-disposition"] === "string"
+            ? res.headers["content-disposition"]
+            : "";
+        const dispMatch = disp.match(/filename="?([^";]+)"?/i);
+        const filename = sanitizeBackupFilename(headerFilename ?? dispMatch?.[1]);
+        const contentType =
+          typeof res.headers["content-type"] === "string"
+            ? res.headers["content-type"]
+            : "application/gzip";
+
+        let streamDone = false;
+        const finishStream = () => {
+          streamDone = true;
+          clearTimeout(timer);
+        };
+
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            let totalBytes = 0;
+            res.on("data", (chunk: Buffer) => {
+              if (streamDone) return;
+              totalBytes += chunk.length;
+              if (totalBytes > maxBytes) {
+                finishStream();
+                res.destroy();
+                controller.error(
+                  new RuntimeBridgeError(
+                    413,
+                    "Backup archive exceeded maximum allowed transfer size.",
+                  ),
+                );
+                return;
+              }
+              controller.enqueue(
+                new Uint8Array(
+                  chunk.buffer,
+                  chunk.byteOffset,
+                  chunk.byteLength,
+                ),
+              );
+              // Backpressure: pause the socket until the consumer reads again.
+              if ((controller.desiredSize ?? 1) <= 0) {
+                res.pause();
+              }
+            });
+            res.on("error", (err) => {
+              if (streamDone) return;
+              finishStream();
+              controller.error(
+                new RuntimeBridgeError(
+                  502,
+                  `Runtime bridge stream error: ${err.message}`,
+                ),
+              );
+            });
+            res.on("end", () => {
+              if (streamDone) return;
+              finishStream();
+              try {
+                controller.close();
+              } catch {
+                // Already errored or closed; nothing to do.
+              }
+            });
+          },
+          pull() {
+            res.resume();
+          },
+          cancel() {
+            finishStream();
+            res.destroy();
+          },
+        });
+
+        succeed({ filename, contentType, stream });
+      };
+
+      if (this.socketPath) {
+        req = http.request(
+          {
+            socketPath: this.socketPath,
+            path: routePath,
+            method,
+            headers,
+            agent: this.httpAgent,
+          },
+          onResponse,
+        );
+        req.on("socket", (socket) => {
+          socket.ref();
+        });
+      } else if (this.parsedBaseUrl) {
+        const basePath = this.parsedBaseUrl.pathname.replace(/\/+$/, "");
+        const transport =
+          this.parsedBaseUrl.protocol === "https:" ? https : http;
+        req = transport.request(
+          {
+            protocol: this.parsedBaseUrl.protocol,
+            hostname: this.parsedBaseUrl.hostname,
+            port: this.parsedBaseUrl.port || undefined,
+            path: `${basePath}${routePath}`,
+            method,
+            headers,
+            agent: this.agentForRequest(this.parsedBaseUrl.protocol),
+          },
+          onResponse,
+        );
+        req.on("socket", (socket) => {
+          socket.ref();
+        });
+      } else {
+        fail(
+          new RuntimeBridgeError(500, "Runtime bridge transport is unconfigured."),
+        );
+        return;
+      }
+
+      req.on("error", (err) => {
+        fail(
+          new RuntimeBridgeError(
+            503,
+            `Host runtime bridge is unavailable: ${err.message}`,
+          ),
+        );
+      });
+
+      req.write(payload);
       req.end();
     });
   }

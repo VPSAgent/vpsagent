@@ -363,4 +363,29 @@ describe("safety validators and secret redaction", () => {
     expect(scrubbed).toContain("tiny=12345");
     expect(scrubbed).toContain("pub=PublicAppValue");
   });
+
+  it("fast-paths inert numbers, ISO-8601 timestamps, and UUIDs without weakening secret redaction", () => {
+    // Inert shapes pass through the fast-path byte-for-byte
+    const inertSamples = [
+      "123456",
+      "3.14159",
+      "2026-12-07",
+      "2026-12-07T10:00:00Z",
+      "2026-12-07T10:00:00.000Z",
+      "2026-12-07T10:00:00.123456+02:00",
+      "2026-12-07 10:00:00",
+      "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+      "6BA7B810-9DAD-11D1-80B4-00C04FD430C8",
+    ];
+    for (const sample of inertSamples) {
+      expect(redactSecrets(sample)).toBe(sample);
+    }
+
+    // Secret-bearing inputs still go through the full regex battery
+    expect(redactSecrets("api_key=supersecret123")).toContain("[REDACTED]");
+    expect(redactSecrets("Bearer SuperSecretTokenValue12345")).toContain(
+      "[REDACTED]",
+    );
+    expect(redactSecrets("ghp_1234567890abcdefgh")).toContain("[REDACTED]");
+  });
 });

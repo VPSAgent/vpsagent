@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   api,
   type ContainerResourceStat,
@@ -31,6 +39,18 @@ const RANGES: Array<{ id: TelemetryRange; label: string }> = [
   { id: "24h", label: "24h" },
 ];
 
+/**
+ * Freshness window shared across MonitorTab remounts: re-entering the tab
+ * within this window reuses the last payload instead of firing a duplicate
+ * request. Explicit range switches and Refresh clicks null/reset it.
+ */
+const PERFORMANCE_FRESH_MS = 4_000;
+let lastPerformanceLoad: {
+  range: TelemetryRange;
+  at: number;
+  data: PerformanceResponse;
+} | null = null;
+
 const ROLE_LABELS: Record<ContainerResourceStat["role"], string> = {
   app: "App",
   companion: "Database",
@@ -59,20 +79,22 @@ function formatRateKb(kbps: number | null | undefined): string {
   return `${kbps.toFixed(1)} KB/s`;
 }
 
+// Hoisted so per-point hover labels don't construct a formatter per call.
+const timeShortFormatter = new Intl.DateTimeFormat([], {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+});
+
 function formatTimeShort(iso: string): string {
   try {
-    const d = new Date(iso);
-    return d.toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    });
+    return timeShortFormatter.format(new Date(iso));
   } catch {
     return iso;
   }
 }
 
-function InteractiveAreaChart({
+const InteractiveAreaChart = memo(function InteractiveAreaChart({
   values,
   secondaryValues,
   timestamps,
@@ -101,46 +123,61 @@ function InteractiveAreaChart({
 }) {
   const gradientId = useId();
   const [hoverSourceIdx, setHoverSourceIdx] = useState<number | null>(null);
+  // rAF throttle for pointer hover: latest pointer position is stored here and
+  // the hover index is updated at most once per animation frame.
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const pendingPointerRef = useRef<{ x: number; y: number } | null>(null);
+  const hoverRafRef = useRef<number | null>(null);
 
   const width = 440;
   const height = 112;
   const padding = 8;
-  const windowDurationMs = TELEMETRY_RANGE_MS[range];
 
-  const primary = buildTimeSeriesChartGeometry(
-    timestamps.map((timestamp, idx) => ({
-      timestamp,
-      value: values[idx] ?? null,
-    })),
-    width,
-    height,
-    {
-      windowDurationMs,
-      windowEndMs,
-      padding,
-      ...(maxY !== undefined ? { maxY } : { minMaxY: 10 }),
-    },
-  );
-
-  const hasSecondary =
-    secondaryValues !== undefined &&
-    secondaryValues.some((v) => v !== null && v > 0);
-  const secondary = hasSecondary
-    ? buildTimeSeriesChartGeometry(
+  // Geometry is memoized on the data props only, so pointermove hover state
+  // never invalidates (or recomputes) the chart geometry.
+  const primary = useMemo(
+    () =>
+      buildTimeSeriesChartGeometry(
         timestamps.map((timestamp, idx) => ({
           timestamp,
-          value: secondaryValues[idx] ?? null,
+          value: values[idx] ?? null,
         })),
         width,
         height,
         {
-          windowDurationMs,
+          windowDurationMs: TELEMETRY_RANGE_MS[range],
           windowEndMs,
           padding,
-          maxY: primary.maxY,
+          ...(maxY !== undefined ? { maxY } : { minMaxY: 10 }),
         },
-      )
-    : null;
+      ),
+    [values, timestamps, range, windowEndMs, maxY],
+  );
+
+  const secondary = useMemo(() => {
+    if (
+      !secondaryValues ||
+      !secondaryValues.some((v) => v !== null && v > 0)
+    ) {
+      return null;
+    }
+    return buildTimeSeriesChartGeometry(
+      timestamps.map((timestamp, idx) => ({
+        timestamp,
+        value: secondaryValues[idx] ?? null,
+      })),
+      width,
+      height,
+      {
+        windowDurationMs: TELEMETRY_RANGE_MS[range],
+        windowEndMs,
+        padding,
+        maxY: primary.maxY,
+      },
+    );
+  }, [secondaryValues, timestamps, range, windowEndMs, primary.maxY]);
+
+  const hasSecondary = secondary !== null;
 
   const fmt =
     formatValue ?? ((v: number) => `${Math.round(v * 10) / 10}${unit}`);
@@ -205,33 +242,52 @@ function InteractiveAreaChart({
     }
   };
 
+  const cancelPendingHoverRaf = useCallback(() => {
+    if (hoverRafRef.current !== null) {
+      cancelAnimationFrame(hoverRafRef.current);
+      hoverRafRef.current = null;
+    }
+    pendingPointerRef.current = null;
+  }, []);
+
+  // Cancel any pending hover rAF on unmount.
+  useEffect(() => cancelPendingHoverRaf, [cancelPendingHoverRaf]);
+
   const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (primary.points.length === 0) return;
-    const svg = e.currentTarget;
-    let svgX: number | null = null;
-    const ctm = svg.getScreenCTM?.();
-    if (ctm && typeof svg.createSVGPoint === "function") {
-      try {
-        const pt = svg.createSVGPoint();
-        pt.x = e.clientX;
-        pt.y = e.clientY;
-        svgX = pt.matrixTransform(ctm.inverse()).x;
-      } catch {
-        svgX = null;
+    // Store the latest pointer position and schedule at most one hover update
+    // per animation frame, no matter how many pointermove events fire.
+    pendingPointerRef.current = { x: e.clientX, y: e.clientY };
+    if (hoverRafRef.current !== null) return;
+    hoverRafRef.current = requestAnimationFrame(() => {
+      hoverRafRef.current = null;
+      const pointer = pendingPointerRef.current;
+      const svg = svgRef.current;
+      if (!pointer || !svg || primary.points.length === 0) return;
+      let svgX: number | null = null;
+      const ctm = svg.getScreenCTM?.();
+      if (ctm && typeof svg.createSVGPoint === "function") {
+        try {
+          const pt = svg.createSVGPoint();
+          pt.x = pointer.x;
+          pt.y = pointer.y;
+          svgX = pt.matrixTransform(ctm.inverse()).x;
+        } catch {
+          svgX = null;
+        }
       }
-    }
-    if (svgX === null) {
-      const rect = svg.getBoundingClientRect();
-      const relX = Math.max(
-        0,
-        Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)),
-      );
-      svgX = relX * width;
-    }
-    const nearest = findNearestChartPoint(primary.points, svgX);
-    if (nearest) {
-      setHoverSourceIdx(nearest.sourceIndex);
-    }
+      if (svgX === null) {
+        const rect = svg.getBoundingClientRect();
+        const relX = Math.max(
+          0,
+          Math.min(1, (pointer.x - rect.left) / Math.max(1, rect.width)),
+        );
+        svgX = relX * width;
+      }
+      const nearest = findNearestChartPoint(primary.points, svgX);
+      if (nearest) {
+        setHoverSourceIdx(nearest.sourceIndex);
+      }
+    });
   };
 
   return (
@@ -294,6 +350,7 @@ function InteractiveAreaChart({
       </div>
 
       <svg
+        ref={svgRef}
         viewBox={`0 0 ${width} ${height}`}
         className="block h-28 w-full overflow-visible select-none touch-none cursor-crosshair rounded focus-visible:outline-2 focus-visible:outline-fg-2 focus-visible:outline-offset-2"
         role="slider"
@@ -304,7 +361,10 @@ function InteractiveAreaChart({
         aria-valuenow={activePos + 1}
         aria-valuetext={activeAnnouncement}
         onPointerMove={handlePointerMove}
-        onPointerLeave={() => setHoverSourceIdx(null)}
+        onPointerLeave={() => {
+          cancelPendingHoverRaf();
+          setHoverSourceIdx(null);
+        }}
         onFocus={() => {
           if (hoverSourceIdx === null) {
             setHoverSourceIdx(activePoint.sourceIndex);
@@ -420,7 +480,7 @@ function InteractiveAreaChart({
       </svg>
     </div>
   );
-}
+});
 
 function InsightBanner({
   insights,
@@ -529,6 +589,11 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
       try {
         const res = await api.getPerformance(selectedRange);
         if (requestId !== requestSeqRef.current) return;
+        lastPerformanceLoad = {
+          range: selectedRange,
+          at: Date.now(),
+          data: res,
+        };
         setData(res);
         setError(null);
       } catch (err) {
@@ -548,6 +613,22 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
   );
 
   useEffect(() => {
+    // Reuse the cached payload when re-entering the tab within the freshness
+    // window; explicit range switches and Refresh clicks reset it.
+    const cached = lastPerformanceLoad;
+    if (
+      cached &&
+      cached.range === range &&
+      Date.now() - cached.at < PERFORMANCE_FRESH_MS
+    ) {
+      requestSeqRef.current += 1;
+      setData(cached.data);
+      setError(null);
+      setLoading(false);
+      return () => {
+        requestSeqRef.current += 1;
+      };
+    }
     void loadPerformance(range, false);
     return () => {
       // Invalidate any in-flight request when switching ranges or unmounting
@@ -557,11 +638,35 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
 
   useEffect(() => {
     if (!live) return;
-    const timer = window.setInterval(() => {
-      if (document.hidden) return;
-      void loadPerformance(range, true);
-    }, 10000);
-    return () => window.clearInterval(timer);
+    let timer: number | null = null;
+    const start = () => {
+      if (timer !== null || document.hidden) return;
+      timer = window.setInterval(() => {
+        void loadPerformance(range, true);
+      }, 10000);
+    };
+    const stop = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    // True pause: while hidden the interval is cleared entirely (zero
+    // background timer wakeups); returning restarts it and refreshes at once.
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stop();
+      } else {
+        start();
+        void loadPerformance(range, true);
+      }
+    };
+    start();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [live, range, loadPerformance]);
 
   const sortedContainers = useMemo(() => {
@@ -579,7 +684,92 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
     return copy;
   }, [data, containerSort]);
 
-  if (!data) {
+  // All telemetry chart series are derived once per data payload. The window
+  // end is anchored to the server's own timestamps (never Date.now()) so hover
+  // re-renders and memoized chart geometry stay stable.
+  const chartSeries = useMemo(() => {
+    if (!data) return null;
+    const { metrics, history } = data;
+    const cpuPct = resolveCpuPercent(metrics);
+    const breakdown = metrics.cpuBreakdown;
+    const swapTotal = metrics.swapTotalMb ?? 0;
+    const swapPct = clampPercent(metrics.swapUsagePercent ?? 0);
+    const timestamps =
+      history.length > 0 ? history.map((h) => h.collectedAt) : [metrics.collectedAt];
+    const collectedMs = Date.parse(data.collectedAt);
+    const metricsMs = Date.parse(metrics.collectedAt);
+    const lastHistoryMs =
+      history.length > 0
+        ? Date.parse(history[history.length - 1]!.collectedAt)
+        : Number.NaN;
+    const effectiveWindowEndMs = Number.isFinite(collectedMs)
+      ? collectedMs
+      : Number.isFinite(metricsMs)
+        ? metricsMs
+        : Number.isFinite(lastHistoryMs)
+          ? lastHistoryMs
+          : 0;
+
+    const cpuSeries: Array<number | null> =
+      history.length > 0 ? history.map((h) => h.cpuPercent) : [cpuPct];
+    const cpuWaitStealSeries: Array<number | null> =
+      history.length > 0
+        ? history.map((h) => {
+            if (h.cpuIowaitPercent === null && h.cpuStealPercent === null) return null;
+            return (h.cpuIowaitPercent ?? 0) + (h.cpuStealPercent ?? 0);
+          })
+        : [breakdown ? breakdown.iowaitPercent + breakdown.stealPercent : null];
+    const memSeries: Array<number | null> =
+      history.length > 0
+        ? history.map((h) => h.memoryPercent)
+        : [metrics.memoryUsagePercent];
+    const swapSeries: Array<number | null> =
+      history.length > 0
+        ? history.map((h) => h.swapPercent)
+        : [swapTotal > 0 ? swapPct : null];
+    const diskThroughputSeries: Array<number | null> =
+      history.length > 0
+        ? history.map((h) =>
+            h.diskReadKbPerSec === null && h.diskWriteKbPerSec === null
+              ? null
+              : (h.diskReadKbPerSec ?? 0) + (h.diskWriteKbPerSec ?? 0),
+          )
+        : [
+            metrics.io
+              ? metrics.io.diskReadKbPerSec + metrics.io.diskWriteKbPerSec
+              : null,
+          ];
+    const netThroughputSeries: Array<number | null> =
+      history.length > 0
+        ? history.map((h) =>
+            h.netRxKbPerSec === null && h.netTxKbPerSec === null
+              ? null
+              : (h.netRxKbPerSec ?? 0) + (h.netTxKbPerSec ?? 0),
+          )
+        : [
+            metrics.io
+              ? metrics.io.netRxKbPerSec + metrics.io.netTxKbPerSec
+              : null,
+          ];
+
+    return {
+      cpuPct,
+      swapTotal,
+      swapPct,
+      timestamps,
+      effectiveWindowEndMs,
+      cpuSeries,
+      cpuWaitStealSeries,
+      memSeries,
+      swapSeries,
+      diskThroughputSeries,
+      netThroughputSeries,
+    };
+  }, [data]);
+
+  const formatRateValue = useCallback((v: number) => formatRateKb(v), []);
+
+  if (!data || !chartSeries) {
     if (loading) return <MonitorSkeleton />;
     return (
       <div className="rounded-lg border border-line bg-surface p-8 text-center space-y-3">
@@ -598,65 +788,22 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
     );
   }
 
-  const { metrics, disk, history, summary, insights, topProcesses } = data;
-  const cpuPct = resolveCpuPercent(metrics);
+  const { metrics, disk, summary, insights, topProcesses } = data;
+  const {
+    cpuPct,
+    swapTotal,
+    swapPct,
+    timestamps,
+    effectiveWindowEndMs: windowEndMs,
+    cpuSeries,
+    cpuWaitStealSeries,
+    memSeries,
+    swapSeries,
+    diskThroughputSeries,
+    netThroughputSeries,
+  } = chartSeries;
   const breakdown = metrics.cpuBreakdown;
-  const swapTotal = metrics.swapTotalMb ?? 0;
   const swapUsed = metrics.swapUsedMb ?? 0;
-  const swapPct = clampPercent(metrics.swapUsagePercent ?? 0);
-  const timestamps = history.length > 0 ? history.map((h) => h.collectedAt) : [metrics.collectedAt];
-  const parsedCollectedMs = Date.parse(data.collectedAt);
-  const windowEndMs = Number.isFinite(parsedCollectedMs)
-    ? parsedCollectedMs
-    : Date.now();
-
-  const cpuSeries: Array<number | null> =
-    history.length > 0 ? history.map((h) => h.cpuPercent) : [cpuPct];
-  const cpuWaitStealSeries =
-    history.length > 0
-      ? history.map((h) => {
-          if (h.cpuIowaitPercent === null && h.cpuStealPercent === null) return null;
-          return (h.cpuIowaitPercent ?? 0) + (h.cpuStealPercent ?? 0);
-        })
-      : [
-          breakdown
-            ? breakdown.iowaitPercent + breakdown.stealPercent
-            : null,
-        ];
-
-  const memSeries: Array<number | null> =
-    history.length > 0
-      ? history.map((h) => h.memoryPercent)
-      : [metrics.memoryUsagePercent];
-  const swapSeries =
-    history.length > 0
-      ? history.map((h) => h.swapPercent)
-      : [swapTotal > 0 ? swapPct : null];
-
-  const diskThroughputSeries: Array<number | null> =
-    history.length > 0
-      ? history.map((h) =>
-          h.diskReadKbPerSec === null && h.diskWriteKbPerSec === null
-            ? null
-            : (h.diskReadKbPerSec ?? 0) + (h.diskWriteKbPerSec ?? 0),
-        )
-      : [
-          metrics.io
-            ? metrics.io.diskReadKbPerSec + metrics.io.diskWriteKbPerSec
-            : null,
-        ];
-  const netThroughputSeries: Array<number | null> =
-    history.length > 0
-      ? history.map((h) =>
-          h.netRxKbPerSec === null && h.netTxKbPerSec === null
-            ? null
-            : (h.netRxKbPerSec ?? 0) + (h.netTxKbPerSec ?? 0),
-        )
-      : [
-          metrics.io
-            ? metrics.io.netRxKbPerSec + metrics.io.netTxKbPerSec
-            : null,
-        ];
 
   const totalContainerCpu = data.containers.reduce((acc, c) => acc + c.cpuPercent, 0);
   const totalContainerMemMb = data.containers.reduce((acc, c) => acc + c.memoryUsedMb, 0);
@@ -686,7 +833,11 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => setRange(item.id)}
+                    onClick={() => {
+                      // Explicit range switch always bypasses the freshness window.
+                      lastPerformanceLoad = null;
+                      setRange(item.id);
+                    }}
                     className={`btn-press rounded px-2.5 py-1 text-xs cursor-pointer tabular-nums ${
                       active
                         ? "bg-surface-2 text-fg font-medium"
@@ -1014,7 +1165,7 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
                 windowEndMs={windowEndMs}
                 unit=" KB/s"
                 label={ioView === "disk" ? "Disk throughput" : "Network throughput"}
-                formatValue={(v) => formatRateKb(v)}
+                formatValue={formatRateValue}
                 emptyMessage="Throughput metrics require an updated host Runtime Bridge."
               />
 
@@ -1192,7 +1343,7 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
                     const memTight = container.memoryPercent >= 85;
                     const cpuTight = container.cpuPercent >= 80;
                     return (
-                      <tr key={container.id} className="row-interactive">
+                      <tr key={container.id} className="cv-auto row-interactive">
                         <td className="py-3 pl-5 pr-3">
                           <div className="flex items-center gap-2 min-w-0">
                             {container.appSlug && onOpenApp ? (
@@ -1309,7 +1460,7 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
                 </thead>
                 <tbody className="divide-y divide-line tabular-nums">
                   {topProcesses.map((proc) => (
-                    <tr key={proc.pid} className="row-interactive">
+                    <tr key={proc.pid} className="cv-auto row-interactive">
                       <td className="py-2.5 pl-5 pr-3 font-mono text-fg-2">
                         {proc.name}
                       </td>

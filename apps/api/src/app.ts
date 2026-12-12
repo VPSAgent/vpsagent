@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import zlib from "node:zlib";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -63,7 +64,7 @@ import {
 import { AppHealthAlerter, NotificationService } from "./notifications.js";
 import {
   TelemetryCollector,
-  fetchHostPerformanceWithFallback,
+  getCoalescedHostPerformance,
 } from "./telemetry.js";
 
 export interface VpsAgentAppOptions {
@@ -178,6 +179,9 @@ const MIME_TYPES: Record<string, string> = {
   ".woff2": "font/woff2",
 };
 
+// Hoisted once instead of re-allocating the promisified wrapper per request.
+const gzipAsync = promisify(zlib.gzip);
+
 const COMPRESSIBLE_EXTS = new Set([".html", ".js", ".css", ".svg", ".json"]);
 const STATIC_CACHE_MAX_ENTRIES = 64;
 
@@ -185,9 +189,11 @@ interface CachedStaticAsset {
   signature: string;
   etag: string;
   contentType: string;
-  /** Stored uncompressed ONLY when asset is not gzipped; otherwise decompressed on rare non-gzip requests. */
+  /** Stored uncompressed ONLY when asset is not compressible; otherwise decompressed on rare non-compressed requests. */
   raw: Buffer | null;
   gzip: Buffer | null;
+  /** Pre-compressed Brotli (q=11) for compressible assets; served when the client prefers it. */
+  br: Buffer | null;
 }
 
 function readInstalledPackageVersion(): string | null {
@@ -434,12 +440,24 @@ function handleError(err: unknown): {
   return { status, error: message };
 }
 
-function clientAcceptsGzip(acceptEncoding: string | undefined): boolean {
+interface AcceptEncodingQualities {
+  gzip: number | null;
+  brotli: number | null;
+  wildcard: number | null;
+}
+
+/** Parses Accept-Encoding into per-coding quality weights (q-values). */
+function parseAcceptEncodingQualities(
+  acceptEncoding: string | undefined,
+): AcceptEncodingQualities {
+  const qualities: AcceptEncodingQualities = {
+    gzip: null,
+    brotli: null,
+    wildcard: null,
+  };
   if (!acceptEncoding) {
-    return false;
+    return qualities;
   }
-  let gzipQuality: number | null = null;
-  let wildcardQuality: number | null = null;
   for (const part of acceptEncoding.split(",")) {
     const segments = part.trim().split(";");
     const coding = segments[0]?.trim().toLowerCase();
@@ -459,16 +477,54 @@ function clientAcceptsGzip(acceptEncoding: string | undefined): boolean {
       }
     }
     if (coding === "gzip" || coding === "x-gzip") {
-      gzipQuality = gzipQuality === null ? quality : Math.max(gzipQuality, quality);
+      qualities.gzip =
+        qualities.gzip === null ? quality : Math.max(qualities.gzip, quality);
+    } else if (coding === "br") {
+      qualities.brotli =
+        qualities.brotli === null
+          ? quality
+          : Math.max(qualities.brotli, quality);
     } else if (coding === "*") {
-      wildcardQuality =
-        wildcardQuality === null ? quality : Math.max(wildcardQuality, quality);
+      qualities.wildcard =
+        qualities.wildcard === null
+          ? quality
+          : Math.max(qualities.wildcard, quality);
     }
   }
-  if (gzipQuality !== null) {
-    return gzipQuality > 0;
+  return qualities;
+}
+
+function clientAcceptsGzip(acceptEncoding: string | undefined): boolean {
+  const qualities = parseAcceptEncodingQualities(acceptEncoding);
+  if (qualities.gzip !== null) {
+    return qualities.gzip > 0;
   }
-  return wildcardQuality !== null && wildcardQuality > 0;
+  return qualities.wildcard !== null && qualities.wildcard > 0;
+}
+
+/**
+ * Picks the best available pre-compressed encoding for a static asset:
+ * Brotli when the client explicitly accepts it (q > 0) with a quality at
+ * least as high as gzip's, otherwise gzip, otherwise null (serve identity).
+ * Wildcard `*` never triggers Brotli on its own — only an explicit `br`
+ * counts — so clients that merely tolerate "any" coding keep the widely
+ * understood gzip path.
+ */
+function selectStaticEncoding(
+  acceptEncoding: string | undefined,
+  asset: { gzip: Buffer | null; br: Buffer | null },
+): "br" | "gzip" | null {
+  const qualities = parseAcceptEncodingQualities(acceptEncoding);
+  const gzipQuality =
+    qualities.gzip !== null ? qualities.gzip : (qualities.wildcard ?? 0);
+  const brotliQuality = qualities.brotli ?? 0;
+  if (asset.br && brotliQuality > 0 && brotliQuality >= gzipQuality) {
+    return "br";
+  }
+  if (asset.gzip && gzipQuality > 0) {
+    return "gzip";
+  }
+  return null;
 }
 
 function appendVaryAcceptEncoding(headers: Headers): void {
@@ -525,7 +581,15 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     });
 
   const healthAlerter =
-    options.healthAlerter ?? new AppHealthAlerter({ store, bridge, notifier });
+    options.healthAlerter ??
+    new AppHealthAlerter({
+      store,
+      bridge,
+      notifier,
+      // Share the coalesced status sync from the API routes so active health
+      // checks ride the same in-flight Docker query as dashboard polls.
+      syncApps: () => getCoalescedAppStatuses(),
+    });
 
   const telemetryCollector =
     options.telemetryCollector ?? new TelemetryCollector({ store, bridge });
@@ -602,7 +666,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       });
       return;
     }
-    const gz = zlib.gzipSync(rawBuf, { level: 6 });
+    // Async gzip so large JSON responses never block the event loop for
+    // concurrent MCP calls / webhooks. Same headers as the old sync path.
+    const gz = await gzipAsync(rawBuf, { level: 5 });
     const headers = new Headers(res.headers);
     headers.set("content-encoding", "gzip");
     headers.set("content-length", String(gz.length));
@@ -1025,6 +1091,10 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     const recentHits = (webhookHitsBySlug.get(slug) ?? []).filter(
       (ts) => now - ts < WEBHOOK_RATE_WINDOW_MS,
     );
+    // Prune stale entries so deleted apps never leak map keys.
+    if (recentHits.length === 0) {
+      webhookHitsBySlug.delete(slug);
+    }
     if (recentHits.length >= WEBHOOK_MAX_REQUESTS_PER_WINDOW) {
       webhookHitsBySlug.set(slug, recentHits);
       return c.json(
@@ -1602,7 +1672,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
 
   app.get("/api/metrics", async (c) => {
     try {
-      const hostStats = await bridge.getHostStats();
+      const hostStats = await getCoalescedHostStats();
       telemetryCollector.recordFromStats(hostStats);
       const { history: telemetryHistory } = telemetryCollector.getHistory(
         "1h",
@@ -1612,6 +1682,21 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         metrics: hostStats.metrics,
         disk: hostStats.disk,
       });
+      // Light mode for Overview chart polls: same response shape, but skips
+      // the full app list and the approval decrypt/execution-review pass
+      // (~60% smaller payload, zero approval CPU per poll).
+      if (c.req.query("light") === "1") {
+        return c.json({
+          ok: true,
+          metrics: hostStats.metrics,
+          disk: hostStats.disk,
+          telemetryHistory,
+          insights,
+          pendingApprovals: store.countPendingApprovals(),
+          apps: [],
+          approvals: [],
+        });
+      }
       const apps = store.listApps();
       const { approvals: rawApprovals, pendingApprovals } =
         listApprovalsWithPending(store);
@@ -1642,7 +1727,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         );
       }
       const range = parsedRange.data;
-      const perf = await fetchHostPerformanceWithFallback(bridge);
+      const perf = await getCoalescedHostPerformance(bridge);
       telemetryCollector.recordFromStats({
         metrics: perf.metrics,
         disk: perf.disk,
@@ -1868,7 +1953,10 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       if (!store.getApp(slug)) {
         return c.json({ error: `App "${slug}" not found.` }, 404);
       }
-      if (!bridge.downloadAppBackup) {
+      if (
+        !bridge.downloadAppBackup &&
+        !bridge.downloadAppBackupStream
+      ) {
         return c.json(
           {
             error:
@@ -1877,7 +1965,27 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           501,
         );
       }
-      const bak = await bridge.downloadAppBackup(slug);
+      // Prefer the streaming bridge download (flat ~64 KB RAM); the buffered
+      // method stays as a fallback for older bridges and test stubs.
+      const streamed = bridge.downloadAppBackupStream
+        ? await bridge.downloadAppBackupStream(slug)
+        : null;
+      if (streamed) {
+        store.recordAudit({
+          actor: "user",
+          action: "app.backup_downloaded",
+          targetSlug: slug,
+          summary: `Downloaded backup archive for "${slug}" (${streamed.filename}, excludes secrets)`,
+          riskLevel: "medium",
+        });
+        return c.body(streamed.stream, 200, {
+          "Content-Type": streamed.contentType,
+          "Content-Disposition": `attachment; filename="${streamed.filename}"`,
+          "X-VPSAgent-Backup-Filename": streamed.filename,
+          "Cache-Control": "no-store",
+        });
+      }
+      const bak = await bridge.downloadAppBackup!(slug);
       store.recordAudit({
         actor: "user",
         action: "app.backup_downloaded",
@@ -2707,7 +2815,10 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           SystemBackupBodySchema.parse(parsedJson).includeAppData,
         );
       }
-      if (!bridge.downloadCoreBackup) {
+      if (
+        !bridge.downloadCoreBackup &&
+        !bridge.downloadCoreBackupStream
+      ) {
         return c.json(
           {
             error:
@@ -2716,7 +2827,26 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           501,
         );
       }
-      const bak = await bridge.downloadCoreBackup({ includeAppData });
+      // Prefer the streaming bridge download (flat ~64 KB RAM); the buffered
+      // method stays as a fallback for older bridges and test stubs.
+      const streamed = bridge.downloadCoreBackupStream
+        ? await bridge.downloadCoreBackupStream({ includeAppData })
+        : null;
+      if (streamed) {
+        store.recordAudit({
+          actor: "user",
+          action: "system.backup_downloaded",
+          summary: `Downloaded server backup (${streamed.filename}, includeAppData=${String(includeAppData)}, excludes secrets)`,
+          riskLevel: "high",
+        });
+        return c.body(streamed.stream, 200, {
+          "Content-Type": streamed.contentType,
+          "Content-Disposition": `attachment; filename="${streamed.filename}"`,
+          "X-VPSAgent-Backup-Filename": streamed.filename,
+          "Cache-Control": "no-store",
+        });
+      }
+      const bak = await bridge.downloadCoreBackup!({ includeAppData });
       store.recordAudit({
         actor: "user",
         action: "system.backup_downloaded",
@@ -2900,16 +3030,21 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       const raw = await fs.promises.readFile(filePath);
       const ext = path.extname(filePath).toLowerCase();
       const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
-      const gzip =
-        COMPRESSIBLE_EXTS.has(ext) && raw.length >= 1024
-          ? zlib.gzipSync(raw, { level: 6 })
-          : null;
+      const compressible =
+        COMPRESSIBLE_EXTS.has(ext) && raw.length >= 1024;
+      const gzip = compressible ? zlib.gzipSync(raw, { level: 6 }) : null;
+      const br = compressible
+        ? zlib.brotliCompressSync(raw, {
+            params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 },
+          })
+        : null;
       const entry: CachedStaticAsset = {
         signature,
         etag: `W/"${stat.size.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}"`,
         contentType,
-        raw: gzip ? null : raw,
+        raw: compressible ? null : raw,
         gzip,
+        br,
       };
       if (assetCache.size >= STATIC_CACHE_MAX_ENTRIES) {
         const oldestKey = assetCache.keys().next().value;
@@ -2959,7 +3094,20 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         });
       }
 
-      if (asset.gzip && clientAcceptsGzip(c.req.header("accept-encoding"))) {
+      const preferredEncoding = selectStaticEncoding(
+        c.req.header("accept-encoding"),
+        asset,
+      );
+      if (preferredEncoding === "br" && asset.br) {
+        return c.body(new Uint8Array(asset.br), 200, {
+          "Content-Type": asset.contentType,
+          "Content-Encoding": "br",
+          "Cache-Control": cacheControl,
+          ETag: asset.etag,
+          Vary: "Accept-Encoding",
+        });
+      }
+      if (preferredEncoding === "gzip" && asset.gzip) {
         return c.body(new Uint8Array(asset.gzip), 200, {
           "Content-Type": asset.contentType,
           "Content-Encoding": "gzip",
@@ -2969,7 +3117,11 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         });
       }
 
-      const plainBytes = asset.raw ?? zlib.gunzipSync(asset.gzip!);
+      const plainBytes =
+        asset.raw ??
+        (asset.gzip
+          ? zlib.gunzipSync(asset.gzip)
+          : zlib.brotliDecompressSync(asset.br!));
       return c.body(new Uint8Array(plainBytes), 200, {
         "Content-Type": asset.contentType,
         "Cache-Control": cacheControl,

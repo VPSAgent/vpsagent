@@ -141,13 +141,25 @@ if args[:1] == ["compose"]:
         sys.exit(0)
 
 if args[:1] == ["ps"]:
+    delay = float(st.get("psDelay", 0.0) or 0.0)
+    if delay > 0:
+        time.sleep(delay)
     proj = ""
+    all_projects = False
     for item in args:
         if item.startswith("label=com.docker.compose.project="):
             proj = item.split("=", 2)[2]
             break
+        if item == "label=com.docker.compose.project":
+            all_projects = True
     if proj and proj in st.get("projects", {}):
         print(f"cid-{proj}")
+    elif all_projects:
+        for p, status in st.get("projects", {}).items():
+            if status == "running":
+                print(f"cid-{p}\\t{p}\\trunning\\tUp 5 seconds (healthy)")
+            elif status == "error":
+                print(f"cid-{p}\\t{p}\\texited\\tExited (1) 5 seconds ago")
     sys.exit(0)
 
 if args[:1] == ["inspect"]:
@@ -216,16 +228,23 @@ if args[:2] == ["network", "inspect"]:
         sys.exit(1)
     sys.exit(0)
 
-if args[:2] == ["network", "connect"] or args[:2] == ["network", "disconnect"]:
+if args[:2] == ["network", "connect"]:
+    net = args[2] if len(args) > 2 else ""
+    if net not in st["networks"]:
+        sys.stderr.write(f"Error response from daemon: network {net} not found\\n")
+        sys.exit(1)
     sys.exit(0)
 
-if args[:1] == ["exec"] and "validate" in args:
+if args[:2] == ["network", "disconnect"]:
+    sys.exit(0)
+
+if args[:1] == ["exec"] and any("validate" in a for a in args):
     if st.get("failValidate"):
         sys.stderr.write("Error: invalid Caddyfile directive\\n")
         sys.exit(1)
     sys.exit(0)
 
-if args[:1] == ["exec"] and "reload" in args:
+if args[:1] == ["exec"] and any("reload" in a for a in args):
     sys.exit(0)
 
 sys.exit(0)
@@ -258,7 +277,13 @@ if "clone" in args:
     sys.exit(0)
 
 if "rev-parse" in args:
-    print("deadbeef1234567890abcdef1234567890abcdef")
+    if "--abbrev-ref" in args and args.count("HEAD") >= 2:
+        print("deadbeef1234567890abcdef1234567890abcdef")
+        print("main")
+    elif "--abbrev-ref" in args:
+        print("main")
+    else:
+        print("deadbeef1234567890abcdef1234567890abcdef")
     sys.exit(0)
 
 sys.exit(0)
@@ -1025,6 +1050,127 @@ sys.exit(0)
       expect(ts.serveConflict).not.toContain("vpsmcp_secret123456");
       expect(ts.serveConflict).not.toContain("sk-secret1234567890abcd");
     } finally {
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+    }
+  });
+});
+
+describe("HttpRuntimeBridgeClient streaming backups", () => {
+  it("streams a backup archive chunk-by-chunk without buffering, preserving the filename header", async () => {
+    const payload = Buffer.alloc(256 * 1024, 7);
+    const mockServer = http.createServer((req, res) => {
+      expect(req.url).toBe("/v1/apps/backup");
+      res.writeHead(200, {
+        "content-type": "application/gzip",
+        "x-vpsagent-backup-filename": 'bad name.tar.gz',
+      });
+      let offset = 0;
+      const writeNext = () => {
+        while (offset < payload.length) {
+          const chunk = payload.subarray(offset, offset + 16 * 1024);
+          offset += chunk.length;
+          if (!res.write(chunk)) {
+            res.once("drain", writeNext);
+            return;
+          }
+        }
+        res.end();
+      };
+      writeNext();
+    });
+    await new Promise<void>((resolve) =>
+      mockServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const port = (mockServer.address() as AddressInfo).port;
+    const client = new HttpRuntimeBridgeClient({
+      baseUrl: `http://127.0.0.1:${port}`,
+    });
+    try {
+      const result = await client.downloadAppBackupStream("my-app");
+      expect(result.filename).toBe("bad_name.tar.gz");
+      expect(result.contentType).toBe("application/gzip");
+      const chunks: Uint8Array[] = [];
+      const reader = result.stream.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+      }
+      const total = chunks.reduce((n, c) => n + c.byteLength, 0);
+      expect(total).toBe(payload.length);
+      expect(Buffer.concat(chunks.map(Buffer.from)).equals(payload)).toBe(true);
+    } finally {
+      client.close();
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+    }
+  });
+
+  it("rejects cleanly with the bridge's error message on non-2xx before returning a stream", async () => {
+    const mockServer = http.createServer((req, res) => {
+      expect(req.url).toBe("/v1/core/backup");
+      res.writeHead(409, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "Core backup is already running." }));
+    });
+    await new Promise<void>((resolve) =>
+      mockServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const port = (mockServer.address() as AddressInfo).port;
+    const client = new HttpRuntimeBridgeClient({
+      baseUrl: `http://127.0.0.1:${port}`,
+    });
+    try {
+      await expect(
+        client.downloadCoreBackupStream({ includeAppData: true }),
+      ).rejects.toMatchObject({
+        name: "RuntimeBridgeError",
+        statusCode: 409,
+        message: "Core backup is already running.",
+      });
+    } finally {
+      client.close();
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+    }
+  });
+
+  it("destroys the socket when the consumer cancels the stream mid-transfer", async () => {
+    let serverSawClose = false;
+    const mockServer = http.createServer((req, res) => {
+      expect(req.url).toBe("/v1/apps/backup");
+      res.writeHead(200, {
+        "content-type": "application/gzip",
+        "x-vpsagent-backup-filename": "cancel-me.tar.gz",
+      });
+      const chunk = Buffer.alloc(16 * 1024, 1);
+      const interval = setInterval(() => {
+        res.write(chunk);
+      }, 10);
+      res.on("close", () => {
+        serverSawClose = true;
+        clearInterval(interval);
+      });
+    });
+    await new Promise<void>((resolve) =>
+      mockServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const port = (mockServer.address() as AddressInfo).port;
+    const client = new HttpRuntimeBridgeClient({
+      baseUrl: `http://127.0.0.1:${port}`,
+    });
+    try {
+      const result = await client.downloadAppBackupStream("my-app");
+      const reader = result.stream.getReader();
+      const first = await reader.read();
+      expect(first.done).toBe(false);
+      expect(first.value!.byteLength).toBeGreaterThan(0);
+      await reader.cancel();
+      // The cancel must propagate: the server sees its connection torn down.
+      const deadline = Date.now() + 2000;
+      while (!serverSawClose && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(serverSawClose).toBe(true);
+    } finally {
+      client.close();
       await new Promise<void>((resolve) => mockServer.close(() => resolve()));
     }
   });

@@ -571,7 +571,16 @@ export interface NotificationSettings {
   lastError: string | null;
 }
 
-async function apiFetch<T>(
+/** Default timeout for plain GET polls so a hung request can never wedge a poller. */
+const DEFAULT_GET_TIMEOUT_MS = 15_000;
+
+/**
+ * In-flight GET requests keyed by URL: concurrent identical GET calls share a
+ * single network request instead of firing duplicates.
+ */
+const inFlightGetRequests = new Map<string, Promise<unknown>>();
+
+async function performFetch<T>(
   url: string,
   init?: RequestInit,
 ): Promise<T> {
@@ -603,6 +612,35 @@ async function apiFetch<T>(
     throw new Error(msg);
   }
   return data as T;
+}
+
+async function apiFetch<T>(
+  url: string,
+  init?: RequestInit,
+): Promise<T> {
+  const method = (init?.method ?? "GET").toUpperCase();
+  // Mutating/long-running requests (deploy, update, ...) and calls with a
+  // caller-provided abort signal bypass dedup and the default timeout so slow
+  // builds/updates never abort prematurely.
+  if (method !== "GET" || init?.signal != null) {
+    return performFetch<T>(url, init);
+  }
+  const existing = inFlightGetRequests.get(url);
+  if (existing) {
+    return existing as Promise<T>;
+  }
+  const request = performFetch<T>(url, {
+    ...init,
+    signal: AbortSignal.timeout(DEFAULT_GET_TIMEOUT_MS),
+  });
+  inFlightGetRequests.set(url, request);
+  try {
+    return await request;
+  } finally {
+    if (inFlightGetRequests.get(url) === request) {
+      inFlightGetRequests.delete(url);
+    }
+  }
 }
 
 async function downloadBackupArchive(
@@ -712,7 +750,7 @@ export const api = {
     }),
 
   getOverview: () => apiFetch<OverviewResponse>("/api/overview"),
-  getMetrics: () =>
+  getMetrics: (options?: { light?: boolean }) =>
     apiFetch<
       Pick<
         OverviewResponse,
@@ -720,7 +758,7 @@ export const api = {
       > & {
         approvals: ApprovalRequest[];
       }
-    >("/api/metrics"),
+    >(options?.light ? "/api/metrics?light=1" : "/api/metrics"),
   getPerformance: (range: TelemetryRange = "1h") =>
     apiFetch<PerformanceResponse>(
       `/api/performance?range=${encodeURIComponent(range)}`,

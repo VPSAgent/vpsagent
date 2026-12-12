@@ -14,10 +14,14 @@ export default defineConfig({
   esbuild: {
     legalComments: "none",
   },
+  optimizeDeps: {
+    include: ["react", "react-dom"],
+  },
   build: {
     outDir: "dist",
     emptyOutDir: true,
     target: "es2022",
+    reportCompressedSize: false,
     modulePreload: { polyfill: false },
     rollupOptions: {
       output: {

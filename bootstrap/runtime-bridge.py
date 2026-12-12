@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 import errno
 import getpass
 import hashlib
+import heapq
 import hmac
 import http.client
 import ipaddress
@@ -823,17 +824,17 @@ def _build_node_install_lines(pkg_manager: str) -> list[str]:
         return [
             "RUN corepack enable",
             "COPY package.json pnpm-lock.yaml* ./",
-            "RUN pnpm install --frozen-lockfile || pnpm install",
+            "RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store pnpm install --frozen-lockfile || pnpm install",
         ]
     if pkg_manager == "yarn":
         return [
             "RUN corepack enable",
             "COPY package.json yarn.lock* ./",
-            "RUN yarn install --frozen-lockfile || yarn install",
+            "RUN --mount=type=cache,id=yarn,target=/usr/local/share/.cache/yarn yarn install --frozen-lockfile || yarn install",
         ]
     return [
         "COPY package.json package-lock.json* ./",
-        "RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi",
+        "RUN --mount=type=cache,id=npm,target=/root/.npm if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi",
     ]
 
 
@@ -970,7 +971,7 @@ def _inspect_cloned_repo(
                     *install_lines,
                     "COPY . .",
                     *arg_lines,
-                    f"RUN {build_cmd}",
+                    f"RUN {build_cmd} && rm -rf .next/cache",
                     "RUN chown -R node:node /app",
                     "USER node",
                     "EXPOSE 3000",
@@ -1146,14 +1147,25 @@ def _inspect_cloned_repo(
             "WORKDIR /app",
             "ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PORT=8000",
             "RUN useradd --create-home --uid 10001 appuser",
-            "COPY . .",
         ]
         if req_text:
-            py_lines.append(
-                "RUN pip install --no-cache-dir -r requirements.txt"
+            py_lines.extend(
+                [
+                    "COPY requirements.txt ./",
+                    "RUN --mount=type=cache,id=pip,target=/root/.cache/pip pip install -r requirements.txt",
+                    "COPY . .",
+                ]
             )
         elif pyproject_text:
-            py_lines.append("RUN pip install --no-cache-dir .")
+            py_lines.extend(
+                [
+                    "COPY pyproject.toml ./",
+                    "RUN --mount=type=cache,id=pip,target=/root/.cache/pip pip install .",
+                    "COPY . .",
+                ]
+            )
+        else:
+            py_lines.append("COPY . .")
         py_lines.extend(
             [
                 "RUN chown -R appuser:appuser /app",
@@ -1507,15 +1519,26 @@ class _PinnedGitConnectProxy:
                 for src in readable:
                     dst = upstream if src is client else client
                     try:
-                        data = src.recv(16384)
+                        data = src.recv(65536)
+                    except BlockingIOError:
+                        continue
                     except OSError:
                         return
                     if not data:
                         return
-                    dst.setblocking(True)
-                    dst.settimeout(10.0)
-                    dst.sendall(data)
-                    dst.setblocking(False)
+                    view = memoryview(data)
+                    sent = 0
+                    while sent < len(view):
+                        try:
+                            n = dst.send(view[sent:])
+                        except BlockingIOError:
+                            _, writable, exc_socks = select.select([], [dst], [dst], 10.0)
+                            if exc_socks or not writable:
+                                return
+                            continue
+                        if n <= 0:
+                            return
+                        sent += n
         except OSError:
             pass
         finally:
@@ -1625,6 +1648,8 @@ def _sanitized_subprocess_env(extra: dict[str, str] | None = None) -> dict[str, 
     if sys.platform == "win32":
         allowlist.extend(["SYSTEMROOT", "PATHEXT", "COMSPEC", "TEMP", "TMP"])
     env = {k: os.environ[k] for k in allowlist if k in os.environ}
+    env.setdefault("DOCKER_BUILDKIT", "1")
+    env.setdefault("COMPOSE_DOCKER_CLI_BUILD", "1")
     if extra:
         env.update(extra)
     return env
@@ -2966,16 +2991,19 @@ def parse_proc_pid_stat(
         return None
     comm = stat_text[lparen + 1 : rparen].strip()[:40]
     after = stat_text[rparen + 1 :].split()
-    # Field indices after "(comm)": 0=state(3), 11=utime(14), 12=stime(15), 19=starttime(22), 21=rss(24)
+    # Field indices after "(comm)": 0=state(3), 6=flags(9), 11=utime(14), 12=stime(15), 19=starttime(22), 21=rss(24)
     if len(after) < 22 or not comm:
         return None
     try:
         state = after[0][:8]
+        flags = int(after[6])
         utime = int(after[11])
         stime = int(after[12])
         starttime = int(after[19])
         rss_pages = max(0, int(after[21]))
     except ValueError:
+        return None
+    if (flags & 0x200000) and rss_pages == 0:
         return None
     return (pid, comm, state, max(0, utime + stime), starttime, rss_pages)
 
@@ -3025,16 +3053,16 @@ def compute_process_cpu_deltas(
             }
         )
 
-    by_cpu = sorted(
-        all_procs, key=lambda p: (p["cpuPercent"], p["memoryMb"]), reverse=True
+    by_cpu = heapq.nlargest(
+        8, all_procs, key=lambda p: (p["cpuPercent"], p["memoryMb"])
     )
-    by_mem = sorted(
-        all_procs, key=lambda p: (p["memoryMb"], p["cpuPercent"]), reverse=True
+    by_mem = heapq.nlargest(
+        8, all_procs, key=lambda p: (p["memoryMb"], p["cpuPercent"])
     )
 
     picked: list[dict[str, Any]] = []
     seen_pids: set[int] = set()
-    for bucket in (by_cpu[:8], by_mem[:8]):
+    for bucket in (by_cpu, by_mem):
         for proc in bucket:
             if proc["pid"] in seen_pids:
                 continue
@@ -3058,6 +3086,7 @@ class ProcessCpuTracker:
         self._prev_snapshot: dict[tuple[int, int], tuple[str, str, int, int]] | None = None
         self._prev_mono: float | None = None
         self._last_result: list[dict[str, Any]] = []
+        self._mem_total_kb: int | None = None
         try:
             self._clk_tck = float(os.sysconf("SC_CLK_TCK"))
         except (AttributeError, ValueError, OSError):
@@ -3067,15 +3096,19 @@ class ProcessCpuTracker:
         except (AttributeError, ValueError, OSError):
             self._page_size = 4096
 
-    @staticmethod
-    def _read_mem_total_kb() -> int:
+    def _read_mem_total_kb(self) -> int:
+        if self._mem_total_kb is not None:
+            return self._mem_total_kb
         try:
             with open("/proc/meminfo", "r", encoding="utf-8", errors="replace") as fh:
                 for line in fh:
                     if line.startswith("MemTotal:"):
                         parts = line.split()
                         if len(parts) >= 2 and parts[1].isdigit():
-                            return int(parts[1])
+                            val = int(parts[1])
+                            if val > 0:
+                                self._mem_total_kb = val
+                            return val
         except OSError:
             pass
         return 0
@@ -3235,6 +3268,8 @@ class HostTelemetryCollector:
             "netRxKbPerSec": 0.0,
             "netTxKbPerSec": 0.0,
         }
+        self._mem_total_kb: int | None = None
+        self._hostname: str | None = None
 
     @staticmethod
     def _read_counters() -> tuple[
@@ -3250,7 +3285,14 @@ class HostTelemetryCollector:
 
         try:
             with open("/proc/stat", "r", encoding="utf-8", errors="replace") as fh:
-                cpu_now = parse_proc_stat_cpu(fh.read())
+                first_line = fh.readline()
+                if first_line.startswith("cpu "):
+                    cpu_now = parse_proc_stat_cpu(first_line)
+                else:
+                    for line in fh:
+                        if line.startswith("cpu "):
+                            cpu_now = parse_proc_stat_cpu(line)
+                            break
         except OSError:
             cpu_now = None
 
@@ -3378,12 +3420,17 @@ class HostTelemetryCollector:
             except OSError:
                 load_1m = load_5m = load_15m = 0.0
 
-        mem_total_kb = 0
+        mem_total_kb = self._mem_total_kb or 0
         mem_avail_kb = 0
         mem_cached_kb = 0
         swap_total_kb = 0
         swap_free_kb = 0
         try:
+            needed_keys = (
+                _MEMINFO_NEEDED_KEYS - {"MemTotal"}
+                if self._mem_total_kb is not None
+                else _MEMINFO_NEEDED_KEYS
+            )
             meminfo: dict[str, int] = {}
             with open("/proc/meminfo", "r", encoding="utf-8") as fh:
                 for line in fh:
@@ -3391,14 +3438,18 @@ class HostTelemetryCollector:
                     if colon <= 0:
                         continue
                     key = line[:colon].strip()
-                    if key not in _MEMINFO_NEEDED_KEYS:
+                    if key not in needed_keys:
                         continue
                     val_tokens = line[colon + 1 :].split()
                     if val_tokens and val_tokens[0].isdigit():
                         meminfo[key] = int(val_tokens[0])
-                        if len(meminfo) == len(_MEMINFO_NEEDED_KEYS):
+                        if len(meminfo) == len(needed_keys):
                             break
-            mem_total_kb = meminfo.get("MemTotal", 0)
+            if self._mem_total_kb is None:
+                parsed_total = meminfo.get("MemTotal", 0)
+                if parsed_total > 0:
+                    self._mem_total_kb = parsed_total
+                mem_total_kb = parsed_total
             mem_cached_kb = (
                 meminfo.get("Buffers", 0)
                 + meminfo.get("Cached", 0)
@@ -3411,7 +3462,7 @@ class HostTelemetryCollector:
             swap_total_kb = meminfo.get("SwapTotal", 0)
             swap_free_kb = meminfo.get("SwapFree", 0)
         except OSError:
-            mem_total_kb = mem_avail_kb = mem_cached_kb = 0
+            mem_avail_kb = mem_cached_kb = 0
             swap_total_kb = swap_free_kb = 0
 
         mem_total_mb = round(mem_total_kb / 1024.0, 1)
@@ -3446,8 +3497,11 @@ class HostTelemetryCollector:
             else 0.0
         )
 
+        if self._hostname is None:
+            self._hostname = socket.gethostname()
+
         metrics: dict[str, Any] = {
-            "hostname": socket.gethostname(),
+            "hostname": self._hostname,
             "platform": _HOST_PLATFORM,
             "uptimeSeconds": round(uptime_seconds, 1),
             "cpuCount": _HOST_CPU_COUNT,
@@ -4144,6 +4198,12 @@ class RuntimeService:
         self._perf_lock = threading.Lock()
         self._perf_cache: tuple[float, dict[str, Any]] | None = None
         self._perf_cache_ttl_s = 5.0
+        self._io_pool = ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="vpsagent-io"
+        )
+        self._sweep_pool = ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="vpsagent-sweep"
+        )
 
     def _read_app_probe_config(self, app_dir: str, slug: str) -> dict[str, Any] | None:
         probe_file = os.path.join(app_dir, "probe.json")
@@ -4278,33 +4338,33 @@ class RuntimeService:
         }
         return self._record_host_health(safe_slug, cfg["probePath"], probe_result)
 
-    def run_recurring_health_sweep(self) -> dict[str, dict[str, Any]]:
+    @staticmethod
+    def _extract_ip_from_networks(
+        networks_map: dict[str, Any], expected_net: str
+    ) -> str | None:
+        preferred_net = networks_map.get(expected_net)
+        if isinstance(preferred_net, dict):
+            candidate_ip = str(preferred_net.get("IPAddress") or "").strip()
+            if candidate_ip:
+                return candidate_ip
+        for net_entry in networks_map.values():
+            if isinstance(net_entry, dict):
+                candidate_ip = str(net_entry.get("IPAddress") or "").strip()
+                if candidate_ip:
+                    return candidate_ip
+        return None
+
+    def _fallback_recurring_health_sweep(
+        self, slugs: list[str]
+    ) -> dict[str, dict[str, Any]]:
         results: dict[str, dict[str, Any]] = {}
-        if not os.path.isdir(self.apps_root):
+        if not slugs:
             return results
-        try:
-            entries = sorted(os.listdir(self.apps_root))
-        except OSError:
-            return results
-        targets: list[str] = []
-        for name in entries:
-            if not SLUG_PATTERN.match(name):
-                continue
-            app_dir = os.path.join(self.apps_root, name)
-            if os.path.islink(app_dir) or not os.path.isdir(app_dir):
-                continue
-            if not os.path.lexists(os.path.join(app_dir, "probe.json")):
-                continue
-            targets.append(name)
-
-        if not targets:
-            return results
-
-        if len(targets) == 1:
+        if len(slugs) == 1:
             try:
-                res = self.run_recurring_health_check_once(targets[0])
+                res = self.run_recurring_health_check_once(slugs[0])
                 if res is not None:
-                    results[targets[0]] = res
+                    results[slugs[0]] = res
             except (BridgeRequestError, OSError):
                 pass
             return results
@@ -4315,10 +4375,209 @@ class RuntimeService:
             except (BridgeRequestError, OSError):
                 return slug_name, None
 
-        with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
-            for slug_name, res in pool.map(_probe_one, targets):
-                if res is not None:
-                    results[slug_name] = res
+        futures = [self._sweep_pool.submit(_probe_one, s) for s in slugs]
+        for fut in futures:
+            slug_name, res = fut.result()
+            if res is not None:
+                results[slug_name] = res
+        return results
+
+    def run_recurring_health_sweep(self) -> dict[str, dict[str, Any]]:
+        results: dict[str, dict[str, Any]] = {}
+        if not os.path.isdir(self.apps_root):
+            with self._host_health_lock:
+                self._host_health.clear()
+            return results
+        try:
+            entries = sorted(os.listdir(self.apps_root))
+        except OSError:
+            return results
+
+        present_slugs: set[str] = set()
+        targets: dict[str, dict[str, Any]] = {}
+        for name in entries:
+            if not SLUG_PATTERN.match(name):
+                continue
+            app_dir = os.path.join(self.apps_root, name)
+            if os.path.islink(app_dir) or not os.path.isdir(app_dir):
+                continue
+            present_slugs.add(name)
+            if not os.path.lexists(os.path.join(app_dir, "probe.json")):
+                self._clear_host_health(name)
+                continue
+            cfg = self._read_app_probe_config(app_dir, name)
+            if cfg is None or not cfg["probeHttp"]:
+                self._clear_host_health(name)
+                continue
+            targets[name] = cfg
+
+        with self._host_health_lock:
+            for stale_slug in [
+                k for k in self._host_health if k not in present_slugs
+            ]:
+                self._host_health.pop(stale_slug, None)
+
+        if not targets:
+            return results
+
+        try:
+            ps_proc = self._run_docker(
+                [
+                    "ps",
+                    "--filter",
+                    "status=running",
+                    "--filter",
+                    "label=com.docker.compose.project",
+                    "--format",
+                    '{{.ID}}\t{{.Label "com.docker.compose.project"}}\t{{.Names}}',
+                ],
+                timeout=min(20.0, self.status_deadline_s),
+                check=False,
+            )
+        except BridgeRequestError:
+            return results
+
+        if ps_proc.returncode != 0:
+            return results
+
+        ps_lines = [ln for ln in (ps_proc.stdout or "").splitlines() if ln.strip()]
+        if ps_lines and not any("\t" in ln for ln in ps_lines):
+            return self._fallback_recurring_health_sweep(list(targets.keys()))
+
+        running_by_project: dict[str, list[tuple[str, list[str]]]] = {}
+        for line in ps_lines:
+            parts = line.split("\t")
+            if len(parts) < 2:
+                continue
+            cid = parts[0].strip()
+            proj = parts[1].strip()
+            raw_names = parts[2].strip() if len(parts) > 2 else ""
+            names = [n.strip().lstrip("/") for n in raw_names.split(",") if n.strip()]
+            if proj and (cid or names):
+                running_by_project.setdefault(proj, []).append((cid, names))
+
+        running_targets: list[str] = []
+        inspect_ids: list[str] = []
+        seen_inspect_ids: set[str] = set()
+        name_to_slug: dict[str, str] = {}
+
+        for slug in targets:
+            proj = f"vpsagent-{slug}"
+            proj_containers = running_by_project.get(proj)
+            if not proj_containers:
+                self._clear_host_health(slug)
+                continue
+            running_targets.append(slug)
+            primary_name = f"vpsagent-app-{slug}"
+            name_to_slug.setdefault(primary_name, slug)
+            chosen_pairs = [
+                (cid, names)
+                for cid, names in proj_containers
+                if primary_name in names
+            ] or proj_containers[:4]
+            for cid, names in chosen_pairs:
+                ref = cid or (names[0] if names else "")
+                if ref and ref not in seen_inspect_ids:
+                    seen_inspect_ids.add(ref)
+                    inspect_ids.append(ref)
+                for cname in names:
+                    name_to_slug[cname] = slug
+                if cid:
+                    name_to_slug[cid] = slug
+
+        if not running_targets:
+            return results
+
+        try:
+            inspect_proc = self._run_docker(
+                [
+                    "inspect",
+                    "--format",
+                    "{{.Name}}\t{{json .NetworkSettings.Networks}}",
+                    *inspect_ids,
+                ],
+                timeout=min(20.0, self.status_deadline_s),
+                check=False,
+            )
+        except BridgeRequestError:
+            return results
+
+        raw_inspect = (inspect_proc.stdout or "").strip()
+        if raw_inspect.startswith("["):
+            return self._fallback_recurring_health_sweep(running_targets)
+
+        slug_ips: dict[str, str] = {}
+        parsed_any_line = False
+        for line in raw_inspect.splitlines():
+            if not line.strip() or "\t" not in line:
+                continue
+            raw_cname, raw_nets = line.split("\t", 1)
+            cname = raw_cname.strip().lstrip("/")
+            matched_slug = name_to_slug.get(cname)
+            if matched_slug is None:
+                continue
+            try:
+                nets_obj = json.loads(raw_nets.strip())
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(nets_obj, dict):
+                continue
+            parsed_any_line = True
+            if matched_slug not in slug_ips:
+                ip = self._extract_ip_from_networks(
+                    nets_obj, f"vpsagent-{matched_slug}_app_net"
+                )
+                if ip:
+                    slug_ips[matched_slug] = ip
+
+        if not parsed_any_line:
+            if inspect_proc.returncode != 0:
+                return self._fallback_recurring_health_sweep(running_targets)
+            for slug in running_targets:
+                self._clear_host_health(slug)
+            return results
+
+        probe_timeout = min(DEFAULT_PROBE_TIMEOUT_S, min(10.0, self.status_deadline_s))
+        probe_items: list[tuple[str, str, dict[str, Any]]] = []
+        for slug in running_targets:
+            ip = slug_ips.get(slug)
+            if not ip:
+                self._clear_host_health(slug)
+                continue
+            probe_items.append((slug, ip, targets[slug]))
+
+        if not probe_items:
+            return results
+
+        def _do_probe(
+            item: tuple[str, str, dict[str, Any]],
+        ) -> tuple[str, dict[str, Any] | None]:
+            slug_name, ip_addr, cfg = item
+            try:
+                probe_res = _probe_container_http(
+                    ip_addr,
+                    cfg["internalPort"],
+                    cfg["probePath"],
+                    timeout_s=probe_timeout,
+                )
+                recorded = self._record_host_health(
+                    slug_name, cfg["probePath"], probe_res
+                )
+                return slug_name, recorded
+            except (BridgeRequestError, OSError):
+                return slug_name, None
+
+        if len(probe_items) == 1:
+            slug_name, res = _do_probe(probe_items[0])
+            if res is not None:
+                results[slug_name] = res
+            return results
+
+        futures = [self._sweep_pool.submit(_do_probe, item) for item in probe_items]
+        for fut in futures:
+            slug_name, res = fut.result()
+            if res is not None:
+                results[slug_name] = res
         return results
 
     def start_health_monitor(self) -> None:
@@ -4343,6 +4602,11 @@ class RuntimeService:
         if self._health_thread is not None and self._health_thread.is_alive():
             self._health_thread.join(timeout=2.0)
         self._health_thread = None
+        self._sweep_pool.shutdown(wait=True)
+        self._io_pool.shutdown(wait=True)
+
+    def close(self) -> None:
+        self.stop_health_monitor()
 
     @contextmanager
     def _lock_for(self, slug: str) -> Iterator[None]:
@@ -4552,52 +4816,38 @@ class RuntimeService:
             pass
         return slugs
 
-    def _collect_container_stats(self) -> tuple[list[dict[str, Any]], bool]:
+    def _parse_container_stats(
+        self,
+        ps_proc: subprocess.CompletedProcess[str] | None,
+        stats_proc: subprocess.CompletedProcess[str] | None,
+    ) -> tuple[list[dict[str, Any]], bool]:
         container_meta: dict[str, tuple[str, str]] = {}
-        try:
-            ps_proc = self._run_docker(
-                [
-                    "ps",
-                    "--no-trunc",
-                    "--format",
-                    '{{.ID}}\t{{.Names}}\t{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.service"}}',
-                ],
-                timeout=8,
-                check=False,
-            )
-            if ps_proc.returncode == 0:
-                for line in ps_proc.stdout.splitlines():
-                    parts = line.split("\t")
-                    if len(parts) < 2:
-                        continue
-                    cid = parts[0].strip()
-                    cname = parts[1].strip().lstrip("/")
-                    proj = parts[2].strip() if len(parts) > 2 else ""
-                    svc = parts[3].strip() if len(parts) > 3 else ""
-                    if cid:
-                        container_meta[cid] = (proj, svc)
-                        container_meta[cid[:12]] = (proj, svc)
-                    if cname:
-                        container_meta[cname] = (proj, svc)
+        if ps_proc is not None and ps_proc.returncode == 0:
+            for line in ps_proc.stdout.splitlines():
+                parts = line.split("\t")
+                if len(parts) < 2:
+                    continue
+                cid = parts[0].strip()
+                cname = parts[1].strip().lstrip("/")
+                proj = parts[2].strip() if len(parts) > 2 else ""
+                svc = parts[3].strip() if len(parts) > 3 else ""
+                if cid:
+                    container_meta[cid] = (proj, svc)
+                    container_meta[cid[:12]] = (proj, svc)
+                if cname:
+                    container_meta[cname] = (proj, svc)
 
-            stats_proc = self._run_docker(
-                ["stats", "--no-stream", "--format", "{{json .}}"],
-                timeout=10,
-                check=False,
-            )
-            if stats_proc.returncode != 0:
-                return ([], False)
-            managed_slugs = self._list_managed_slugs()
-            return (
-                parse_docker_stats_output(
-                    stats_proc.stdout,
-                    container_meta,
-                    managed_slugs=managed_slugs,
-                ),
-                True,
-            )
-        except BridgeRequestError:
+        if stats_proc is None or stats_proc.returncode != 0:
             return ([], False)
+        managed_slugs = self._list_managed_slugs()
+        return (
+            parse_docker_stats_output(
+                stats_proc.stdout,
+                container_meta,
+                managed_slugs=managed_slugs,
+            ),
+            True,
+        )
 
     def _collect_top_processes(self) -> list[dict[str, Any]]:
         return self._process_tracker.collect(limit=12)
@@ -4613,9 +4863,37 @@ class RuntimeService:
             ):
                 return self._perf_cache[1]
 
-            stats = self.host_stats()
-            containers, docker_available = self._collect_container_stats()
-            top_processes = self._collect_top_processes()
+            stats_fut = self._io_pool.submit(self.host_stats)
+            ps_fut = self._io_pool.submit(
+                self._run_docker,
+                [
+                    "ps",
+                    "--no-trunc",
+                    "--format",
+                    '{{.ID}}\t{{.Names}}\t{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.service"}}',
+                ],
+                timeout=8,
+                check=False,
+            )
+            dstats_fut = self._io_pool.submit(
+                self._run_docker,
+                ["stats", "--no-stream", "--format", "{{json .}}"],
+                timeout=10,
+                check=False,
+            )
+            procs_fut = self._io_pool.submit(self._collect_top_processes)
+
+            stats = stats_fut.result()
+            top_processes = procs_fut.result()
+            try:
+                ps_proc = ps_fut.result()
+                stats_proc = dstats_fut.result()
+                containers, docker_available = self._parse_container_stats(
+                    ps_proc, stats_proc
+                )
+            except BridgeRequestError:
+                containers, docker_available = ([], False)
+
             result = {
                 "metrics": stats["metrics"],
                 "disk": stats["disk"],
@@ -4676,6 +4954,7 @@ class RuntimeService:
         clone_timeout: float,
         *,
         git_token: str | None = None,
+        sparse_paths: list[str] | None = None,
     ) -> tuple[str | None, str | None]:
         parent_dir = os.path.dirname(clone_dir)
         git_cfg_path = os.path.join(
@@ -4700,50 +4979,136 @@ class RuntimeService:
             fh.write(cfg_content)
         os.chmod(git_cfg_path, 0o600)
 
-        try:
+        def _translate_git_error(exc: BridgeRequestError) -> BridgeRequestError:
+            scrubbed = _scrub_secret_values(str(exc), secret_values)
+            if exc.status_code == 502 and GIT_AUTH_ERROR_RE.search(scrubbed):
+                if git_token is None:
+                    return BridgeRequestError(
+                        401,
+                        "Authentication required: this repository appears to be private or does not exist.",
+                    )
+                return BridgeRequestError(
+                    401,
+                    "GitHub authentication failed: the access token was rejected for this repository (verify it has not expired and has Read-only Contents permission for this repo).",
+                )
+            return BridgeRequestError(exc.status_code, scrubbed)
+
+        def _run_clone_attempt(
+            *,
+            use_sparse: bool,
+            attempt_timeout: float,
+        ) -> None:
             with _PinnedGitConnectProxy(
                 repo_host,
                 repo_port,
                 validated_ips,
-                connect_timeout=min(15.0, clone_timeout),
+                connect_timeout=min(15.0, attempt_timeout),
             ) as proxy:
                 clone_args = [
                     "clone",
                     "--depth",
                     "1",
                     "--single-branch",
-                    "-c",
-                    "protocol.file.allow=never",
-                    "-c",
-                    "http.followRedirects=false",
-                    "-c",
-                    "core.symlinks=false",
-                    "-c",
-                    f"http.proxy=http://127.0.0.1:{proxy.port}",
                 ]
+                if use_sparse:
+                    clone_args.extend(["--filter=blob:none", "--no-checkout"])
+                clone_args.extend(
+                    [
+                        "-c",
+                        "protocol.file.allow=never",
+                        "-c",
+                        "http.followRedirects=false",
+                        "-c",
+                        "core.symlinks=false",
+                        "-c",
+                        f"http.proxy=http://127.0.0.1:{proxy.port}",
+                    ]
+                )
                 if branch:
                     clone_args.extend(["--branch", branch])
                 clone_args.extend(["--", repo_url, clone_dir])
                 self._run_git(
                     clone_args,
-                    timeout=clone_timeout,
+                    timeout=attempt_timeout,
                     check=True,
                     extra_env={"GIT_CONFIG_GLOBAL": git_cfg_path},
                     secret_values=secret_values,
                 )
-        except BridgeRequestError as exc:
-            scrubbed = _scrub_secret_values(str(exc), secret_values)
-            if exc.status_code == 502 and GIT_AUTH_ERROR_RE.search(scrubbed):
-                if git_token is None:
-                    raise BridgeRequestError(
-                        401,
-                        "Authentication required: this repository appears to be private or does not exist.",
-                    ) from exc
-                raise BridgeRequestError(
-                    401,
-                    "GitHub authentication failed: the access token was rejected for this repository (verify it has not expired and has Read-only Contents permission for this repo).",
-                ) from exc
-            raise BridgeRequestError(exc.status_code, scrubbed) from exc
+                if use_sparse and sparse_paths:
+                    ls_proc = self._run_git(
+                        [
+                            "-C",
+                            clone_dir,
+                            "ls-tree",
+                            "-r",
+                            "-z",
+                            "--name-only",
+                            "HEAD",
+                            "--",
+                            *sparse_paths,
+                        ],
+                        timeout=min(10.0, attempt_timeout),
+                        check=False,
+                        extra_env={"GIT_CONFIG_GLOBAL": git_cfg_path},
+                        secret_values=secret_values,
+                    )
+                    if ls_proc.returncode != 0:
+                        raise BridgeRequestError(
+                            502,
+                            _scrub_secret_values(
+                                (ls_proc.stderr or ls_proc.stdout or "ls-tree failed").strip(),
+                                secret_values,
+                            ),
+                        )
+                    existing_paths = [p for p in ls_proc.stdout.split("\0") if p]
+                    if existing_paths:
+                        self._run_git(
+                            [
+                                "-C",
+                                clone_dir,
+                                "-c",
+                                "protocol.file.allow=never",
+                                "-c",
+                                "http.followRedirects=false",
+                                "-c",
+                                "core.symlinks=false",
+                                "-c",
+                                f"http.proxy=http://127.0.0.1:{proxy.port}",
+                                "checkout",
+                                "HEAD",
+                                "--",
+                                *existing_paths,
+                            ],
+                            timeout=attempt_timeout,
+                            check=True,
+                            extra_env={"GIT_CONFIG_GLOBAL": git_cfg_path},
+                            secret_values=secret_values,
+                        )
+
+        clone_deadline = time.monotonic() + clone_timeout
+        try:
+            if sparse_paths:
+                try:
+                    _run_clone_attempt(use_sparse=True, attempt_timeout=clone_timeout)
+                except BridgeRequestError as exc:
+                    translated = _translate_git_error(exc)
+                    if translated.status_code == 401 or translated.status_code == 504:
+                        raise translated from exc
+                    remaining = clone_deadline - time.monotonic()
+                    if remaining < 1.0:
+                        raise translated from exc
+                    shutil.rmtree(clone_dir, ignore_errors=True)
+                    try:
+                        _run_clone_attempt(
+                            use_sparse=False, attempt_timeout=remaining
+                        )
+                    except BridgeRequestError as fallback_exc:
+                        raise _translate_git_error(fallback_exc) from fallback_exc
+            else:
+                try:
+                    _run_clone_attempt(use_sparse=False, attempt_timeout=clone_timeout)
+                except BridgeRequestError as exc:
+                    raise _translate_git_error(exc) from exc
         finally:
             try:
                 os.unlink(git_cfg_path)
@@ -4751,25 +5116,26 @@ class RuntimeService:
                 pass
 
         rev_proc = self._run_git(
-            ["-C", clone_dir, "rev-parse", "HEAD"], timeout=10, check=False
-        )
-        commit_sha = (
-            rev_proc.stdout.strip()[:40]
-            if rev_proc.returncode == 0 and rev_proc.stdout.strip()
-            else None
-        )
-        branch_proc = self._run_git(
-            ["-C", clone_dir, "rev-parse", "--abbrev-ref", "HEAD"],
+            ["-C", clone_dir, "rev-parse", "HEAD", "--abbrev-ref", "HEAD"],
             timeout=10,
             check=False,
         )
-        resolved_branch = (
-            branch_proc.stdout.strip()[:120]
-            if branch_proc.returncode == 0
-            and branch_proc.stdout.strip()
-            and branch_proc.stdout.strip() != "HEAD"
-            else branch
+        rev_lines = (
+            [ln.strip() for ln in rev_proc.stdout.splitlines() if ln.strip()]
+            if rev_proc.returncode == 0
+            else []
         )
+        commit_sha: str | None = None
+        resolved_branch = branch
+        if len(rev_lines) >= 2:
+            commit_sha = rev_lines[0][:40]
+            if rev_lines[1] != "HEAD":
+                resolved_branch = rev_lines[1][:120]
+        elif len(rev_lines) == 1:
+            if re.fullmatch(r"[0-9a-fA-F]{7,40}", rev_lines[0]):
+                commit_sha = rev_lines[0][:40]
+            elif rev_lines[0] != "HEAD":
+                resolved_branch = rev_lines[0][:120]
         return commit_sha, resolved_branch
 
     def _clone_public_repo(
@@ -4816,6 +5182,27 @@ class RuntimeService:
         build_dir = tempfile.mkdtemp(prefix="vpsagent-inspect-")
         os.chmod(build_dir, 0o700)
         clone_dir = os.path.join(build_dir, "repo")
+        sparse_paths = [
+            "Dockerfile",
+            "package.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+            "package-lock.json",
+            "requirements.txt",
+            "pyproject.toml",
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            "env.example",
+            "server.js",
+            "index.js",
+            "main.py",
+            "app.py",
+            "wsgi.py",
+            "index.html",
+        ]
+        if dockerfile_rel not in ("Dockerfile", "auto") and dockerfile_rel not in sparse_paths:
+            sparse_paths.append(dockerfile_rel)
         try:
             commit_sha, resolved_branch = self._clone_repo(
                 repo_url,
@@ -4826,6 +5213,7 @@ class RuntimeService:
                 clone_dir,
                 float(raw_timeout),
                 git_token=git_token,
+                sparse_paths=sparse_paths,
             )
             info = _inspect_cloned_repo(
                 clone_dir, repo_url, resolved_branch, commit_sha, dockerfile_rel
@@ -4886,37 +5274,57 @@ class RuntimeService:
         deadline = t0 + total_timeout_s
 
         with self._lock_for(slug):
-            prev_image_id: str | None = None
-            if previous_mode == "clear":
-                self._run_docker(
-                    ["rmi", "-f", f"vpsagent-app-{slug}:previous"],
-                    timeout=15,
-                    check=False,
-                )
-            elif previous_mode == "save":
-                prev_proc = self._run_docker(
-                    ["image", "inspect", "--format", "{{.Id}}", image_tag],
-                    timeout=15,
-                    check=False,
-                )
-                if prev_proc.returncode == 0 and prev_proc.stdout.strip():
-                    prev_image_id = prev_proc.stdout.strip().splitlines()[0].strip()
-
             build_dir = tempfile.mkdtemp(prefix=f"vpsagent-git-{slug}-")
             os.chmod(build_dir, 0o700)
             clone_dir = os.path.join(build_dir, "repo")
             try:
                 clone_timeout = max(5.0, min(total_timeout_s * 0.4, 90.0))
-                commit_sha, resolved_branch = self._clone_repo(
-                    repo_url,
-                    repo_host,
-                    repo_port,
-                    validated_ips,
-                    branch,
-                    clone_dir,
-                    clone_timeout,
-                    git_token=git_token,
-                )
+
+                def _prepare_previous_image() -> str | None:
+                    if previous_mode == "clear":
+                        self._run_docker(
+                            ["rmi", "-f", f"vpsagent-app-{slug}:previous"],
+                            timeout=15,
+                            check=False,
+                        )
+                        return None
+                    if previous_mode == "save":
+                        prev_proc = self._run_docker(
+                            ["image", "inspect", "--format", "{{.Id}}", image_tag],
+                            timeout=15,
+                            check=False,
+                        )
+                        if prev_proc.returncode == 0 and prev_proc.stdout.strip():
+                            return prev_proc.stdout.strip().splitlines()[0].strip()
+                    return None
+
+                if previous_mode in ("clear", "save"):
+                    prev_fut = self._io_pool.submit(_prepare_previous_image)
+                    clone_fut = self._io_pool.submit(
+                        self._clone_repo,
+                        repo_url,
+                        repo_host,
+                        repo_port,
+                        validated_ips,
+                        branch,
+                        clone_dir,
+                        clone_timeout,
+                        git_token=git_token,
+                    )
+                    prev_image_id = prev_fut.result()
+                    commit_sha, resolved_branch = clone_fut.result()
+                else:
+                    prev_image_id = None
+                    commit_sha, resolved_branch = self._clone_repo(
+                        repo_url,
+                        repo_host,
+                        repo_port,
+                        validated_ips,
+                        branch,
+                        clone_dir,
+                        clone_timeout,
+                        git_token=git_token,
+                    )
 
                 inspected = _inspect_cloned_repo(
                     clone_dir,
@@ -4996,7 +5404,37 @@ class RuntimeService:
                                 )
                             )
                         os.chmod(dockerignore_path, 0o600)
+                elif used_auto_dockerfile and inspected["detectedRuntime"] in (
+                    "node",
+                    "nextjs",
+                    "vite-static",
+                    "python",
+                ):
+                    dockerignore_path = os.path.join(real_clone_dir, ".dockerignore")
+                    if not os.path.lexists(dockerignore_path):
+                        with open(dockerignore_path, "w", encoding="utf-8") as difh:
+                            difh.write(
+                                "\n".join(
+                                    [
+                                        ".git",
+                                        "node_modules",
+                                        "**/node_modules",
+                                        "dist",
+                                        "**/dist",
+                                        ".next",
+                                        ".venv",
+                                        "__pycache__",
+                                        "**/__pycache__",
+                                        ".env",
+                                        ".env.*",
+                                        "**/.env*",
+                                        "",
+                                    ]
+                                )
+                            )
+                        os.chmod(dockerignore_path, 0o600)
 
+                iid_path = os.path.join(build_dir, "image.iid")
                 docker_build_cmd = [
                     "build",
                     "--label",
@@ -5010,6 +5448,8 @@ class RuntimeService:
                     )
                 docker_build_cmd.extend(
                     [
+                        "--iidfile",
+                        iid_path,
                         "-t",
                         image_tag,
                         "-f",
@@ -5067,16 +5507,24 @@ class RuntimeService:
 
                 previous_image_saved = False
                 if previous_mode == "save" and prev_image_id:
-                    new_proc = self._run_docker(
-                        ["image", "inspect", "--format", "{{.Id}}", image_tag],
-                        timeout=15,
-                        check=False,
-                    )
-                    new_image_id = (
-                        new_proc.stdout.strip().splitlines()[0].strip()
-                        if new_proc.returncode == 0 and new_proc.stdout.strip()
-                        else ""
-                    )
+                    new_image_id = ""
+                    try:
+                        if os.path.isfile(iid_path):
+                            with open(iid_path, "r", encoding="utf-8") as iid_fh:
+                                new_image_id = iid_fh.read().strip()
+                    except OSError:
+                        new_image_id = ""
+                    if not new_image_id:
+                        new_proc = self._run_docker(
+                            ["image", "inspect", "--format", "{{.Id}}", image_tag],
+                            timeout=15,
+                            check=False,
+                        )
+                        new_image_id = (
+                            new_proc.stdout.strip().splitlines()[0].strip()
+                            if new_proc.returncode == 0 and new_proc.stdout.strip()
+                            else ""
+                        )
                     if new_image_id and new_image_id != prev_image_id:
                         prev_tag = f"vpsagent-app-{slug}:previous"
                         tag_proc = self._run_docker(
@@ -5151,21 +5599,9 @@ class RuntimeService:
             [
                 "exec",
                 self.caddy_container,
-                "caddy",
-                "validate",
-                "--config",
-                "/etc/caddy/Caddyfile",
-            ],
-            timeout=20,
-        )
-        self._run_docker(
-            [
-                "exec",
-                self.caddy_container,
-                "caddy",
-                "reload",
-                "--config",
-                "/etc/caddy/Caddyfile",
+                "sh",
+                "-c",
+                "caddy validate --config /etc/caddy/Caddyfile && caddy reload --config /etc/caddy/Caddyfile",
             ],
             timeout=20,
         )
@@ -5372,17 +5808,6 @@ class RuntimeService:
                         f'Domain "{domain}" is already routed to app "{owner}".',
                     )
 
-                inspect_proc = self._run_docker(
-                    ["network", "inspect", network_name],
-                    timeout=15,
-                    check=False,
-                )
-                if inspect_proc.returncode != 0:
-                    raise BridgeRequestError(
-                        409,
-                        f'App "{slug}" is not running yet (network "{network_name}" not found). Start the app before binding a public domain.',
-                    )
-
                 connected_here = False
                 connect_proc = self._run_docker(
                     ["network", "connect", network_name, self.caddy_container],
@@ -5395,6 +5820,11 @@ class RuntimeService:
                     err_text = (
                         connect_proc.stderr or connect_proc.stdout or ""
                     ).lower()
+                    if "not found" in err_text or "no such network" in err_text:
+                        raise BridgeRequestError(
+                            409,
+                            f'App "{slug}" is not running yet (network "{network_name}" not found). Start the app before binding a public domain.',
+                        )
                     if (
                         "already exists" not in err_text
                         and "already connected" not in err_text
@@ -6098,6 +6528,26 @@ class RuntimeService:
         finally:
             shutil.rmtree(staging_dir, ignore_errors=True)
 
+    @staticmethod
+    def _parse_docker_ps_row(state_raw: str, status_raw: str) -> dict[str, Any]:
+        state = state_raw.strip().lower()
+        status_lower = status_raw.strip().lower()
+        health = ""
+        if "(unhealthy)" in status_lower:
+            health = "unhealthy"
+        elif "(healthy)" in status_lower:
+            health = "healthy"
+        elif "(health: starting)" in status_lower:
+            health = "starting"
+        exit_code = 0
+        match = re.search(r"\bexited\s*\((-?\d+)\)", status_lower)
+        if match:
+            try:
+                exit_code = int(match.group(1))
+            except ValueError:
+                exit_code = 0
+        return {"State": state, "Health": health, "ExitCode": exit_code}
+
     def _single_status(self, slug: str) -> tuple[str, str]:
         app_dir = resolve_scoped_app_dir(self.apps_root, slug, require_exists=False)
         compose_path = os.path.join(app_dir, "docker-compose.yml")
@@ -6126,33 +6576,71 @@ class RuntimeService:
         if not validated_slugs:
             return {"statuses": {}}
 
-        if len(validated_slugs) == 1:
-            resolved_slug, status = self._single_status(validated_slugs[0])
-            return {"statuses": {resolved_slug: status}}
-
         out: dict[str, str] = {}
-        pool = ThreadPoolExecutor(max_workers=min(4, len(validated_slugs)))
-        pending_or_timed_out = True
-        try:
-            futures = {pool.submit(self._single_status, s): s for s in validated_slugs}
-            done, not_done = wait_futures(
-                futures.keys(),
-                timeout=self.status_deadline_s,
-                return_when=ALL_COMPLETED,
+        active_slugs: list[str] = []
+        for slug in validated_slugs:
+            try:
+                app_dir = resolve_scoped_app_dir(
+                    self.apps_root, slug, require_exists=False
+                )
+            except BridgeRequestError:
+                out[slug] = "error"
+                continue
+            compose_path = os.path.join(app_dir, "docker-compose.yml")
+            if not os.path.exists(app_dir) or not os.path.lexists(compose_path):
+                out[slug] = "stopped"
+                continue
+            if os.path.islink(compose_path) or not os.path.isfile(compose_path):
+                out[slug] = "error"
+                continue
+            if os.path.realpath(compose_path) != os.path.join(
+                app_dir, "docker-compose.yml"
+            ):
+                out[slug] = "error"
+                continue
+            active_slugs.append(slug)
+
+        if not active_slugs:
+            return {"statuses": out}
+
+        ps_proc = self._run_docker(
+            [
+                "ps",
+                "-a",
+                "--filter",
+                "label=com.docker.compose.project",
+                "--format",
+                '{{.ID}}\t{{.Label "com.docker.compose.project"}}\t{{.State}}\t{{.Status}}',
+            ],
+            timeout=min(20.0, self.status_deadline_s),
+            check=False,
+        )
+        if ps_proc.returncode != 0:
+            for slug in active_slugs:
+                out[slug] = "error"
+            return {"statuses": out}
+
+        project_to_slug = {f"vpsagent-{slug}": slug for slug in active_slugs}
+        grouped: dict[str, list[dict[str, Any]]] = {slug: [] for slug in active_slugs}
+        for line in ps_proc.stdout.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) < 3:
+                continue
+            proj = parts[1].strip()
+            matched_slug = project_to_slug.get(proj)
+            if matched_slug is None:
+                continue
+            state_raw = parts[2]
+            status_raw = parts[3] if len(parts) > 3 else ""
+            grouped[matched_slug].append(
+                self._parse_docker_ps_row(state_raw, status_raw)
             )
-            if not_done:
-                for fut in not_done:
-                    fut.cancel()
-                raise BridgeRequestError(504, "Status sync exceeded overall deadline.")
-            for fut in done:
-                resolved_slug, status = fut.result()
-                out[resolved_slug] = status
-            pending_or_timed_out = False
-        finally:
-            pool.shutdown(
-                wait=not pending_or_timed_out,
-                cancel_futures=pending_or_timed_out,
-            )
+
+        for slug in active_slugs:
+            raw_status = derive_app_status(grouped.get(slug, []))
+            out[slug] = self._resolve_overall_status(slug, raw_status)
         return {"statuses": out}
 
     def _select_primary_container(
@@ -6163,13 +6651,17 @@ class RuntimeService:
             (
                 c
                 for c in containers
-                if c["name"] == primary_name and c["running"] and c["ipAddress"]
+                if c.get("name") == primary_name
+                and c.get("running")
+                and c.get("ipAddress")
             ),
             None,
         )
         if exact is not None:
             return exact
-        return next((c for c in containers if c["running"] and c["ipAddress"]), None)
+        return next(
+            (c for c in containers if c.get("running") and c.get("ipAddress")), None
+        )
 
     def inspect_workload(
         self,
@@ -6220,7 +6712,10 @@ class RuntimeService:
                 except BridgeRequestError:
                     caddy_domains = []
 
-        ps_proc = self._run_docker(
+        primary_name = f"vpsagent-app-{slug}"
+        initial_budget = _budget(15.0)
+        ps_fut = self._io_pool.submit(
+            self._run_docker,
             [
                 "ps",
                 "-a",
@@ -6229,9 +6724,18 @@ class RuntimeService:
                 "--format",
                 "{{.ID}}",
             ],
-            timeout=_budget(15.0),
+            timeout=initial_budget,
             check=False,
         )
+        primary_inspect_fut = self._io_pool.submit(
+            self._run_docker,
+            ["inspect", primary_name],
+            timeout=initial_budget,
+            check=False,
+        )
+        ps_proc = ps_fut.result()
+        primary_inspect_proc = primary_inspect_fut.result()
+
         targets: list[str] = []
         if ps_proc.returncode == 0 and ps_proc.stdout.strip():
             seen_ids: set[str] = set()
@@ -6242,12 +6746,35 @@ class RuntimeService:
                     targets.append(cid)
                     if len(targets) >= 4:
                         break
-        if not targets:
-            targets = [f"vpsagent-app-{slug}"]
 
-        inspect_proc = self._run_docker(
-            ["inspect", *targets], timeout=_budget(15.0), check=False
-        )
+        inspect_proc: subprocess.CompletedProcess[str] | None = None
+        if primary_inspect_proc.returncode == 0 and primary_inspect_proc.stdout.strip():
+            try:
+                parsed_primary = json.loads(primary_inspect_proc.stdout)
+            except json.JSONDecodeError:
+                parsed_primary = []
+            if (
+                isinstance(parsed_primary, list)
+                and len(parsed_primary) == 1
+                and isinstance(parsed_primary[0], dict)
+            ):
+                item_id = str(parsed_primary[0].get("Id") or "")
+                item_name = str(parsed_primary[0].get("Name") or "").lstrip("/")
+                if not targets or (
+                    len(targets) == 1
+                    and (
+                        item_name == primary_name
+                        or (targets[0] and item_id.startswith(targets[0]))
+                    )
+                ):
+                    inspect_proc = primary_inspect_proc
+
+        if inspect_proc is None:
+            if not targets:
+                targets = [primary_name]
+            inspect_proc = self._run_docker(
+                ["inspect", *targets], timeout=_budget(15.0), check=False
+            )
         containers: list[dict[str, Any]] = []
         expected_net = f"vpsagent-{slug}_app_net"
 
@@ -6277,23 +6804,9 @@ class RuntimeService:
                         networks_map = {}
 
                     networks = sorted(str(k) for k in networks_map.keys())
-                    ip_address: str | None = None
-                    preferred_net = networks_map.get(expected_net)
-                    if isinstance(preferred_net, dict):
-                        candidate_ip = str(
-                            preferred_net.get("IPAddress") or ""
-                        ).strip()
-                        if candidate_ip:
-                            ip_address = candidate_ip
-                    if ip_address is None:
-                        for net_entry in networks_map.values():
-                            if isinstance(net_entry, dict):
-                                candidate_ip = str(
-                                    net_entry.get("IPAddress") or ""
-                                ).strip()
-                                if candidate_ip:
-                                    ip_address = candidate_ip
-                                    break
+                    ip_address = self._extract_ip_from_networks(
+                        networks_map, expected_net
+                    )
 
                     cap_drop_raw = host_cfg.get("CapDrop")
                     cap_drop_list = (
@@ -6573,6 +7086,37 @@ class RuntimeService:
         last_status = "stopped"
         last_probe: dict[str, Any] | None = None
         last_reason = "Readiness probe did not succeed before timeout."
+        cached_ip: str | None = None
+        any_starting = False
+        any_unhealthy = False
+        last_inspect_at = 0.0
+
+        def _run_inspect(budget_s: float) -> None:
+            nonlocal last_status, last_probe, cached_ip, any_starting, any_unhealthy, last_inspect_at
+            inspected = self.inspect_workload(
+                {
+                    "slug": slug,
+                    "probeHttp": probe_http,
+                    "internalPort": internal_port,
+                    "probePath": probe_path,
+                },
+                timeout_budget_s=max(0.05, budget_s),
+                _apply_host_health=False,
+                _skip_caddy=True,
+            )
+            last_inspect_at = time.monotonic()
+            last_status = str(inspected["status"])
+            last_probe = inspected.get("httpProbe")
+            containers = inspected.get("containers") or []
+            any_unhealthy = any(
+                c.get("healthStatus") == "unhealthy" for c in containers
+            )
+            any_starting = any(
+                c.get("healthStatus") == "starting" for c in containers
+            )
+            primary = self._select_primary_container(slug, containers)
+            raw_ip = primary.get("ipAddress") if primary is not None else None
+            cached_ip = str(raw_ip) if raw_ip else None
 
         while True:
             remaining_before = deadline - time.monotonic()
@@ -6591,16 +7135,39 @@ class RuntimeService:
 
             attempts += 1
             try:
-                inspected = self.inspect_workload(
-                    {
-                        "slug": slug,
-                        "probeHttp": probe_http,
-                        "internalPort": internal_port,
-                        "probePath": probe_path,
-                    },
-                    timeout_budget_s=max(0.05, remaining_before),
-                    _apply_host_health=False,
+                skip_starting_inspect = (
+                    attempts > 1
+                    and any_starting
+                    and timeout_s >= 2.0
+                    and (time.monotonic() - last_inspect_at) < 1.5
                 )
+                use_probe_first = (
+                    attempts > 1
+                    and not any_starting
+                    and cached_ip is not None
+                    and probe_http
+                    and (time.monotonic() - last_inspect_at) < 2.0
+                )
+                if skip_starting_inspect:
+                    pass
+                elif use_probe_first and cached_ip is not None:
+                    last_probe = _probe_container_http(
+                        cached_ip,
+                        internal_port,
+                        probe_path,
+                        timeout_s=min(DEFAULT_PROBE_TIMEOUT_S, max(0.05, remaining_before)),
+                    )
+                    conn_err = (
+                        isinstance(last_probe, dict)
+                        and last_probe.get("attempted")
+                        and last_probe.get("statusCode") is None
+                        and bool(last_probe.get("error"))
+                    )
+                    rem_mid = deadline - time.monotonic()
+                    if conn_err and rem_mid > 0.05:
+                        _run_inspect(rem_mid)
+                else:
+                    _run_inspect(remaining_before)
             except BridgeRequestError as exc:
                 if exc.status_code == 504:
                     if attempts == 1:
@@ -6617,16 +7184,6 @@ class RuntimeService:
                         ),
                     }
                 raise
-
-            last_status = str(inspected["status"])
-            last_probe = inspected.get("httpProbe")
-            containers = inspected.get("containers") or []
-            any_unhealthy = any(
-                c.get("healthStatus") == "unhealthy" for c in containers
-            )
-            any_starting = any(
-                c.get("healthStatus") == "starting" for c in containers
-            )
 
             if last_status != "running" or any_unhealthy:
                 reason = (
@@ -6695,7 +7252,12 @@ class RuntimeService:
                     "reason": None,
                 }
 
-            time.sleep(min(poll_s, remaining_after))
+            sleep_for = min(poll_s, remaining_after)
+            if any_starting and timeout_s >= 2.0:
+                since_inspect = time.monotonic() - last_inspect_at
+                if since_inspect < 1.5:
+                    sleep_for = min(remaining_after, max(poll_s, 1.5 - since_inspect))
+            time.sleep(sleep_for)
 
     # -------------------------------------------------------------------------
     # VPS Manager Endpoints (Command Exec, File Management, Services, Cleanup)
@@ -7603,7 +8165,10 @@ class RuntimeService:
         )
 
     def _inspect_tailscale_serve_details(
-        self, dns_name: str | None
+        self,
+        dns_name: str | None,
+        *,
+        serve_proc: subprocess.CompletedProcess[str] | None = None,
     ) -> dict[str, Any]:
         default_details: dict[str, Any] = {
             "serve_enabled": False,
@@ -7616,11 +8181,15 @@ class RuntimeService:
             "funnel_active": False,
             "funnel_siblings": [],
         }
-        proc = self._run_cmd(
-            [self.tailscale_bin, "serve", "status", "--json"],
-            label="Tailscale",
-            timeout=8,
-            check=False,
+        proc = (
+            serve_proc
+            if serve_proc is not None
+            else self._run_cmd(
+                [self.tailscale_bin, "serve", "status", "--json"],
+                label="Tailscale",
+                timeout=8,
+                check=False,
+            )
         )
         raw = (proc.stdout or "").strip()
         if not raw or proc.returncode != 0:
@@ -7897,12 +8466,26 @@ class RuntimeService:
                 "detail": None,
             }
 
-        proc = self._run_cmd(
+        status_fut = self._io_pool.submit(
+            self._run_cmd,
             [self.tailscale_bin, "status", "--json"],
             label="Tailscale",
             timeout=8,
             check=False,
         )
+        serve_fut = self._io_pool.submit(
+            self._run_cmd,
+            [self.tailscale_bin, "serve", "status", "--json"],
+            label="Tailscale",
+            timeout=8,
+            check=False,
+        )
+        proc = status_fut.result()
+        serve_proc: subprocess.CompletedProcess[str] | None = None
+        try:
+            serve_proc = serve_fut.result()
+        except BridgeRequestError:
+            serve_proc = None
         parsed_status: dict[str, Any] | None = None
         raw_stdout = (proc.stdout or "").strip()
         if raw_stdout:
@@ -8054,7 +8637,9 @@ class RuntimeService:
 
         connected = backend_state == "running" and tailscale_ip is not None
         if connected:
-            serve_details = self._inspect_tailscale_serve_details(dns_name)
+            serve_details = self._inspect_tailscale_serve_details(
+                dns_name, serve_proc=serve_proc
+            )
             serve_enabled = bool(serve_details["serve_enabled"])
             serve_target = serve_details["serve_target"]
             serve_conflict = serve_details["serve_conflict"]
@@ -9112,9 +9697,30 @@ class RuntimeService:
             }
 
         version = pkg_version or tag_version or meta_version
-        head_proc = self._run_repo_git(repo_dir, ["rev-parse", "HEAD"], timeout=10)
-        head_err = (head_proc.stderr or "").strip()
-        if head_proc.returncode != 0 and "dubious ownership" in head_err.lower():
+        rev_fut = self._io_pool.submit(
+            self._run_repo_git,
+            repo_dir,
+            ["rev-parse", "HEAD", "--abbrev-ref", "HEAD"],
+            timeout=10,
+        )
+        status_fut = self._io_pool.submit(
+            self._run_repo_git,
+            repo_dir,
+            ["status", "--porcelain"],
+            timeout=10,
+        )
+        remote_fut = self._io_pool.submit(
+            self._run_repo_git,
+            repo_dir,
+            ["remote", "get-url", "origin"],
+            timeout=10,
+        )
+        rev_proc = rev_fut.result()
+        status_proc = status_fut.result()
+        remote_proc = remote_fut.result()
+
+        rev_err = (rev_proc.stderr or "").strip()
+        if rev_proc.returncode != 0 and "dubious ownership" in rev_err.lower():
             return {
                 "hasGit": True,
                 "hasLocalSource": has_local_source,
@@ -9134,32 +9740,22 @@ class RuntimeService:
                 "divergedBranch": False,
                 "hasCoreEnv": has_core_env,
             }
-        current_commit = (
-            (head_proc.stdout or "").strip() if head_proc.returncode == 0 else None
-        ) or None
-
-        branch_proc = self._run_repo_git(
-            repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=10
+        rev_lines = (
+            [ln.strip() for ln in (rev_proc.stdout or "").splitlines() if ln.strip()]
+            if rev_proc.returncode == 0
+            else []
         )
-        raw_branch = (
-            (branch_proc.stdout or "").strip() if branch_proc.returncode == 0 else ""
-        )
+        current_commit = rev_lines[0] if len(rev_lines) >= 1 else None
+        raw_branch = rev_lines[1] if len(rev_lines) >= 2 else ""
         if not raw_branch or raw_branch == "HEAD":
             branch = os.environ.get("VPSAGENT_REPO_REF", "main").strip() or "main"
         else:
             branch = raw_branch
 
-        status_proc = self._run_repo_git(
-            repo_dir, ["status", "--porcelain"], timeout=10
-        )
         dirty = (
             bool((status_proc.stdout or "").strip())
             if status_proc.returncode == 0
             else False
-        )
-
-        remote_proc = self._run_repo_git(
-            repo_dir, ["remote", "get-url", "origin"], timeout=10
         )
         if remote_proc.returncode != 0 or not (remote_proc.stdout or "").strip():
             remote_err = (remote_proc.stderr or "").strip()
@@ -9351,12 +9947,21 @@ class RuntimeService:
         with self._update_lock:
             is_updating = self._update_state.get("state") == "updating"
             snapshot = dict(self._update_state)
-        repo_info = self._inspect_core_repo()
+
+        release_result: dict[str, Any] | None = None
+        if check_remote and not is_updating and self.release_repo:
+            # Run _inspect_core_repo on the caller thread so its own _io_pool tasks cannot nest.
+            rel_fut = self._io_pool.submit(
+                self._fetch_latest_github_release, self.release_repo
+            )
+            repo_info = self._inspect_core_repo()
+            release_result = rel_fut.result()
+        else:
+            repo_info = self._inspect_core_repo()
 
         if check_remote and not is_updating:
             release_repo = self._resolve_release_repo(repo_info)
-            release_result: dict[str, Any] | None = None
-            if release_repo:
+            if release_repo and release_result is None:
                 release_result = self._fetch_latest_github_release(release_repo)
 
             has_installable_release = bool(
@@ -9409,41 +10014,73 @@ class RuntimeService:
                             f"Could not check for updates: {redact_secrets(detail)}",
                         )
                 elif fetch_proc is not None:
-                    # Re-inspect after fetch so diverged-branch status reflects the latest origin/<branch>
-                    repo_info = self._inspect_core_repo()
                     remote_ref = f"origin/{branch}"
-                    latest_proc = self._run_repo_git(
-                        repo_dir, ["rev-parse", remote_ref], timeout=10
+                    show_fut = self._io_pool.submit(
+                        self._run_repo_git,
+                        repo_dir,
+                        ["show", "-s", "--format=%H%n%s%n%cI", remote_ref],
+                        timeout=10,
                     )
-                    latest_commit = (
-                        (latest_proc.stdout or "").strip()
-                        if latest_proc.returncode == 0
+                    anc_fut = (
+                        self._io_pool.submit(
+                            self._run_repo_git,
+                            repo_dir,
+                            ["merge-base", "--is-ancestor", "HEAD", remote_ref],
+                            timeout=10,
+                        )
+                        if repo_info["currentCommit"]
                         else None
-                    ) or None
-
-                    meta_proc = self._run_repo_git(
-                        repo_dir, ["show", "-s", "--format=%s%n%cI", remote_ref], timeout=10
                     )
-                    if meta_proc.returncode == 0:
-                        meta_lines = (meta_proc.stdout or "").splitlines()
-                        if len(meta_lines) >= 1 and meta_lines[0].strip():
-                            latest_subject = redact_secrets(meta_lines[0].strip())[:200]
-                        if len(meta_lines) >= 2 and meta_lines[1].strip():
-                            latest_date = meta_lines[1].strip()
-
-                    if repo_info["currentCommit"] and latest_commit:
-                        count_proc = self._run_repo_git(
+                    count_fut = (
+                        self._io_pool.submit(
+                            self._run_repo_git,
                             repo_dir,
                             ["rev-list", "--count", f"HEAD..{remote_ref}"],
                             timeout=10,
                         )
-                        if count_proc.returncode == 0:
-                            try:
-                                commits_behind = max(
-                                    0, int((count_proc.stdout or "0").strip())
+                        if repo_info["currentCommit"]
+                        else None
+                    )
+                    show_proc = show_fut.result()
+                    anc_proc = anc_fut.result() if anc_fut is not None else None
+                    count_proc = count_fut.result() if count_fut is not None else None
+
+                    if show_proc.returncode == 0:
+                        show_lines = (show_proc.stdout or "").splitlines()
+                        if len(show_lines) >= 1 and show_lines[0].strip():
+                            latest_commit = show_lines[0].strip()
+                        if len(show_lines) >= 2 and show_lines[1].strip():
+                            latest_subject = redact_secrets(show_lines[1].strip())[:200]
+                        if len(show_lines) >= 3 and show_lines[2].strip():
+                            latest_date = show_lines[2].strip()
+
+                    if anc_proc is not None:
+                        diverged = anc_proc.returncode == 1
+                        repo_info["divergedBranch"] = diverged
+                        if not repo_info.get("dirtyWorkingTree"):
+                            if diverged:
+                                repo_info["canGitUpdate"] = False
+                                repo_info["canUpdate"] = False
+                                repo_info["unavailableReason"] = (
+                                    f"Local commits on '{branch}' have diverged from origin/{branch}. "
+                                    "Reconcile the branch before using one-click updates."
                                 )
-                            except ValueError:
-                                commits_behind = 0
+                            else:
+                                repo_info["canGitUpdate"] = True
+                                repo_info["canUpdate"] = True
+                                repo_info["unavailableReason"] = None
+
+                    if (
+                        count_proc is not None
+                        and latest_commit
+                        and count_proc.returncode == 0
+                    ):
+                        try:
+                            commits_behind = max(
+                                0, int((count_proc.stdout or "0").strip())
+                            )
+                        except ValueError:
+                            commits_behind = 0
 
             can_fast_forward = bool(
                 repo_info.get("hasGit") and not repo_info.get("divergedBranch", False)
@@ -9786,7 +10423,12 @@ class RuntimeService:
             text=True,
             timeout=timeout,
             check=False,
-            env={**os.environ, "VPSAGENT_REPO_DIR": source_dir},
+            env={
+                **os.environ,
+                "VPSAGENT_REPO_DIR": source_dir,
+                "DOCKER_BUILDKIT": "1",
+                "COMPOSE_DOCKER_CLI_BUILD": "1",
+            },
         )
         if log_output:
             combined_out = (
@@ -9795,6 +10437,11 @@ class RuntimeService:
             for line in combined_out[-40:]:
                 if line.strip():
                     self._append_update_log(line)
+        if proc.returncode == 0 and log_output:
+            try:
+                self._run_docker(["image", "prune", "-f"], timeout=30, check=False)
+            except (BridgeRequestError, OSError, subprocess.SubprocessError):
+                pass
         return proc
 
     def _install_bridge_script_if_changed(
@@ -10888,11 +11535,17 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
             sys.stderr.write(f"[vpsagent-runtime] {self.address_string()} {message}\n")
 
         def _send_raw_json(self, status_code: int, raw: bytes) -> None:
+            req_conn = (self.headers.get("Connection") or "").strip().lower()
+            should_close = (
+                status_code >= 400
+                or "close" in req_conn
+                or getattr(self, "close_connection", False)
+            )
             self.send_response(status_code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Connection", "close")
+            self.send_header("Connection", "close" if should_close else "keep-alive")
             self.end_headers()
             self.wfile.write(raw)
 
@@ -11589,7 +12242,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         server.serve_forever()
     finally:
-        service.stop_health_monitor()
+        service.close()
         server.server_close()
     return 0
 

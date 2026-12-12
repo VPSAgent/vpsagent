@@ -113,6 +113,45 @@ describe("Locked Apartment Blueprint generator", () => {
     expect(bp.requiredDataDirs).toEqual(["data", "data/postgres", "data/redis"]);
   });
 
+  it("tunes companion Postgres/Redis for low-RAM VPS plans with relaxed healthchecks", () => {
+    const bp = generateApartmentBlueprint({
+      slug: "tiny-api",
+      sourceType: "git",
+      gitRepoUrl: "https://github.com/acme/tiny-api.git",
+      gitBranch: "main",
+      dockerfilePath: "Dockerfile",
+      internalPort: 3000,
+      cpuLimit: "0.5",
+      memoryLimitMb: 256,
+      companions: [
+        { type: "postgres", version: "16-alpine", envKey: "DATABASE_URL" },
+        { type: "redis", version: "7-alpine", envKey: "REDIS_URL" },
+      ],
+      companionSecrets: {
+        postgresPassword: "pg_test_password_1234",
+        redisPassword: "redis_test_password_5678",
+      },
+    });
+
+    // Postgres: compact memory flags, user/env preserved.
+    expect(bp.composeYaml).toContain(
+      'command: ["postgres", "-c", "shared_buffers=32MB", "-c", "work_mem=2MB", "-c", "maintenance_work_mem=16MB", "-c", "max_connections=30"]',
+    );
+    expect(bp.composeYaml).toContain('user: "70:70"');
+    expect(bp.composeYaml).toContain('PGDATA: "/var/lib/postgresql/data/pgdata"');
+
+    // Redis: bounded memory with no-eviction (fail loudly instead of dropping data).
+    expect(bp.composeYaml).toContain(
+      'command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD}", "--maxmemory", "96mb", "--maxmemory-policy", "noeviction"]',
+    );
+
+    // Both healthchecks relaxed to 15s intervals (5 retries, 5s start period).
+    expect(bp.composeYaml.match(/interval: "15s"/g)).toHaveLength(2);
+    expect(bp.composeYaml.match(/retries: 5/g)).toHaveLength(2);
+    expect(bp.composeYaml.match(/start_period: "5s"/g)).toHaveLength(2);
+    expect(bp.composeYaml).not.toContain('interval: "5s"');
+  });
+
   it("rejects forbidden env keys, duplicate companions, unsafe Dockerfile paths, and bad limits", () => {
     expect(() =>
       generateApartmentBlueprint({

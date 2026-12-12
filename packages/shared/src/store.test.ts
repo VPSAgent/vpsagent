@@ -58,6 +58,43 @@ describe("RegistryStore (SQLite WAL)", () => {
     expect(store.getApp("blog-api")).toBeNull();
   });
 
+  it("evicts the memoized secret scrub cache the moment an app is deleted", () => {
+    store.upsertApp({
+      slug: "scrub-me",
+      name: "Scrub Me",
+      sourceType: "image",
+      image: "ghcr.io/acme/scrub:latest",
+      gitRepoUrl: null,
+      gitBranch: null,
+      dockerfilePath: "Dockerfile",
+      domain: null,
+      folderPath: "/apps/scrub-me",
+      internalPort: 8080,
+      status: "running",
+      cpuLimit: "0.5",
+      memoryLimitMb: 256,
+      companions: [],
+    });
+    store.setAppEnvVars("scrub-me", [
+      { key: "API_SECRET", value: "sk_live_topsecret999" },
+    ]);
+
+    // First read populates the memoized (decrypted) secret values.
+    const secrets = store.getAppSecretValuesForScrubbing("scrub-me");
+    expect(secrets).toContain("sk_live_topsecret999");
+    const cache = (
+      store as unknown as {
+        appSecretScrubCache: Map<string, { fingerprint: string; value: string[] }>;
+      }
+    ).appSecretScrubCache;
+    expect(cache.has("scrub-me")).toBe(true);
+
+    // deleteApp must evict the entry immediately (RAM + secret hygiene).
+    expect(store.deleteApp("scrub-me")).toBe(true);
+    expect(cache.has("scrub-me")).toBe(false);
+    expect(store.getAppSecretValuesForScrubbing("scrub-me")).toEqual([]);
+  });
+
   it("encrypts app .env vars at rest and masks them in list views", () => {
     store.upsertApp({
       slug: "shop",
@@ -831,6 +868,120 @@ describe("RegistryStore (SQLite WAL)", () => {
     } finally {
       store.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("tracks a monotonic telemetry write version for cache invalidation", () => {
+    const base = {
+      cpuPercent: 12.5,
+      load1m: 0.4,
+      memoryUsedMb: 1024,
+      memoryTotalMb: 2048,
+      memoryPercent: 50,
+      diskUsedGb: 10,
+      diskTotalGb: 40,
+      diskPercent: 25,
+    };
+    const v0 = store.getTelemetryWriteVersion();
+    store.recordTelemetrySample({
+      ...base,
+      collectedAt: "2026-12-07T10:00:00.000Z",
+    });
+    expect(store.getTelemetryWriteVersion()).toBe(v0 + 1);
+    store.recordTelemetrySample({
+      ...base,
+      collectedAt: "2026-12-07T10:00:01.000Z",
+    });
+    expect(store.getTelemetryWriteVersion()).toBe(v0 + 2);
+    // Pruning rows that exist bumps the version; pruning nothing does not.
+    expect(store.pruneTelemetrySamples("2026-12-07T10:00:01.000Z")).toBe(1);
+    expect(store.getTelemetryWriteVersion()).toBe(v0 + 3);
+    expect(store.pruneTelemetrySamples("2026-12-07T10:00:01.000Z")).toBe(0);
+    expect(store.getTelemetryWriteVersion()).toBe(v0 + 3);
+  });
+
+  it("memoizes app secret scrub values keyed on env writes so updates invalidate immediately", () => {
+    store.upsertApp({
+      slug: "scrub-demo",
+      name: "Scrub Demo",
+      sourceType: "image",
+      image: "nginx:1.27",
+      gitRepoUrl: null,
+      gitBranch: null,
+      domain: null,
+      folderPath: "/tmp/scrub-demo",
+      internalPort: 80,
+      status: "stopped",
+      cpuLimit: "0.5",
+      memoryLimitMb: 256,
+    });
+    store.setAppEnvVars("scrub-demo", [
+      { key: "API_TOKEN", value: "supersecretvalue1", isSecret: true },
+    ]);
+    expect(store.getAppSecretValuesForScrubbing("scrub-demo")).toContain(
+      "supersecretvalue1",
+    );
+
+    // Updating the value invalidates the (COUNT, MAX(updated_at)) memo instantly.
+    store.setAppEnvVars("scrub-demo", [
+      { key: "API_TOKEN", value: "rotatedsecret22", isSecret: true },
+    ]);
+    const afterUpdate = store.getAppSecretValuesForScrubbing("scrub-demo");
+    expect(afterUpdate).toContain("rotatedsecret22");
+    expect(afterUpdate).not.toContain("supersecretvalue1");
+
+    // Deleting the var invalidates instantly too.
+    store.deleteAppEnvVar("scrub-demo", "API_TOKEN");
+    expect(store.getAppSecretValuesForScrubbing("scrub-demo")).toEqual([]);
+  });
+
+  it("memoizes session version against data_version and refreshes instantly after bump", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-session-"));
+    const dbFile = path.join(tmpDir, "registry.db");
+    const s1 = new RegistryStore(dbFile);
+    const s2 = new RegistryStore(dbFile);
+    try {
+      expect(s1.getSessionVersion()).toBe(1);
+      expect(s1.bumpSessionVersion()).toBe(2);
+      // In-process: memo cleared on bump so logout-all takes effect instantly.
+      expect(s1.getSessionVersion()).toBe(2);
+      // Cross-connection: PRAGMA data_version invalidates the memo.
+      s2.bumpSessionVersion();
+      expect(s1.getSessionVersion()).toBe(3);
+    } finally {
+      s1.close();
+      s2.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("expires stale approvals through throttled read-only paths once past the TTL", () => {
+    const ttlStore = new RegistryStore(":memory:", { approvalTtlMs: 1000 });
+    try {
+      const approval = ttlStore.createApproval({
+        action: "restart_app",
+        targetSlug: "demo",
+        summary: "Restart demo",
+        payload: {},
+        requestedBy: "Agent",
+        tokenScope: "approval-required",
+      });
+      expect(ttlStore.getApproval(approval.id)?.status).toBe("pending");
+      vi.useFakeTimers();
+      try {
+        vi.advanceTimersByTime(1500);
+        // listApprovals goes through the ~1s throttled expiry check and must
+        // still auto-reject the now-stale request.
+        const listed = ttlStore.listApprovals();
+        expect(listed.find((a) => a.id === approval.id)?.status).toBe(
+          "rejected",
+        );
+        expect(ttlStore.countPendingApprovals()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      ttlStore.close();
     }
   });
 
