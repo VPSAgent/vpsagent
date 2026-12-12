@@ -173,10 +173,9 @@ export function App() {
   const [resourceHistory, setResourceHistory] = useState<ResourceSample[]>([]);
   const [loading, setLoading] = useState(true);
   const loadedTabsRef = useRef<{
-    approvals: boolean;
     gitCredentials: boolean;
     keys: boolean;
-  }>({ approvals: false, gitCredentials: false, keys: false });
+  }>({ gitCredentials: false, keys: false });
 
   const handleResourceDisplayChange = useCallback(
     (mode: ResourceDisplayMode) => {
@@ -272,7 +271,6 @@ export function App() {
       ]);
       setApprovals(appr.approvals);
       setApprovalsLoaded(true);
-      loadedTabsRef.current.approvals = true;
       setAuditEvents(aud.events);
       setOverview(ov);
       recordOverviewSample(ov);
@@ -293,6 +291,7 @@ export function App() {
         api.listGitCredentials(),
       ]);
       setSession(sess);
+      setOverview((prev) => (prev ? { ...prev, setup: sess.setup } : prev));
       setTokens(toks.tokens);
       setHostAdminEnabled(toks.hostAdminEnabled === true);
       setSnippets(snips);
@@ -327,7 +326,6 @@ export function App() {
         }
       } else {
         loadedTabsRef.current = {
-          approvals: false,
           gitCredentials: false,
           keys: false,
         };
@@ -356,17 +354,6 @@ export function App() {
         .then((res) => setGitCredentials(res.credentials))
         .catch(() => {
           loadedTabsRef.current.gitCredentials = false;
-        });
-    } else if (tab === "approvals" && !loadedTabsRef.current.approvals) {
-      loadedTabsRef.current.approvals = true;
-      void Promise.all([api.listApprovals(), api.listAudit()])
-        .then(([appr, aud]) => {
-          setApprovals(appr.approvals);
-          setApprovalsLoaded(true);
-          setAuditEvents(aud.events);
-        })
-        .catch(() => {
-          loadedTabsRef.current.approvals = false;
         });
     } else if (tab === "keys" && !loadedTabsRef.current.keys) {
       loadedTabsRef.current.keys = true;
@@ -433,21 +420,17 @@ export function App() {
   ]);
 
   useEffect(() => {
-    if (
-      !session?.claimed ||
-      !session?.authenticated ||
-      tab !== "approvals" ||
-      !approvalsLoaded
-    ) {
+    if (!session?.claimed || !session?.authenticated || tab !== "approvals") {
       return;
     }
     let cancelled = false;
-    void api
-      .listApprovals()
-      .then((res) => {
+    void Promise.all([api.listApprovals(), api.listAudit()])
+      .then(([appr, aud]) => {
         if (cancelled) return;
-        setApprovals(res.approvals);
-        const pending = res.approvals.filter(
+        setApprovals(appr.approvals);
+        setApprovalsLoaded(true);
+        setAuditEvents(aud.events);
+        const pending = appr.approvals.filter(
           (a) => a.status === "pending",
         ).length;
         setOverview((prev) =>
@@ -460,7 +443,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [session?.claimed, session?.authenticated, tab, approvalsLoaded]);
+  }, [session?.claimed, session?.authenticated, tab]);
 
   const handleInspectSync = useCallback((inspect: InspectResult) => {
     setOverview((prev) =>

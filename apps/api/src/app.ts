@@ -434,6 +434,57 @@ function handleError(err: unknown): {
   return { status, error: message };
 }
 
+function clientAcceptsGzip(acceptEncoding: string | undefined): boolean {
+  if (!acceptEncoding) {
+    return false;
+  }
+  let gzipQuality: number | null = null;
+  let wildcardQuality: number | null = null;
+  for (const part of acceptEncoding.split(",")) {
+    const segments = part.trim().split(";");
+    const coding = segments[0]?.trim().toLowerCase();
+    if (!coding) {
+      continue;
+    }
+    let quality = 1;
+    for (let i = 1; i < segments.length; i += 1) {
+      const param = segments[i]?.trim();
+      if (!param) continue;
+      const eq = param.indexOf("=");
+      if (eq === -1) continue;
+      if (param.slice(0, eq).trim().toLowerCase() === "q") {
+        const parsed = Number(param.slice(eq + 1).trim());
+        quality = Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+        break;
+      }
+    }
+    if (coding === "gzip" || coding === "x-gzip") {
+      gzipQuality = gzipQuality === null ? quality : Math.max(gzipQuality, quality);
+    } else if (coding === "*") {
+      wildcardQuality =
+        wildcardQuality === null ? quality : Math.max(wildcardQuality, quality);
+    }
+  }
+  if (gzipQuality !== null) {
+    return gzipQuality > 0;
+  }
+  return wildcardQuality !== null && wildcardQuality > 0;
+}
+
+function appendVaryAcceptEncoding(headers: Headers): void {
+  const existingVary = headers.get("vary");
+  if (!existingVary) {
+    headers.set("vary", "Accept-Encoding");
+    return;
+  }
+  const hasAcceptEncoding = existingVary
+    .split(",")
+    .some((token) => token.trim().toLowerCase() === "accept-encoding");
+  if (!hasAcceptEncoding) {
+    headers.set("vary", `${existingVary}, Accept-Encoding`);
+  }
+}
+
 export function createVpsAgentApp(options: VpsAgentAppOptions): {
   app: Hono;
   sessions: SessionManager;
@@ -523,10 +574,6 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     ) {
       return;
     }
-    const acceptEncoding = c.req.header("accept-encoding") ?? "";
-    if (!/\bgzip\b/i.test(acceptEncoding)) {
-      return;
-    }
     const contentType = res.headers.get("content-type") ?? "";
     if (
       !contentType.includes("application/json") &&
@@ -534,10 +581,15 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     ) {
       return;
     }
+    if (!clientAcceptsGzip(c.req.header("accept-encoding"))) {
+      appendVaryAcceptEncoding(res.headers);
+      return;
+    }
     const rawBuf = Buffer.from(await res.arrayBuffer());
     if (rawBuf.length < 1024) {
       const headers = new Headers(res.headers);
       headers.set("content-length", String(rawBuf.length));
+      appendVaryAcceptEncoding(headers);
       c.res = new Response(new Uint8Array(rawBuf), {
         status: res.status,
         statusText: res.statusText,
@@ -549,15 +601,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     const headers = new Headers(res.headers);
     headers.set("content-encoding", "gzip");
     headers.set("content-length", String(gz.length));
-    const existingVary = headers.get("vary");
-    headers.set(
-      "vary",
-      existingVary
-        ? existingVary.toLowerCase().includes("accept-encoding")
-          ? existingVary
-          : `${existingVary}, Accept-Encoding`
-        : "Accept-Encoding",
-    );
+    appendVaryAcceptEncoding(headers);
     c.res = new Response(new Uint8Array(gz), {
       status: res.status,
       statusText: res.statusText,
@@ -2907,8 +2951,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         });
       }
 
-      const acceptEncoding = c.req.header("accept-encoding") ?? "";
-      if (asset.gzip && /\bgzip\b/i.test(acceptEncoding)) {
+      if (asset.gzip && clientAcceptsGzip(c.req.header("accept-encoding"))) {
         return c.body(new Uint8Array(asset.gzip), 200, {
           "Content-Type": asset.contentType,
           "Content-Encoding": "gzip",

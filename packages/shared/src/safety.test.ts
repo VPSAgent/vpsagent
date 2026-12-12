@@ -331,6 +331,14 @@ describe("safety validators and secret redaction", () => {
     expect(stripeOut).not.toContain("FakeRestricted123456");
     const awsOut = redactSecrets(samples[4]!.raw);
     expect(awsOut).not.toContain("ASIAIOSFODNN7EXAMPLE");
+
+    // Multiline auth headers (no ASCII space or tab) must also be redacted
+    const multilineBearer = redactSecrets("Bearer\nSuperSecretTokenValue12345");
+    expect(multilineBearer).not.toContain("SuperSecretTokenValue12345");
+    expect(multilineBearer).toContain("[REDACTED]");
+    const multilineBasic = redactSecrets("Basic\r\ndXNlcjpwYXNzd29yZDEyMw==");
+    expect(multilineBasic).not.toContain("dXNlcjpwYXNzd29yZDEyMw==");
+    expect(multilineBasic).toContain("[REDACTED]");
   });
 
   it("scrubs app secret values >= 6 chars plus URL-encoded and companion DB/Redis passwords while preserving short/public values", () => {

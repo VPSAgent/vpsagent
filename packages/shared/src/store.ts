@@ -341,7 +341,6 @@ export class RegistryStore {
     Set<(approval: ApprovalRequest) => void>
   >();
   private auditWriteCount = 0;
-  private deploymentWriteCount = 0;
   private readonly approvalTtlMs: number;
 
   constructor(dbPath: string, options?: RegistryStoreOptions) {
@@ -356,8 +355,11 @@ export class RegistryStore {
       1000,
     );
     this.db = new DatabaseSync(dbPath);
+    this.db.function("unicode_lower", { deterministic: true }, (value) =>
+      typeof value === "string" ? value.toLowerCase() : "",
+    );
     this.db.exec("PRAGMA journal_mode = WAL;");
-    this.db.exec("PRAGMA synchronous = NORMAL;");
+    this.db.exec("PRAGMA synchronous = FULL;");
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec("PRAGMA temp_store = MEMORY;");
@@ -1059,16 +1061,6 @@ export class RegistryStore {
         record.updatedAt,
       );
 
-    this.deploymentWriteCount += 1;
-    if (this.deploymentWriteCount % 25 === 0) {
-      this.stmt(
-        `DELETE FROM deployments
-         WHERE id NOT IN (
-           SELECT id FROM deployments ORDER BY created_at DESC LIMIT 200
-         )`,
-      ).run();
-    }
-
     return record;
   }
 
@@ -1276,17 +1268,26 @@ export class RegistryStore {
         record.finishedAt,
       );
 
-    this.deploymentWriteCount += 1;
-    if (this.deploymentWriteCount % 25 === 0) {
-      this.stmt(
-        `DELETE FROM deployments
-         WHERE id NOT IN (
-           SELECT id FROM deployments ORDER BY created_at DESC LIMIT 200
-         )`,
-      ).run();
+    if (record.status === "succeeded" || record.status === "failed") {
+      this.pruneCompletedDeploymentsForApp(record.slug);
     }
 
     return record;
+  }
+
+  private pruneCompletedDeploymentsForApp(slug: string, keep = 50): void {
+    this.stmt(
+      `DELETE FROM deployments
+       WHERE slug = ?
+         AND status IN ('succeeded', 'failed')
+         AND id NOT IN (
+           SELECT id FROM deployments
+           WHERE slug = ?
+             AND status IN ('succeeded', 'failed')
+           ORDER BY created_at DESC, rowid DESC
+           LIMIT ?
+         )`,
+    ).run(slug, slug, keep);
   }
 
   updateDeployment(
@@ -1360,6 +1361,10 @@ export class RegistryStore {
         nextFinishedAt,
         id,
       );
+
+    if (nextStatus === "succeeded" || nextStatus === "failed") {
+      this.pruneCompletedDeploymentsForApp(existing.slug);
+    }
 
     return this.getDeployment(id);
   }
@@ -2190,7 +2195,7 @@ export class RegistryStore {
         rows = this.stmt(
           `SELECT * FROM audit_events
            WHERE target_slug = ?
-             AND (LOWER(summary) LIKE ? ESCAPE '\\' OR LOWER(action) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(target_slug, '')) LIKE ? ESCAPE '\\')
+             AND (unicode_lower(summary) LIKE ? ESCAPE '\\' OR unicode_lower(action) LIKE ? ESCAPE '\\' OR unicode_lower(COALESCE(target_slug, '')) LIKE ? ESCAPE '\\')
            ORDER BY created_at DESC LIMIT ?`,
         ).all(
           options.targetSlug,
@@ -2205,7 +2210,7 @@ export class RegistryStore {
           .prepare(
             `SELECT * FROM audit_events
              WHERE target_slug IN (${placeholders})
-               AND (LOWER(summary) LIKE ? ESCAPE '\\' OR LOWER(action) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(target_slug, '')) LIKE ? ESCAPE '\\')
+               AND (unicode_lower(summary) LIKE ? ESCAPE '\\' OR unicode_lower(action) LIKE ? ESCAPE '\\' OR unicode_lower(COALESCE(target_slug, '')) LIKE ? ESCAPE '\\')
              ORDER BY created_at DESC LIMIT ?`,
           )
           .all(
@@ -2218,9 +2223,9 @@ export class RegistryStore {
       } else {
         rows = this.stmt(
           `SELECT * FROM audit_events
-           WHERE LOWER(summary) LIKE ? ESCAPE '\\'
-              OR LOWER(action) LIKE ? ESCAPE '\\'
-              OR LOWER(COALESCE(target_slug, '')) LIKE ? ESCAPE '\\'
+           WHERE unicode_lower(summary) LIKE ? ESCAPE '\\'
+              OR unicode_lower(action) LIKE ? ESCAPE '\\'
+              OR unicode_lower(COALESCE(target_slug, '')) LIKE ? ESCAPE '\\'
            ORDER BY created_at DESC LIMIT ?`,
         ).all(pattern, pattern, pattern, limit) as unknown as AuditRow[];
       }

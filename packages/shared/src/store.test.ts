@@ -833,4 +833,97 @@ describe("RegistryStore (SQLite WAL)", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("retains completed deployments per app without erasing quiet apps or active deployments, and matches mixed-case Unicode audit queries", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-retention-"));
+    const dbFile = path.join(tmpDir, "registry.db");
+    const store = new RegistryStore(dbFile, {
+      encryptionSecret: "retention-store-secret-32-bytes!",
+    });
+    try {
+      const makeApp = (slug: string, name: string) =>
+        store.upsertApp({
+          slug,
+          name,
+          sourceType: "image",
+          image: "nginx:alpine",
+          gitRepoUrl: null,
+          gitBranch: null,
+          dockerfilePath: "Dockerfile",
+          domain: null,
+          folderPath: `/apps/${slug}`,
+          internalPort: 80,
+          status: "running",
+          cpuLimit: "0.5",
+          memoryLimitMb: 256,
+          companions: [],
+        });
+
+      makeApp("docs", "Docs");
+      makeApp("web", "Web");
+
+      // Quiet app gets one completed deployment
+      const docsDep = store.createDeployment({
+        slug: "docs",
+        action: "deploy_app",
+        actor: "user",
+        sourceType: "image",
+        status: "succeeded",
+      });
+
+      // Busy app gets an active deployment plus 55 completed deployments
+      const activeWebDep = store.createDeployment({
+        slug: "web",
+        action: "deploy_app",
+        actor: "user",
+        sourceType: "image",
+        status: "building",
+      });
+      for (let i = 0; i < 55; i += 1) {
+        const dep = store.createDeployment({
+          slug: "web",
+          action: "deploy_app",
+          actor: "user",
+          sourceType: "image",
+          status: "queued",
+        });
+        store.updateDeployment(dep.id, { status: "succeeded" });
+      }
+
+      // Unrelated app upserts must never delete deployments
+      for (let i = 0; i < 30; i += 1) {
+        makeApp("docs", `Docs ${i}`);
+      }
+
+      // Quiet app still has its deployment intact
+      expect(store.getDeployment(docsDep.id)).not.toBeNull();
+      expect(store.listDeployments({ slug: "docs", limit: 10 })).toHaveLength(1);
+
+      // Busy app keeps active deployment + capped 50 completed deployments
+      expect(store.getDeployment(activeWebDep.id)).not.toBeNull();
+      const webDeps = store.listDeployments({ slug: "web", limit: 100 });
+      expect(webDeps.filter((d) => d.status === "succeeded")).toHaveLength(50);
+      expect(webDeps.some((d) => d.id === activeWebDep.id)).toBe(true);
+
+      // Unicode case-insensitive audit search matches accented app names across all filter branches
+      store.recordAudit({
+        actor: "user",
+        action: "app.deploy",
+        targetSlug: "equipe-app",
+        summary: "Deployed Équipe portal successfully",
+        riskLevel: "low",
+      });
+      expect(store.listAuditEvents({ query: "Équipe" })).toHaveLength(1);
+      expect(store.listAuditEvents({ query: "équipe" })).toHaveLength(1);
+      expect(
+        store.listAuditEvents({ query: "ÉQUIPE", targetSlug: "equipe-app" }),
+      ).toHaveLength(1);
+      expect(
+        store.listAuditEvents({ query: "équipe", allowedSlugs: ["equipe-app"] }),
+      ).toHaveLength(1);
+    } finally {
+      store.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

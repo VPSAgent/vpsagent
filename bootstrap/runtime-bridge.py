@@ -503,10 +503,10 @@ def redact_secrets(text: str) -> str:
     result = text
     if "PRIVATE KEY" in result:
         result = PEM_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", result)
+    lower = result.lower()
     if "://" in result:
         if "@" in result:
             result = URL_CREDS_RE.sub(r"\1\2:[REDACTED]@", result)
-        lower = result.lower()
         if "slack.com" in lower:
             result = SLACK_WEBHOOK_RE.sub(
                 "https://hooks.slack.com/services/[REDACTED]", result
@@ -515,7 +515,7 @@ def redact_secrets(text: str) -> str:
             result = DISCORD_WEBHOOK_RE.sub(
                 "https://discord.com/api/webhooks/[REDACTED]", result
             )
-    if " " in result or "\t" in result:
+    if "bearer" in lower or "basic" in lower:
         result = AUTH_HEADER_RE.sub(r"\1 [REDACTED]", result)
     if '"' in result and ":" in result:
         result = JSON_SECRET_RE.sub(r'"\1":"[REDACTED]"', result)

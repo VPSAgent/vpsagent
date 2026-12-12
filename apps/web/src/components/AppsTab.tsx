@@ -335,31 +335,60 @@ export function AppsTab({
   const trackedDeploymentActive = trackedDeployment
     ? isDeploymentActive(trackedDeployment.status)
     : false;
+  const mountedRef = useRef(true);
+  const activeTrackedIdRef = useRef<string | null>(null);
+  const selectedDrawerRef = useRef<{ slug: string | null; section: DrawerSection }>({
+    slug: selectedSlug,
+    section,
+  });
+  activeTrackedIdRef.current = trackedDeploymentId;
+  selectedDrawerRef.current = { slug: selectedSlug, section };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!trackedDeploymentId || !trackedDeploymentActive) {
       return;
     }
-    let cancelled = false;
+    let pollingStopped = false;
     let inFlight = false;
+    const isStillCurrent = () =>
+      mountedRef.current && activeTrackedIdRef.current === trackedDeploymentId;
 
     const pollOnce = () => {
-      if (cancelled || inFlight || document.hidden) return;
+      if (pollingStopped || inFlight || document.hidden) return;
       inFlight = true;
       void api
         .getDeployment(trackedDeploymentId)
         .then(async (res) => {
-          if (cancelled) return;
+          if (!isStillCurrent()) return;
+          const terminal = !isDeploymentActive(res.deployment.status);
+          if (terminal) {
+            pollingStopped = true;
+            window.clearInterval(timer);
+          }
           setTrackedDeployment(res.deployment);
-          if (selectedSlug === res.deployment.slug && section === "deployments") {
+          if (
+            selectedDrawerRef.current.slug === res.deployment.slug &&
+            selectedDrawerRef.current.section === "deployments"
+          ) {
             const list = await api.listDeployments(res.deployment.slug, 10);
-            if (!cancelled) {
+            if (
+              isStillCurrent() &&
+              selectedDrawerRef.current.slug === res.deployment.slug &&
+              selectedDrawerRef.current.section === "deployments"
+            ) {
               setDeployments(list.deployments);
             }
           }
-          if (!isDeploymentActive(res.deployment.status)) {
+          if (terminal) {
             await onRefresh();
-            if (cancelled) return;
+            if (!isStillCurrent()) return;
             if (res.deployment.status === "succeeded") {
               setNotice(
                 res.deployment.domain
@@ -396,15 +425,13 @@ export function AppsTab({
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
-      cancelled = true;
+      pollingStopped = true;
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [
     onRefresh,
     openDrawerBySlug,
-    section,
-    selectedSlug,
     trackedDeploymentActive,
     trackedDeploymentId,
   ]);

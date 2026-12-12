@@ -1012,11 +1012,11 @@ export function redactSecrets(input: string): string {
   if (out.includes("PRIVATE KEY")) {
     out = out.replace(PEM_KEY_PATTERN, "[REDACTED_PRIVATE_KEY]");
   }
+  const lower = out.toLowerCase();
   if (out.includes("://")) {
     if (out.includes("@")) {
       out = out.replace(URL_CREDENTIALS_PATTERN, "$1$2:[REDACTED]@");
     }
-    const lower = out.toLowerCase();
     if (lower.includes("slack.com")) {
       out = out.replace(
         SLACK_WEBHOOK_PATTERN,
@@ -1030,7 +1030,7 @@ export function redactSecrets(input: string): string {
       );
     }
   }
-  if (out.includes(" ") || out.includes("\t")) {
+  if (lower.includes("bearer") || lower.includes("basic")) {
     out = out.replace(AUTH_HEADER_PATTERN, "$1 [REDACTED]");
   }
   if (out.includes('"') && out.includes(":")) {

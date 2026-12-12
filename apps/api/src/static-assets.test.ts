@@ -174,6 +174,22 @@ describe("Static dashboard asset serving optimization", () => {
       headers: { "If-None-Match": jsEtag! },
     });
     expect(js304.status).toBe(304);
+
+    // 5. Explicit gzip refusal (q=0) returns uncompressed body + Vary: Accept-Encoding
+    const refusedStatic = await app.request("/assets/app-abc123.js", {
+      headers: { "Accept-Encoding": "gzip;q=0, identity" },
+    });
+    expect(refusedStatic.status).toBe(200);
+    expect(refusedStatic.headers.get("content-encoding")).toBeNull();
+    expect(refusedStatic.headers.get("vary")).toBe("Accept-Encoding");
+    expect(await refusedStatic.text()).toBe(decompressed);
+
+    const refusedWithWildcard = await app.request("/assets/app-abc123.js", {
+      headers: { "Accept-Encoding": "gzip;q=0, *" },
+    });
+    expect(refusedWithWildcard.status).toBe(200);
+    expect(refusedWithWildcard.headers.get("content-encoding")).toBeNull();
+    expect(refusedWithWildcard.headers.get("vary")).toBe("Accept-Encoding");
   });
 
   it("compresses large JSON/MCP responses with gzip and wakes wait_for_approval immediately", async () => {
@@ -203,10 +219,29 @@ describe("Static dashboard asset serving optimization", () => {
     });
     expect(toolsRes.status).toBe(200);
     expect(toolsRes.headers.get("content-encoding")).toBe("gzip");
+    expect(toolsRes.headers.get("vary")).toContain("Accept-Encoding");
     const gzBytes = Buffer.from(await toolsRes.arrayBuffer());
     const rawJson = zlib.gunzipSync(gzBytes).toString("utf8");
     expect(gzBytes.length).toBeLessThan(rawJson.length * 0.4);
     expect(JSON.parse(rawJson).result.tools.length).toBeGreaterThan(10);
+
+    // 1b. Explicit gzip refusal (gzip;q=0, identity) returns uncompressed JSON with Vary: Accept-Encoding
+    const refusedJsonRes = await app.request("http://127.0.0.1:3002/mcp", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${rawToken}`,
+        "Content-Type": "application/json",
+        "Accept-Encoding": "gzip;q=0, identity",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 11, method: "tools/list" }),
+    });
+    expect(refusedJsonRes.status).toBe(200);
+    expect(refusedJsonRes.headers.get("content-encoding")).toBeNull();
+    expect(refusedJsonRes.headers.get("vary")).toContain("Accept-Encoding");
+    const plainTools = (await refusedJsonRes.json()) as {
+      result: { tools: unknown[] };
+    };
+    expect(plainTools.result.tools.length).toBeGreaterThan(10);
 
     // 2. Event-driven wait_for_approval wakes up immediately without 400ms polling delay
     const apr = store.createApproval({
