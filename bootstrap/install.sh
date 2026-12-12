@@ -450,7 +450,7 @@ Requires=docker.service
 [Service]
 Type=simple
 EnvironmentFile=${VPSAGENT_ROOT}/.env
-ExecStart=/usr/bin/python3 ${VPSAGENT_ROOT}/runtime-bridge.py
+ExecStart=/usr/bin/python3 -O ${VPSAGENT_ROOT}/runtime-bridge.py
 Restart=always
 RestartSec=3
 NoNewPrivileges=true

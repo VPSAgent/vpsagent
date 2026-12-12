@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   api,
   type ApprovalExecutionReview,
@@ -116,6 +116,7 @@ interface ApprovalsTabProps {
   approvals: ApprovalRequest[];
   events: AuditEvent[];
   onRefresh: (query?: string) => Promise<void>;
+  onSearchAudit?: (query?: string) => Promise<void>;
   onWatchDeployment?: (slug: string, deploymentId: string) => void;
 }
 
@@ -123,6 +124,7 @@ export function ApprovalsTab({
   approvals,
   events,
   onRefresh,
+  onSearchAudit,
   onWatchDeployment,
 }: ApprovalsTabProps) {
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -130,10 +132,21 @@ export function ApprovalsTab({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const pending = approvals
-    .filter((a) => a.status === "pending")
-    .sort((a, b) => (RISK_ORDER[a.riskLevel] ?? 1) - (RISK_ORDER[b.riskLevel] ?? 1));
-  const resolved = approvals.filter((a) => a.status !== "pending");
+  const { pending, resolved } = useMemo(() => {
+    const pendingItems: ApprovalRequest[] = [];
+    const resolvedItems: ApprovalRequest[] = [];
+    for (const item of approvals) {
+      if (item.status === "pending") {
+        pendingItems.push(item);
+      } else {
+        resolvedItems.push(item);
+      }
+    }
+    pendingItems.sort(
+      (a, b) => (RISK_ORDER[a.riskLevel] ?? 1) - (RISK_ORDER[b.riskLevel] ?? 1),
+    );
+    return { pending: pendingItems, resolved: resolvedItems };
+  }, [approvals]);
 
   const handleDecision = async (
     req: ApprovalRequest,
@@ -169,7 +182,11 @@ export function ApprovalsTab({
 
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault();
-    await onRefresh(searchQuery);
+    if (onSearchAudit) {
+      await onSearchAudit(searchQuery);
+    } else {
+      await onRefresh(searchQuery);
+    }
   };
 
   return (

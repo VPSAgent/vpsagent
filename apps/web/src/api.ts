@@ -784,6 +784,7 @@ export const api = {
     credentialId?: string;
     query?: string;
     limit?: number;
+    signal?: AbortSignal;
   }) => {
     const params = new URLSearchParams();
     if (options?.credentialId) params.set("credentialId", options.credentialId);
@@ -795,11 +796,15 @@ export const api = {
       repos: GithubRepoSummary[];
       hasMore?: boolean;
       errors: Array<{ credentialId: string; label: string; error: string }>;
-    }>(`/api/git/repos${qs ? `?${qs}` : ""}`);
+    }>(
+      `/api/git/repos${qs ? `?${qs}` : ""}`,
+      options?.signal ? { signal: options.signal } : undefined,
+    );
   },
-  listDeployments: (slug?: string, limit = 15) =>
+  listDeployments: (slug?: string, limit = 15, signal?: AbortSignal) =>
     apiFetch<{ deployments: DeploymentRecord[] }>(
       `/api/deployments?limit=${limit}${slug ? `&slug=${encodeURIComponent(slug)}` : ""}`,
+      signal ? { signal } : undefined,
     ),
   getDeployment: (id: string) =>
     apiFetch<{
@@ -936,13 +941,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify({}),
     }),
-  getAppLogs: (slug: string, tail = 100) =>
+  getAppLogs: (slug: string, tail = 100, signal?: AbortSignal) =>
     apiFetch<{ slug: string; lines: string[] }>(
       `/api/apps/${encodeURIComponent(slug)}/logs?tail=${tail}`,
+      signal ? { signal } : undefined,
     ),
-  inspectApp: (slug: string) =>
+  inspectApp: (slug: string, signal?: AbortSignal) =>
     apiFetch<{ inspect: InspectResult }>(
       `/api/apps/${encodeURIComponent(slug)}/inspect`,
+      signal ? { signal } : undefined,
     ),
   setAppDomain: (slug: string, domain: string | null) =>
     apiFetch<{ app: AppRecord }>(
@@ -952,12 +959,15 @@ export const api = {
         body: JSON.stringify({ domain }),
       },
     ),
-  getAppEnv: (slug: string) =>
+  getAppEnv: (slug: string, signal?: AbortSignal) =>
     apiFetch<{
       envVars: AppEnvEntry[];
       missingEnvKeys: string[];
       envRequest?: AppEnvRequest | null;
-    }>(`/api/apps/${encodeURIComponent(slug)}/env`),
+    }>(
+      `/api/apps/${encodeURIComponent(slug)}/env`,
+      signal ? { signal } : undefined,
+    ),
   updateAppEnv: (
     slug: string,
     vars: Array<{ key: string; value: string; isSecret?: boolean }>,
@@ -1008,7 +1018,9 @@ export const api = {
     ),
 
   listApprovals: () =>
-    apiFetch<{ approvals: ApprovalRequest[] }>("/api/approvals"),
+    apiFetch<{ approvals: ApprovalRequest[]; pendingApprovals?: number }>(
+      "/api/approvals",
+    ),
   approveRequest: (
     id: string,
     note?: string,

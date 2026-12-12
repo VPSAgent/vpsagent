@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import {
   type McpTokenRecord,
   type McpTokenScope,
@@ -33,7 +33,6 @@ import {
   type AppStatus,
   type ApprovalActionType,
   type ApprovalRequest,
-  ApprovalRequestSchema,
   type ApprovalStatus,
   type AuditEvent,
   AuditEventSchema,
@@ -43,7 +42,6 @@ import {
   DeploymentRecordSchema,
   type DeploymentStatus,
   type GitCredentialRecord,
-  GitCredentialRecordSchema,
   type GitProvider,
   type NotificationChannel,
   NotificationChannelSchema,
@@ -180,6 +178,11 @@ export interface RegistryStoreOptions {
   encryptionSecret?: string;
   /** How long a pending approval stays decidable before it auto-expires (default 24 hours). */
   approvalTtlMs?: number;
+  /**
+   * Optional cap on stored audit_events rows. Defaults to `null` (unlimited — all
+   * audit history is preserved unless explicitly configured).
+   */
+  maxAuditEvents?: number | null;
 }
 
 /** Thrown when someone tries to decide an approval that already auto-expired. */
@@ -335,7 +338,16 @@ function maskEnvValue(plaintext: string, isSecret: boolean): string {
 export class RegistryStore {
   private readonly db: DatabaseSync;
   private readonly encryptionKey: Buffer | null;
+  private readonly stmts = new Map<string, StatementSync>();
+  private setupStateCache: { dataVersion: number; value: SetupState } | null =
+    null;
+  private readonly approvalListeners = new Map<
+    string,
+    Set<(approval: ApprovalRequest) => void>
+  >();
+  private auditWriteCount = 0;
   private readonly approvalTtlMs: number;
+  private readonly maxAuditEvents: number | null;
 
   constructor(dbPath: string, options?: RegistryStoreOptions) {
     if (dbPath !== ":memory:") {
@@ -348,11 +360,34 @@ export class RegistryStore {
       options?.approvalTtlMs ?? DEFAULT_APPROVAL_TTL_MS,
       1000,
     );
+    const rawAuditCap = options?.maxAuditEvents;
+    this.maxAuditEvents =
+      typeof rawAuditCap === "number" &&
+      Number.isFinite(rawAuditCap) &&
+      rawAuditCap > 0
+        ? Math.floor(rawAuditCap)
+        : null;
     this.db = new DatabaseSync(dbPath);
+    this.db.function("unicode_lower", { deterministic: true }, (value) =>
+      typeof value === "string" ? value.toLowerCase() : "",
+    );
     this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA synchronous = FULL;");
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec("PRAGMA foreign_keys = ON;");
+    this.db.exec("PRAGMA temp_store = MEMORY;");
+    this.db.exec("PRAGMA cache_size = -2000;");
+    this.db.exec("PRAGMA mmap_size = 0;");
     this.migrate();
+  }
+
+  private stmt(sql: string): StatementSync {
+    let cached = this.stmts.get(sql);
+    if (!cached) {
+      cached = this.db.prepare(sql);
+      this.stmts.set(sql, cached);
+    }
+    return cached;
   }
 
   private migrate(): void {
@@ -464,6 +499,9 @@ export class RegistryStore {
       CREATE INDEX IF NOT EXISTS idx_approvals_status_created
         ON approval_requests (status, created_at DESC);
 
+      CREATE INDEX IF NOT EXISTS idx_approvals_created
+        ON approval_requests (created_at DESC);
+
       CREATE TABLE IF NOT EXISTS audit_events (
         id TEXT PRIMARY KEY,
         actor TEXT NOT NULL CHECK (actor IN ('user', 'agent', 'system')),
@@ -478,6 +516,9 @@ export class RegistryStore {
       CREATE INDEX IF NOT EXISTS idx_audit_created_at
         ON audit_events (created_at DESC);
 
+      CREATE INDEX IF NOT EXISTS idx_audit_target_created
+        ON audit_events (target_slug, created_at DESC);
+
       CREATE TABLE IF NOT EXISTS mcp_tokens (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -489,6 +530,9 @@ export class RegistryStore {
         last_used_at TEXT,
         revoked_at TEXT
       );
+
+      CREATE INDEX IF NOT EXISTS idx_mcp_tokens_created
+        ON mcp_tokens (created_at DESC);
 
       CREATE TABLE IF NOT EXISTS system_settings (
         key TEXT PRIMARY KEY,
@@ -811,6 +855,8 @@ export class RegistryStore {
           ALTER TABLE approval_requests_new RENAME TO approval_requests;
           CREATE INDEX IF NOT EXISTS idx_approvals_status_created
             ON approval_requests (status, created_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_approvals_created
+            ON approval_requests (created_at DESC);
           COMMIT;
         `);
       } catch (err) {
@@ -832,7 +878,51 @@ export class RegistryStore {
   }
 
   close(): void {
+    this.setupStateCache = null;
+    this.approvalListeners.clear();
+    this.stmts.clear();
     this.db.close();
+  }
+
+  /** Subscribes to status updates for a specific approval ID; returns an unsubscribe callback. */
+  onApprovalUpdated(
+    approvalId: string,
+    listener: (approval: ApprovalRequest) => void,
+  ): () => void {
+    let set = this.approvalListeners.get(approvalId);
+    if (!set) {
+      set = new Set();
+      this.approvalListeners.set(approvalId, set);
+    }
+    set.add(listener);
+    return () => {
+      const current = this.approvalListeners.get(approvalId);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size === 0) {
+        this.approvalListeners.delete(approvalId);
+      }
+    };
+  }
+
+  private emitApprovalUpdated(approval: ApprovalRequest | null): void {
+    if (!approval) return;
+    const listeners = this.approvalListeners.get(approval.id);
+    if (!listeners || listeners.size === 0) return;
+    for (const listener of [...listeners]) {
+      try {
+        listener(approval);
+      } catch {
+        // Listener errors must never disrupt store writes
+      }
+    }
+  }
+
+  private getDataVersion(): number {
+    const row = this.stmt("PRAGMA data_version").get() as
+      | { data_version: number }
+      | undefined;
+    return Number(row?.data_version ?? 0);
   }
 
   // ---------------------------------------------------------------------------
@@ -988,24 +1078,24 @@ export class RegistryStore {
   }
 
   getApp(slug: string): AppRecord | null {
-    const row = this.db
-      .prepare("SELECT * FROM apps WHERE slug = ?")
-      .get(slug) as AppRow | undefined;
+    const row = this.stmt("SELECT * FROM apps WHERE slug = ?").get(slug) as
+      | AppRow
+      | undefined;
     return row ? this.mapAppRow(row) : null;
   }
 
   listApps(): AppRecord[] {
-    const rows = this.db
-      .prepare("SELECT * FROM apps ORDER BY created_at DESC")
-      .all() as unknown as AppRow[];
+    const rows = this.stmt(
+      "SELECT * FROM apps ORDER BY created_at DESC",
+    ).all() as unknown as AppRow[];
     return rows.map((row) => this.mapAppRow(row));
   }
 
   updateAppStatus(slug: string, status: AppStatus): AppRecord | null {
     const now = new Date().toISOString();
-    const res = this.db
-      .prepare("UPDATE apps SET status = ?, updated_at = ? WHERE slug = ?")
-      .run(status, now, slug);
+    const res = this.stmt(
+      "UPDATE apps SET status = ?, updated_at = ? WHERE slug = ?",
+    ).run(status, now, slug);
     if (res.changes === 0) {
       return null;
     }
@@ -1015,9 +1105,9 @@ export class RegistryStore {
   updateAppDomain(slug: string, domain: string | null): AppRecord | null {
     const safeDomain = domain ? validateDomain(domain) : null;
     const now = new Date().toISOString();
-    const res = this.db
-      .prepare("UPDATE apps SET domain = ?, updated_at = ? WHERE slug = ?")
-      .run(safeDomain, now, slug);
+    const res = this.stmt(
+      "UPDATE apps SET domain = ?, updated_at = ? WHERE slug = ?",
+    ).run(safeDomain, now, slug);
     if (res.changes === 0) {
       return null;
     }
@@ -1079,16 +1169,22 @@ export class RegistryStore {
   }
 
   deleteApp(slug: string): boolean {
-    const res = this.db.prepare("DELETE FROM apps WHERE slug = ?").run(slug);
-    return Number(res.changes) > 0;
+    const res = this.stmt("DELETE FROM apps WHERE slug = ?").run(slug);
+    const deleted = Number(res.changes) > 0;
+    if (deleted) {
+      this.pruneOrphanedCompletedDeployments();
+    }
+    return deleted;
   }
 
   private mapAppRow(row: AppRow): AppRecord {
-    const companions = JSON.parse(row.companions_json) as CompanionService[];
+    const companions = row.companions_json
+      ? (JSON.parse(row.companions_json) as CompanionService[])
+      : [];
     const envExampleKeys = row.env_example_keys_json
       ? (JSON.parse(row.env_example_keys_json) as string[])
       : [];
-    return AppRecordSchema.parse({
+    return {
       slug: row.slug,
       name: row.name,
       sourceType: row.source_type,
@@ -1116,7 +1212,7 @@ export class RegistryStore {
       rollbackAvailable: (row.rollback_available ?? 0) !== 0,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
-    });
+    };
   }
 
   // ---------------------------------------------------------------------------
@@ -1189,7 +1285,42 @@ export class RegistryStore {
         record.finishedAt,
       );
 
+    if (record.status === "succeeded" || record.status === "failed") {
+      this.pruneCompletedDeploymentsForApp(record.slug);
+    }
+
     return record;
+  }
+
+  private pruneCompletedDeploymentsForApp(slug: string, keep = 50): void {
+    this.stmt(
+      `DELETE FROM deployments
+       WHERE slug = ?
+         AND status IN ('succeeded', 'failed')
+         AND id NOT IN (
+           SELECT id FROM deployments
+           WHERE slug = ?
+             AND status IN ('succeeded', 'failed')
+           ORDER BY COALESCE(finished_at, updated_at, created_at) DESC, rowid DESC
+           LIMIT ?
+         )`,
+    ).run(slug, slug, keep);
+    this.pruneOrphanedCompletedDeployments();
+  }
+
+  private pruneOrphanedCompletedDeployments(keep = 50): void {
+    this.stmt(
+      `DELETE FROM deployments
+       WHERE status IN ('succeeded', 'failed')
+         AND NOT EXISTS (SELECT 1 FROM apps WHERE apps.slug = deployments.slug)
+         AND id NOT IN (
+           SELECT id FROM deployments
+           WHERE status IN ('succeeded', 'failed')
+             AND NOT EXISTS (SELECT 1 FROM apps WHERE apps.slug = deployments.slug)
+           ORDER BY COALESCE(finished_at, updated_at, created_at) DESC, rowid DESC
+           LIMIT ?
+         )`,
+    ).run(keep);
   }
 
   updateDeployment(
@@ -1264,13 +1395,17 @@ export class RegistryStore {
         id,
       );
 
+    if (nextStatus === "succeeded" || nextStatus === "failed") {
+      this.pruneCompletedDeploymentsForApp(existing.slug);
+    }
+
     return this.getDeployment(id);
   }
 
   getDeployment(id: string): DeploymentRecord | null {
-    const row = this.db
-      .prepare("SELECT * FROM deployments WHERE id = ?")
-      .get(id) as DeploymentRow | undefined;
+    const row = this.stmt("SELECT * FROM deployments WHERE id = ?").get(id) as
+      | DeploymentRow
+      | undefined;
     return row ? this.mapDeploymentRow(row) : null;
   }
 
@@ -1280,14 +1415,12 @@ export class RegistryStore {
   }): DeploymentRecord[] {
     const limit = Math.min(Math.max(options?.limit ?? 20, 1), 100);
     const rows = options?.slug
-      ? (this.db
-          .prepare(
-            "SELECT * FROM deployments WHERE slug = ? ORDER BY created_at DESC LIMIT ?",
-          )
-          .all(options.slug, limit) as unknown as DeploymentRow[])
-      : (this.db
-          .prepare("SELECT * FROM deployments ORDER BY created_at DESC LIMIT ?")
-          .all(limit) as unknown as DeploymentRow[]);
+      ? (this.stmt(
+          "SELECT * FROM deployments WHERE slug = ? ORDER BY created_at DESC LIMIT ?",
+        ).all(options.slug, limit) as unknown as DeploymentRow[])
+      : (this.stmt(
+          "SELECT * FROM deployments ORDER BY created_at DESC LIMIT ?",
+        ).all(limit) as unknown as DeploymentRow[]);
     return rows.map((row) => this.mapDeploymentRow(row));
   }
 
@@ -1295,7 +1428,7 @@ export class RegistryStore {
     const buildLogs = row.build_logs_json
       ? (JSON.parse(row.build_logs_json) as string[])
       : [];
-    return DeploymentRecordSchema.parse({
+    return {
       id: row.id,
       slug: row.slug,
       action: row.action,
@@ -1315,7 +1448,7 @@ export class RegistryStore {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       finishedAt: row.finished_at ?? null,
-    });
+    };
   }
 
   // ---------------------------------------------------------------------------
@@ -1330,8 +1463,11 @@ export class RegistryStore {
     if (!app) {
       throw new Error(`App "${slug}" not found.`);
     }
+    if (vars.length === 0) {
+      return this.listAppEnvVars(slug);
+    }
     const now = new Date().toISOString();
-    const stmt = this.db.prepare(
+    const stmt = this.stmt(
       `INSERT INTO app_env_vars (app_slug, key, value_enc, is_secret, updated_at)
        VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(app_slug, key) DO UPDATE SET
@@ -1340,13 +1476,24 @@ export class RegistryStore {
          updated_at = excluded.updated_at`,
     );
 
-    for (const item of vars) {
+    const prepared = vars.map((item) => {
       const safeKey = validateEnvKey(item.key);
       const isSecret =
         item.isSecret ??
         (!isBuildTimePublicEnvKey(safeKey) && ENV_SECRET_KEY_HINT.test(safeKey));
       const encrypted = encryptValue(item.value, this.encryptionKey);
-      stmt.run(slug, safeKey, encrypted, isSecret ? 1 : 0, now);
+      return { safeKey, isSecret, encrypted };
+    });
+
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      for (const item of prepared) {
+        stmt.run(slug, item.safeKey, item.encrypted, item.isSecret ? 1 : 0, now);
+      }
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      this.db.exec("ROLLBACK;");
+      throw err;
     }
 
     return this.listAppEnvVars(slug);
@@ -1354,10 +1501,18 @@ export class RegistryStore {
 
   deleteAppEnvVar(slug: string, key: string): boolean {
     const safeKey = validateEnvKey(key);
-    const res = this.db
-      .prepare("DELETE FROM app_env_vars WHERE app_slug = ? AND key = ?")
-      .run(slug, safeKey);
+    const res = this.stmt(
+      "DELETE FROM app_env_vars WHERE app_slug = ? AND key = ?",
+    ).run(slug, safeKey);
     return Number(res.changes) > 0;
+  }
+
+  /** Returns configured env variable names without decrypting values. */
+  listAppEnvKeys(slug: string): string[] {
+    const rows = this.stmt(
+      "SELECT key FROM app_env_vars WHERE app_slug = ? ORDER BY key ASC",
+    ).all(slug) as unknown as Array<{ key: string }>;
+    return rows.map((row) => row.key);
   }
 
   /**
@@ -1372,28 +1527,26 @@ export class RegistryStore {
   ): boolean {
     const safeKey = validateEnvKey(key);
     const now = new Date().toISOString();
-    const res = this.db
-      .prepare(
-        "UPDATE app_env_vars SET is_secret = ?, updated_at = ? WHERE app_slug = ? AND key = ?",
-      )
-      .run(isSecret ? 1 : 0, now, slug, safeKey);
+    const res = this.stmt(
+      "UPDATE app_env_vars SET is_secret = ?, updated_at = ? WHERE app_slug = ? AND key = ?",
+    ).run(isSecret ? 1 : 0, now, slug, safeKey);
     return Number(res.changes) > 0;
   }
 
   /** Returns masked env metadata safe for Dashboard and MCP responses (never plaintext). */
   listAppEnvVars(slug: string): AppEnvEntry[] {
-    const rows = this.db
-      .prepare(
-        "SELECT * FROM app_env_vars WHERE app_slug = ? ORDER BY key ASC",
-      )
-      .all(slug) as unknown as AppEnvRow[];
+    const rows = this.stmt(
+      "SELECT * FROM app_env_vars WHERE app_slug = ? ORDER BY key ASC",
+    ).all(slug) as unknown as AppEnvRow[];
     return rows.map((row) => {
-      const plaintext = decryptValue(row.value_enc, this.encryptionKey);
       const isSecret = row.is_secret === 1;
+      const maskedValue = isSecret
+        ? "••••••••"
+        : maskEnvValue(decryptValue(row.value_enc, this.encryptionKey), false);
       return {
         key: row.key,
         isSecret,
-        maskedValue: maskEnvValue(plaintext, isSecret),
+        maskedValue,
         updatedAt: row.updated_at,
       };
     });
@@ -1401,11 +1554,9 @@ export class RegistryStore {
 
   /** Internal runtime helper: decrypts app env vars strictly for writing the container `.env` file. */
   getAppEnvMapForRuntime(slug: string): Record<string, string> {
-    const rows = this.db
-      .prepare(
-        "SELECT * FROM app_env_vars WHERE app_slug = ? ORDER BY key ASC",
-      )
-      .all(slug) as unknown as AppEnvRow[];
+    const rows = this.stmt(
+      "SELECT * FROM app_env_vars WHERE app_slug = ? ORDER BY key ASC",
+    ).all(slug) as unknown as AppEnvRow[];
     const out: Record<string, string> = {};
     for (const row of rows) {
       out[row.key] = decryptValue(row.value_enc, this.encryptionKey);
@@ -1707,11 +1858,9 @@ export class RegistryStore {
 
   /** Returns the recorded SHA-256 checksum of a request's sealed execution payload, if any. */
   getApprovalExecutionPayloadSha256(id: string): string | null {
-    const row = this.db
-      .prepare(
-        "SELECT execution_payload_sha256 FROM approval_requests WHERE id = ?",
-      )
-      .get(id) as { execution_payload_sha256: string | null } | undefined;
+    const row = this.stmt(
+      "SELECT execution_payload_sha256 FROM approval_requests WHERE id = ?",
+    ).get(id) as { execution_payload_sha256: string | null } | undefined;
     return row?.execution_payload_sha256 ?? null;
   }
 
@@ -1723,21 +1872,17 @@ export class RegistryStore {
     id: string,
   ): { payload: Record<string, unknown>; sha256: string } | null {
     this.expireStaleApprovals();
-    const meta = this.db
-      .prepare(
-        "SELECT status, execution_payload_sha256 FROM approval_requests WHERE id = ?",
-      )
-      .get(id) as
+    const meta = this.stmt(
+      "SELECT status, execution_payload_sha256 FROM approval_requests WHERE id = ?",
+    ).get(id) as
       | { status: ApprovalStatus; execution_payload_sha256: string | null }
       | undefined;
     if (!meta || meta.status !== "pending") {
       return null;
     }
-    const row = this.db
-      .prepare(
-        "SELECT payload_enc FROM approval_execution_payloads WHERE approval_id = ?",
-      )
-      .get(id) as { payload_enc: string } | undefined;
+    const row = this.stmt(
+      "SELECT payload_enc FROM approval_execution_payloads WHERE approval_id = ?",
+    ).get(id) as { payload_enc: string } | undefined;
     if (!row) {
       return null;
     }
@@ -1760,22 +1905,15 @@ export class RegistryStore {
     id: string,
     options?: { expectedSha256?: string | null },
   ): Record<string, unknown> | null {
-    const meta = this.db
-      .prepare(
-        "SELECT execution_payload_sha256 FROM approval_requests WHERE id = ?",
-      )
-      .get(id) as { execution_payload_sha256: string | null } | undefined;
-    const row = this.db
-      .prepare(
-        "SELECT payload_enc FROM approval_execution_payloads WHERE approval_id = ?",
-      )
-      .get(id) as { payload_enc: string } | undefined;
+    const meta = this.stmt(
+      "SELECT execution_payload_sha256 FROM approval_requests WHERE id = ?",
+    ).get(id) as { execution_payload_sha256: string | null } | undefined;
+    const row = this.stmt(
+      "DELETE FROM approval_execution_payloads WHERE approval_id = ? RETURNING payload_enc",
+    ).get(id) as { payload_enc: string } | undefined;
     if (!row) {
       return null;
     }
-    this.db
-      .prepare("DELETE FROM approval_execution_payloads WHERE approval_id = ?")
-      .run(id);
     const serialized = decryptValue(row.payload_enc, this.encryptionKey);
     const actualSha = hashExecutionPayload(serialized, this.encryptionKey);
     if (
@@ -1796,35 +1934,47 @@ export class RegistryStore {
   /** Rejects pending approvals older than the TTL so stale requests can never be approved and run. */
   expireStaleApprovals(now: Date = new Date()): number {
     const cutoff = new Date(now.getTime() - this.approvalTtlMs).toISOString();
-    const stale = this.db
-      .prepare(
-        "SELECT id FROM approval_requests WHERE status = 'pending' AND created_at <= ?",
-      )
-      .all(cutoff) as Array<{ id: string }>;
+    const stale = this.stmt(
+      "SELECT id FROM approval_requests WHERE status = 'pending' AND created_at <= ?",
+    ).all(cutoff) as Array<{ id: string }>;
     if (stale.length === 0) {
       return 0;
     }
     const decidedAt = now.toISOString();
-    const expire = this.db.prepare(
+    const expire = this.stmt(
       `UPDATE approval_requests
        SET status = 'rejected', decided_by = 'system', decision_note = ?, decided_at = ?
        WHERE id = ? AND status = 'pending'`,
     );
-    const dropPayload = this.db.prepare(
+    const dropPayload = this.stmt(
       "DELETE FROM approval_execution_payloads WHERE approval_id = ?",
     );
     for (const { id } of stale) {
       expire.run(APPROVAL_EXPIRED_NOTE, decidedAt, id);
       dropPayload.run(id);
+      if (this.approvalListeners.has(id)) {
+        const row = this.stmt(
+          "SELECT * FROM approval_requests WHERE id = ?",
+        ).get(id) as ApprovalRow | undefined;
+        if (row) this.emitApprovalUpdated(this.mapApprovalRow(row));
+      }
     }
     return stale.length;
   }
 
+  countPendingApprovals(): number {
+    this.expireStaleApprovals();
+    const row = this.stmt(
+      "SELECT COUNT(*) AS cnt FROM approval_requests WHERE status = 'pending'",
+    ).get() as { cnt: number };
+    return Number(row.cnt);
+  }
+
   getApproval(id: string): ApprovalRequest | null {
     this.expireStaleApprovals();
-    const row = this.db
-      .prepare("SELECT * FROM approval_requests WHERE id = ?")
-      .get(id) as ApprovalRow | undefined;
+    const row = this.stmt("SELECT * FROM approval_requests WHERE id = ?").get(
+      id,
+    ) as ApprovalRow | undefined;
     return row ? this.mapApprovalRow(row) : null;
   }
 
@@ -1835,16 +1985,12 @@ export class RegistryStore {
     const limit = Math.min(Math.max(options?.limit ?? 50, 1), 200);
     this.expireStaleApprovals();
     const rows = options?.status
-      ? (this.db
-          .prepare(
-            "SELECT * FROM approval_requests WHERE status = ? ORDER BY created_at DESC LIMIT ?",
-          )
-          .all(options.status, limit) as unknown as ApprovalRow[])
-      : (this.db
-          .prepare(
-            "SELECT * FROM approval_requests ORDER BY created_at DESC LIMIT ?",
-          )
-          .all(limit) as unknown as ApprovalRow[]);
+      ? (this.stmt(
+          "SELECT * FROM approval_requests WHERE status = ? ORDER BY created_at DESC LIMIT ?",
+        ).all(options.status, limit) as unknown as ApprovalRow[])
+      : (this.stmt(
+          "SELECT * FROM approval_requests ORDER BY created_at DESC LIMIT ?",
+        ).all(limit) as unknown as ApprovalRow[]);
     return rows.map((row) => this.mapApprovalRow(row));
   }
 
@@ -1918,11 +2064,13 @@ export class RegistryStore {
       )
       .run(decision, decidedBy, safeNote, now, id);
     if (decision === "rejected") {
-      this.db
-        .prepare("DELETE FROM approval_execution_payloads WHERE approval_id = ?")
-        .run(id);
+      this.stmt(
+        "DELETE FROM approval_execution_payloads WHERE approval_id = ?",
+      ).run(id);
     }
-    return this.getApproval(id);
+    const updated = this.getApproval(id);
+    this.emitApprovalUpdated(updated);
+    return updated;
   }
 
   /** Atomically claims an approved request for execution so it can never run twice. */
@@ -1971,11 +2119,13 @@ export class RegistryStore {
     if (Number(res.changes) === 0) {
       return null;
     }
-    return this.getApproval(id);
+    const updated = this.getApproval(id);
+    this.emitApprovalUpdated(updated);
+    return updated;
   }
 
   private mapApprovalRow(row: ApprovalRow): ApprovalRequest {
-    return ApprovalRequestSchema.parse({
+    return {
       id: row.id,
       action: row.action,
       targetSlug: row.target_slug,
@@ -1998,7 +2148,7 @@ export class RegistryStore {
               new Date(row.created_at).getTime() + this.approvalTtlMs,
             ).toISOString()
           : null,
-    });
+    };
   }
 
   // ---------------------------------------------------------------------------
@@ -2027,21 +2177,31 @@ export class RegistryStore {
       createdAt,
     });
 
-    this.db
-      .prepare(
-        `INSERT INTO audit_events (id, actor, actor_token_id, action, target_slug, summary, risk_level, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        event.id,
-        event.actor,
-        event.actorTokenId,
-        event.action,
-        event.targetSlug,
-        event.summary,
-        event.riskLevel,
-        event.createdAt,
-      );
+    this.stmt(
+      `INSERT INTO audit_events (id, actor, actor_token_id, action, target_slug, summary, risk_level, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      event.id,
+      event.actor,
+      event.actorTokenId,
+      event.action,
+      event.targetSlug,
+      event.summary,
+      event.riskLevel,
+      event.createdAt,
+    );
+
+    if (this.maxAuditEvents !== null) {
+      this.auditWriteCount += 1;
+      if (this.auditWriteCount % 100 === 0 || this.auditWriteCount >= this.maxAuditEvents) {
+        this.stmt(
+          `DELETE FROM audit_events
+           WHERE id NOT IN (
+             SELECT id FROM audit_events ORDER BY created_at DESC, rowid DESC LIMIT ?
+           )`,
+        ).run(this.maxAuditEvents);
+      }
+    }
 
     return event;
   }
@@ -2053,59 +2213,84 @@ export class RegistryStore {
     query?: string;
   }): AuditEvent[] {
     const limit = Math.min(Math.max(options?.limit ?? 100, 1), 500);
+    const trimmedQuery = options?.query?.trim().toLowerCase() || "";
+    const allowedSlugs =
+      options?.allowedSlugs && options.allowedSlugs.length > 0
+        ? options.allowedSlugs
+        : null;
+    if (options?.targetSlug && allowedSlugs && !allowedSlugs.includes(options.targetSlug)) {
+      return [];
+    }
+
     let rows: AuditRow[];
-    if (options?.targetSlug) {
-      if (
-        options.allowedSlugs &&
-        options.allowedSlugs.length > 0 &&
-        !options.allowedSlugs.includes(options.targetSlug)
-      ) {
-        return [];
+    if (trimmedQuery) {
+      const escaped = trimmedQuery.replace(/[\\%_]/g, "\\$&");
+      const pattern = `%${escaped}%`;
+      if (options?.targetSlug) {
+        rows = this.stmt(
+          `SELECT * FROM audit_events
+           WHERE target_slug = ?
+             AND (unicode_lower(summary) LIKE ? ESCAPE '\\' OR unicode_lower(action) LIKE ? ESCAPE '\\' OR unicode_lower(COALESCE(target_slug, '')) LIKE ? ESCAPE '\\')
+           ORDER BY created_at DESC LIMIT ?`,
+        ).all(
+          options.targetSlug,
+          pattern,
+          pattern,
+          pattern,
+          limit,
+        ) as unknown as AuditRow[];
+      } else if (allowedSlugs) {
+        const placeholders = allowedSlugs.map(() => "?").join(", ");
+        rows = this.db
+          .prepare(
+            `SELECT * FROM audit_events
+             WHERE target_slug IN (${placeholders})
+               AND (unicode_lower(summary) LIKE ? ESCAPE '\\' OR unicode_lower(action) LIKE ? ESCAPE '\\' OR unicode_lower(COALESCE(target_slug, '')) LIKE ? ESCAPE '\\')
+             ORDER BY created_at DESC LIMIT ?`,
+          )
+          .all(
+            ...allowedSlugs,
+            pattern,
+            pattern,
+            pattern,
+            limit,
+          ) as unknown as AuditRow[];
+      } else {
+        rows = this.stmt(
+          `SELECT * FROM audit_events
+           WHERE unicode_lower(summary) LIKE ? ESCAPE '\\'
+              OR unicode_lower(action) LIKE ? ESCAPE '\\'
+              OR unicode_lower(COALESCE(target_slug, '')) LIKE ? ESCAPE '\\'
+           ORDER BY created_at DESC LIMIT ?`,
+        ).all(pattern, pattern, pattern, limit) as unknown as AuditRow[];
       }
-      rows = this.db
-        .prepare(
-          "SELECT * FROM audit_events WHERE target_slug = ? ORDER BY created_at DESC LIMIT ?",
-        )
-        .all(options.targetSlug, limit) as unknown as AuditRow[];
-    } else if (options?.allowedSlugs && options.allowedSlugs.length > 0) {
-      const placeholders = options.allowedSlugs.map(() => "?").join(", ");
+    } else if (options?.targetSlug) {
+      rows = this.stmt(
+        "SELECT * FROM audit_events WHERE target_slug = ? ORDER BY created_at DESC LIMIT ?",
+      ).all(options.targetSlug, limit) as unknown as AuditRow[];
+    } else if (allowedSlugs) {
+      const placeholders = allowedSlugs.map(() => "?").join(", ");
       rows = this.db
         .prepare(
           `SELECT * FROM audit_events WHERE target_slug IN (${placeholders}) ORDER BY created_at DESC LIMIT ?`,
         )
-        .all(...options.allowedSlugs, limit) as unknown as AuditRow[];
+        .all(...allowedSlugs, limit) as unknown as AuditRow[];
     } else {
-      rows = this.db
-        .prepare(
-          "SELECT * FROM audit_events ORDER BY created_at DESC LIMIT ?",
-        )
-        .all(limit) as unknown as AuditRow[];
+      rows = this.stmt(
+        "SELECT * FROM audit_events ORDER BY created_at DESC LIMIT ?",
+      ).all(limit) as unknown as AuditRow[];
     }
 
-    const events = rows.map((row) =>
-      AuditEventSchema.parse({
-        id: row.id,
-        actor: row.actor,
-        actorTokenId: row.actor_token_id ?? null,
-        action: row.action,
-        targetSlug: row.target_slug,
-        summary: row.summary,
-        riskLevel: row.risk_level,
-        createdAt: row.created_at,
-      }),
-    );
-
-    if (options?.query && options.query.trim()) {
-      const needle = options.query.trim().toLowerCase();
-      return events.filter(
-        (e) =>
-          e.summary.toLowerCase().includes(needle) ||
-          e.action.toLowerCase().includes(needle) ||
-          (e.targetSlug?.toLowerCase().includes(needle) ?? false),
-      );
-    }
-
-    return events;
+    return rows.map((row) => ({
+      id: row.id,
+      actor: row.actor,
+      actorTokenId: row.actor_token_id ?? null,
+      action: row.action,
+      targetSlug: row.target_slug,
+      summary: row.summary,
+      riskLevel: row.risk_level,
+      createdAt: row.created_at,
+    }));
   }
 
   // ---------------------------------------------------------------------------
@@ -2153,42 +2338,18 @@ export class RegistryStore {
     return { record, rawToken };
   }
 
-  listMcpTokens(): McpTokenRecord[] {
-    const rows = this.db
-      .prepare("SELECT * FROM mcp_tokens ORDER BY created_at DESC")
-      .all() as unknown as McpTokenRow[];
-    return rows.map((row) =>
-      McpTokenRecordSchema.parse({
-        id: row.id,
-        name: row.name,
-        scope: row.scope,
-        allowedSlugs: row.allowed_slugs_json
-          ? (JSON.parse(row.allowed_slugs_json) as string[])
-          : [],
-        tokenPrefix: row.token_prefix,
-        createdAt: row.created_at,
-        lastUsedAt: row.last_used_at,
-        revokedAt: row.revoked_at,
-      }),
-    );
+  countActiveMcpTokens(): number {
+    const row = this.stmt(
+      "SELECT COUNT(*) AS cnt FROM mcp_tokens WHERE revoked_at IS NULL",
+    ).get() as { cnt: number };
+    return Number(row.cnt);
   }
 
-  verifyMcpToken(rawToken: string): McpTokenRecord | null {
-    const hash = hashMcpToken(rawToken);
-    const row = this.db
-      .prepare(
-        "SELECT * FROM mcp_tokens WHERE token_hash = ? AND revoked_at IS NULL",
-      )
-      .get(hash) as McpTokenRow | undefined;
-    if (!row) {
-      return null;
-    }
-    const now = new Date().toISOString();
-    this.db
-      .prepare("UPDATE mcp_tokens SET last_used_at = ? WHERE id = ?")
-      .run(now, row.id);
-
-    return McpTokenRecordSchema.parse({
+  listMcpTokens(): McpTokenRecord[] {
+    const rows = this.stmt(
+      "SELECT * FROM mcp_tokens ORDER BY created_at DESC",
+    ).all() as unknown as McpTokenRow[];
+    return rows.map((row) => ({
       id: row.id,
       name: row.name,
       scope: row.scope,
@@ -2197,9 +2358,42 @@ export class RegistryStore {
         : [],
       tokenPrefix: row.token_prefix,
       createdAt: row.created_at,
-      lastUsedAt: now,
+      lastUsedAt: row.last_used_at,
       revokedAt: row.revoked_at,
-    });
+    }));
+  }
+
+  verifyMcpToken(rawToken: string): McpTokenRecord | null {
+    const hash = hashMcpToken(rawToken);
+    const row = this.stmt(
+      "SELECT * FROM mcp_tokens WHERE token_hash = ? AND revoked_at IS NULL",
+    ).get(hash) as McpTokenRow | undefined;
+    if (!row) {
+      return null;
+    }
+    const nowMs = Date.now();
+    const prevMs = row.last_used_at ? Date.parse(row.last_used_at) : Number.NaN;
+    let lastUsedAt = row.last_used_at;
+    if (!lastUsedAt || !Number.isFinite(prevMs) || nowMs - prevMs >= 30_000) {
+      lastUsedAt = new Date(nowMs).toISOString();
+      this.stmt("UPDATE mcp_tokens SET last_used_at = ? WHERE id = ?").run(
+        lastUsedAt,
+        row.id,
+      );
+    }
+
+    return {
+      id: row.id,
+      name: row.name,
+      scope: row.scope,
+      allowedSlugs: row.allowed_slugs_json
+        ? (JSON.parse(row.allowed_slugs_json) as string[])
+        : [],
+      tokenPrefix: row.token_prefix,
+      createdAt: row.created_at,
+      lastUsedAt,
+      revokedAt: row.revoked_at,
+    };
   }
 
   isMcpTokenActive(id: string): boolean {
@@ -2211,37 +2405,41 @@ export class RegistryStore {
 
   revokeMcpToken(id: string): boolean {
     const now = new Date().toISOString();
-    const res = this.db
-      .prepare(
-        "UPDATE mcp_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
-      )
-      .run(now, id);
+    const res = this.stmt(
+      "UPDATE mcp_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+    ).run(now, id);
     if (Number(res.changes) === 0) {
       return false;
     }
 
-    const pendingRows = this.db
-      .prepare(
-        "SELECT id, action, target_slug FROM approval_requests WHERE token_id = ? AND status = 'pending'",
-      )
-      .all(id) as Array<{
+    const pendingRows = this.stmt(
+      "SELECT id, action, target_slug FROM approval_requests WHERE token_id = ? AND status = 'pending'",
+    ).all(id) as Array<{
       id: string;
       action: ApprovalActionType;
       target_slug: string | null;
     }>;
 
     if (pendingRows.length > 0) {
-      const rejectStmt = this.db.prepare(
+      const rejectStmt = this.stmt(
         `UPDATE approval_requests
          SET status = 'rejected', decided_by = 'system', decision_note = ?, decided_at = ?
          WHERE id = ? AND status = 'pending'`,
       );
-      const dropPayloadStmt = this.db.prepare(
+      const dropPayloadStmt = this.stmt(
         "DELETE FROM approval_execution_payloads WHERE approval_id = ?",
       );
       for (const row of pendingRows) {
         rejectStmt.run(APPROVAL_TOKEN_REVOKED_NOTE, now, row.id);
         dropPayloadStmt.run(row.id);
+        if (this.approvalListeners.has(row.id)) {
+          const updatedRow = this.stmt(
+            "SELECT * FROM approval_requests WHERE id = ?",
+          ).get(row.id) as ApprovalRow | undefined;
+          if (updatedRow) {
+            this.emitApprovalUpdated(this.mapApprovalRow(updatedRow));
+          }
+        }
         this.recordAudit({
           actor: "system",
           actorTokenId: id,
@@ -2261,9 +2459,9 @@ export class RegistryStore {
   // ---------------------------------------------------------------------------
 
   getSetting<T>(key: string): T | null {
-    const row = this.db
-      .prepare("SELECT value_json FROM system_settings WHERE key = ?")
-      .get(key) as { value_json: string } | undefined;
+    const row = this.stmt(
+      "SELECT value_json FROM system_settings WHERE key = ?",
+    ).get(key) as { value_json: string } | undefined;
     if (!row) {
       return null;
     }
@@ -2272,23 +2470,32 @@ export class RegistryStore {
 
   setSetting(key: string, value: unknown): void {
     const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `INSERT INTO system_settings (key, value_json, updated_at)
-         VALUES (?, ?, ?)
-         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-      )
-      .run(key, JSON.stringify(value), now);
+    this.stmt(
+      `INSERT INTO system_settings (key, value_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+    ).run(key, JSON.stringify(value), now);
+    if (key === "setup_state") {
+      this.setupStateCache = null;
+    }
   }
 
   getSetupState(): SetupState {
-    const row = this.db
-      .prepare("SELECT value_json FROM system_settings WHERE key = 'setup_state'")
-      .get() as { value_json: string } | undefined;
-    if (!row) {
-      return { ...DEFAULT_SETUP_STATE };
+    const dataVersion = this.getDataVersion();
+    if (
+      this.setupStateCache &&
+      this.setupStateCache.dataVersion === dataVersion
+    ) {
+      return { ...this.setupStateCache.value };
     }
-    return SetupStateSchema.parse(JSON.parse(row.value_json));
+    const row = this.stmt(
+      "SELECT value_json FROM system_settings WHERE key = 'setup_state'",
+    ).get() as { value_json: string } | undefined;
+    const parsed = row
+      ? SetupStateSchema.parse(JSON.parse(row.value_json))
+      : { ...DEFAULT_SETUP_STATE };
+    this.setupStateCache = { dataVersion, value: parsed };
+    return { ...parsed };
   }
 
   updateSetupState(patch: Partial<SetupState>): SetupState {
@@ -2319,14 +2526,13 @@ export class RegistryStore {
       tailscaleDomain: nextTailscaleDomain,
     });
     const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `INSERT INTO system_settings (key, value_json, updated_at)
-         VALUES ('setup_state', ?, ?)
-         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-      )
-      .run(JSON.stringify(next), now);
-    return next;
+    this.stmt(
+      `INSERT INTO system_settings (key, value_json, updated_at)
+       VALUES ('setup_state', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+    ).run(JSON.stringify(next), now);
+    this.setupStateCache = { dataVersion: this.getDataVersion(), value: next };
+    return { ...next };
   }
 
   setAdminPassphrase(passphrase: string): void {
@@ -2409,7 +2615,7 @@ export class RegistryStore {
   // ---------------------------------------------------------------------------
 
   private mapGitCredentialRow(row: GitCredentialRow): GitCredentialRecord {
-    return GitCredentialRecordSchema.parse({
+    return {
       id: row.id,
       provider: row.provider,
       label: row.label,
@@ -2419,7 +2625,7 @@ export class RegistryStore {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       lastUsedAt: row.last_used_at ?? null,
-    });
+    };
   }
 
   createGitCredential(input: {
@@ -2480,19 +2686,24 @@ export class RegistryStore {
     return this.getGitCredential(id)!;
   }
 
+  hasGitCredentials(): boolean {
+    const row = this.stmt("SELECT 1 AS ok FROM git_credentials LIMIT 1").get() as
+      | { ok: number }
+      | undefined;
+    return row !== undefined;
+  }
+
   listGitCredentials(): GitCredentialRecord[] {
-    const rows = this.db
-      .prepare(
-        "SELECT * FROM git_credentials ORDER BY is_default DESC, created_at DESC",
-      )
-      .all() as unknown as GitCredentialRow[];
+    const rows = this.stmt(
+      "SELECT * FROM git_credentials ORDER BY is_default DESC, created_at DESC",
+    ).all() as unknown as GitCredentialRow[];
     return rows.map((row) => this.mapGitCredentialRow(row));
   }
 
   getGitCredential(id: string): GitCredentialRecord | null {
-    const row = this.db
-      .prepare("SELECT * FROM git_credentials WHERE id = ?")
-      .get(id) as GitCredentialRow | undefined;
+    const row = this.stmt("SELECT * FROM git_credentials WHERE id = ?").get(
+      id,
+    ) as GitCredentialRow | undefined;
     return row ? this.mapGitCredentialRow(row) : null;
   }
 

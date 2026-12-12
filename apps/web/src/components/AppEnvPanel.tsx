@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Eye, EyeOff, FileUp, Layers, Plus, ShieldCheck, X } from "lucide-react";
+import { Eye, EyeOff, FileUp, Layers, Plus, ShieldCheck, X } from "./Icons";
 import type { AppEnvEntry, AppEnvRequest, AppRecord } from "../api";
 import {
   appendMissingKeysToEnvDraft,

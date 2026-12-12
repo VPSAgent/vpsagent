@@ -100,11 +100,16 @@ function build(rows: string[]): MarkShape {
   return { width, height: rows.length, rects };
 }
 
-export const LARGE_MARK = build(LARGE);
-export const SMALL_MARK = build(SMALL);
+let cachedLargeMark: MarkShape | null = null;
+let cachedSmallMark: MarkShape | null = null;
 
 export function getMark(small: boolean): MarkShape {
-  return small ? SMALL_MARK : LARGE_MARK;
+  if (small) {
+    if (!cachedSmallMark) cachedSmallMark = build(SMALL);
+    return cachedSmallMark;
+  }
+  if (!cachedLargeMark) cachedLargeMark = build(LARGE);
+  return cachedLargeMark;
 }
 
 const n = (v: number) => +v.toFixed(3);

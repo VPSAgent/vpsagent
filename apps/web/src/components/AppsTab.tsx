@@ -6,7 +6,7 @@ import {
   Loader2,
   RefreshCw,
   RotateCcw,
-} from "lucide-react";
+} from "./Icons";
 import {
   api,
   type AppEnvEntry,
@@ -20,6 +20,7 @@ import {
   type InspectResult,
 } from "../api";
 import { parseEnvBlock } from "../env-utils";
+import { createDeploymentPollGuard } from "../deployment-polling";
 import { formatSafetyCheckHealth, type HealthBadge } from "../health-display";
 import { AppCard, AppStatus } from "./AppCard";
 import { AppEnvPanel } from "./AppEnvPanel";
@@ -179,6 +180,15 @@ export function AppsTab({
   const [inspectData, setInspectData] = useState<InspectResult | null>(null);
   const [editDomain, setEditDomain] = useState("");
   const [drawerLoading, setDrawerLoading] = useState(false);
+  const drawerAbortRef = useRef<AbortController | null>(null);
+  const reposAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      drawerAbortRef.current?.abort();
+      reposAbortRef.current?.abort();
+    };
+  }, []);
 
   // Per-app Settings & Auto-Deploy & Backup state
   const [editName, setEditName] = useState("");
@@ -224,6 +234,10 @@ export function AppsTab({
 
   const openDrawerBySlug = useCallback(
     async (targetSlug: string, sec: DrawerSection, currentDomain?: string | null) => {
+      drawerAbortRef.current?.abort();
+      const controller = new AbortController();
+      drawerAbortRef.current = controller;
+
       if (targetSlug !== selectedSlug) {
         setWebhookSecretInfo(null);
       }
@@ -243,25 +257,28 @@ export function AppsTab({
       setError(null);
       try {
         if (sec === "deployments") {
-          const res = await api.listDeployments(targetSlug, 10);
+          const res = await api.listDeployments(targetSlug, 10, controller.signal);
           setDeployments(res.deployments);
         } else if (sec === "logs") {
-          const res = await api.getAppLogs(targetSlug, 120);
+          const res = await api.getAppLogs(targetSlug, 120, controller.signal);
           setLogs(res.lines);
         } else if (sec === "env") {
-          const res = await api.getAppEnv(targetSlug);
+          const res = await api.getAppEnv(targetSlug, controller.signal);
           setEnvVars(res.envVars);
           setMissingEnvKeys(res.missingEnvKeys ?? []);
           setEnvRequest(res.envRequest ?? null);
         } else if (sec === "security") {
-          const res = await api.inspectApp(targetSlug);
+          const res = await api.inspectApp(targetSlug, controller.signal);
           setInspectData(res.inspect);
           onInspectSync?.(res.inspect);
         }
       } catch (err) {
+        if (controller.signal.aborted) return;
         setError(err instanceof Error ? err.message : "Could not load details.");
       } finally {
-        setDrawerLoading(false);
+        if (drawerAbortRef.current === controller) {
+          setDrawerLoading(false);
+        }
       }
     },
     [apps, onInspectSync, populateEditForm, selectedSlug],
@@ -315,22 +332,77 @@ export function AppsTab({
     onConsumeDeepLink?.();
   }, [apps, deepLink, deepLinkRefreshTick, onConsumeDeepLink, onRefresh, openDrawerBySlug]);
 
+  const trackedDeploymentId = trackedDeployment?.id ?? null;
+  const trackedDeploymentActive = trackedDeployment
+    ? isDeploymentActive(trackedDeployment.status)
+    : false;
+  const pollGuardRef = useRef<ReturnType<typeof createDeploymentPollGuard> | null>(
+    null,
+  );
+  if (!pollGuardRef.current) {
+    pollGuardRef.current = createDeploymentPollGuard();
+  }
+  const onRefreshRef = useRef(onRefresh);
+  const openDrawerBySlugRef = useRef(openDrawerBySlug);
+  const selectedDrawerRef = useRef<{ slug: string | null; section: DrawerSection }>({
+    slug: selectedSlug,
+    section,
+  });
+  pollGuardRef.current.setTrackedId(trackedDeploymentId);
+  onRefreshRef.current = onRefresh;
+  openDrawerBySlugRef.current = openDrawerBySlug;
+  selectedDrawerRef.current = { slug: selectedSlug, section };
+
   useEffect(() => {
-    if (!trackedDeployment || !isDeploymentActive(trackedDeployment.status)) {
+    const guard = pollGuardRef.current!;
+    guard.setMounted(true);
+    return () => {
+      guard.setMounted(false);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!trackedDeploymentId || !trackedDeploymentActive) {
       return;
     }
-    const id = trackedDeployment.id;
-    const timer = window.setInterval(() => {
+    const guard = pollGuardRef.current!;
+    let pollingStopped = false;
+    let inFlight = false;
+
+    const pollOnce = () => {
+      if (pollingStopped || inFlight || document.hidden) return;
+      inFlight = true;
+      const seq = guard.beginPoll(trackedDeploymentId);
       void api
-        .getDeployment(id)
+        .getDeployment(trackedDeploymentId)
         .then(async (res) => {
-          setTrackedDeployment(res.deployment);
-          if (selectedSlug === res.deployment.slug && section === "deployments") {
-            const list = await api.listDeployments(res.deployment.slug, 10);
-            setDeployments(list.deployments);
+          if (!guard.canApplyReply(trackedDeploymentId, seq)) return;
+          const terminal = !isDeploymentActive(res.deployment.status);
+          if (terminal) {
+            pollingStopped = true;
+            window.clearInterval(timer);
+            guard.markTerminal(trackedDeploymentId);
           }
-          if (!isDeploymentActive(res.deployment.status)) {
-            await onRefresh();
+          setTrackedDeployment(res.deployment);
+          if (
+            selectedDrawerRef.current.slug === res.deployment.slug &&
+            selectedDrawerRef.current.section === "deployments"
+          ) {
+            const list = await api.listDeployments(res.deployment.slug, 10);
+            const stillValid = terminal
+              ? guard.canFinishTerminal(trackedDeploymentId, seq)
+              : guard.canApplyReply(trackedDeploymentId, seq);
+            if (
+              stillValid &&
+              selectedDrawerRef.current.slug === res.deployment.slug &&
+              selectedDrawerRef.current.section === "deployments"
+            ) {
+              setDeployments(list.deployments);
+            }
+          }
+          if (terminal) {
+            await onRefreshRef.current();
+            if (!guard.canFinishTerminal(trackedDeploymentId, seq)) return;
             if (res.deployment.status === "succeeded") {
               setNotice(
                 res.deployment.domain
@@ -339,7 +411,7 @@ export function AppsTab({
               );
               if (res.missingEnvKeys.length > 0) {
                 setMissingEnvKeys(res.missingEnvKeys);
-                void openDrawerBySlug(
+                void openDrawerBySlugRef.current(
                   res.deployment.slug,
                   "env",
                   res.deployment.domain,
@@ -353,38 +425,61 @@ export function AppsTab({
             }
           }
         })
-        .catch(() => {});
-    }, 1500);
-    return () => window.clearInterval(timer);
-  }, [onRefresh, openDrawerBySlug, section, selectedSlug, trackedDeployment]);
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+
+    const timer = window.setInterval(pollOnce, 1500);
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        pollOnce();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      pollingStopped = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [trackedDeploymentActive, trackedDeploymentId]);
 
   const loadGithubRepos = useCallback(
     async (queryText?: string) => {
+      reposAbortRef.current?.abort();
       if (gitCredentials.length === 0) {
         setGithubRepos([]);
         setReposHasMore(false);
         return;
       }
+      const controller = new AbortController();
+      reposAbortRef.current = controller;
       setReposLoading(true);
       setReposError(null);
       try {
         const res = await api.listGithubRepos({
           ...(queryText?.trim() ? { query: queryText.trim() } : {}),
           limit: 50,
+          signal: controller.signal,
         });
+        if (controller.signal.aborted) return;
         setGithubRepos(res.repos);
         setReposHasMore(Boolean(res.hasMore));
         if (res.errors.length > 0 && res.repos.length === 0) {
           setReposError(res.errors[0]!.error);
         }
       } catch (err) {
+        if (controller.signal.aborted) return;
         setReposError(
           err instanceof Error
             ? err.message
             : "Could not load your GitHub repositories.",
         );
       } finally {
-        setReposLoading(false);
+        if (reposAbortRef.current === controller) {
+          setReposLoading(false);
+        }
       }
     },
     [gitCredentials.length],

@@ -86,11 +86,14 @@ function startServerFromEnv(): void {
   // 1. Primary Caddy-fronted server (strictly requires HTTPS via X-Forwarded-Proto)
   const {
     app,
-    generatedClaimToken,
+    sessions,
     executor,
+    mcpSessions,
+    assetCache,
     notifier,
     healthAlerter,
     telemetryCollector,
+    generatedClaimToken,
   } = createVpsAgentApp({
     store,
     bridge,
@@ -122,6 +125,7 @@ function startServerFromEnv(): void {
   });
 
   // 2. Dedicated loopback-only local setup listener (published ONLY on host 127.0.0.1:3002)
+  // Shares sessions, deploy locks, MCP session store, and static cache to avoid duplicate RAM.
   if (Number.isFinite(localSetupPort) && localSetupPort > 0 && localSetupPort !== port) {
     const { app: localApp } = createVpsAgentApp({
       store,
@@ -138,6 +142,7 @@ function startServerFromEnv(): void {
       notifier,
       healthAlerter,
       telemetryCollector,
+      shared: { sessions, executor, mcpSessions, assetCache },
     });
     serve({ fetch: localApp.fetch, port: localSetupPort }, (info) => {
       console.log(

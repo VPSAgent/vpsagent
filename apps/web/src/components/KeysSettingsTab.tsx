@@ -9,7 +9,7 @@ import {
   Loader2,
   Lock,
   RefreshCw,
-} from "lucide-react";
+} from "./Icons";
 import {
   api,
   type AppRecord,
@@ -340,8 +340,22 @@ export function KeysSettingsTab({
     }
   }, [applyLocalUpdateStatus]);
 
+  const hasLoadedUpdateRef = useRef(Boolean(initialUpdateStatus));
+  const hasLoadedTailscaleRef = useRef(false);
+
   useEffect(() => {
-    void loadUpdateStatus();
+    if (initialUpdateStatus) {
+      setUpdateStatus(initialUpdateStatus);
+      setUpdateLoading(false);
+      hasLoadedUpdateRef.current = true;
+    }
+  }, [initialUpdateStatus]);
+
+  useEffect(() => {
+    if (!hasLoadedUpdateRef.current) {
+      hasLoadedUpdateRef.current = true;
+      void loadUpdateStatus();
+    }
   }, [loadUpdateStatus]);
 
   const loadTailscaleStatus = useCallback(async () => {
@@ -367,8 +381,11 @@ export function KeysSettingsTab({
   }, []);
 
   useEffect(() => {
-    void loadTailscaleStatus();
-  }, [loadTailscaleStatus]);
+    if (pane === "network" && !hasLoadedTailscaleRef.current) {
+      hasLoadedTailscaleRef.current = true;
+      void loadTailscaleStatus();
+    }
+  }, [pane, loadTailscaleStatus]);
 
   const handleTailscaleConnect = async (mode: "login" | "authkey") => {
     setTailscaleBusy(true);
@@ -448,7 +465,7 @@ export function KeysSettingsTab({
     baselineBuildRef.current = baseline;
 
     const timer = window.setInterval(async () => {
-      if (inFlight || cancelled) return;
+      if (inFlight || cancelled || document.hidden) return;
       inFlight = true;
       try {
         const res = await api.getSystemUpdateStatus();

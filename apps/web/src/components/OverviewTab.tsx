@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { AppRecord, OverviewResponse } from "../api";
 import {
   buildChartGeometry,
@@ -158,13 +158,29 @@ const ATTENTION_ORDER: Record<AppRecord["status"], number> = {
 
 function CopyButton({ value }: { value: string }) {
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
+
   return (
     <button
       type="button"
       onClick={() => {
         void navigator.clipboard?.writeText(value).then(() => {
           setCopied(true);
-          window.setTimeout(() => setCopied(false), 1500);
+          if (timerRef.current !== null) {
+            window.clearTimeout(timerRef.current);
+          }
+          timerRef.current = window.setTimeout(() => {
+            setCopied(false);
+            timerRef.current = null;
+          }, 1500);
         });
       }}
       className="btn-press shrink-0 rounded px-2 py-1 text-xs text-muted hover:text-fg hover:bg-surface-2 cursor-pointer"
@@ -200,6 +216,19 @@ export function OverviewTab({
   onOpenAccessSettings,
   onOpenApp,
 }: OverviewTabProps) {
+  const rawApps = data?.apps;
+  const { running, apps } = useMemo(() => {
+    const list = rawApps ?? [];
+    let runningCount = 0;
+    for (const app of list) {
+      if (app.status === "running") runningCount += 1;
+    }
+    const sorted = [...list].sort(
+      (a, b) => (ATTENTION_ORDER[a.status] ?? 2) - (ATTENTION_ORDER[b.status] ?? 2),
+    );
+    return { running: runningCount, apps: sorted };
+  }, [rawApps]);
+
   if (!data) {
     if (loading) return <OverviewSkeleton />;
     return (
@@ -214,10 +243,6 @@ export function OverviewTab({
   }
 
   const { metrics, disk, setup } = data;
-  const running = data.apps.filter((a) => a.status === "running").length;
-  const apps = [...data.apps].sort(
-    (a, b) => (ATTENTION_ORDER[a.status] ?? 2) - (ATTENTION_ORDER[b.status] ?? 2),
-  );
   const cpuPercent = resolveCpuPercent(metrics);
   const cpuNotes: string[] = [`load ${metrics.loadAverage1m.toFixed(2)}`];
   if (metrics.cpuBreakdown && metrics.cpuBreakdown.stealPercent >= 5) {

@@ -7,7 +7,7 @@ import {
   Loader2,
   Lock,
   RefreshCw,
-} from "lucide-react";
+} from "./Icons";
 import { api, type SessionInfo, type TailscaleStatus } from "../api";
 import { describeTailscaleConflict } from "../tailscale-conflict";
 import { Logo } from "../brand/Logo";

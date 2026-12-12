@@ -397,13 +397,33 @@ export class SessionManager {
     return parts.join("; ");
   }
 
+  private pruneExpiredLoginFailures(now: number): void {
+    if (this.loginFailures.size <= 500) {
+      return;
+    }
+    for (const [key, timestamps] of this.loginFailures) {
+      const recent = timestamps.filter((ts) => now - ts < LOGIN_WINDOW_MS);
+      if (recent.length === 0) {
+        this.loginFailures.delete(key);
+      } else {
+        this.loginFailures.set(key, recent);
+      }
+    }
+  }
+
   checkLoginRateLimit(clientKey: string): boolean {
     const now = Date.now();
-    const recent = (this.loginFailures.get(clientKey) ?? []).filter(
-      (ts) => now - ts < LOGIN_WINDOW_MS,
-    );
-    this.loginFailures.set(clientKey, recent);
     const inFlight = this.inFlightLogins.get(clientKey) ?? 0;
+    const existing = this.loginFailures.get(clientKey);
+    if (!existing || existing.length === 0) {
+      return inFlight < MAX_FAILED_LOGINS;
+    }
+    const recent = existing.filter((ts) => now - ts < LOGIN_WINDOW_MS);
+    if (recent.length === 0) {
+      this.loginFailures.delete(clientKey);
+      return inFlight < MAX_FAILED_LOGINS;
+    }
+    this.loginFailures.set(clientKey, recent);
     return recent.length + inFlight < MAX_FAILED_LOGINS;
   }
 
@@ -433,6 +453,7 @@ export class SessionManager {
 
   recordLoginFailure(clientKey: string): void {
     const now = Date.now();
+    this.pruneExpiredLoginFailures(now);
     const recent = (this.loginFailures.get(clientKey) ?? []).filter(
       (ts) => now - ts < LOGIN_WINDOW_MS,
     );

@@ -1,3 +1,4 @@
+import { memo } from "react";
 import type { AppRecord } from "../api";
 
 const STATUS: Record<AppRecord["status"], { label: string; className: string }> = {
@@ -17,7 +18,11 @@ const DOT: Record<AppRecord["status"], string> = {
   error: "bg-fg",
 };
 
-export function AppStatus({ status }: { status: AppRecord["status"] }) {
+export const AppStatus = memo(function AppStatus({
+  status,
+}: {
+  status: AppRecord["status"];
+}) {
   const s = STATUS[status] ?? STATUS.stopped;
   return (
     <span className={`inline-flex items-center gap-1.5 text-xs ${s.className}`}>
@@ -25,10 +30,16 @@ export function AppStatus({ status }: { status: AppRecord["status"] }) {
       {s.label}
     </span>
   );
-}
+});
 
 /** A clickable app tile: name, status, address. Opens the app's page. */
-export function AppCard({ app, onOpen }: { app: AppRecord; onOpen: () => void }) {
+export const AppCard = memo(function AppCard({
+  app,
+  onOpen,
+}: {
+  app: AppRecord;
+  onOpen: () => void;
+}) {
   const failing = app.status === "error";
   return (
     <button
@@ -54,4 +65,4 @@ export function AppCard({ app, onOpen }: { app: AppRecord; onOpen: () => void })
       </p>
     </button>
   );
-}
+});

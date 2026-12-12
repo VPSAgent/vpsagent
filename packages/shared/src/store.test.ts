@@ -477,6 +477,123 @@ describe("RegistryStore (SQLite WAL)", () => {
     }
   });
 
+  it("supports fast count/existence queries, key-only env reads, and SQL-level audit search with LIKE escaping", () => {
+    expect(store.countPendingApprovals()).toBe(0);
+    expect(store.countActiveMcpTokens()).toBe(0);
+    expect(store.hasGitCredentials()).toBe(false);
+
+    const { record: tok } = store.createMcpToken({
+      name: "Agent 1",
+      scope: "approval-required",
+    });
+    expect(store.countActiveMcpTokens()).toBe(1);
+
+    const apr = store.createApproval({
+      action: "deploy_app",
+      targetSlug: "demo",
+      summary: "Deploy demo",
+      payload: { slug: "demo" },
+      requestedBy: "Agent 1",
+      tokenScope: "approval-required",
+    });
+    expect(store.countPendingApprovals()).toBe(1);
+    store.decideApproval(apr.id, "rejected", "owner");
+    expect(store.countPendingApprovals()).toBe(0);
+
+    store.revokeMcpToken(tok.id);
+    expect(store.countActiveMcpTokens()).toBe(0);
+
+    store.upsertApp({
+      slug: "fast-app",
+      name: "Fast App",
+      sourceType: "image",
+      image: "nginx:alpine",
+      gitRepoUrl: null,
+      gitBranch: null,
+      dockerfilePath: "Dockerfile",
+      domain: null,
+      folderPath: "/apps/fast-app",
+      internalPort: 8080,
+      status: "running",
+      cpuLimit: "0.5",
+      memoryLimitMb: 256,
+      companions: [],
+    });
+    store.setAppEnvVars("fast-app", [
+      { key: "SECRET_TOKEN", value: "top-secret-value", isSecret: true },
+      { key: "PUBLIC_FLAG", value: "enabled", isSecret: false },
+    ]);
+    expect(store.listAppEnvKeys("fast-app")).toEqual([
+      "PUBLIC_FLAG",
+      "SECRET_TOKEN",
+    ]);
+
+    // Verify SQL audit search finds older matching rows even when limit < total rows
+    // and properly escapes SQL LIKE wildcards (% and _)
+    store.recordAudit({
+      actor: "user",
+      action: "custom.needle",
+      targetSlug: "fast-app",
+      summary: "Matched 100%_exact literal needle",
+      riskLevel: "low",
+    });
+    for (let i = 0; i < 5; i++) {
+      store.recordAudit({
+        actor: "system",
+        action: "noise.event",
+        targetSlug: "fast-app",
+        summary: `Noise entry ${i}`,
+        riskLevel: "low",
+      });
+    }
+    const found = store.listAuditEvents({ query: "100%_exact", limit: 2 });
+    expect(found).toHaveLength(1);
+    expect(found[0]?.action).toBe("custom.needle");
+    expect(store.listAuditEvents({ query: "100X_exact", limit: 5 })).toHaveLength(0);
+  });
+
+  it("caches setup_state cleanly and stays consistent across separate SQLite connections", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-cache-"));
+    const dbFile = path.join(tmpDir, "registry.db");
+    const s1 = new RegistryStore(dbFile);
+    const s2 = new RegistryStore(dbFile);
+    try {
+      expect(s1.getSetupState().claimed).toBe(false);
+      expect(s2.getSetupState().claimed).toBe(false);
+
+      // Update via s2 and ensure s1 immediately sees the new state via PRAGMA data_version
+      s2.updateSetupState({
+        claimed: true,
+        domain: "panel.example.com",
+        claimedAt: new Date().toISOString(),
+      });
+      const fromS1 = s1.getSetupState();
+      expect(fromS1.claimed).toBe(true);
+      expect(fromS1.domain).toBe("panel.example.com");
+
+      // Event-driven approval listener fires immediately on decision
+      const apr = s1.createApproval({
+        action: "restart_app",
+        targetSlug: "demo",
+        summary: "Restart demo",
+        payload: { slug: "demo" },
+        requestedBy: "Agent",
+        tokenScope: "approval-required",
+      });
+      const observed: string[] = [];
+      const unsubscribe = s1.onApprovalUpdated(apr.id, (updated) => {
+        observed.push(updated.status);
+      });
+      s1.decideApproval(apr.id, "rejected", "owner");
+      unsubscribe();
+      expect(observed).toEqual(["rejected"]);
+    } finally {
+      s1.close();
+      s2.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("migrates legacy deployments CHECK constraint for rollback_app and manages sessions, webhooks, rollback, and encrypted alerts", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-alpha2-"));
     const legacyDbFile = path.join(tmpDir, "legacy-deploy.db");
@@ -713,6 +830,197 @@ describe("RegistryStore (SQLite WAL)", () => {
       expect(store.listTelemetrySamples()).toHaveLength(2);
     } finally {
       store.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("retains completed deployments per app without erasing quiet apps or active deployments, and matches mixed-case Unicode audit queries", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-retention-"));
+    const dbFile = path.join(tmpDir, "registry.db");
+    const store = new RegistryStore(dbFile, {
+      encryptionSecret: "retention-store-secret-32-bytes!",
+    });
+    try {
+      const makeApp = (slug: string, name: string) =>
+        store.upsertApp({
+          slug,
+          name,
+          sourceType: "image",
+          image: "nginx:alpine",
+          gitRepoUrl: null,
+          gitBranch: null,
+          dockerfilePath: "Dockerfile",
+          domain: null,
+          folderPath: `/apps/${slug}`,
+          internalPort: 80,
+          status: "running",
+          cpuLimit: "0.5",
+          memoryLimitMb: 256,
+          companions: [],
+        });
+
+      makeApp("docs", "Docs");
+      makeApp("web", "Web");
+
+      // Quiet app gets one completed deployment
+      const docsDep = store.createDeployment({
+        slug: "docs",
+        action: "deploy_app",
+        actor: "user",
+        sourceType: "image",
+      });
+      store.updateDeployment(docsDep.id, { status: "succeeded" });
+
+      // Busy app gets an active deployment plus 55 completed deployments
+      const activeWebDep = store.createDeployment({
+        slug: "web",
+        action: "deploy_app",
+        actor: "user",
+        sourceType: "image",
+      });
+      store.updateDeployment(activeWebDep.id, { status: "building" });
+      for (let i = 0; i < 55; i += 1) {
+        const dep = store.createDeployment({
+          slug: "web",
+          action: "deploy_app",
+          actor: "user",
+          sourceType: "image",
+        });
+        store.updateDeployment(dep.id, { status: "succeeded" });
+      }
+
+      // Unrelated app upserts must never delete deployments
+      for (let i = 0; i < 30; i += 1) {
+        makeApp("docs", `Docs ${i}`);
+      }
+
+      // Quiet app still has its deployment intact
+      expect(store.getDeployment(docsDep.id)).not.toBeNull();
+      expect(store.listDeployments({ slug: "docs", limit: 10 })).toHaveLength(1);
+
+      // Busy app keeps active deployment + capped 50 completed deployments
+      expect(store.getDeployment(activeWebDep.id)).not.toBeNull();
+      const webDeps = store.listDeployments({ slug: "web", limit: 100 });
+      expect(webDeps.filter((d) => d.status === "succeeded")).toHaveLength(50);
+      expect(webDeps.some((d) => d.id === activeWebDep.id)).toBe(true);
+
+      // Creating and deleting many unique preview apps bounds orphaned completed deployments
+      // while preserving recent failed first-deployment logs (even when started before the pool)
+      // and registered apps' history
+      makeApp("slow-preview", "Slow Preview");
+      const slowFirstDep = store.createDeployment({
+        slug: "slow-preview",
+        action: "deploy_app",
+        actor: "user",
+        sourceType: "git",
+      });
+      store.updateDeployment(slowFirstDep.id, { status: "building" });
+
+      const previewDepIds: string[] = [];
+      for (let i = 0; i < 60; i += 1) {
+        const slug = `preview-${i}`;
+        makeApp(slug, `Preview ${i}`);
+        const dep = store.createDeployment({
+          slug,
+          action: "deploy_app",
+          actor: "user",
+          sourceType: "image",
+        });
+        store.updateDeployment(dep.id, {
+          status: "succeeded",
+          finishedAt: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+        });
+        previewDepIds.push(dep.id);
+        store.deleteApp(slug);
+      }
+
+      // Now the earlier-started slow build fails with a newer finishedAt and its temp app is deleted
+      store.updateDeployment(slowFirstDep.id, {
+        status: "failed",
+        buildLogs: ["error: missing Dockerfile"],
+        finishedAt: new Date(Date.UTC(2026, 0, 1, 0, 5, 0)).toISOString(),
+      });
+      store.deleteApp("slow-preview");
+
+      // Oldest completed orphans were evicted; the newly failed slow build and docs remain readable
+      expect(store.getDeployment(previewDepIds[0]!)).toBeNull();
+      expect(store.getDeployment(previewDepIds[10]!)).toBeNull();
+      expect(store.getDeployment(slowFirstDep.id)?.status).toBe("failed");
+      expect(store.getDeployment(slowFirstDep.id)?.buildLogs).toEqual([
+        "error: missing Dockerfile",
+      ]);
+      expect(store.getDeployment(docsDep.id)).not.toBeNull();
+      const remainingOrphans = previewDepIds.filter(
+        (id) => store.getDeployment(id) !== null,
+      );
+      // 49 newest preview completions + 1 newly failed slow-preview = 50 total orphaned completed rows
+      expect(remainingOrphans).toHaveLength(49);
+
+      // Unicode case-insensitive audit search matches accented app names across all filter branches
+      store.recordAudit({
+        actor: "user",
+        action: "app.deploy",
+        targetSlug: "equipe-app",
+        summary: "Deployed Équipe portal successfully",
+        riskLevel: "low",
+      });
+      expect(store.listAuditEvents({ query: "Équipe" })).toHaveLength(1);
+      expect(store.listAuditEvents({ query: "équipe" })).toHaveLength(1);
+      expect(
+        store.listAuditEvents({ query: "ÉQUIPE", targetSlug: "equipe-app" }),
+      ).toHaveLength(1);
+      expect(
+        store.listAuditEvents({ query: "équipe", allowedSlugs: ["equipe-app"] }),
+      ).toHaveLength(1);
+    } finally {
+      store.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves full audit history by default and applies explicit maxAuditEvents when configured", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-audit-cap-"));
+    const defaultDb = path.join(tmpDir, "default.db");
+    const cappedDb = path.join(tmpDir, "capped.db");
+    const defaultStore = new RegistryStore(defaultDb);
+    const cappedStore = new RegistryStore(cappedDb, { maxAuditEvents: 10 });
+    try {
+      const first = defaultStore.recordAudit({
+        actor: "user",
+        action: "setup.claimed",
+        summary: "Very first audit record stays preserved",
+      });
+      for (let i = 0; i < 120; i += 1) {
+        defaultStore.recordAudit({
+          actor: "user",
+          action: "app.restart",
+          summary: `Event ${i}`,
+        });
+      }
+      expect(
+        defaultStore.listAuditEvents({
+          query: "Very first audit record stays preserved",
+        }),
+      ).toHaveLength(1);
+      expect(
+        defaultStore.listAuditEvents({
+          query: "Very first audit record stays preserved",
+        })[0]?.id,
+      ).toBe(first.id);
+
+      for (let i = 0; i < 25; i += 1) {
+        cappedStore.recordAudit({
+          actor: "user",
+          action: "app.restart",
+          summary: `Capped event ${i}`,
+        });
+      }
+      const cappedRows = cappedStore.listAuditEvents({ limit: 50 });
+      expect(cappedRows).toHaveLength(10);
+      expect(cappedRows[0]?.summary).toBe("Capped event 24");
+    } finally {
+      defaultStore.close();
+      cappedStore.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
