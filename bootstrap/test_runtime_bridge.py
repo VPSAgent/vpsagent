@@ -310,6 +310,190 @@ networks:
             with self.assertRaises(rb.BridgeRequestError):
                 rb.validate_and_render_compose(variant, "caps-app", app_dir, {}, None)
 
+    def test_compose_validator_bounds_shm_size(self) -> None:
+        app_dir = os.path.join(self.apps_root, "shm-app")
+        os.makedirs(app_dir, exist_ok=True)
+        base = """services:
+  app:
+    image: "nginx:alpine"
+    cpus: "0.5"
+    mem_limit: "128m"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - app_net
+networks:
+  app_net:
+    driver: bridge
+"""
+        rendered = rb.validate_and_render_compose(base, "shm-app", app_dir, {}, None)
+        self.assertNotIn("shm_size", rendered["services"]["app"])
+
+        for ok_value, expected in (('"512m"', "512m"), ('"1g"', "1g"), ('"64m"', "64m")):
+            text = base.replace(
+                '    mem_limit: "128m"\n', f'    mem_limit: "128m"\n    shm_size: {ok_value}\n'
+            )
+            rendered = rb.validate_and_render_compose(text, "shm-app", app_dir, {}, None)
+            self.assertEqual(rendered["services"]["app"]["shm_size"], expected)
+
+        for bad_value in ('"2g"', '"4096m"', '"1m"', '"lots"', '"512mb"', "true", '"-1m"'):
+            text = base.replace(
+                '    mem_limit: "128m"\n', f'    mem_limit: "128m"\n    shm_size: {bad_value}\n'
+            )
+            with self.assertRaises(rb.BridgeRequestError, msg=bad_value):
+                rb.validate_and_render_compose(text, "shm-app", app_dir, {}, None)
+
+    def test_volume_prep_skips_companion_storage_and_never_follows_symlinks(self) -> None:
+        """App-user ownership prep must not re-own Postgres data or anything via a symlink."""
+        app_dir = os.path.join(self.apps_root, "own-app")
+        pg_dir = os.path.join(app_dir, "data", "postgres")
+        os.makedirs(pg_dir, exist_ok=True)
+        Path(os.path.join(pg_dir, "PG_VERSION")).write_text("16", encoding="utf-8")
+        Path(os.path.join(app_dir, "data", "app-file.txt")).write_text("x", encoding="utf-8")
+        outside = os.path.join(self.tmp, "outside-secret.txt")
+        Path(outside).write_text("host", encoding="utf-8")
+        has_symlink = True
+        try:
+            os.symlink(outside, os.path.join(app_dir, "data", "escape-link"))
+        except (OSError, NotImplementedError):
+            has_symlink = False
+        compose = """services:
+  app:
+    image: "vpsagent-app-own-app:latest"
+    user: "1000:1000"
+    volumes:
+      - ./data:/home/dev:rw
+    cpus: "1"
+    mem_limit: "512m"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - app_net
+  postgres:
+    image: "postgres:16-alpine"
+    user: "70:70"
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data:rw
+    cpus: "0.5"
+    mem_limit: "256m"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - app_net
+networks:
+  app_net:
+    driver: bridge
+"""
+        from unittest import mock
+
+        calls: list[tuple[object, int, int, dict[str, object]]] = []
+
+        def fake_chown(target: object, uid: int, gid: int, **kwargs: object) -> None:
+            calls.append((target, uid, gid, kwargs))
+
+        with mock.patch.object(rb.os, "geteuid", return_value=0, create=True), mock.patch.object(
+            rb.os, "chown", side_effect=fake_chown, create=True
+        ):
+            rb.validate_and_render_compose(
+                compose, "own-app", app_dir, {}, None, prepare_volumes=True
+            )
+
+        # On Linux, directories are changed through file descriptors (ints) and entries by
+        # name; elsewhere by path. Either way names identify what was touched.
+        app_user_targets = [str(t) for t, uid, _gid, _kw in calls if uid == 1000]
+        pg_user_targets = [str(t) for t, uid, _gid, _kw in calls if uid == 70]
+        # The app user's pass never touches Postgres files or the symlink's target.
+        self.assertFalse(any("PG_VERSION" in t for t in app_user_targets), app_user_targets)
+        self.assertFalse(any("postgres" in t for t in app_user_targets), app_user_targets)
+        self.assertFalse(any("outside-secret" in t for t in app_user_targets))
+        self.assertTrue(any("app-file.txt" in t for t in app_user_targets), app_user_targets)
+        # Postgres storage is still prepared for its own user.
+        self.assertTrue(any("PG_VERSION" in t for t in pg_user_targets), pg_user_targets)
+        # Every by-name ownership change refuses to follow symlinks.
+        for target, _uid, _gid, kw in calls:
+            if isinstance(target, str):
+                self.assertIs(kw.get("follow_symlinks"), False, target)
+        if has_symlink:
+            self.assertTrue(
+                all(
+                    kw.get("follow_symlinks") is False
+                    for t, _u, _g, kw in calls
+                    if isinstance(t, str) and t.endswith("escape-link")
+                )
+            )
+
+    def test_compose_validator_accepts_t3_template_blueprint(self) -> None:
+        """The compose file VPSAgent writes for the built-in t3-code template passes the bridge."""
+        app_dir = os.path.join(self.apps_root, "t3")
+        os.makedirs(app_dir, exist_ok=True)
+        compose = """# Managed by VPSAgent v2 \u2014 Locked Apartment Blueprint (t3)
+services:
+  app:
+    image: "vpsagent-app-t3:latest"
+    container_name: "vpsagent-app-t3"
+    restart: unless-stopped
+    init: true
+    user: "1000:1000"
+    env_file:
+      - .env
+    volumes:
+      - ./data:/home/dev:rw
+      - ./workspace:/workspace:rw
+    cpus: "2"
+    mem_limit: "4096m"
+    shm_size: "512m"
+    pids_limit: 2048
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - app_net
+networks:
+  app_net:
+    driver: bridge
+"""
+        rendered = rb.validate_and_render_compose(
+            compose, "t3", app_dir, {"APP_SLUG": "t3", "APP_PORT": "3773"}, None,
+            prepare_volumes=True,
+        )
+        app = rendered["services"]["app"]
+        self.assertEqual(app["user"], "1000:1000")
+        self.assertEqual(app["pids_limit"], 2048)
+        self.assertEqual(app["shm_size"], "512m")
+        real_dir = os.path.realpath(app_dir)
+        self.assertEqual(
+            app["volumes"],
+            [
+                f"{os.path.join(real_dir, 'data')}:/home/dev:rw",
+                f"{os.path.join(real_dir, 'workspace')}:/workspace:rw",
+            ],
+        )
+        self.assertTrue(os.path.isdir(os.path.join(app_dir, "data")))
+        self.assertTrue(os.path.isdir(os.path.join(app_dir, "workspace")))
+        self.assertFalse(any("docker.sock" in v for v in app["volumes"]))
+
+        # Root users and process caps above the bridge maximum are still refused.
+        for bad in (
+            compose.replace('user: "1000:1000"', 'user: "0:0"'),
+            compose.replace('user: "1000:1000"', 'user: "root"'),
+            compose.replace("pids_limit: 2048", "pids_limit: 8192"),
+            compose.replace("./workspace:/workspace:rw", "/var/run/docker.sock:/workspace:rw"),
+        ):
+            with self.assertRaises(rb.BridgeRequestError):
+                rb.validate_and_render_compose(bad, "t3", app_dir, {}, None)
+
     def test_build_git_succeeds_redacts_logs_and_enforces_timeout_and_missing_dockerfile(self) -> None:
         git_sh, docker_sh = _write_fake_git_and_docker(self.tmp)
         svc = rb.RuntimeService(
@@ -4925,6 +5109,26 @@ sys.exit(0)
         self.assertNotIn("vpsagent-app-demo-rb:latest", st_removed["images"])
         self.assertNotIn("vpsagent-app-demo-rb:previous", st_removed["images"])
 
+    def test_app_backup_marks_kept_workspace_as_excluded(self) -> None:
+        self._write_minimal_app("ws-app")
+        ws_dir = os.path.join(self.apps_root, "ws-app", "workspace")
+        os.makedirs(ws_dir, exist_ok=True)
+        Path(os.path.join(ws_dir, "project.txt")).write_text("code", encoding="utf-8")
+        tar_path, _ = self.svc.create_app_backup({"slug": "ws-app"})
+        try:
+            with tarfile.open(tar_path, "r:gz") as tf:
+                names = tf.getnames()
+                manifest_name = next(n for n in names if n.endswith("/manifest.json"))
+                manifest = json.loads(tf.extractfile(manifest_name).read().decode("utf-8"))
+                restore_name = next(n for n in names if n.endswith("/RESTORE.txt"))
+                restore_txt = tf.extractfile(restore_name).read().decode("utf-8")
+            self.assertTrue(manifest["workspaceExcluded"])
+            self.assertFalse(any("/workspace/" in n for n in names))
+            self.assertIn("NOT included: the kept workspace/ folder", restore_txt)
+        finally:
+            if os.path.exists(tar_path):
+                os.unlink(tar_path)
+
     def test_backups_exclude_env_secrets_and_symlinks_and_include_dumps(self) -> None:
         self._write_minimal_app("pg-app", with_postgres=True)
         # Mark pg-app as running in fake docker so pg_dump executes
@@ -7207,6 +7411,132 @@ class TestCaddyAppNetworkReconnect(unittest.TestCase):
             self.events,
             [f"compose:{release_dir}", *connects, f"compose:{os.path.abspath(self.repo_dir)}", *connects],
         )
+
+
+
+class TestT3PairingBridgeOperation(unittest.TestCase):
+    """The dedicated owner-only `t3_pair` op must return a usable (unredacted) link,
+    while generic exec output stays redacted."""
+
+    GOOD_OUTPUT = (
+        "\x1b[1mPairing URL:\x1b[0m https://t3.example.net/pair#token=pairtok_ABC123xyz\n"
+        "Token: pairtok_ABC123xyz\n"
+    )
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="vpsagent-t3pair-")
+        self.apps_root = os.path.join(self.tmp, "apps")
+        os.makedirs(os.path.join(self.apps_root, "t3"), exist_ok=True)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _service(self, output: str, rc: int = 0):
+        from contextlib import contextmanager
+        from unittest import mock
+
+        svc = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=os.path.join(self.tmp, "caddy"),
+            caddy_container="vpsagent-caddy",
+            docker_bin="docker",
+            git_bin="git",
+            runtime_token="secret-token-for-unit-test-1234",
+        )
+        calls: list[dict] = []
+
+        @contextmanager
+        def fake_ctx(app_dir, slug, **_kw):
+            yield ("/run/validated/docker-compose.yml", "/run/validated")
+
+        def fake_run(cmd, **kwargs):
+            calls.append({"cmd": list(cmd), **kwargs})
+            redact = kwargs.get("redact", True)
+            text = rb.redact_secrets(output) if redact and hasattr(rb, "redact_secrets") else output
+            return rc, text, "", False
+
+        mock.patch.object(svc, "_validated_compose_context", fake_ctx).start()
+        mock.patch.object(svc, "_run_cmd_bounded", side_effect=fake_run).start()
+        self.addCleanup(mock.patch.stopall)
+        return svc, calls
+
+    def test_parser_accepts_real_output_and_rejects_redacted_or_mismatched(self) -> None:
+        self.assertEqual(
+            rb.parse_t3_pair_output(self.GOOD_OUTPUT),
+            {
+                "pairingUrl": "https://t3.example.net/pair#token=pairtok_ABC123xyz",
+                "token": "pairtok_ABC123xyz",
+            },
+        )
+        for bad in (
+            "Pairing URL: https://t3.example.net/pair#token=[REDACTED]\nToken: [REDACTED]\n",
+            "Pairing URL: https://t3.example.net/pair#token=pairtok_ABC123xyz\nToken: [REDACTED]\n",
+            "Pairing URL: https://t3.example.net/pair#token=pairtok_ABC123xyz\nToken: othertoken99\n",
+            "Pairing URL: javascript:alert(1)#token=pairtok_ABC123xyz\n",
+            "nothing useful",
+            "",
+        ):
+            self.assertIsNone(rb.parse_t3_pair_output(bad), bad)
+
+    def test_t3_pair_runs_fixed_argv_without_redaction_and_returns_structured_link(self) -> None:
+        svc, calls = self._service(self.GOOD_OUTPUT)
+        res = svc.t3_pair({"slug": "t3", "ttlMinutes": 30})
+        self.assertEqual(set(res), {"pairingUrl", "token", "expiresAt"})
+        self.assertEqual(res["pairingUrl"], "https://t3.example.net/pair#token=pairtok_ABC123xyz")
+        self.assertEqual(res["token"], "pairtok_ABC123xyz")
+        self.assertTrue(res["expiresAt"].endswith("Z"))
+        self.assertEqual(len(calls), 1)
+        cmd = calls[0]["cmd"]
+        self.assertFalse(calls[0]["redact"])
+        # Fixed argv, no shell, nothing caller-supplied except the validated TTL.
+        self.assertEqual(
+            cmd[-11:],
+            ["exec", "-T", "app", "t3", "pair", "--base-dir", "/home/dev/.t3",
+             "--ttl", "30m", "--label", "VPSAgent dashboard"],
+        )
+        self.assertNotIn("sh", cmd)
+        self.assertNotIn("-c", cmd)
+
+    def test_t3_pair_validates_input_and_fails_on_unusable_output(self) -> None:
+        svc, calls = self._service(self.GOOD_OUTPUT)
+        for bad in ({"slug": "t3", "ttlMinutes": 0}, {"slug": "t3", "ttlMinutes": 61},
+                    {"slug": "t3", "ttlMinutes": "30; rm -rf /"}, {"slug": "t3", "ttlMinutes": True},
+                    {"slug": "../etc", "ttlMinutes": 5}):
+            with self.assertRaises(rb.BridgeRequestError):
+                svc.t3_pair(bad)
+        self.assertEqual(calls, [])
+
+        svc_bad, _ = self._service("Pairing URL: https://x.example/pair#token=[REDACTED]\nToken: [REDACTED]\n")
+        with self.assertRaises(rb.BridgeRequestError) as ctx:
+            svc_bad.t3_pair({"slug": "t3", "ttlMinutes": 5})
+        self.assertEqual(ctx.exception.status_code, 502)
+        self.assertNotIn("REDACTED", str(ctx.exception))
+
+        svc_fail, _ = self._service(self.GOOD_OUTPUT, rc=1)
+        with self.assertRaises(rb.BridgeRequestError):
+            svc_fail.t3_pair({"slug": "t3", "ttlMinutes": 5})
+
+    def test_generic_exec_in_app_still_redacts(self) -> None:
+        svc, calls = self._service(self.GOOD_OUTPUT)
+        svc.exec_in_app({"slug": "t3", "command": "t3 pair --base-dir /home/dev/.t3"})
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("redact", calls[0])  # default: redacted
+        self.assertIn("sh", calls[0]["cmd"])
+
+    def test_run_cmd_bounded_redacts_unless_explicitly_disabled(self) -> None:
+        svc = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=os.path.join(self.tmp, "caddy"),
+            caddy_container="vpsagent-caddy",
+            docker_bin="docker",
+            git_bin="git",
+            runtime_token="secret-token-for-unit-test-1234",
+        )
+        cmd = [sys.executable, "-c", "print('Pairing URL: https://h.example/pair#token=pairtok_ABC123xyz')"]
+        _rc, redacted, _err, _t = svc._run_cmd_bounded(cmd, label="t", timeout=20)
+        self.assertNotIn("pairtok_ABC123xyz", redacted)
+        _rc, raw, _err, _t = svc._run_cmd_bounded(cmd, label="t", timeout=20, redact=False)
+        self.assertIn("#token=pairtok_ABC123xyz", raw)
 
 
 if __name__ == "__main__":

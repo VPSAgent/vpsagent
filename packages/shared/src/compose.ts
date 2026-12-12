@@ -13,9 +13,11 @@ import {
   validateGitBranch,
 } from "./safety.js";
 import {
+  type AppRuntimeOptions,
   AppSourceTypeSchema,
   type CompanionService,
   CompanionServiceSchema,
+  DEFAULT_APP_RUNTIME_OPTIONS,
 } from "./types.js";
 
 const DEFAULT_POSTGRES_VERSION = "16-alpine";
@@ -50,7 +52,19 @@ export const ApartmentBlueprintInputSchema = z.object({
   workingDir: z.string().min(1).max(200).optional(),
   command: z.array(z.string().min(1).max(500)).min(1).max(64).optional(),
   mountDataDir: z.boolean().default(true),
-  dataMountTarget: z.string().min(1).max(200).default("/app/data"),
+  dataMountTarget: z
+    .string()
+    .min(1)
+    .max(200)
+    .nullable()
+    .optional()
+    .transform((v) => v ?? DEFAULT_DATA_MOUNT_TARGET),
+  /** Numeric non-root "uid" or "uid:gid" (e.g. "1000:1000"). */
+  runAsUser: z.string().min(1).max(23).nullable().optional(),
+  /** Also mount a kept `./workspace` folder at /workspace. */
+  mountWorkspace: z.boolean().default(false),
+  pidsLimit: z.number().int().nullable().optional(),
+  shmSizeMb: z.number().int().nullable().optional(),
 });
 
 export type ApartmentBlueprintInput = z.input<
@@ -149,6 +163,132 @@ function toDbIdentifier(slug: string): string {
  * - All user and companion environment variables serialized with literal quoting
  */
 export const APP_PIDS_LIMIT = 512;
+export const MIN_APP_PIDS_LIMIT = 64;
+export const MAX_APP_PIDS_LIMIT = 4096;
+export const MIN_APP_SHM_SIZE_MB = 16;
+export const MAX_APP_SHM_SIZE_MB = 1024;
+export const DEFAULT_DATA_MOUNT_TARGET = "/app/data";
+export const WORKSPACE_MOUNT_TARGET = "/workspace";
+const MAX_RUN_AS_ID = 65534;
+const RUN_AS_USER_PATTERN = /^(\d{1,5})(?::(\d{1,5}))?$/;
+const HOME_MOUNT_TARGET_PATTERN = /^\/home\/[a-z_][a-z0-9_-]{0,31}$/;
+const FIXED_DATA_MOUNT_TARGETS = new Set(["/app/data", "/data"]);
+
+/**
+ * Validates the user an app container runs as. Only numeric, non-root ids are allowed
+ * ("1000" or "1000:1000") so a recipe can never ask to run as root or a named account.
+ */
+export function validateRunAsUser(raw: string): string {
+  const trimmed = raw.trim();
+  const m = RUN_AS_USER_PATTERN.exec(trimmed);
+  if (!m) {
+    throw new Error(
+      `Invalid runAsUser "${raw}": expected a numeric non-root "uid" or "uid:gid" such as "1000:1000".`,
+    );
+  }
+  const ids = [m[1], m[2]].filter((v): v is string => v !== undefined).map(Number);
+  if (ids.some((id) => id < 1 || id > MAX_RUN_AS_ID)) {
+    throw new Error(
+      `runAsUser "${raw}" must use ids between 1 and ${MAX_RUN_AS_ID} (root is never allowed).`,
+    );
+  }
+  return trimmed;
+}
+
+/**
+ * Validates where the kept `./data` folder is mounted. Limited to a small allowlist so
+ * it can only ever be an app data folder or a non-root user's home folder.
+ */
+export function validateDataMountTarget(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (
+    !FIXED_DATA_MOUNT_TARGETS.has(trimmed) &&
+    !HOME_MOUNT_TARGET_PATTERN.test(trimmed)
+  ) {
+    throw new Error(
+      `Unsupported dataMountTarget "${raw}": use "/app/data", "/data", or a home folder like "/home/dev".`,
+    );
+  }
+  return trimmed;
+}
+
+export function validatePidsLimit(raw: number): number {
+  if (
+    !Number.isInteger(raw) ||
+    raw < MIN_APP_PIDS_LIMIT ||
+    raw > MAX_APP_PIDS_LIMIT
+  ) {
+    throw new Error(
+      `pidsLimit must be a whole number between ${MIN_APP_PIDS_LIMIT} and ${MAX_APP_PIDS_LIMIT}.`,
+    );
+  }
+  return raw;
+}
+
+export function validateShmSizeMb(raw: number): number {
+  if (
+    !Number.isInteger(raw) ||
+    raw < MIN_APP_SHM_SIZE_MB ||
+    raw > MAX_APP_SHM_SIZE_MB
+  ) {
+    throw new Error(
+      `shmSizeMb must be a whole number between ${MIN_APP_SHM_SIZE_MB} and ${MAX_APP_SHM_SIZE_MB}.`,
+    );
+  }
+  return raw;
+}
+
+/**
+ * Validates and canonicalizes an app's optional runtime options (non-root user, kept
+ * home folder, workspace folder, process and shared-memory limits).
+ */
+export function normalizeAppRuntimeOptions(
+  raw: Partial<AppRuntimeOptions> | null | undefined,
+): AppRuntimeOptions {
+  const out: AppRuntimeOptions = { ...DEFAULT_APP_RUNTIME_OPTIONS };
+  if (!raw) return out;
+  out.template = raw.template ?? null;
+  out.runAsUser = raw.runAsUser ? validateRunAsUser(raw.runAsUser) : null;
+  if (raw.dataMountTarget) {
+    const target = validateDataMountTarget(raw.dataMountTarget);
+    out.dataMountTarget = target === DEFAULT_DATA_MOUNT_TARGET ? null : target;
+  }
+  out.mountWorkspace = raw.mountWorkspace === true;
+  out.pidsLimit =
+    raw.pidsLimit === null || raw.pidsLimit === undefined
+      ? null
+      : validatePidsLimit(raw.pidsLimit);
+  out.shmSizeMb =
+    raw.shmSizeMb === null || raw.shmSizeMb === undefined
+      ? null
+      : validateShmSizeMb(raw.shmSizeMb);
+  if (
+    out.dataMountTarget?.startsWith("/home/") &&
+    out.runAsUser === null
+  ) {
+    throw new Error(
+      "A home-folder dataMountTarget needs runAsUser (e.g. \"1000:1000\") so the kept folder is writable by that user.",
+    );
+  }
+  return out;
+}
+
+/** Maps stored runtime options onto `generateApartmentBlueprint` input fields. */
+export function blueprintRuntimeFields(
+  options: AppRuntimeOptions | null | undefined,
+): Pick<
+  ApartmentBlueprintInput,
+  "dataMountTarget" | "runAsUser" | "mountWorkspace" | "pidsLimit" | "shmSizeMb"
+> {
+  const opts = options ?? DEFAULT_APP_RUNTIME_OPTIONS;
+  return {
+    dataMountTarget: opts.dataMountTarget ?? DEFAULT_DATA_MOUNT_TARGET,
+    runAsUser: opts.runAsUser,
+    mountWorkspace: opts.mountWorkspace,
+    pidsLimit: opts.pidsLimit,
+    shmSizeMb: opts.shmSizeMb,
+  };
+}
 export const POSTGRES_PIDS_LIMIT = 256;
 export const REDIS_PIDS_LIMIT = 64;
 
@@ -169,10 +309,18 @@ export function generateApartmentBlueprint(
   const input = ApartmentBlueprintInputSchema.parse(rawInput);
   const slug = validateAppSlug(input.slug);
   const cpuLimit = validateCpuLimit(input.cpuLimit);
-  const dataMountTarget = validateContainerPath(
-    input.dataMountTarget,
-    "dataMountTarget",
+  const dataMountTarget = validateDataMountTarget(
+    validateContainerPath(input.dataMountTarget, "dataMountTarget"),
   );
+  const runAsUser = input.runAsUser ? validateRunAsUser(input.runAsUser) : null;
+  const pidsLimit =
+    input.pidsLimit === null || input.pidsLimit === undefined
+      ? APP_PIDS_LIMIT
+      : validatePidsLimit(input.pidsLimit);
+  const shmSizeMb =
+    input.shmSizeMb === null || input.shmSizeMb === undefined
+      ? null
+      : validateShmSizeMb(input.shmSizeMb);
   const workingDir = input.workingDir
     ? validateContainerPath(input.workingDir, "workingDir")
     : undefined;
@@ -262,6 +410,9 @@ export function generateApartmentBlueprint(
   if (input.mountDataDir) {
     requiredDataDirs.push("data");
   }
+  if (input.mountWorkspace) {
+    requiredDataDirs.push("workspace");
+  }
 
   const lines: string[] = [
     `# Managed by VPSAgent v2 — Locked Apartment Blueprint (${slug})`,
@@ -273,6 +424,10 @@ export function generateApartmentBlueprint(
     "    init: true",
   ];
 
+  if (runAsUser) {
+    lines.push(`    user: ${yamlQuote(runAsUser)}`);
+  }
+
   if (workingDir) {
     lines.push(`    working_dir: ${yamlQuote(workingDir)}`);
   }
@@ -283,14 +438,25 @@ export function generateApartmentBlueprint(
 
   lines.push("    env_file:", "      - .env");
 
-  if (input.mountDataDir) {
-    lines.push("    volumes:", `      - ./data:${dataMountTarget}:rw`);
+  if (input.mountDataDir || input.mountWorkspace) {
+    lines.push("    volumes:");
+    if (input.mountDataDir) {
+      lines.push(`      - ./data:${dataMountTarget}:rw`);
+    }
+    if (input.mountWorkspace) {
+      lines.push(`      - ./workspace:${WORKSPACE_MOUNT_TARGET}:rw`);
+    }
   }
 
   lines.push(
     `    cpus: ${yamlQuote(cpuLimit)}`,
     `    mem_limit: ${yamlQuote(`${input.memoryLimitMb}m`)}`,
-    ...serviceGuardLines(APP_PIDS_LIMIT),
+  );
+  if (shmSizeMb !== null) {
+    lines.push(`    shm_size: ${yamlQuote(`${shmSizeMb}m`)}`);
+  }
+  lines.push(
+    ...serviceGuardLines(pidsLimit),
     "    cap_drop:",
     "      - ALL",
     "    security_opt:",
@@ -473,7 +639,12 @@ export function writeApartmentBlueprint(
     if (!fs.existsSync(fullDir)) {
       const isCompanionSubdir =
         relDir === "data/postgres" || relDir === "data/redis";
-      const mode = relDir === "data" ? 0o755 : isCompanionSubdir ? 0o700 : 0o750;
+      const mode =
+        relDir === "data" || relDir === "workspace"
+          ? 0o755
+          : isCompanionSubdir
+            ? 0o700
+            : 0o750;
       fs.mkdirSync(fullDir, { recursive: true, mode });
       try {
         fs.chmodSync(fullDir, mode);

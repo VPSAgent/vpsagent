@@ -137,6 +137,14 @@ export interface AppRecord {
   previewOfSlug?: string | null;
   previewBranch?: string | null;
   previewExpiresAt?: string | null;
+  runtimeOptions?: {
+    template: "t3-code" | null;
+    runAsUser: string | null;
+    dataMountTarget: string | null;
+    mountWorkspace: boolean;
+    pidsLimit: number | null;
+    shmSizeMb: number | null;
+  };
   createdAt: string;
   updatedAt: string;
 }
@@ -844,6 +852,16 @@ export const api = {
         body: JSON.stringify(body),
       },
     ),
+  createT3PairingLink: (slug: string, ttlMinutes = 15) =>
+    apiFetch<{
+      pairingUrl: string;
+      token: string;
+      expiresAt: string;
+      expiresInMinutes: number;
+    }>(`/api/apps/${encodeURIComponent(slug)}/t3-pairing-link`, {
+      method: "POST",
+      body: JSON.stringify({ ttlMinutes }),
+    }),
   extendPreview: (slug: string, ttlHours = 24) =>
     apiFetch<{ ok: true; app: AppRecord }>(
       `/api/apps/${encodeURIComponent(slug)}/preview/extend`,

@@ -31,7 +31,7 @@ from concurrent.futures import (
     wait as wait_futures,
 )
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import errno
 import getpass
 import hashlib
@@ -276,6 +276,7 @@ ALLOWED_SERVICE_KEYS = frozenset(
         "cpus",
         "mem_limit",
         "pids_limit",
+        "shm_size",
         "logging",
         "cap_drop",
         "security_opt",
@@ -287,6 +288,10 @@ ALLOWED_SERVICE_KEYS = frozenset(
 DEFAULT_PIDS_LIMIT = 512
 MIN_PIDS_LIMIT = 16
 MAX_PIDS_LIMIT = 4096
+# Shared memory (/dev/shm) cap: enough for headless Chrome, never more than 1 GiB.
+MIN_SHM_SIZE_MB = 16
+MAX_SHM_SIZE_MB = 1024
+SHM_SIZE_PATTERN = re.compile(r"^(\d{1,10})([kmgKMG]?)$")
 ALLOWED_LOGGING_DRIVERS = frozenset({"json-file", "local"})
 DEFAULT_LOG_MAX_SIZE = "10m"
 DEFAULT_LOG_MAX_FILE = "3"
@@ -2212,6 +2217,36 @@ def _validate_pids_limit(raw: Any, svc_name: str) -> int:
     return raw
 
 
+def _validate_shm_size(raw: Any, svc_name: str) -> str:
+    """Bounds shared memory so an app cannot pin a large slice of host RAM via /dev/shm."""
+    if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+        raise BridgeRequestError(
+            400, f'shm_size for service "{svc_name}" must be a size such as "512m".'
+        )
+    text = str(raw).strip()
+    m = SHM_SIZE_PATTERN.match(text)
+    if not m:
+        raise BridgeRequestError(
+            400, f'Invalid shm_size "{raw}" for service "{svc_name}".'
+        )
+    num = int(m.group(1))
+    unit = m.group(2).lower()
+    if unit == "g":
+        mb = num * 1024.0
+    elif unit == "m":
+        mb = float(num)
+    elif unit == "k":
+        mb = num / 1024.0
+    else:
+        mb = num / (1024.0 * 1024.0)
+    if mb < MIN_SHM_SIZE_MB or mb > MAX_SHM_SIZE_MB:
+        raise BridgeRequestError(
+            400,
+            f'shm_size for service "{svc_name}" must be between {MIN_SHM_SIZE_MB}m and {MAX_SHM_SIZE_MB}m.',
+        )
+    return text
+
+
 def _validate_logging(raw: Any, svc_name: str) -> dict[str, Any]:
     """Forces bounded, rotated container logs so a chatty app cannot fill the disk."""
     if raw is None:
@@ -2282,8 +2317,91 @@ def _validate_no_symlink_volume_source(app_dir: str, rel_path: str, slug: str) -
     return current
 
 
+T3_PAIR_BASE_DIR = "/home/dev/.t3"
+T3_PAIR_MAX_TTL_MINUTES = 60
+T3_PAIR_TIMEOUT_S = 60
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_T3_PAIR_URL_RE = re.compile(r"Pairing URL:\s*(https?://\S+)", re.IGNORECASE)
+_T3_PAIR_FRAGMENT_URL_RE = re.compile(r"(https?://\S*/pair#token=\S+)", re.IGNORECASE)
+_T3_PAIR_TOKEN_LINE_RE = re.compile(r"^\s*Token:\s*(\S+)\s*$", re.IGNORECASE | re.MULTILINE)
+_T3_PAIR_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~+/=-]{8,512}$")
+_T3_PAIR_SAFE_URL_RE = re.compile(r"^https?://[A-Za-z0-9.\-:\[\]]+(/[A-Za-z0-9._~%/-]*)?#token=[A-Za-z0-9._~+/=-]{8,512}$")
+
+
+def parse_t3_pair_output(output: str) -> dict[str, str] | None:
+    """
+    Extracts `{pairingUrl, token}` from `t3 pair` output. Returns None unless both look
+    like a real credential: redaction placeholders such as "[REDACTED]" are rejected.
+    """
+    clean = _ANSI_ESCAPE_RE.sub("", output or "")
+    if "[REDACTED" in clean:
+        return None
+    url_m = _T3_PAIR_URL_RE.search(clean) or _T3_PAIR_FRAGMENT_URL_RE.search(clean)
+    if not url_m:
+        return None
+    url = url_m.group(1).strip()
+    if not _T3_PAIR_SAFE_URL_RE.match(url):
+        return None
+    fragment_token = url.split("#token=", 1)[1]
+    tok_m = _T3_PAIR_TOKEN_LINE_RE.search(clean)
+    token = tok_m.group(1) if tok_m else fragment_token
+    if not _T3_PAIR_SAFE_TOKEN_RE.match(token) or token != fragment_token:
+        return None
+    return {"pairingUrl": url, "token": token}
+
+
+def _chown_tree_no_follow(
+    root: str, uid: int, gid: int, exclude_paths: frozenset[str] = frozenset()
+) -> None:
+    """
+    Recursively chowns `root` without ever following a symlink. On Linux this walks with
+    directory file descriptors (os.fwalk) so a running workload swapping a folder for a
+    symlink mid-walk cannot redirect the ownership change outside the app's storage.
+    Directories listed in `exclude_paths` (other services' storage, e.g. a Postgres
+    companion's data/postgres) are skipped entirely; their own service prepares them.
+    """
+    norm_excludes = {os.path.normpath(p) for p in exclude_paths}
+    if hasattr(os, "fwalk"):
+        for dirpath, dirnames, filenames, dirfd in os.fwalk(root, follow_symlinks=False):
+            if os.path.normpath(dirpath) in norm_excludes:
+                dirnames[:] = []
+                continue
+            dirnames[:] = [
+                d for d in dirnames
+                if os.path.normpath(os.path.join(dirpath, d)) not in norm_excludes
+            ]
+            os.chown(dirfd, uid, gid)
+            for name in filenames:
+                try:
+                    os.chown(name, uid, gid, dir_fd=dirfd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+        return
+    # Fallback (non-Linux dev hosts): path-based walk that still never follows links.
+    for root_dir, dirs, files in os.walk(root):
+        if os.path.normpath(root_dir) in norm_excludes:
+            dirs[:] = []
+            continue
+        dirs[:] = [
+            d for d in dirs
+            if os.path.normpath(os.path.join(root_dir, d)) not in norm_excludes
+            and not os.path.islink(os.path.join(root_dir, d))
+        ]
+        if os.path.islink(root_dir):
+            continue
+        os.chown(root_dir, uid, gid, follow_symlinks=False)
+        for f in files:
+            p = os.path.join(root_dir, f)
+            if not os.path.islink(p):
+                os.chown(p, uid, gid, follow_symlinks=False)
+
+
 def _prepare_service_volume_dir(
-    app_dir: str, rel_path: str, user_spec: str | None, slug: str
+    app_dir: str,
+    rel_path: str,
+    user_spec: str | None,
+    slug: str,
+    exclude_rel_paths: frozenset[str] = frozenset(),
 ) -> str:
     """
     Validates a relative volume mount source has no symlinks and prepares private
@@ -2314,19 +2432,12 @@ def _prepare_service_volume_dir(
             except OSError:
                 pass
             if hasattr(os, "geteuid") and os.geteuid() == 0:
-                os.chown(abs_src, uid, gid)
-                for root_dir, dirs, files in os.walk(abs_src):
-                    if os.path.islink(root_dir):
-                        continue
-                    os.chown(root_dir, uid, gid)
-                    for d in dirs:
-                        p = os.path.join(root_dir, d)
-                        if not os.path.islink(p):
-                            os.chown(p, uid, gid)
-                    for f in files:
-                        p = os.path.join(root_dir, f)
-                        if not os.path.islink(p):
-                            os.chown(p, uid, gid)
+                real_app_dir = os.path.realpath(app_dir)
+                exclude_abs = frozenset(
+                    os.path.join(real_app_dir, *[q for q in ex.split("/") if q and q != "."])
+                    for ex in exclude_rel_paths
+                )
+                _chown_tree_no_follow(abs_src, uid, gid, exclude_abs)
     return abs_src
 
 
@@ -2386,6 +2497,18 @@ def validate_and_render_compose(
 
     service_names = set(str(k) for k in services.keys())
     vars_ctx = {"APP_SLUG": slug, **env_map}
+
+    # Volume sources per service ("data/postgres", ...), so preparing one service's
+    # storage never re-owns another service's nested storage (e.g. app ./data vs.
+    # Postgres ./data/postgres).
+    volume_sources_by_service: dict[str, list[str]] = {}
+    for _svc_name, _svc_cfg in services.items():
+        _srcs: list[str] = []
+        if isinstance(_svc_cfg, dict) and isinstance(_svc_cfg.get("volumes"), list):
+            for _vol in _svc_cfg["volumes"]:
+                if isinstance(_vol, str) and _vol.startswith("./") and ":" in _vol:
+                    _srcs.append(os.path.normpath(_vol.split(":", 1)[0][2:]).replace("\\", "/"))
+        volume_sources_by_service[str(_svc_name)] = _srcs
     rendered_services: dict[str, Any] = {}
 
     for svc_name, svc_cfg in services.items():
@@ -2455,6 +2578,8 @@ def validate_and_render_compose(
             svc_cfg.get("mem_limit"), slug, svc_key
         )
         out_svc["pids_limit"] = _validate_pids_limit(svc_cfg.get("pids_limit"), svc_key)
+        if "shm_size" in svc_cfg:
+            out_svc["shm_size"] = _validate_shm_size(svc_cfg["shm_size"], svc_key)
         out_svc["logging"] = _validate_logging(svc_cfg.get("logging"), svc_key)
 
         cap_drop = svc_cfg.get("cap_drop")
@@ -2654,8 +2779,16 @@ def validate_and_render_compose(
                     )
                 rel_src, rest = vol.split(":", 1)
                 if prepare_volumes:
+                    own_rel = os.path.normpath(rel_src[2:]).replace("\\", "/")
+                    nested_other = frozenset(
+                        other
+                        for other_svc, other_srcs in volume_sources_by_service.items()
+                        if other_svc != svc_key
+                        for other in other_srcs
+                        if other != own_rel and other.startswith(own_rel + "/")
+                    )
                     abs_src = _prepare_service_volume_dir(
-                        app_dir, rel_src[2:], out_svc.get("user"), slug
+                        app_dir, rel_src[2:], out_svc.get("user"), slug, nested_other
                     )
                 else:
                     abs_src = _validate_no_symlink_volume_source(
@@ -6516,11 +6649,17 @@ class RuntimeService:
             remaining_budget=remaining_budget,
             skip_rel_prefixes=skip_prefixes,
         )
+        workspace_dir = os.path.join(app_dir, "workspace")
         return {
             "slug": slug,
             "composeIncluded": copied_compose,
             "postgresDump": pg_status,
             "dataFilesCopied": data_files,
+            # The kept ./workspace folder (e.g. T3 Code projects) is deliberately NOT
+            # archived: it is usually large (dependencies, build output) and would blow the
+            # 100 MB download cap. Projects should live in Git; this flag says so explicitly.
+            "workspaceExcluded": os.path.isdir(workspace_dir)
+            and not os.path.islink(workspace_dir),
         }
 
     def _package_staging_dir_to_tar_gz(
@@ -6586,8 +6725,11 @@ class RuntimeService:
                     "Keep a separate copy of your app secrets or re-enter them in the dashboard.\n\n"
                     "Contents:\n"
                     "- docker-compose.yml & probe.json: container blueprint & health check settings\n"
-                    "- data/: persistent files stored in /app/data\n"
+                    "- data/: the app's kept data folder (/app/data, or the home folder for apps such as T3 Code)\n"
                     "- postgres.sql (if Postgres was running): clean database dump\n\n"
+                    "NOT included: the kept workspace/ folder (projects mounted at /workspace).\n"
+                    "Push those projects to Git or copy them separately before moving or deleting the app.\n"
+                    "A home folder can hold app sign-ins and tool settings: keep this archive private.\n\n"
                     "To restore a Postgres dump into a running Postgres companion:\n"
                     f"  docker compose -p vpsagent-{slug} exec -T postgres sh -c 'psql -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\"' < postgres.sql\n"
                 )
@@ -7867,8 +8009,13 @@ class RuntimeService:
         timeout: float,
         cwd: str | None = None,
         max_bytes: int = MAX_COMMAND_OUTPUT_BYTES,
+        redact: bool = True,
     ) -> tuple[int, str, str, bool]:
-        """Run a subprocess in its own process group, streaming output with a hard memory cap."""
+        """
+        Run a subprocess in its own process group, streaming output with a hard memory cap.
+        Output is redacted unless `redact=False`, which only fixed-argv operations that parse
+        the output themselves and never return it raw (e.g. `t3_pair`) may use.
+        """
         buf_cap = max_bytes + 4096
         try:
             proc = subprocess.Popen(
@@ -7942,6 +8089,16 @@ class RuntimeService:
         t_err.join(timeout=2)
         raw_out = b"".join(out_chunks).decode("utf-8", errors="replace")
         raw_err = b"".join(err_chunks).decode("utf-8", errors="replace")
+        if not redact:
+            return (
+                int(proc.returncode or 0),
+                raw_out[:max_bytes],
+                raw_err[:max_bytes],
+                len(raw_out) > max_bytes
+                or len(raw_err) > max_bytes
+                or trunc_flags[0]
+                or trunc_flags[1],
+            )
         stdout, out_trunc = self._truncate_redacted_output(raw_out, max_bytes=max_bytes)
         stderr, err_trunc = self._truncate_redacted_output(raw_err, max_bytes=max_bytes)
         return (
@@ -8023,6 +8180,72 @@ class RuntimeService:
                     "durationMs": elapsed_ms,
                     "truncated": truncated,
                 }
+
+    def t3_pair(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """
+        Owner-only T3 Code pairing: runs the FIXED argv
+        `t3 pair --base-dir /home/dev/.t3 --ttl <N>m --label "VPSAgent dashboard"` in the
+        app container (no shell, no caller-supplied command) and returns only the parsed
+        pairing URL, code and expiry. Raw output is never returned or logged, and generic
+        exec redaction is unchanged. The Control API only calls this for t3-code apps from
+        the owner's dashboard session (never from MCP).
+        """
+        slug = validate_slug(payload.get("slug"))
+        raw_ttl = payload.get("ttlMinutes", 15)
+        if (
+            isinstance(raw_ttl, bool)
+            or not isinstance(raw_ttl, int)
+            or raw_ttl < 1
+            or raw_ttl > T3_PAIR_MAX_TTL_MINUTES
+        ):
+            raise BridgeRequestError(
+                400,
+                f"Field 'ttlMinutes' must be an integer between 1 and {T3_PAIR_MAX_TTL_MINUTES}.",
+            )
+        with self._lock_for(slug):
+            app_dir = resolve_scoped_app_dir(self.apps_root, slug)
+            with self._validated_compose_context(app_dir, slug) as (
+                compose_path,
+                project_dir,
+            ):
+                base = self._compose_cmd_base(slug, project_dir, compose_path)
+                rc, stdout, stderr, _truncated = self._run_cmd_bounded(
+                    [
+                        self.docker_bin,
+                        *base,
+                        "exec",
+                        "-T",
+                        "app",
+                        "t3",
+                        "pair",
+                        "--base-dir",
+                        T3_PAIR_BASE_DIR,
+                        "--ttl",
+                        f"{raw_ttl}m",
+                        "--label",
+                        "VPSAgent dashboard",
+                    ],
+                    label="T3 pairing",
+                    timeout=T3_PAIR_TIMEOUT_S,
+                    max_bytes=65536,
+                    redact=False,
+                )
+        parsed = parse_t3_pair_output(f"{stdout}\n{stderr}")
+        if rc != 0 or parsed is None:
+            raise BridgeRequestError(
+                502,
+                f'T3 Code in "{slug}" did not return a pairing link (exit {rc}). Is the app running the t3-code template?',
+            )
+        expires_at = (
+            (datetime.now(timezone.utc) + timedelta(minutes=raw_ttl))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        return {
+            "pairingUrl": parsed["pairingUrl"],
+            "token": parsed["token"],
+            "expiresAt": expires_at,
+        }
 
     def _require_host_admin(self, action_label: str) -> None:
         if not self.enable_host_admin:
@@ -12141,6 +12364,8 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, service.check_readiness(payload))
                 elif self.path == "/v1/apps/exec":
                     self._send_json(200, service.exec_in_app(payload))
+                elif self.path == "/v1/apps/t3-pair":
+                    self._send_json(200, service.t3_pair(payload))
                 elif self.path == "/v1/host/exec":
                     self._send_json(200, service.host_exec(payload))
                 elif self.path == "/v1/host/files/list":

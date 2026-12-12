@@ -4,7 +4,9 @@ import { z } from "zod";
 import {
   type Actor,
   type AppRecord,
+  type AppRuntimeOptions,
   AppSourceTypeSchema,
+  AppTemplateIdSchema,
   type CompanionService,
   CompanionServiceSchema,
   type DeploymentRecord,
@@ -20,14 +22,19 @@ import {
   type RuntimeManageServiceResult,
   RuntimeServiceActionSchema,
   type RuntimeWriteFileResult,
+  applyAppTemplate,
+  blueprintRuntimeFields,
   buildPreviewSlug,
   clampPreviewTtlHours,
   computePreviewExpiryIso,
   extractBuildTimePublicEnvVars,
   generateApartmentBlueprint,
+  getAppTemplate,
   isBuildTimePublicEnvKey,
   isGithubHttpsRepoUrl,
+  normalizeAppRuntimeOptions,
   parseGithubRepoOwnerAndName,
+  T3_CODE_VERSION_FILE,
   redactSecrets,
   resolveScopedAppDir,
   scrubAppCommandResult,
@@ -133,7 +140,9 @@ export const PromotePreviewInputSchema = z.object({
 });
 export type PromotePreviewInput = z.input<typeof PromotePreviewInputSchema>;
 
-export const DeployAppInputSchema = z.object({
+const DeployAppBaseSchema = z.object({
+  /** Built-in preset (e.g. "t3-code"); fills in a full Git deploy recipe. */
+  template: AppTemplateIdSchema.optional(),
   slug: z.string().min(2).max(48),
   name: z.string().trim().min(1).max(100),
   sourceType: AppSourceTypeSchema,
@@ -153,8 +162,97 @@ export const DeployAppInputSchema = z.object({
   envVars: z.record(z.string(), z.string()).default({}),
   envSecretFlags: z.record(z.string(), z.boolean()).optional(),
   createOnly: z.boolean().optional(),
+  /** Numeric non-root "uid" or "uid:gid" the app runs as (e.g. "1000:1000"). */
+  runAsUser: z.string().min(1).max(23).nullable().optional(),
+  /** Where the kept ./data folder is mounted: /app/data (default), /data or /home/<name>. */
+  dataMountTarget: z.string().min(1).max(64).nullable().optional(),
+  /** Also keep a ./workspace folder mounted at /workspace. */
+  mountWorkspace: z.boolean().optional(),
+  /** Max processes in the app container (64-4096, default 512). */
+  pidsLimit: z.number().int().nullable().optional(),
+  /** Shared memory (/dev/shm) in MB for e.g. headless Chrome (16-1024, default Docker's 64). */
+  shmSizeMb: z.number().int().nullable().optional(),
 });
-export type DeployAppInput = z.input<typeof DeployAppInputSchema>;
+
+/** Deploy input; `{ template: "t3-code", slug }` is expanded into a full Git recipe first. */
+export const DeployAppInputSchema = z.preprocess((raw, ctx) => {
+  try {
+    return applyAppTemplate(raw);
+  } catch (err) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["template"],
+      message: err instanceof Error ? err.message : String(err),
+    });
+    return raw;
+  }
+}, DeployAppBaseSchema);
+export type DeployAppInput = Omit<
+  z.input<typeof DeployAppBaseSchema>,
+  "sourceType" | "name"
+> & {
+  sourceType?: z.input<typeof DeployAppBaseSchema>["sourceType"];
+  name?: string;
+};
+
+/**
+ * Combines runtime options passed on a deploy with the ones an existing app already has.
+ * Fields left out keep their previous value, so re-deploying never silently moves a kept
+ * home folder or drops a non-root user.
+ */
+/**
+ * True when an app's recipe (source, repo, Dockerfile, port) is still exactly the template's,
+ * so it may keep carrying that template's label.
+ */
+export function recipeMatchesTemplate(
+  template: AppRuntimeOptions["template"],
+  recipe: Pick<
+    AppRecord,
+    "sourceType" | "gitRepoUrl" | "dockerfilePath" | "internalPort"
+  >,
+): boolean {
+  if (!template) return false;
+  const t = getAppTemplate(template);
+  return (
+    recipe.sourceType === "git" &&
+    recipe.gitRepoUrl === t.gitRepoUrl &&
+    recipe.dockerfilePath === t.dockerfilePath &&
+    recipe.internalPort === t.internalPort
+  );
+}
+
+export function resolveDeployRuntimeOptions(
+  input: z.output<typeof DeployAppBaseSchema>,
+  previous: AppRuntimeOptions | null,
+): AppRuntimeOptions {
+  const template = input.template ?? null;
+  const templateDefaults = template
+    ? getAppTemplate(template).runtimeOptions
+    : null;
+  // Saved values (including explicit null resets) win over template defaults unless the
+  // app is being switched onto a different template for the first time.
+  const keepSaved =
+    previous !== null && (template === null || previous.template === template);
+  const pick = <K extends keyof AppRuntimeOptions>(
+    key: K,
+    value: AppRuntimeOptions[K] | undefined,
+  ): AppRuntimeOptions[K] | null => {
+    if (value !== undefined) return value;
+    if (keepSaved) return previous[key] ?? null;
+    if (templateDefaults) return templateDefaults[key] ?? null;
+    return previous?.[key] ?? null;
+  };
+  return normalizeAppRuntimeOptions({
+    // Redeploying a template app as an ordinary app drops the template label, because
+    // the template's fixed fields are no longer guaranteed.
+    template,
+    runAsUser: pick("runAsUser", input.runAsUser),
+    dataMountTarget: pick("dataMountTarget", input.dataMountTarget),
+    mountWorkspace: pick("mountWorkspace", input.mountWorkspace) ?? false,
+    pidsLimit: pick("pidsLimit", input.pidsLimit),
+    shmSizeMb: pick("shmSizeMb", input.shmSizeMb),
+  });
+}
 
 export const InspectGitInputSchema = z.object({
   gitRepoUrl: z.string().min(1).max(500),
@@ -190,6 +288,10 @@ export const UpdateAppSettingsInputSchema = z.object({
   dockerfilePath: z.string().min(1).max(200).optional(),
   gitCredentialId: z.string().trim().min(1).max(64).nullable().optional(),
   companions: z.array(CompanionServiceSchema).optional(),
+  /** Max processes (64-4096); null resets to the default 512. */
+  pidsLimit: z.number().int().nullable().optional(),
+  /** Shared memory in MB (16-1024); null resets to Docker's default. */
+  shmSizeMb: z.number().int().nullable().optional(),
 });
 export type UpdateAppSettingsInput = z.input<typeof UpdateAppSettingsInputSchema>;
 
@@ -259,6 +361,8 @@ export interface AppExecutorOptions {
   readinessTimeoutSeconds?: number | undefined;
   readinessPollIntervalMs?: number | undefined;
   buildTimeoutSeconds?: number | undefined;
+  /** Build timeout for built-in templates with big toolchains (default 600s, never below buildTimeoutSeconds). */
+  templateBuildTimeoutSeconds?: number | undefined;
   githubApiBaseUrl?: string | undefined;
   githubFetchFn?: typeof fetch | undefined;
   notifier?: NotificationService | undefined;
@@ -318,6 +422,7 @@ export class AppExecutor {
   private readonly readinessTimeoutSeconds: number;
   private readonly readinessPollIntervalMs: number;
   private readonly buildTimeoutSeconds: number;
+  private readonly templateBuildTimeoutSeconds: number;
   private readonly githubApiBaseUrl: string | undefined;
   private readonly githubFetchFn: typeof fetch | undefined;
   private readonly notifier: NotificationService | undefined;
@@ -334,11 +439,102 @@ export class AppExecutor {
     this.readinessTimeoutSeconds = options.readinessTimeoutSeconds ?? 15;
     this.readinessPollIntervalMs = options.readinessPollIntervalMs ?? 500;
     this.buildTimeoutSeconds = options.buildTimeoutSeconds ?? 300;
+    this.templateBuildTimeoutSeconds = Math.max(
+      this.buildTimeoutSeconds,
+      options.templateBuildTimeoutSeconds ?? 600,
+    );
     this.githubApiBaseUrl = options.githubApiBaseUrl;
     this.githubFetchFn = options.githubFetchFn;
     this.notifier = options.notifier;
     this.onIntentionalStop = options.onIntentionalStop;
     this.onAppStarted = options.onAppStarted;
+  }
+
+  /**
+   * Best-effort: restores an app's previous runtime options and rewrites its compose file
+   * with them after a failed deploy. Folder ownership already changed on disk is kept
+   * (it only affects the app's own kept folders).
+   */
+  private restoreRuntimeOptionsAfterFailedDeploy(
+    slug: string,
+    previous: AppRuntimeOptions,
+  ): void {
+    try {
+      const app = this.store.getApp(slug);
+      if (!app) return;
+      // Only the runtime fields are rolled back; the recipe saved by the failed deploy
+      // stays. Keep the template label only if that recipe is still the template's.
+      const restoredOptions: AppRuntimeOptions = {
+        ...previous,
+        template: recipeMatchesTemplate(previous.template, app)
+          ? previous.template
+          : null,
+      };
+      const current = this.store.updateAppRuntimeOptions(slug, restoredOptions);
+      if (!current) return;
+      const env = this.store.getAppEnvMapForRuntime(slug);
+      const userEnv = { ...env };
+      delete userEnv.APP_SLUG;
+      delete userEnv.APP_PORT;
+      const restored = generateApartmentBlueprint({
+        slug,
+        sourceType: current.sourceType,
+        image: current.sourceType === "image" ? current.image : null,
+        gitRepoUrl: current.gitRepoUrl,
+        gitBranch: current.gitBranch,
+        dockerfilePath: current.dockerfilePath,
+        internalPort: current.internalPort,
+        probeHttp: current.probeHttp,
+        probePath: current.probePath,
+        cpuLimit: current.cpuLimit,
+        memoryLimitMb: current.memoryLimitMb,
+        companions: current.companions,
+        envVars: userEnv,
+        ...blueprintRuntimeFields(restoredOptions),
+        companionSecrets: {
+          ...(env.POSTGRES_PASSWORD
+            ? { postgresPassword: env.POSTGRES_PASSWORD }
+            : {}),
+          ...(env.REDIS_PASSWORD ? { redisPassword: env.REDIS_PASSWORD } : {}),
+        },
+      });
+      writeApartmentBlueprint(this.appsRoot, restored);
+    } catch {
+      // Best-effort: the deploy error is what the caller needs to see.
+    }
+  }
+
+  /**
+   * For template apps, reads the tool version the image recorded at build time so a
+   * finished deploy/rebuild says which T3 Code version is actually installed.
+   * Returns "" for ordinary apps or when the version cannot be read.
+   */
+  private async templateVersionNote(
+    slug: string,
+    options: AppRuntimeOptions | null | undefined,
+  ): Promise<string> {
+    if (options?.template !== "t3-code") return "";
+    try {
+      const res = await this.bridge.execInApp({
+        slug,
+        command: `cat ${T3_CODE_VERSION_FILE}`,
+        timeoutSeconds: 15,
+      });
+      const version = res.stdout.trim().split("\n")[0]?.trim() ?? "";
+      if (res.exitCode !== 0 || !/^[0-9A-Za-z.+-]{1,64}$/.test(version)) {
+        return "";
+      }
+      return ` Installed T3 Code CLI version: ${version}.`;
+    } catch {
+      return "";
+    }
+  }
+
+  /** Built-in templates (big toolchains) get a longer image build window. */
+  private buildTimeoutFor(options: AppRuntimeOptions | null | undefined): number {
+    return options?.template
+      ? this.templateBuildTimeoutSeconds
+      : this.buildTimeoutSeconds;
   }
 
   private acquireSlugLock(slug: string): () => void {
@@ -839,6 +1035,33 @@ export class AppExecutor {
       // while allowing unchanged legacy aliases to keep existing apps maintainable.
       assertSafeNewCompanionEnvKeys(input.companions, existing?.companions ?? []);
 
+      // Optional runtime knobs: values passed now win, otherwise keep what this app had.
+      let runtimeOptions: AppRuntimeOptions;
+      try {
+        runtimeOptions = resolveDeployRuntimeOptions(
+          input,
+          existing?.runtimeOptions ?? null,
+        );
+      } catch (err) {
+        throw new RuntimeBridgeError(
+          400,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+      const runtimeFields = blueprintRuntimeFields(runtimeOptions);
+      const buildTimeoutSeconds = this.buildTimeoutFor(runtimeOptions);
+      const runtimeOptionsChanged =
+        existing !== null &&
+        JSON.stringify(runtimeOptions) !== JSON.stringify(existing.runtimeOptions);
+
+      // A private-by-default template must not silently stay public on an old route.
+      if (input.template && existing?.domain && !safeDomain) {
+        throw new RuntimeBridgeError(
+          409,
+          `App "${slug}" is still public at https://${existing.domain}. The ${input.template} template is private by default: remove the address first (set_app_domain with domain null), or pass domain "${existing.domain}" to keep it public on purpose.`,
+        );
+      }
+
       // Validate the full blueprint AND the 64 KiB .env size cap BEFORE mutating SQLite or disk!
       const blueprint = generateApartmentBlueprint({
         slug,
@@ -854,6 +1077,7 @@ export class AppExecutor {
         memoryLimitMb: input.memoryLimitMb,
         companions: input.companions,
         envVars: mergedUserEnv,
+        ...runtimeFields,
         companionSecrets: {
           ...(existingEnv.POSTGRES_PASSWORD
             ? { postgresPassword: existingEnv.POSTGRES_PASSWORD }
@@ -908,6 +1132,7 @@ export class AppExecutor {
           input.sourceType === "git"
             ? (explicitCredentialId ?? existing?.gitCredentialId ?? null)
             : null,
+        runtimeOptions,
       });
 
       const envToStore = Object.entries(blueprint.envVars).map(
@@ -991,7 +1216,7 @@ export class AppExecutor {
                     allowAutoDetect:
                       safeDockerfile === "Dockerfile" ||
                       safeDockerfile === "auto",
-                    timeoutSeconds: this.buildTimeoutSeconds,
+                    timeoutSeconds: buildTimeoutSeconds,
                     previousMode,
                     ...(Object.keys(buildArgs).length > 0 ? { buildArgs } : {}),
                   }),
@@ -1020,6 +1245,7 @@ export class AppExecutor {
                 memoryLimitMb: input.memoryLimitMb,
                 companions: input.companions,
                 envVars: mergedUserEnv,
+                ...runtimeFields,
                 companionSecrets: {
                   ...(blueprint.envVars.POSTGRES_PASSWORD
                     ? { postgresPassword: blueprint.envVars.POSTGRES_PASSWORD }
@@ -1120,12 +1346,15 @@ export class AppExecutor {
 
           this.onAppStarted?.(slug);
           const running = this.store.updateAppStatus(slug, "running")!;
+          const versionNote = await this.templateVersionNote(slug, runtimeOptions);
           const succeededDeployment = this.store.updateDeployment(deployment.id, {
             status: "succeeded",
             domain: running.domain,
-            phaseDetail: running.domain
-              ? `App is live at https://${running.domain}`
-              : "App is running safely inside its Locked Apartment.",
+            phaseDetail: `${
+              running.domain
+                ? `App is live at https://${running.domain}`
+                : "App is running safely inside its Locked Apartment."
+            }${versionNote}`,
             buildLogs,
             error: null,
           })!;
@@ -1173,6 +1402,14 @@ export class AppExecutor {
             }
             this.store.deleteApp(slug);
           } else {
+            if (runtimeOptionsChanged) {
+              // Do not leave an untested user / kept-folder layout as the app's current
+              // settings: put back the previous ones and the matching compose file.
+              this.restoreRuntimeOptionsAfterFailedDeploy(
+                slug,
+                existing.runtimeOptions,
+              );
+            }
             this.store.updateAppStatus(slug, "error");
           }
           this.store.recordAudit({
@@ -1248,7 +1485,11 @@ export class AppExecutor {
   }> {
     const res = await this.startDeployApp(rawInput, actor, {
       actorTokenId: actorTokenId ?? null,
-      waitMs: (this.buildTimeoutSeconds + this.readinessTimeoutSeconds + 60) * 1000,
+      waitMs:
+        (Math.max(this.buildTimeoutSeconds, this.templateBuildTimeoutSeconds) +
+          this.readinessTimeoutSeconds +
+          60) *
+        1000,
       throwOnImmediateFailure: true,
     });
     if (!res.app) {
@@ -1365,7 +1606,9 @@ export class AppExecutor {
                     allowAutoDetect:
                       existing.dockerfilePath === "Dockerfile" ||
                       existing.dockerfilePath === "auto",
-                    timeoutSeconds: this.buildTimeoutSeconds,
+                    timeoutSeconds: this.buildTimeoutFor(
+                      existing.runtimeOptions,
+                    ),
                     previousMode,
                     ...(Object.keys(buildArgs).length > 0 ? { buildArgs } : {}),
                   }),
@@ -1417,6 +1660,7 @@ export class AppExecutor {
             memoryLimitMb: existing.memoryLimitMb,
             companions: existing.companions,
             envVars: userEnv,
+            ...blueprintRuntimeFields(existing.runtimeOptions),
             companionSecrets: {
               ...(currentEnv.POSTGRES_PASSWORD
                 ? { postgresPassword: currentEnv.POSTGRES_PASSWORD }
@@ -1456,11 +1700,17 @@ export class AppExecutor {
           }
           this.onAppStarted?.(slug);
           const updated = this.store.updateAppStatus(slug, "running")!;
+          const versionNote = await this.templateVersionNote(
+            slug,
+            existing.runtimeOptions,
+          );
           const succeededDeployment = this.store.updateDeployment(deployment.id, {
             status: "succeeded",
-            phaseDetail: updated.domain
-              ? `Rebuild live at https://${updated.domain}`
-              : "Rebuild finished and app is healthy.",
+            phaseDetail: `${
+              updated.domain
+                ? `Rebuild live at https://${updated.domain}`
+                : "Rebuild finished and app is healthy."
+            }${versionNote}`,
             buildLogs,
             error: null,
           })!;
@@ -1504,6 +1754,7 @@ export class AppExecutor {
                   memoryLimitMb: existing.memoryLimitMb,
                   companions: existing.companions,
                   envVars: priorUserEnv,
+                  ...blueprintRuntimeFields(existing.runtimeOptions),
                   companionSecrets: {
                     ...(priorEnv.POSTGRES_PASSWORD
                       ? { postgresPassword: priorEnv.POSTGRES_PASSWORD }
@@ -1618,7 +1869,11 @@ export class AppExecutor {
   ): Promise<AppRecord> {
     const res = await this.startRebuildApp(slugRaw, actor, {
       actorTokenId: actorTokenId ?? null,
-      waitMs: (this.buildTimeoutSeconds + this.readinessTimeoutSeconds + 60) * 1000,
+      waitMs:
+        (Math.max(this.buildTimeoutSeconds, this.templateBuildTimeoutSeconds) +
+          this.readinessTimeoutSeconds +
+          60) *
+        1000,
       throwOnImmediateFailure: true,
       ...(options?.branchOverride !== undefined
         ? { branchOverride: options.branchOverride }
@@ -1708,6 +1963,7 @@ export class AppExecutor {
         memoryLimitMb: existing.memoryLimitMb,
         companions: existing.companions,
         envVars: userEnv,
+        ...blueprintRuntimeFields(existing.runtimeOptions),
         companionSecrets: {
           ...(candidateEnv.POSTGRES_PASSWORD
             ? { postgresPassword: candidateEnv.POSTGRES_PASSWORD }
@@ -1883,6 +2139,22 @@ export class AppExecutor {
         );
       }
 
+      const currentTemplate = current.runtimeOptions.template;
+      if (currentTemplate) {
+        const tmpl = getAppTemplate(currentTemplate);
+        if (
+          (input.internalPort !== undefined &&
+            input.internalPort !== tmpl.internalPort) ||
+          (input.dockerfilePath !== undefined &&
+            input.dockerfilePath !== tmpl.dockerfilePath)
+        ) {
+          throw new RuntimeBridgeError(
+            400,
+            `App "${slug}" was created from the ${currentTemplate} template, so its port and Dockerfile are fixed. Redeploy it as an ordinary app to change them.`,
+          );
+        }
+      }
+
       const nextName = input.name ?? current.name;
       const nextCpuLimit = input.cpuLimit ?? current.cpuLimit;
       const nextMemoryLimitMb = input.memoryLimitMb ?? current.memoryLimitMb;
@@ -1924,6 +2196,19 @@ export class AppExecutor {
 
       const nextCompanions = input.companions ?? current.companions;
       assertSafeNewCompanionEnvKeys(nextCompanions, current.companions);
+      let nextRuntimeOptions: AppRuntimeOptions;
+      try {
+        nextRuntimeOptions = normalizeAppRuntimeOptions({
+          ...current.runtimeOptions,
+          ...(input.pidsLimit !== undefined ? { pidsLimit: input.pidsLimit } : {}),
+          ...(input.shmSizeMb !== undefined ? { shmSizeMb: input.shmSizeMb } : {}),
+        });
+      } catch (err) {
+        throw new RuntimeBridgeError(
+          400,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
       const currentEnv = this.store.getAppEnvMapForRuntime(slug);
       const userEnv = { ...currentEnv };
       delete userEnv.APP_SLUG;
@@ -1949,6 +2234,7 @@ export class AppExecutor {
         memoryLimitMb: nextMemoryLimitMb,
         companions: nextCompanions,
         envVars: userEnv,
+        ...blueprintRuntimeFields(nextRuntimeOptions),
         companionSecrets: {
           ...(currentEnv.POSTGRES_PASSWORD
             ? { postgresPassword: currentEnv.POSTGRES_PASSWORD }
@@ -1980,7 +2266,9 @@ export class AppExecutor {
         nextInternalPort !== current.internalPort ||
         nextCpuLimit !== current.cpuLimit ||
         nextMemoryLimitMb !== current.memoryLimitMb ||
-        JSON.stringify(nextCompanions) !== JSON.stringify(current.companions);
+        JSON.stringify(nextCompanions) !== JSON.stringify(current.companions) ||
+        JSON.stringify(nextRuntimeOptions) !==
+          JSON.stringify(current.runtimeOptions);
       const probeChanged =
         nextProbeHttp !== current.probeHttp ||
         nextProbePath !== current.probePath;
@@ -2090,6 +2378,7 @@ export class AppExecutor {
         memoryLimitMb: nextMemoryLimitMb,
         companions: blueprint.companions,
         gitCredentialId: nextGitCredentialId,
+        runtimeOptions: nextRuntimeOptions,
       });
       if (nextStatus === "running") {
         this.onAppStarted?.(slug);
@@ -2247,6 +2536,7 @@ export class AppExecutor {
             memoryLimitMb: current.memoryLimitMb,
             companions: current.companions,
             envVars: userEnv,
+            ...blueprintRuntimeFields(current.runtimeOptions),
             companionSecrets: {
               ...(currentEnv.POSTGRES_PASSWORD
                 ? { postgresPassword: currentEnv.POSTGRES_PASSWORD }
@@ -2598,6 +2888,8 @@ export class AppExecutor {
         previewOfSlug: parent.slug,
         previewBranch: safeBranch,
         previewExpiresAt: expiresAt,
+        // Previews run with the same user, kept folders and limits as their parent app.
+        runtimeOptions: parent.runtimeOptions,
       });
     } else {
       this.store.updatePreviewMetadata(previewSlug, {
@@ -2626,6 +2918,11 @@ export class AppExecutor {
 
     const deployed = await this.deployApp(
       {
+        // Previews of a template app stay template apps (label, build window, pairing).
+        ...(parent.runtimeOptions.template &&
+        recipeMatchesTemplate(parent.runtimeOptions.template, parent)
+          ? { template: parent.runtimeOptions.template }
+          : {}),
         slug: previewSlug,
         name: previewName,
         sourceType: "git",
@@ -2875,6 +3172,60 @@ export class AppExecutor {
       riskLevel: "medium",
     });
     return result;
+  }
+
+  /**
+   * Owner-only (dashboard session): mints a short-lived T3 Code pairing link inside a
+   * t3-code app. The link contains a one-time credential, so it is returned only to the
+   * owner's dashboard and is never written to the audit log or sent over MCP.
+   */
+  async createT3PairingLink(
+    slugRaw: string,
+    options?: { ttlMinutes?: number },
+  ): Promise<{
+    pairingUrl: string;
+    token: string;
+    expiresAt: string;
+    expiresInMinutes: number;
+  }> {
+    const slug = validateAppSlug(slugRaw);
+    const app = this.store.getApp(slug);
+    if (!app) {
+      throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
+    }
+    if (app.runtimeOptions.template !== "t3-code") {
+      throw new RuntimeBridgeError(
+        400,
+        `App "${slug}" is not a T3 Code app, so it has no pairing links.`,
+      );
+    }
+    if (app.status !== "running") {
+      throw new RuntimeBridgeError(
+        409,
+        `App "${slug}" must be running to create a pairing link (it is ${app.status}).`,
+      );
+    }
+    if (!this.bridge.createT3PairingLink) {
+      throw new RuntimeBridgeError(
+        501,
+        "The host Runtime Bridge is too old to create T3 pairing links. Update VPSAgent and restart vpsagent-runtime.",
+      );
+    }
+    const ttlMinutes = Math.min(
+      Math.max(Math.trunc(options?.ttlMinutes ?? 15), 1),
+      60,
+    );
+    // Dedicated fixed-argv bridge operation: generic exec output stays redacted.
+    const link = await this.bridge.createT3PairingLink(slug, ttlMinutes);
+    this.store.recordAudit({
+      actor: "user",
+      actorTokenId: null,
+      action: "t3_pairing_link",
+      targetSlug: slug,
+      summary: `Created a ${ttlMinutes}-minute T3 Code pairing link for "${slug}" (shown once in the dashboard)`,
+      riskLevel: "medium",
+    });
+    return { ...link, expiresInMinutes: ttlMinutes };
   }
 
   async runHostCommand(

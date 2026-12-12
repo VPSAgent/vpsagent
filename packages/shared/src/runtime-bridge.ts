@@ -575,6 +575,39 @@ export interface RuntimeExecInAppInput {
   timeoutSeconds?: number | undefined;
 }
 
+export interface RuntimeT3PairingLink {
+  pairingUrl: string;
+  token: string;
+  expiresAt: string;
+}
+
+const REDACTION_PLACEHOLDER_PATTERN = /\[REDACTED/i;
+const T3_PAIRING_TOKEN_PATTERN = /^[A-Za-z0-9._~+/=-]{8,512}$/;
+
+/** Validates a bridge pairing result; rejects redaction placeholders and malformed links. */
+export function validateT3PairingLink(raw: unknown): RuntimeT3PairingLink {
+  const parsed = z
+    .object({
+      pairingUrl: z.string().min(1).max(2048),
+      token: z.string().min(1).max(512),
+      expiresAt: z.string().min(1).max(64),
+    })
+    .parse(raw);
+  if (
+    REDACTION_PLACEHOLDER_PATTERN.test(parsed.pairingUrl) ||
+    REDACTION_PLACEHOLDER_PATTERN.test(parsed.token) ||
+    !T3_PAIRING_TOKEN_PATTERN.test(parsed.token) ||
+    !/^https?:\/\//i.test(parsed.pairingUrl) ||
+    !parsed.pairingUrl.endsWith(`#token=${parsed.token}`)
+  ) {
+    throw new RuntimeBridgeError(
+      502,
+      "T3 Code returned an unusable pairing link. Please try again.",
+    );
+  }
+  return parsed;
+}
+
 export interface RuntimeHostCommandInput {
   command: string;
   cwd?: string | undefined;
@@ -708,6 +741,14 @@ export interface RuntimeBridge {
     options: RuntimeReadinessOptions,
   ): Promise<RuntimeReadinessResult>;
   execInApp(input: RuntimeExecInAppInput): Promise<RuntimeCommandResult>;
+  /**
+   * Owner-only: runs the bridge's fixed `t3 pair` operation in a t3-code app and returns the
+   * parsed pairing link. Never call this from MCP, and never log or store its result.
+   */
+  createT3PairingLink?(
+    slug: string,
+    ttlMinutes: number,
+  ): Promise<RuntimeT3PairingLink>;
   runHostCommand(input: RuntimeHostCommandInput): Promise<RuntimeCommandResult>;
   listHostFiles(input: RuntimeListFilesInput): Promise<RuntimeListFilesResult>;
   readHostFile(input: RuntimeReadFileInput): Promise<RuntimeReadFileResult>;
@@ -1285,6 +1326,23 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       stdout: redactSecrets(parsed.stdout),
       stderr: redactSecrets(parsed.stderr),
     };
+  }
+
+  async createT3PairingLink(
+    slug: string,
+    ttlMinutes: number,
+  ): Promise<RuntimeT3PairingLink> {
+    const safeSlug = validateAppSlug(slug);
+    const ttl = z.number().int().min(1).max(60).parse(ttlMinutes);
+    // Deliberately NOT passed through redactSecrets: the result is a structured, validated
+    // pairing credential for the owner's dashboard only (see RuntimeBridge docs).
+    const raw = await this.requestJson(
+      "POST",
+      "/v1/apps/t3-pair",
+      { slug: safeSlug, ttlMinutes: ttl },
+      75_000,
+    );
+    return validateT3PairingLink(raw);
   }
 
   async runHostCommand(

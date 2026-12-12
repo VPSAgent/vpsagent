@@ -1,0 +1,2 @@
+# Template files run inside Linux containers: always keep Unix line endings.
+templates/** text eol=lf
