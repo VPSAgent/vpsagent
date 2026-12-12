@@ -1,58 +1,74 @@
 @import "tailwindcss";
 
-/* Design tokens. Strictly black and white; brightness carries meaning. */
+/*
+ * VPSAgent Design Tokens
+ * Grounded dark charcoal surfaces with purposeful semantic accents:
+ * mint (#65e6b1) for healthy/CPU/active, sky (#80aeff) for memory/focus,
+ * silver (#bdc1ce) for disk, amber (#f6bc68) for approvals/warnings,
+ * coral (#ff7a84) for errors/destructive states.
+ */
 @theme {
   --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-brand: "Saira Semi Condensed", "Arial Narrow", sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  --radius-sm: 3px;
-  --radius: 4px;
-  --radius-md: 4px;
-  --radius-lg: 6px;
-  --radius-xl: 6px;
-  --radius-2xl: 8px;
+  --radius-sm: 5px;
+  --radius: 7px;
+  --radius-md: 7px;
+  --radius-lg: 10px;
+  --radius-xl: 12px;
+  --radius-2xl: 14px;
 
-  /* Brand: white on black (#0B0B0B / #FFFFFF), neutral greys between. */
-  --color-canvas: #0b0b0b;
-  --color-surface: #121212;
-  --color-surface-2: #1a1a1a;
-  --color-well: #070707;
-  --color-line: #232323;
-  --color-line-strong: #363636;
+  /* Core surfaces */
+  --color-canvas: #0d0e10;
+  --color-nav: #111214;
+  --color-surface: #151619;
+  --color-surface-2: #202226;
+  --color-well: #0e0f11;
+  --color-line: #2a2c30;
+  --color-rule: #27292d;
+  --color-line-strong: #393b40;
   --color-fill: rgb(255 255 255 / 0.06);
 
-  --color-fg: #f2f2f2;
-  --color-fg-2: #cfcfcf;
-  --color-muted: #999999;
-  --color-subtle: #737373;
-  --color-faint: #525252;
+  /* Text hierarchy */
+  --color-fg: #f5f6f8;
+  --color-fg-2: #c5c8cf;
+  --color-muted: #999fa9;
+  --color-subtle: #7c828d;
+  --color-faint: #585d66;
 
-  --color-primary: #ffffff;
-  --color-primary-hover: #e6e6e6;
-  --color-on-primary: #0b0b0b;
+  /* Primary actions */
+  --color-primary: #f4f5f7;
+  --color-primary-hover: #dfe2e8;
+  --color-on-primary: #141517;
 
-  /*
-   * Status is greyscale too: the louder something is, the more it needs you.
-   * ok = quiet grey, warn = bright, bad = full white with a strong outline.
-   */
-  --color-ok: #8c8c8c;
-  --color-ok-soft: rgb(255 255 255 / 0.04);
-  --color-ok-line: rgb(255 255 255 / 0.16);
+  /* Semantic telemetry & status accents */
+  --color-cpu: #65e6b1;
+  --color-ram: #80aeff;
+  --color-disk: #bdc1ce;
 
-  --color-warn: #e0e0e0;
-  --color-warn-strong: #ffffff;
-  --color-warn-soft: rgb(255 255 255 / 0.05);
-  --color-warn-line: rgb(255 255 255 / 0.3);
-  --color-on-warn: #0b0b0b;
+  --color-ok: #65e6b1;
+  --color-ok-soft: #162b23;
+  --color-ok-line: #294138;
 
-  --color-bad: #ffffff;
-  --color-bad-soft: rgb(255 255 255 / 0.08);
-  --color-bad-line: rgb(255 255 255 / 0.55);
+  --color-warn: #f6bc68;
+  --color-warn-strong: #f6bc68;
+  --color-warn-soft: #211e19;
+  --color-warn-line: #50412c;
+  --color-on-warn: #141517;
 
-  --color-info: #b3b3b3;
-  --color-info-soft: rgb(255 255 255 / 0.05);
-  --color-info-line: rgb(255 255 255 / 0.2);
+  --color-bad: #ff7a84;
+  --color-bad-soft: rgb(255 122 132 / 0.1);
+  --color-bad-line: rgb(255 122 132 / 0.38);
+
+  --color-info: #80aeff;
+  --color-info-soft: rgb(128 174 255 / 0.12);
+  --color-info-line: rgb(128 174 255 / 0.3);
+}
+
+:root {
+  --ease-ui: cubic-bezier(0.2, 0.8, 0.3, 1);
+  --gutter: clamp(20px, 3.2vw, 48px);
 }
 
 @layer base {
@@ -62,13 +78,16 @@
 
   body {
     font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.45;
+    font-variant-numeric: tabular-nums;
     background-color: var(--color-canvas);
     color: var(--color-fg);
     -webkit-font-smoothing: antialiased;
   }
 
   ::selection {
-    background-color: rgb(255 255 255 / 0.22);
+    background-color: rgb(128 174 255 / 0.25);
   }
 
   code,
@@ -79,7 +98,7 @@
   }
 
   :focus-visible {
-    outline: 2px solid var(--color-fg-2);
+    outline: 2px solid var(--color-ram);
     outline-offset: 2px;
   }
 }
@@ -94,7 +113,7 @@
  */
 .cv-auto {
   content-visibility: auto;
-  contain-intrinsic-size: auto 48px;
+  contain-intrinsic-size: auto 64px;
 }
 
 @layer components {
@@ -107,6 +126,7 @@
   .surface-panel {
     background-color: var(--color-surface);
     border: 1px solid var(--color-line);
+    border-radius: 12px;
   }
 
   .surface-well {
@@ -116,14 +136,19 @@
 
   .btn-press {
     transition:
-      background-color 120ms ease,
-      border-color 120ms ease,
-      color 120ms ease,
-      opacity 120ms ease;
+      background-color 140ms ease,
+      border-color 140ms ease,
+      color 140ms ease,
+      opacity 140ms ease,
+      transform 140ms var(--ease-ui);
+  }
+
+  .btn-press:active:not(:disabled) {
+    transform: scale(0.985);
   }
 
   .row-interactive {
-    transition: background-color 120ms ease;
+    transition: background-color 140ms ease;
   }
 
   @media (hover: hover) and (pointer: fine) {
@@ -137,7 +162,7 @@
     text-decoration-line: underline;
     text-decoration-color: var(--color-line-strong);
     text-underline-offset: 3px;
-    transition: text-decoration-color 120ms ease;
+    transition: text-decoration-color 140ms ease, color 140ms ease;
   }
 
   .link:hover {
@@ -145,10 +170,10 @@
   }
 
   .field-input {
-    background-color: var(--color-well);
+    background-color: var(--color-canvas);
     border: 1px solid var(--color-line-strong);
     color: var(--color-fg);
-    transition: border-color 120ms ease;
+    transition: border-color 140ms ease;
   }
 
   .field-input::placeholder {
@@ -157,27 +182,80 @@
 
   .field-input:focus {
     outline: none;
-    border-color: var(--color-fg-2);
+    border-color: var(--color-ram);
   }
 
   .meter-fill {
     transform-origin: left center;
-    transition: transform 260ms ease-out;
+    transition: transform 260ms var(--ease-ui);
   }
 
   .skeleton-bar {
     background-color: var(--color-fill);
     animation: skeletonPulse 1.6s ease-in-out infinite;
   }
+
+  /* Sidebar active navigation item */
+  .nav-item-active {
+    color: var(--color-fg);
+    background-color: #24262a;
+    box-shadow: inset 0 0 0 1px #303237;
+  }
+
+  /* Approval highlight panel (warm amber subtle gradient) */
+  .approval-notice {
+    border-color: var(--color-warn-line);
+    background: linear-gradient(110deg, #231f19, var(--color-surface) 85%);
+  }
+
+  /* Gateway glowing indicator dot */
+  .gateway-dot {
+    box-shadow: 0 0 0 4px #203630;
+  }
+
+  /* Activity timeline connector */
+  .timeline-row {
+    position: relative;
+  }
+
+  .timeline-row:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    top: calc(50% + 18px);
+    bottom: calc(-50% + 18px);
+    left: 35px;
+    border-left: 1px solid var(--color-line-strong);
+    pointer-events: none;
+  }
+
+  /* Deployment pipeline connector */
+  .pipeline-step {
+    position: relative;
+    flex: 1;
+  }
+
+  .pipeline-step:not(:last-child)::before {
+    content: "";
+    height: 1px;
+    background-color: var(--color-line-strong);
+    position: absolute;
+    left: calc(50% + 14px);
+    right: calc(-50% + 14px);
+    top: 10px;
+  }
+
+  .pipeline-step[data-done="true"]:not(:last-child)::before {
+    background-color: #386150;
+  }
 }
 
 @keyframes skeletonPulse {
   0%,
   100% {
-    opacity: 0.5;
+    opacity: 0.45;
   }
   50% {
-    opacity: 1;
+    opacity: 0.9;
   }
 }
 
@@ -187,6 +265,9 @@
   .row-interactive,
   .field-input {
     transition-duration: 0.01ms !important;
+  }
+  .btn-press:active {
+    transform: none !important;
   }
   .skeleton-bar {
     animation: none;

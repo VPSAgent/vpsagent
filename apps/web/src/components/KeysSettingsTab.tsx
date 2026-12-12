@@ -1,15 +1,26 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Bell,
+  Bot,
   Check,
   ChevronDown,
   ChevronUp,
   Copy,
+  DatabaseBackup,
   Download,
   ExternalLink,
+  Github,
+  Globe,
+  KeyRound,
   Loader2,
   Lock,
   RefreshCw,
+  Settings2,
+  UserRound,
+  type IconComponent,
 } from "./Icons";
+import { LogoMark } from "../brand/Logo";
+import type { TabId } from "../App";
 import {
   api,
   type AppRecord,
@@ -26,13 +37,16 @@ import {
 } from "../api";
 import type { ResourceDisplayMode } from "../resource-display";
 import { describeTailscaleConflict } from "../tailscale-conflict";
-import { PageHeader, buttonPrimary, buttonSecondary } from "./PageHeader";
+import { buttonPrimary, buttonSecondary } from "./PageHeader";
 import { TwoFactorPanel } from "./TwoFactorPanel";
 
 const TAILSCALE_INSTALL_CMD =
   "curl -fsSL https://tailscale.com/install.sh | sudo sh && sudo tailscale up";
 
 interface KeysSettingsTabProps {
+  mode?: "settings" | "access";
+  hostname?: string;
+  pendingApprovals?: number;
   tokens: McpTokenRecord[];
   hostAdminEnabled?: boolean;
   apps: AppRecord[];
@@ -54,6 +68,7 @@ interface KeysSettingsTabProps {
   onConsumeFocusSection?: () => void;
   initialUpdateStatus?: SystemUpdateStatus | null;
   onUpdateStatusChange?: (status: SystemUpdateStatus) => void;
+  onNavigateTab?: (tab: TabId) => void;
   onRefresh: () => Promise<void>;
   onSignedOut?: () => void;
 }
@@ -112,15 +127,19 @@ type SettingsPane =
   | "account"
   | "updates";
 
-const SETTINGS_PANES: Array<{ id: SettingsPane; label: string }> = [
-  { id: "general", label: "General" },
-  { id: "access", label: "AI access" },
-  { id: "network", label: "Domains & network" },
-  { id: "github", label: "GitHub" },
-  { id: "alerts", label: "Alerts" },
-  { id: "backups", label: "Backups" },
-  { id: "account", label: "Account" },
-  { id: "updates", label: "Updates" },
+const SETTINGS_PANES: Array<{
+  id: SettingsPane;
+  label: string;
+  icon: IconComponent;
+}> = [
+  { id: "general", label: "General", icon: Settings2 },
+  { id: "access", label: "AI access", icon: KeyRound },
+  { id: "network", label: "Network", icon: Globe },
+  { id: "github", label: "GitHub", icon: Github },
+  { id: "alerts", label: "Alerts", icon: Bell },
+  { id: "backups", label: "Backups", icon: DatabaseBackup },
+  { id: "account", label: "Account", icon: UserRound },
+  { id: "updates", label: "Updates", icon: RefreshCw },
 ];
 
 const RESET_PASSWORD_CMD =
@@ -165,6 +184,8 @@ const SCOPE_LABELS: Record<
 };
 
 export function KeysSettingsTab({
+  mode = "settings",
+  hostname,
   tokens,
   hostAdminEnabled = false,
   apps,
@@ -178,6 +199,7 @@ export function KeysSettingsTab({
   onConsumeFocusSection,
   initialUpdateStatus = null,
   onUpdateStatusChange,
+  onNavigateTab,
   onRefresh,
   onSignedOut,
 }: KeysSettingsTabProps) {
@@ -931,75 +953,104 @@ export function KeysSettingsTab({
   );
   const tailscaleReady = Boolean(snippets?.tailscale?.httpsReady);
 
-  return (
-    <div className="space-y-6">
-      <PageHeader
-        title="Settings"
-        description="General preferences, AI access, domains, GitHub and updates."
-      />
+  const effectivePane: SettingsPane = mode === "access" ? "access" : pane;
+  const gatewayOnline = Boolean(customDomainReady || tailscaleReady);
 
+  return (
+    <div className="space-y-5">
       {error && (
-        <div className="rounded-xl border border-bad-line bg-bad-soft px-4 py-3 text-sm text-bad">
+        <div className="rounded-[10px] border border-bad-line bg-bad-soft px-4 py-3 text-sm text-bad">
           {error}
         </div>
       )}
       {notice && (
-        <div className="rounded-xl border border-line bg-surface-2 px-4 py-3 text-sm text-fg-2">
+        <div className="rounded-[10px] border border-ok-line bg-ok-soft px-4 py-3 text-sm text-fg">
           {notice}
         </div>
       )}
 
-      <div className="space-y-8">
-        <nav aria-label="Settings sections" className="-mt-2 flex gap-6 overflow-x-auto border-b border-line">
-          {SETTINGS_PANES.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setPane(item.id)}
-              aria-current={pane === item.id ? "page" : undefined}
-              className={`btn-press -mb-px shrink-0 border-b-2 pb-2.5 text-sm whitespace-nowrap cursor-pointer ${
-                pane === item.id
-                  ? "border-fg text-fg font-medium"
-                  : "border-transparent text-muted hover:text-fg"
-              }`}
-            >
-              {item.label}
-              {item.id === "updates" && updateStatus?.updateAvailable && (
-                <span className="ml-2 inline-block h-1.5 w-1.5 rounded-full bg-ok align-middle" />
-              )}
-            </button>
-          ))}
-        </nav>
+      <div
+        className={
+          mode === "settings"
+            ? "grid grid-cols-1 md:grid-cols-[196px_minmax(0,1fr)] gap-6 items-start"
+            : "space-y-5"
+        }
+      >
+        {mode === "settings" && (
+          <nav
+            aria-label="Settings categories"
+            className="grid grid-cols-2 sm:flex sm:flex-wrap md:grid md:grid-cols-1 gap-1.5 content-start"
+          >
+            {SETTINGS_PANES.map((item) => {
+              const Icon = item.icon;
+              const active = effectivePane === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setPane(item.id)}
+                  aria-current={active ? "page" : undefined}
+                  className={`btn-press flex items-center justify-start gap-2.5 min-h-[42px] px-3 rounded-[7px] text-[14px] font-medium whitespace-nowrap cursor-pointer ${
+                    active
+                      ? "nav-item-active"
+                      : "text-fg-2 hover:bg-surface-2 hover:text-fg"
+                  }`}
+                >
+                  <Icon
+                    className={`h-[17px] w-[17px] shrink-0 ${
+                      active ? "text-cpu" : "text-muted"
+                    }`}
+                  />
+                  <span className="truncate">{item.label}</span>
+                  {item.id === "updates" && updateStatus?.updateAvailable && (
+                    <span className="ml-auto h-2 w-2 rounded-full bg-cpu shrink-0" />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+        )}
 
-        <div className="min-w-0 space-y-6">
-          {pane === "general" && (
-            <section className="surface-panel rounded-xl p-6 space-y-5">
-              <div>
-                <h2 className="text-base font-medium text-fg">
-                  Overview display
-                </h2>
-                <p className="mt-1 text-xs text-muted">
-                  Choose how server CPU, memory, and disk usage appear on the
-                  Overview page.
-                </p>
+        <div className="min-w-0 space-y-5">
+          {effectivePane === "general" && (
+            <section className="surface-panel p-5 sm:p-6 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-[17px] font-semibold tracking-[-0.025em] text-fg">
+                    Overview display
+                  </h2>
+                  <p className="mt-1 text-[13px] text-muted">
+                    Choose how server CPU, memory, and disk usage appear on the
+                    Overview page.
+                  </p>
+                </div>
+                {hostname && onNavigateTab && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigateTab("overview")}
+                    className={buttonSecondary}
+                  >
+                    Overview ({hostname})
+                  </button>
+                )}
               </div>
 
-              <fieldset className="space-y-2">
-                <legend className="block text-xs font-medium text-fg-2">
+              <fieldset className="space-y-2.5">
+                <legend className="block text-[13px] font-medium text-fg-2">
                   Resource usage style
                 </legend>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {(
                     [
                       {
-                        id: "bar",
-                        title: "Bar",
-                        desc: "Compact progress bar showing current usage.",
-                      },
-                      {
                         id: "chart",
                         title: "Chart",
-                        desc: "Live area chart tracking usage over time.",
+                        desc: "Live interactive area chart tracking usage over time.",
+                      },
+                      {
+                        id: "bar",
+                        title: "Bars",
+                        desc: "Compact progress bars showing current usage.",
                       },
                     ] as const
                   ).map((option) => {
@@ -1007,9 +1058,9 @@ export function KeysSettingsTab({
                     return (
                       <label
                         key={option.id}
-                        className={`btn-press block rounded-lg border px-4 py-3 text-left cursor-pointer has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-fg-2 has-[:focus-visible]:outline-offset-2 ${
+                        className={`btn-press block rounded-[9px] border px-4 py-3.5 text-left cursor-pointer has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-ram has-[:focus-visible]:outline-offset-2 ${
                           selected
-                            ? "border-fg bg-surface-2 text-fg"
+                            ? "border-cpu/60 bg-surface-2 text-fg"
                             : "border-line bg-well text-muted hover:text-fg hover:border-line-strong"
                         }`}
                       >
@@ -1022,16 +1073,16 @@ export function KeysSettingsTab({
                           className="sr-only"
                         />
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-sm font-medium text-fg">
+                          <span className="text-[14px] font-medium text-fg">
                             {option.title}
                           </span>
                           <span
                             className={`h-2 w-2 rounded-full ${
-                              selected ? "bg-fg" : "bg-line-strong"
+                              selected ? "bg-cpu" : "bg-line-strong"
                             }`}
                           />
                         </div>
-                        <p className="mt-1 text-xs text-muted">{option.desc}</p>
+                        <p className="mt-1 text-[13px] text-muted">{option.desc}</p>
                       </label>
                     );
                   })}
@@ -1039,8 +1090,45 @@ export function KeysSettingsTab({
               </fieldset>
             </section>
           )}
-          {pane === "access" && (
+          {effectivePane === "access" && (
             <>
+            {/* MCP Gateway Hero Card */}
+            <section className="surface-panel p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <h2 className="text-[17px] font-semibold tracking-[-0.025em] text-fg">
+                    MCP gateway
+                  </h2>
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-[3px] text-[13px] font-medium ${
+                      gatewayOnline
+                        ? "bg-ok-soft text-cpu"
+                        : "bg-surface-2 text-muted"
+                    }`}
+                  >
+                    <span
+                      className={`h-[7px] w-[7px] rounded-full ${
+                        gatewayOnline ? "bg-cpu" : "bg-muted"
+                      }`}
+                    />
+                    {gatewayOnline ? "Online" : "Setup needed"}
+                  </span>
+                </div>
+                <p className="mt-1.5 font-mono text-[13px] text-muted break-all">
+                  {activeMcpUrl || "Connect a domain or Tailscale in Network settings"}
+                </p>
+              </div>
+              <div
+                className="hidden sm:flex items-center gap-3 w-[160px] text-cpu shrink-0"
+                aria-hidden="true"
+              >
+                <Bot className="h-8 w-8 shrink-0" />
+                <span className="relative flex-1 border-t-2 border-dotted border-[#5f8a79]">
+                  <span className="absolute left-[46%] -top-[5px] h-2 w-2 rounded-full bg-cpu" />
+                </span>
+                <LogoMark size={30} className="text-cpu shrink-0" />
+              </div>
+            </section>
             {snippets && (
               <section className="surface-panel rounded-xl p-6 space-y-4">
                 {!snippets.httpsReady ? (
@@ -1595,7 +1683,7 @@ export function KeysSettingsTab({
             </section>
             </>
           )}
-          {pane === "network" && (
+          {effectivePane === "network" && (
             <>
             <section className="surface-panel rounded-xl p-6 space-y-6">
               <div className="flex items-center gap-2">
@@ -2073,7 +2161,7 @@ export function KeysSettingsTab({
             </section>
             </>
           )}
-          {pane === "github" && (
+          {effectivePane === "github" && (
             <section
               id="github-access"
               ref={githubSectionRef}
@@ -2249,7 +2337,7 @@ export function KeysSettingsTab({
               )}
             </section>
           )}
-          {pane === "alerts" && (() => {
+          {effectivePane === "alerts" && (() => {
             const hasUnsavedAlertChanges = Boolean(
               alertSettings &&
                 (alertEnabled !== alertSettings.enabled ||
@@ -2484,7 +2572,7 @@ export function KeysSettingsTab({
             </form>
             );
           })()}
-          {pane === "backups" && (
+          {effectivePane === "backups" && (
             <section className="surface-panel rounded-xl p-6 space-y-5">
               <div>
                 <h2 className="text-sm font-medium text-fg">Server backup</h2>
@@ -2532,7 +2620,7 @@ export function KeysSettingsTab({
               </div>
             </section>
           )}
-          {pane === "account" && (
+          {effectivePane === "account" && (
             <div className="space-y-6">
               <form
                 onSubmit={(e) => void handleChangePassword(e)}
@@ -2661,7 +2749,7 @@ export function KeysSettingsTab({
               </section>
             </div>
           )}
-          {pane === "updates" && (
+          {effectivePane === "updates" && (
             <section
               id="vpsagent-updates"
               ref={updatesSectionRef}

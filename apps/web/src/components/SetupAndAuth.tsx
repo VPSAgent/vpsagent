@@ -169,7 +169,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
               </div>
 
               {error && (
-                <div className="rounded-lg border border-line-strong px-3.5 py-2.5 text-xs text-bad">
+                <div className="rounded-lg border border-bad-line bg-bad-soft px-3.5 py-2.5 text-xs text-bad">
                   {error}
                 </div>
               )}
@@ -213,7 +213,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
               </div>
 
               {error && (
-                <div className="rounded-lg border border-line-strong px-3.5 py-2.5 text-xs text-muted hover:text-bad">
+                <div className="rounded-lg border border-bad-line bg-bad-soft px-3.5 py-2.5 text-xs text-bad">
                   {error}
                 </div>
               )}

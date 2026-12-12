@@ -12,11 +12,11 @@ export const MAX_RESOURCE_SAMPLES = 60;
 
 export function loadResourceDisplayMode(): ResourceDisplayMode {
   try {
-    if (typeof window === "undefined") return "bar";
+    if (typeof window === "undefined") return "chart";
     const stored = window.localStorage.getItem(RESOURCE_DISPLAY_STORAGE_KEY);
-    return stored === "chart" ? "chart" : "bar";
+    return stored === "bar" ? "bar" : "chart";
   } catch {
-    return "bar";
+    return "chart";
   }
 }
 

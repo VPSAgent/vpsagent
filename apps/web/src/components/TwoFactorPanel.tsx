@@ -167,9 +167,9 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
             </h2>
             {!loading && status && (
               <span
-                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
                   status.enabled
-                    ? "bg-ok/15 text-ok"
+                    ? "bg-ok-soft text-ok"
                     : "bg-surface-2 text-muted"
                 }`}
               >
