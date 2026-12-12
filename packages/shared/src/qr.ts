@@ -221,11 +221,17 @@ export function generateQrMatrix(text: string): boolean[][] {
     if (!isFunc[i]![6]) setFunc(i, 6, i % 2 === 0);
   }
 
-  // Alignment patterns
+  // Alignment patterns (skip only the 3 corners occupied by finder patterns)
   const centers = ALIGNMENT_CENTERS[version] ?? [];
   for (const rCenter of centers) {
     for (const cCenter of centers) {
-      if (isFunc[rCenter]![cCenter]) continue;
+      if (
+        (rCenter < 9 && cCenter < 9) ||
+        (rCenter < 9 && cCenter >= size - 8) ||
+        (rCenter >= size - 8 && cCenter < 9)
+      ) {
+        continue;
+      }
       for (let dr = -2; dr <= 2; dr++) {
         for (let dc = -2; dc <= 2; dc++) {
           const dist = Math.max(Math.abs(dr), Math.abs(dc));

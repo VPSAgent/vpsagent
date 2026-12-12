@@ -151,6 +151,7 @@ export const DeployAppInputSchema = z.object({
   memoryLimitMb: z.number().int().min(64).max(131072).default(512),
   companions: z.array(CompanionServiceSchema).default([]),
   envVars: z.record(z.string(), z.string()).default({}),
+  envSecretFlags: z.record(z.string(), z.boolean()).optional(),
   createOnly: z.boolean().optional(),
 });
 export type DeployAppInput = z.input<typeof DeployAppInputSchema>;
@@ -911,6 +912,7 @@ export class AppExecutor {
 
       const envToStore = Object.entries(blueprint.envVars).map(
         ([key, value]) => {
+          const explicitFlag = input.envSecretFlags?.[key];
           const isExplicitlyUpdated = Object.prototype.hasOwnProperty.call(
             input.envVars,
             key,
@@ -921,7 +923,9 @@ export class AppExecutor {
               : undefined;
           const isSecret = companionCredKeys.has(key)
             ? true
-            : preservedSecret;
+            : explicitFlag !== undefined
+              ? explicitFlag
+              : preservedSecret;
           return {
             key,
             value,
@@ -1268,6 +1272,8 @@ export class AppExecutor {
       actorTokenId?: string | null;
       waitMs?: number;
       throwOnImmediateFailure?: boolean;
+      branchOverride?: string;
+      restoreOnFailure?: boolean;
     },
   ): Promise<StartDeploymentResult> {
     const slug = validateAppSlug(slugRaw);
@@ -1313,6 +1319,7 @@ export class AppExecutor {
             : "Queued container rebuild...",
       });
 
+      const targetBranch = options?.branchOverride ?? existing.gitBranch;
       const priorCommitSha = existing.lastCommitSha ?? null;
       const priorImage = existing.image ?? null;
       const previousMode: "preserve" | "save" =
@@ -1324,6 +1331,8 @@ export class AppExecutor {
         deployment: DeploymentRecord;
       }> => {
         let buildLogs: string[] = [];
+        let buildSavedPreviousImage = false;
+        let rewroteBlueprint = false;
         try {
           const currentEnv = this.store.getAppEnvMapForRuntime(slug);
           const userEnv = { ...currentEnv };
@@ -1350,7 +1359,7 @@ export class AppExecutor {
                   this.bridge.buildGitImage({
                     slug,
                     gitRepoUrl: safeRepo,
-                    gitBranch: existing.gitBranch,
+                    gitBranch: targetBranch,
                     dockerfilePath: existing.dockerfilePath,
                     ...(candidate.token ? { gitToken: candidate.token } : {}),
                     allowAutoDetect:
@@ -1362,6 +1371,7 @@ export class AppExecutor {
                   }),
               );
             buildLogs = buildRes.buildLogTail;
+            buildSavedPreviousImage = Boolean(buildRes.previousImageSaved);
             this.store.updateAppBuildMetadata(slug, {
               lastCommitSha: buildRes.commitSha ?? null,
               detectedRuntime:
@@ -1398,7 +1408,7 @@ export class AppExecutor {
             sourceType: existing.sourceType,
             image: existing.sourceType === "image" ? existing.image : null,
             gitRepoUrl: existing.gitRepoUrl,
-            gitBranch: existing.gitBranch,
+            gitBranch: targetBranch,
             dockerfilePath: existing.dockerfilePath,
             internalPort: existing.internalPort,
             probeHttp: existing.probeHttp,
@@ -1417,6 +1427,7 @@ export class AppExecutor {
             },
           });
           writeApartmentBlueprint(this.appsRoot, blueprint);
+          rewroteBlueprint = true;
 
           await this.bridge.lifecycle(slug, "start");
 
@@ -1440,6 +1451,9 @@ export class AppExecutor {
             );
           }
 
+          if (targetBranch && targetBranch !== existing.gitBranch) {
+            this.store.updateAppGitBranch(slug, targetBranch);
+          }
           this.onAppStarted?.(slug);
           const updated = this.store.updateAppStatus(slug, "running")!;
           const succeededDeployment = this.store.updateDeployment(deployment.id, {
@@ -1467,7 +1481,62 @@ export class AppExecutor {
           const errMessage = redactSecrets(
             err instanceof Error ? err.message : String(err),
           );
-          this.store.updateAppStatus(slug, "error");
+          let restoredPriorWorkload = false;
+          if (options?.restoreOnFailure) {
+            try {
+              if (rewroteBlueprint) {
+                const priorEnv = this.store.getAppEnvMapForRuntime(slug);
+                const priorUserEnv = { ...priorEnv };
+                delete priorUserEnv.APP_SLUG;
+                delete priorUserEnv.APP_PORT;
+                const priorBlueprint = generateApartmentBlueprint({
+                  slug,
+                  sourceType: existing.sourceType,
+                  image:
+                    existing.sourceType === "image" ? existing.image : null,
+                  gitRepoUrl: existing.gitRepoUrl,
+                  gitBranch: existing.gitBranch,
+                  dockerfilePath: existing.dockerfilePath,
+                  internalPort: existing.internalPort,
+                  probeHttp: existing.probeHttp,
+                  probePath: existing.probePath,
+                  cpuLimit: existing.cpuLimit,
+                  memoryLimitMb: existing.memoryLimitMb,
+                  companions: existing.companions,
+                  envVars: priorUserEnv,
+                  companionSecrets: {
+                    ...(priorEnv.POSTGRES_PASSWORD
+                      ? { postgresPassword: priorEnv.POSTGRES_PASSWORD }
+                      : {}),
+                    ...(priorEnv.REDIS_PASSWORD
+                      ? { redisPassword: priorEnv.REDIS_PASSWORD }
+                      : {}),
+                  },
+                });
+                writeApartmentBlueprint(this.appsRoot, priorBlueprint);
+              }
+              if (buildSavedPreviousImage && this.bridge.rollbackApp) {
+                await this.bridge.rollbackApp(slug);
+                if (existing.status === "running") {
+                  await this.bridge.lifecycle(slug, "start");
+                }
+                restoredPriorWorkload = true;
+              } else if (!rewroteBlueprint && existing.status === "running") {
+                restoredPriorWorkload = true;
+              }
+              this.store.updateAppBuildMetadata(slug, {
+                lastCommitSha: priorCommitSha,
+                detectedRuntime: existing.detectedRuntime,
+                gitCredentialId: existing.gitCredentialId,
+              });
+            } catch {
+              restoredPriorWorkload = false;
+            }
+          }
+          this.store.updateAppStatus(
+            slug,
+            restoredPriorWorkload ? existing.status : "error",
+          );
           const failedDeployment = this.store.updateDeployment(deployment.id, {
             status: "failed",
             phaseDetail: "Rebuild failed.",
@@ -1542,11 +1611,21 @@ export class AppExecutor {
     slugRaw: string,
     actor: Actor,
     actorTokenId?: string | null,
+    options?: {
+      branchOverride?: string;
+      restoreOnFailure?: boolean;
+    },
   ): Promise<AppRecord> {
     const res = await this.startRebuildApp(slugRaw, actor, {
       actorTokenId: actorTokenId ?? null,
       waitMs: (this.buildTimeoutSeconds + this.readinessTimeoutSeconds + 60) * 1000,
       throwOnImmediateFailure: true,
+      ...(options?.branchOverride !== undefined
+        ? { branchOverride: options.branchOverride }
+        : {}),
+      ...(options?.restoreOnFailure !== undefined
+        ? { restoreOnFailure: options.restoreOnFailure }
+        : {}),
     });
     if (!res.app) {
       throw new RuntimeBridgeError(
@@ -2459,14 +2538,24 @@ export class AppExecutor {
     const expiresAt = computePreviewExpiryIso(ttlHours);
 
     const existingPreview = this.store.getApp(previewSlug);
-    if (
-      existingPreview &&
-      existingPreview.previewOfSlug &&
-      existingPreview.previewOfSlug !== parent.slug
-    ) {
+    if (existingPreview) {
+      if (!existingPreview.previewOfSlug) {
+        throw new RuntimeBridgeError(
+          409,
+          `A regular app named "${previewSlug}" already exists. Cannot overwrite a live app with a preview.`,
+        );
+      }
+      if (existingPreview.previewOfSlug !== parent.slug) {
+        throw new RuntimeBridgeError(
+          409,
+          `Preview slug "${previewSlug}" belongs to another app ("${existingPreview.previewOfSlug}").`,
+        );
+      }
+    }
+    if (this.activeSlugs.has(previewSlug)) {
       throw new RuntimeBridgeError(
         409,
-        `Preview slug "${previewSlug}" belongs to another app ("${existingPreview.previewOfSlug}").`,
+        `Another operation is already running for app "${previewSlug}". Please wait a moment and try again.`,
       );
     }
 
@@ -2524,10 +2613,14 @@ export class AppExecutor {
     }
 
     const envVars: Record<string, string> = {};
+    const envSecretFlags: Record<string, boolean> = {};
     if (input.env && input.env.length > 0) {
       for (const item of input.env) {
         const key = validateEnvKey(item.key);
         envVars[key] = item.value;
+        if (typeof item.isSecret === "boolean") {
+          envSecretFlags[key] = item.isSecret;
+        }
       }
     }
 
@@ -2548,6 +2641,7 @@ export class AppExecutor {
         companions: parent.companions,
         gitCredentialId: parent.gitCredentialId,
         envVars,
+        ...(Object.keys(envSecretFlags).length > 0 ? { envSecretFlags } : {}),
       },
       actor,
       actorTokenId,
@@ -2672,18 +2766,24 @@ export class AppExecutor {
         `Parent app "${preview.previewOfSlug}" no longer exists.`,
       );
     }
+    if (
+      parent.sourceType !== "git" ||
+      !parent.gitRepoUrl ||
+      parent.gitRepoUrl !== preview.gitRepoUrl ||
+      Date.parse(preview.createdAt) < Date.parse(parent.createdAt)
+    ) {
+      throw new RuntimeBridgeError(
+        409,
+        `Preview "${slug}" does not belong to the current "${parent.slug}" app.`,
+      );
+    }
 
-    const branch = preview.previewBranch;
-    const updatedParent = await this.updateAppSettings(
-      parent.slug,
-      { gitBranch: branch },
-      actor,
-      actorTokenId,
-    );
+    const branch = preview.gitBranch || preview.previewBranch;
     const rebuiltParent = await this.rebuildApp(
-      updatedParent.app.slug,
+      parent.slug,
       actor,
       actorTokenId,
+      { branchOverride: branch, restoreOnFailure: true },
     );
 
     let deletedPreview = false;
@@ -2713,11 +2813,22 @@ export class AppExecutor {
     deletedSlugs: string[];
     failedSlugs: string[];
   }> {
+    const parsedCutoff = Date.parse(nowIso);
+    const cutoffMs = Number.isFinite(parsedCutoff) ? parsedCutoff : Date.now();
     const expired = this.store.listExpiredPreviews(nowIso);
     const deletedSlugs: string[] = [];
     const failedSlugs: string[] = [];
     for (const preview of expired) {
       try {
+        const latest = this.store.getApp(preview.slug);
+        if (
+          !latest ||
+          !latest.previewOfSlug ||
+          !latest.previewExpiresAt ||
+          Date.parse(latest.previewExpiresAt) > Math.max(cutoffMs, Date.now())
+        ) {
+          continue;
+        }
         await this.deleteApp(preview.slug, true, "system", null);
         this.store.recordAudit({
           actor: "system",

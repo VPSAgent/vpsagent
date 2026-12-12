@@ -1219,6 +1219,29 @@ export function buildSafeApprovalPreview(
     return redactStructuredValue(copy) as Record<string, unknown>;
   }
 
+  if (action === "create_preview") {
+    const copy = { ...rawPayload };
+    if (Array.isArray(copy.env)) {
+      copy.env = copy.env.map((entry) => {
+        if (!entry || typeof entry !== "object") return entry;
+        const item = entry as {
+          key?: unknown;
+          value?: unknown;
+          isSecret?: unknown;
+        };
+        const key = String(item.key ?? "");
+        const markedSecret = item.isSecret !== false;
+        const rawVal = typeof item.value === "string" ? item.value : "";
+        return {
+          key,
+          isSecret: markedSecret,
+          value: markedSecret ? "[REDACTED]" : redactSecrets(rawVal),
+        };
+      });
+    }
+    return redactStructuredValue(copy) as Record<string, unknown>;
+  }
+
   if (action === "write_file") {
     const rawContent =
       typeof rawPayload.content === "string" ? rawPayload.content : "";
@@ -2067,7 +2090,12 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
       );
     }
 
-    if (requiresApprovalForScope(token.scope, input.action)) {
+    if (
+      requiresApprovalForScope(token.scope, input.action) ||
+      (token.scope === "safe-auto-deploy" &&
+        input.action === "promote_preview" &&
+        input.payload.deletePreviewAfter === true)
+    ) {
       const safePreview = buildSafeApprovalPreview(input.action, input.payload);
       const approval = store.createApproval({
         action: input.action,

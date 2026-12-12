@@ -1604,8 +1604,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   });
 
   app.post("/api/auth/2fa/setup/confirm", async (c) => {
+    let transport: { isHttps: boolean; isLocalLoopback: boolean };
     try {
-      assertSecureTransport(c, transportOptions);
+      transport = assertSecureTransport(c, transportOptions);
     } catch (err) {
       return c.json(
         { error: err instanceof Error ? err.message : "HTTPS required." },
@@ -1652,6 +1653,12 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         pendingSecret,
         recoveryHashes,
         check.matchedStep,
+      );
+      store.bumpSessionVersion();
+      const freshToken = sessions.createSessionToken();
+      c.header(
+        "Set-Cookie",
+        sessions.buildSetSessionCookie(freshToken, transport.isHttps),
       );
       store.recordAudit({
         actor: "user",

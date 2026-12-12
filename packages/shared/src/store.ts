@@ -1226,6 +1226,14 @@ export class RegistryStore {
     return deleted;
   }
 
+  updateAppGitBranch(slug: string, gitBranch: string): AppRecord | null {
+    const now = new Date().toISOString();
+    this.stmt(
+      "UPDATE apps SET git_branch = ?, updated_at = ? WHERE slug = ?",
+    ).run(gitBranch, now, slug);
+    return this.getApp(slug);
+  }
+
   listPreviewsForApp(parentSlug: string): AppRecord[] {
     const safeParent = validateAppSlug(parentSlug);
     const rows = this.stmt(

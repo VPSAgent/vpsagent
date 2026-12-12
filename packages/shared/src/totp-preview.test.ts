@@ -70,6 +70,19 @@ describe("TOTP & 2FA helpers", () => {
     const svg = renderQrSvg(uri);
     expect(svg).toMatch(/^<svg /);
     expect(svg).toContain("</svg>");
+
+    // Long hostname (version >= 7) must include alignment patterns on timing lines (row/col 6)
+    const longUri = buildOtpAuthUri({
+      secret,
+      issuer: "VPSAgent",
+      accountName: "control-plane.my-long-domain.example.com",
+    });
+    const longMatrix = generateQrMatrix(longUri);
+    expect(longMatrix.length).toBeGreaterThanOrEqual(45); // Version 7 is 45x45
+    // Version 7 alignment center at (6, 22) must have light ring modules at (5, 22) and (7, 22)
+    expect(longMatrix[6]![22]).toBe(true);
+    expect(longMatrix[5]![22]).toBe(false);
+    expect(longMatrix[7]![22]).toBe(false);
   });
 
   it("generates, hashes, and verifies one-time recovery codes", () => {

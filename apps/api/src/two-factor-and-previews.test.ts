@@ -181,6 +181,22 @@ describe("Two-Factor Authentication (2FA) & Temporary Preview Links", () => {
       expect(confirmBody.status.enabled).toBe(true);
       expect(confirmBody.status.recoveryCodesRemaining).toBe(8);
 
+      // Enabling 2FA invalidates prior password-only sessions and issues a fresh cookie
+      const oldCookie = cookie;
+      const refreshedSetCookie = confirmRes.headers.get("set-cookie");
+      expect(refreshedSetCookie).toBeTruthy();
+      cookie = refreshedSetCookie!.split(";")[0]!;
+      const staleSessionRes = await app.request(
+        "https://vps.example.com/api/auth/2fa/status",
+        { headers: httpsHeaders(oldCookie) },
+      );
+      expect(staleSessionRes.status).toBe(401);
+      const freshSessionRes = await app.request(
+        "https://vps.example.com/api/auth/2fa/status",
+        { headers: httpsHeaders(cookie) },
+      );
+      expect(freshSessionRes.status).toBe(200);
+
       // 5. Login now returns requiresTwoFactor + challengeToken without setting cookie
       const loginRes = await app.request("https://vps.example.com/api/auth/login", {
         method: "POST",
@@ -395,13 +411,18 @@ describe("Two-Factor Authentication (2FA) & Temporary Preview Links", () => {
       expect(promoteRes.status).toBe(200);
       expect(store.getApp("shop")?.gitBranch).toBe("feat/checkout");
 
-      // 4. MCP tool access: app-locked safe-auto-deploy token for "shop" can list/create/delete previews
+      // 4. MCP tool access: app-locked safe-auto-deploy token for "shop" can list/create previews,
+      // while delete_preview and promote_preview(deletePreviewAfter:true) require owner approval
       const { rawToken: shopToken } = store.createMcpToken({
         name: "Shop AI",
         scope: "safe-auto-deploy",
         allowedSlugs: ["shop"],
       });
-      const mcpCall = async (name: string, args: Record<string, unknown>) => {
+      const mcpCall = async (
+        name: string,
+        args: Record<string, unknown>,
+        bearer = shopToken,
+      ) => {
         const res = await app.request("https://vps.example.com/mcp", {
           method: "POST",
           headers: {
@@ -409,7 +430,7 @@ describe("Two-Factor Authentication (2FA) & Temporary Preview Links", () => {
             accept: "application/json, text/event-stream",
             host: "vps.example.com",
             "x-forwarded-proto": "https",
-            authorization: `Bearer ${shopToken}`,
+            authorization: `Bearer ${bearer}`,
           },
           body: JSON.stringify({
             jsonrpc: "2.0",
@@ -427,11 +448,34 @@ describe("Two-Factor Authentication (2FA) & Temporary Preview Links", () => {
       expect(listRes.result?.isError).toBeFalsy();
       expect(listRes.result?.content?.[0]?.text).toContain(created.app.slug);
 
-      // delete_preview refuses to delete a non-preview live app
-      const badDelete = await mcpCall("delete_preview", { slug: "shop" });
+      // safe-auto-deploy queues approval for delete_preview and promote_preview with deletePreviewAfter
+      const safeDeleteApproval = await mcpCall("delete_preview", {
+        slug: created.app.slug,
+      });
+      expect(safeDeleteApproval.result?.isError).toBeFalsy();
+      expect(safeDeleteApproval.result?.content?.[0]?.text).toContain(
+        "pending_approval",
+      );
+
+      const safePromoteDeleteApproval = await mcpCall("promote_preview", {
+        slug: created.app.slug,
+        deletePreviewAfter: true,
+      });
+      expect(safePromoteDeleteApproval.result?.isError).toBeFalsy();
+      expect(safePromoteDeleteApproval.result?.content?.[0]?.text).toContain(
+        "pending_approval",
+      );
+
+      // auto-approve token executes delete_preview immediately and refuses to delete a non-preview live app
+      const { rawToken: autoToken } = store.createMcpToken({
+        name: "Auto AI",
+        scope: "auto-approve",
+        allowedSlugs: ["shop"],
+      });
+      const badDelete = await mcpCall("delete_preview", { slug: "shop" }, autoToken);
       expect(badDelete.result?.isError).toBe(true);
 
-      // 5. Auto-expiry sweeper deletes expired previews
+      // 5. Auto-expiry sweeper deletes expired previews, but skips one extended mid-sweep
       store.updatePreviewMetadata(created.app.slug, {
         previewExpiresAt: new Date(Date.now() - 60_000).toISOString(),
       });
