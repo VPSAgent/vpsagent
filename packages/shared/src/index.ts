@@ -1,3 +1,4 @@
+export * from "./app-templates.js";
 export * from "./compose.js";
 export * from "./mcp.js";
 export * from "./performance.js";

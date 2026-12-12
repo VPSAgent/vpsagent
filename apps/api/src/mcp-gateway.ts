@@ -16,7 +16,9 @@ import {
   analyzePerformanceInsights,
   buildHostAdminDisabledError,
   canScopeMutate,
+  getAppTemplate,
   getBridgeHostAppsRoot,
+  T3_CODE_PAIR_COMMAND,
   isBuildTimePublicEnvKey,
   isHostAdminAction,
   isHostAdminEnabled,
@@ -78,6 +80,7 @@ export const MCP_SERVER_INSTRUCTIONS = [
   "4. Call deploy_app (sourceType: 'git'). If no Dockerfile exists, VPSAgent auto-generates a safe non-root build recipe and detects the internal port automatically. If an appsBaseDomain is configured and you omit domain, VPSAgent assigns https://<slug>.<appsBaseDomain> automatically (pass noDomain: true or domain: null for a private app).",
   "5. Long builds continue safely in the background and return status 'deploying' with a deploymentId so your tool call never times out. Poll get_deployment(deploymentId) until status is 'succeeded' or 'failed' and inspect buildLogs if anything fails.",
   "6. Security rule for secrets: NEVER ask the user to paste secret API keys, database passwords, or GitHub tokens into chat. Call request_app_env to pre-populate a secure Variables checklist in the dashboard and share the returned envSettingsUrl (or share githubSettingsUrl for GitHub tokens). Note: NEXT_PUBLIC_*, VITE_*, PUBLIC_*, NUXT_PUBLIC_*, REACT_APP_*, EXPO_PUBLIC_*, and GATSBY_* variables are baked into frontend builds as Docker --build-args, so rebuild_app is required after changing them.",
+  `7. Built-in presets: deploy_app({ template: "t3-code", slug: "t3" }) spins up a full T3 Code server (private by default, 2 CPUs / 4 GB RAM, kept /home/dev and /workspace folders). When it is running, call exec_in_app with "${T3_CODE_PAIR_COMMAND}" to get a pairing link/code for the owner, and use request_app_env for keys such as GH_TOKEN.`,
 ].join("\n");
 
 const JsonRpcRequestSchema = z.object({
@@ -546,10 +549,16 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "deploy_app",
     description:
-      "Deploy a prebuilt Docker image or a public/private HTTPS GitHub repo (with a Dockerfile OR auto-detected Next.js/Vite/Node/Python/static site) into a Locked Apartment. Long builds continue in the background and return a deploymentId to poll via get_deployment.",
+      `Deploy a prebuilt Docker image or a public/private HTTPS GitHub repo (with a Dockerfile OR auto-detected Next.js/Vite/Node/Python/static site) into a Locked Apartment. Long builds continue in the background and return a deploymentId to poll via get_deployment. Built-in preset: pass template "t3-code" with just a slug to spin up a full T3 Code server (Ubuntu, Node 24, pnpm, Python + uv, gh, build tools, headless Chrome libraries; private by default; 2 CPUs / 4 GB). After it is running, call exec_in_app with "${T3_CODE_PAIR_COMMAND}" to hand the owner a pairing link, and use request_app_env for keys like GH_TOKEN.`,
     inputSchema: {
       type: "object",
       properties: {
+        template: {
+          type: "string",
+          enum: ["t3-code"],
+          description:
+            "Built-in preset. 't3-code' fills in everything (sourceType, repo, Dockerfile, port, user, kept home folder) so only slug is required. You may still set name, gitBranch, cpuLimit, memoryLimitMb, pidsLimit, shmSizeMb, domain/noDomain and envVars.",
+        },
         slug: { type: "string" },
         name: { type: "string" },
         sourceType: { type: "string", enum: ["image", "git"] },
@@ -601,8 +610,35 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
           type: "object",
           additionalProperties: { type: "string" },
         },
+        runAsUser: {
+          type: ["string", "null"],
+          description:
+            "Run the app as a numeric non-root user, 'uid' or 'uid:gid' (e.g. '1000:1000'). Its kept folders are made writable for that user.",
+        },
+        dataMountTarget: {
+          type: ["string", "null"],
+          description:
+            "Where the kept ./data folder appears inside the container: '/app/data' (default), '/data', or a home folder like '/home/dev' (needs runAsUser).",
+        },
+        mountWorkspace: {
+          type: "boolean",
+          description: "Also keep a ./workspace folder mounted at /workspace.",
+        },
+        pidsLimit: {
+          type: ["integer", "null"],
+          minimum: 64,
+          maximum: 4096,
+          description: "Max processes in the app container (default 512).",
+        },
+        shmSizeMb: {
+          type: ["integer", "null"],
+          minimum: 16,
+          maximum: 1024,
+          description:
+            "Shared memory (/dev/shm) in MB, e.g. 512 for headless Chrome (default: Docker's 64).",
+        },
       },
-      required: ["slug", "name", "sourceType"],
+      required: ["slug"],
     },
   },
   {
@@ -643,6 +679,18 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
         gitBranch: { type: ["string", "null"] },
         dockerfilePath: { type: "string" },
         gitCredentialId: { type: ["string", "null"] },
+        pidsLimit: {
+          type: ["integer", "null"],
+          minimum: 64,
+          maximum: 4096,
+          description: "Max processes (null resets to 512).",
+        },
+        shmSizeMb: {
+          type: ["integer", "null"],
+          minimum: 16,
+          maximum: 1024,
+          description: "Shared memory in MB (null resets to Docker's default).",
+        },
         companions: {
           type: "array",
           items: {
@@ -2765,6 +2813,9 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
         case "deploy_app": {
           const input = DeployAppInputSchema.parse(args);
           const slug = validateAppSlug(input.slug);
+          const templateNextSteps = input.template
+            ? getAppTemplate(input.template).nextSteps
+            : undefined;
           let allowSavedGitCredentials = true;
           if (token.allowedSlugs.length > 0 && input.sourceType === "git") {
             const existingForSlug = store.getApp(slug);
@@ -2792,7 +2843,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
           callResult = await handleMutation(token, {
             action: "deploy_app",
             targetSlug: slug,
-            summary: `Deploy ${input.sourceType} app "${input.name}" (${slug})`,
+            summary: `Deploy ${input.template ? `${input.template} template` : input.sourceType} app "${input.name}" (${slug})`,
             payload: input as unknown as Record<string, unknown>,
             riskLevel: "medium",
             run: async () => {
@@ -2811,6 +2862,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
                   deploymentsUrl: buildDeploymentsUrl(store, slug),
                   nextStep:
                     "Build is continuing in the background so your tool call does not time out. Poll get_deployment with this deploymentId to check live progress and build logs.",
+                  ...(templateNextSteps ? { afterDeploySteps: templateNextSteps } : {}),
                 };
               }
               return {
@@ -2825,6 +2877,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
                   started.missingEnvKeys.length > 0
                     ? buildEnvSettingsUrl(store, slug)
                     : null,
+                ...(templateNextSteps ? { afterDeploySteps: templateNextSteps } : {}),
               };
             },
           });

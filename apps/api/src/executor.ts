@@ -4,7 +4,9 @@ import { z } from "zod";
 import {
   type Actor,
   type AppRecord,
+  type AppRuntimeOptions,
   AppSourceTypeSchema,
+  AppTemplateIdSchema,
   type CompanionService,
   CompanionServiceSchema,
   type DeploymentRecord,
@@ -20,6 +22,8 @@ import {
   type RuntimeManageServiceResult,
   RuntimeServiceActionSchema,
   type RuntimeWriteFileResult,
+  applyAppTemplate,
+  blueprintRuntimeFields,
   buildPreviewSlug,
   clampPreviewTtlHours,
   computePreviewExpiryIso,
@@ -27,6 +31,7 @@ import {
   generateApartmentBlueprint,
   isBuildTimePublicEnvKey,
   isGithubHttpsRepoUrl,
+  normalizeAppRuntimeOptions,
   parseGithubRepoOwnerAndName,
   redactSecrets,
   resolveScopedAppDir,
@@ -133,7 +138,9 @@ export const PromotePreviewInputSchema = z.object({
 });
 export type PromotePreviewInput = z.input<typeof PromotePreviewInputSchema>;
 
-export const DeployAppInputSchema = z.object({
+const DeployAppBaseSchema = z.object({
+  /** Built-in preset (e.g. "t3-code"); fills in a full Git deploy recipe. */
+  template: AppTemplateIdSchema.optional(),
   slug: z.string().min(2).max(48),
   name: z.string().trim().min(1).max(100),
   sourceType: AppSourceTypeSchema,
@@ -153,8 +160,62 @@ export const DeployAppInputSchema = z.object({
   envVars: z.record(z.string(), z.string()).default({}),
   envSecretFlags: z.record(z.string(), z.boolean()).optional(),
   createOnly: z.boolean().optional(),
+  /** Numeric non-root "uid" or "uid:gid" the app runs as (e.g. "1000:1000"). */
+  runAsUser: z.string().min(1).max(23).nullable().optional(),
+  /** Where the kept ./data folder is mounted: /app/data (default), /data or /home/<name>. */
+  dataMountTarget: z.string().min(1).max(64).nullable().optional(),
+  /** Also keep a ./workspace folder mounted at /workspace. */
+  mountWorkspace: z.boolean().optional(),
+  /** Max processes in the app container (64-4096, default 512). */
+  pidsLimit: z.number().int().nullable().optional(),
+  /** Shared memory (/dev/shm) in MB for e.g. headless Chrome (16-1024, default Docker's 64). */
+  shmSizeMb: z.number().int().nullable().optional(),
 });
-export type DeployAppInput = z.input<typeof DeployAppInputSchema>;
+
+/** Deploy input; `{ template: "t3-code", slug }` is expanded into a full Git recipe first. */
+export const DeployAppInputSchema = z.preprocess((raw, ctx) => {
+  try {
+    return applyAppTemplate(raw);
+  } catch (err) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["template"],
+      message: err instanceof Error ? err.message : String(err),
+    });
+    return raw;
+  }
+}, DeployAppBaseSchema);
+export type DeployAppInput = Omit<
+  z.input<typeof DeployAppBaseSchema>,
+  "sourceType" | "name"
+> & {
+  sourceType?: z.input<typeof DeployAppBaseSchema>["sourceType"];
+  name?: string;
+};
+
+/**
+ * Combines runtime options passed on a deploy with the ones an existing app already has.
+ * Fields left out keep their previous value, so re-deploying never silently moves a kept
+ * home folder or drops a non-root user.
+ */
+export function resolveDeployRuntimeOptions(
+  input: z.output<typeof DeployAppBaseSchema>,
+  previous: AppRuntimeOptions | null,
+): AppRuntimeOptions {
+  const pick = <K extends keyof AppRuntimeOptions>(
+    key: K,
+    value: AppRuntimeOptions[K] | undefined,
+  ): AppRuntimeOptions[K] | null =>
+    value !== undefined ? value : (previous?.[key] ?? null);
+  return normalizeAppRuntimeOptions({
+    template: input.template ?? previous?.template ?? null,
+    runAsUser: pick("runAsUser", input.runAsUser),
+    dataMountTarget: pick("dataMountTarget", input.dataMountTarget),
+    mountWorkspace: input.mountWorkspace ?? previous?.mountWorkspace ?? false,
+    pidsLimit: pick("pidsLimit", input.pidsLimit),
+    shmSizeMb: pick("shmSizeMb", input.shmSizeMb),
+  });
+}
 
 export const InspectGitInputSchema = z.object({
   gitRepoUrl: z.string().min(1).max(500),
@@ -190,6 +251,10 @@ export const UpdateAppSettingsInputSchema = z.object({
   dockerfilePath: z.string().min(1).max(200).optional(),
   gitCredentialId: z.string().trim().min(1).max(64).nullable().optional(),
   companions: z.array(CompanionServiceSchema).optional(),
+  /** Max processes (64-4096); null resets to the default 512. */
+  pidsLimit: z.number().int().nullable().optional(),
+  /** Shared memory in MB (16-1024); null resets to Docker's default. */
+  shmSizeMb: z.number().int().nullable().optional(),
 });
 export type UpdateAppSettingsInput = z.input<typeof UpdateAppSettingsInputSchema>;
 
@@ -259,6 +324,8 @@ export interface AppExecutorOptions {
   readinessTimeoutSeconds?: number | undefined;
   readinessPollIntervalMs?: number | undefined;
   buildTimeoutSeconds?: number | undefined;
+  /** Build timeout for built-in templates with big toolchains (default 600s, never below buildTimeoutSeconds). */
+  templateBuildTimeoutSeconds?: number | undefined;
   githubApiBaseUrl?: string | undefined;
   githubFetchFn?: typeof fetch | undefined;
   notifier?: NotificationService | undefined;
@@ -318,6 +385,7 @@ export class AppExecutor {
   private readonly readinessTimeoutSeconds: number;
   private readonly readinessPollIntervalMs: number;
   private readonly buildTimeoutSeconds: number;
+  private readonly templateBuildTimeoutSeconds: number;
   private readonly githubApiBaseUrl: string | undefined;
   private readonly githubFetchFn: typeof fetch | undefined;
   private readonly notifier: NotificationService | undefined;
@@ -334,11 +402,22 @@ export class AppExecutor {
     this.readinessTimeoutSeconds = options.readinessTimeoutSeconds ?? 15;
     this.readinessPollIntervalMs = options.readinessPollIntervalMs ?? 500;
     this.buildTimeoutSeconds = options.buildTimeoutSeconds ?? 300;
+    this.templateBuildTimeoutSeconds = Math.max(
+      this.buildTimeoutSeconds,
+      options.templateBuildTimeoutSeconds ?? 600,
+    );
     this.githubApiBaseUrl = options.githubApiBaseUrl;
     this.githubFetchFn = options.githubFetchFn;
     this.notifier = options.notifier;
     this.onIntentionalStop = options.onIntentionalStop;
     this.onAppStarted = options.onAppStarted;
+  }
+
+  /** Built-in templates (big toolchains) get a longer image build window. */
+  private buildTimeoutFor(options: AppRuntimeOptions | null | undefined): number {
+    return options?.template
+      ? this.templateBuildTimeoutSeconds
+      : this.buildTimeoutSeconds;
   }
 
   private acquireSlugLock(slug: string): () => void {
@@ -839,6 +918,22 @@ export class AppExecutor {
       // while allowing unchanged legacy aliases to keep existing apps maintainable.
       assertSafeNewCompanionEnvKeys(input.companions, existing?.companions ?? []);
 
+      // Optional runtime knobs: values passed now win, otherwise keep what this app had.
+      let runtimeOptions: AppRuntimeOptions;
+      try {
+        runtimeOptions = resolveDeployRuntimeOptions(
+          input,
+          existing?.runtimeOptions ?? null,
+        );
+      } catch (err) {
+        throw new RuntimeBridgeError(
+          400,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+      const runtimeFields = blueprintRuntimeFields(runtimeOptions);
+      const buildTimeoutSeconds = this.buildTimeoutFor(runtimeOptions);
+
       // Validate the full blueprint AND the 64 KiB .env size cap BEFORE mutating SQLite or disk!
       const blueprint = generateApartmentBlueprint({
         slug,
@@ -854,6 +949,7 @@ export class AppExecutor {
         memoryLimitMb: input.memoryLimitMb,
         companions: input.companions,
         envVars: mergedUserEnv,
+        ...runtimeFields,
         companionSecrets: {
           ...(existingEnv.POSTGRES_PASSWORD
             ? { postgresPassword: existingEnv.POSTGRES_PASSWORD }
@@ -908,6 +1004,7 @@ export class AppExecutor {
           input.sourceType === "git"
             ? (explicitCredentialId ?? existing?.gitCredentialId ?? null)
             : null,
+        runtimeOptions,
       });
 
       const envToStore = Object.entries(blueprint.envVars).map(
@@ -991,7 +1088,7 @@ export class AppExecutor {
                     allowAutoDetect:
                       safeDockerfile === "Dockerfile" ||
                       safeDockerfile === "auto",
-                    timeoutSeconds: this.buildTimeoutSeconds,
+                    timeoutSeconds: buildTimeoutSeconds,
                     previousMode,
                     ...(Object.keys(buildArgs).length > 0 ? { buildArgs } : {}),
                   }),
@@ -1020,6 +1117,7 @@ export class AppExecutor {
                 memoryLimitMb: input.memoryLimitMb,
                 companions: input.companions,
                 envVars: mergedUserEnv,
+                ...runtimeFields,
                 companionSecrets: {
                   ...(blueprint.envVars.POSTGRES_PASSWORD
                     ? { postgresPassword: blueprint.envVars.POSTGRES_PASSWORD }
@@ -1248,7 +1346,11 @@ export class AppExecutor {
   }> {
     const res = await this.startDeployApp(rawInput, actor, {
       actorTokenId: actorTokenId ?? null,
-      waitMs: (this.buildTimeoutSeconds + this.readinessTimeoutSeconds + 60) * 1000,
+      waitMs:
+        (Math.max(this.buildTimeoutSeconds, this.templateBuildTimeoutSeconds) +
+          this.readinessTimeoutSeconds +
+          60) *
+        1000,
       throwOnImmediateFailure: true,
     });
     if (!res.app) {
@@ -1365,7 +1467,9 @@ export class AppExecutor {
                     allowAutoDetect:
                       existing.dockerfilePath === "Dockerfile" ||
                       existing.dockerfilePath === "auto",
-                    timeoutSeconds: this.buildTimeoutSeconds,
+                    timeoutSeconds: this.buildTimeoutFor(
+                      existing.runtimeOptions,
+                    ),
                     previousMode,
                     ...(Object.keys(buildArgs).length > 0 ? { buildArgs } : {}),
                   }),
@@ -1417,6 +1521,7 @@ export class AppExecutor {
             memoryLimitMb: existing.memoryLimitMb,
             companions: existing.companions,
             envVars: userEnv,
+            ...blueprintRuntimeFields(existing.runtimeOptions),
             companionSecrets: {
               ...(currentEnv.POSTGRES_PASSWORD
                 ? { postgresPassword: currentEnv.POSTGRES_PASSWORD }
@@ -1504,6 +1609,7 @@ export class AppExecutor {
                   memoryLimitMb: existing.memoryLimitMb,
                   companions: existing.companions,
                   envVars: priorUserEnv,
+                  ...blueprintRuntimeFields(existing.runtimeOptions),
                   companionSecrets: {
                     ...(priorEnv.POSTGRES_PASSWORD
                       ? { postgresPassword: priorEnv.POSTGRES_PASSWORD }
@@ -1618,7 +1724,11 @@ export class AppExecutor {
   ): Promise<AppRecord> {
     const res = await this.startRebuildApp(slugRaw, actor, {
       actorTokenId: actorTokenId ?? null,
-      waitMs: (this.buildTimeoutSeconds + this.readinessTimeoutSeconds + 60) * 1000,
+      waitMs:
+        (Math.max(this.buildTimeoutSeconds, this.templateBuildTimeoutSeconds) +
+          this.readinessTimeoutSeconds +
+          60) *
+        1000,
       throwOnImmediateFailure: true,
       ...(options?.branchOverride !== undefined
         ? { branchOverride: options.branchOverride }
@@ -1708,6 +1818,7 @@ export class AppExecutor {
         memoryLimitMb: existing.memoryLimitMb,
         companions: existing.companions,
         envVars: userEnv,
+        ...blueprintRuntimeFields(existing.runtimeOptions),
         companionSecrets: {
           ...(candidateEnv.POSTGRES_PASSWORD
             ? { postgresPassword: candidateEnv.POSTGRES_PASSWORD }
@@ -1924,6 +2035,19 @@ export class AppExecutor {
 
       const nextCompanions = input.companions ?? current.companions;
       assertSafeNewCompanionEnvKeys(nextCompanions, current.companions);
+      let nextRuntimeOptions: AppRuntimeOptions;
+      try {
+        nextRuntimeOptions = normalizeAppRuntimeOptions({
+          ...current.runtimeOptions,
+          ...(input.pidsLimit !== undefined ? { pidsLimit: input.pidsLimit } : {}),
+          ...(input.shmSizeMb !== undefined ? { shmSizeMb: input.shmSizeMb } : {}),
+        });
+      } catch (err) {
+        throw new RuntimeBridgeError(
+          400,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
       const currentEnv = this.store.getAppEnvMapForRuntime(slug);
       const userEnv = { ...currentEnv };
       delete userEnv.APP_SLUG;
@@ -1949,6 +2073,7 @@ export class AppExecutor {
         memoryLimitMb: nextMemoryLimitMb,
         companions: nextCompanions,
         envVars: userEnv,
+        ...blueprintRuntimeFields(nextRuntimeOptions),
         companionSecrets: {
           ...(currentEnv.POSTGRES_PASSWORD
             ? { postgresPassword: currentEnv.POSTGRES_PASSWORD }
@@ -1980,7 +2105,9 @@ export class AppExecutor {
         nextInternalPort !== current.internalPort ||
         nextCpuLimit !== current.cpuLimit ||
         nextMemoryLimitMb !== current.memoryLimitMb ||
-        JSON.stringify(nextCompanions) !== JSON.stringify(current.companions);
+        JSON.stringify(nextCompanions) !== JSON.stringify(current.companions) ||
+        JSON.stringify(nextRuntimeOptions) !==
+          JSON.stringify(current.runtimeOptions);
       const probeChanged =
         nextProbeHttp !== current.probeHttp ||
         nextProbePath !== current.probePath;
@@ -2090,6 +2217,7 @@ export class AppExecutor {
         memoryLimitMb: nextMemoryLimitMb,
         companions: blueprint.companions,
         gitCredentialId: nextGitCredentialId,
+        runtimeOptions: nextRuntimeOptions,
       });
       if (nextStatus === "running") {
         this.onAppStarted?.(slug);
@@ -2247,6 +2375,7 @@ export class AppExecutor {
             memoryLimitMb: current.memoryLimitMb,
             companions: current.companions,
             envVars: userEnv,
+            ...blueprintRuntimeFields(current.runtimeOptions),
             companionSecrets: {
               ...(currentEnv.POSTGRES_PASSWORD
                 ? { postgresPassword: currentEnv.POSTGRES_PASSWORD }
@@ -2598,6 +2727,8 @@ export class AppExecutor {
         previewOfSlug: parent.slug,
         previewBranch: safeBranch,
         previewExpiresAt: expiresAt,
+        // Previews run with the same user, kept folders and limits as their parent app.
+        runtimeOptions: parent.runtimeOptions,
       });
     } else {
       this.store.updatePreviewMetadata(previewSlug, {

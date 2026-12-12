@@ -116,6 +116,10 @@ After the 2-step setup in the dashboard, create a **Visitor Pass** (`vpsmcp_...`
 
 > See **[Connecting Your AI Agent](docs/04-connecting-ai-agents.md)** for copy-paste setups for **Claude Code**, **Cursor**, and **Codex**.
 
+### One-call T3 Code server
+
+Ask your agent to run `deploy_app({ "template": "t3-code", "slug": "t3" })`. VPSAgent builds a full [T3 Code](https://github.com/pingdotgg/t3code) server (Node 24, pnpm, Python + uv, gh, build tools, headless Chrome) as a private, non-root app with kept `/home/dev` and `/workspace` folders. The agent then runs `t3 pair --base-dir /home/dev/.t3` through `exec_in_app` to give you a pairing link. See **[Built-in templates](docs/05-mcp-reference.md#built-in-templates)**.
+
 ---
 
 ## Documentation
@@ -141,6 +145,7 @@ vpsagent/
 ├── packages/
 │   └── shared/       # Shared types, schemas, and redaction/security helpers
 ├── bootstrap/        # Ubuntu LTS installer & host Python Runtime Bridge
+├── templates/        # Built-in deploy_app presets (e.g. t3-code Dockerfile)
 └── docs/             # User guides, architecture docs, and MCP reference
 ```
 

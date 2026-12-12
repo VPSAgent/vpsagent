@@ -310,6 +310,107 @@ networks:
             with self.assertRaises(rb.BridgeRequestError):
                 rb.validate_and_render_compose(variant, "caps-app", app_dir, {}, None)
 
+    def test_compose_validator_bounds_shm_size(self) -> None:
+        app_dir = os.path.join(self.apps_root, "shm-app")
+        os.makedirs(app_dir, exist_ok=True)
+        base = """services:
+  app:
+    image: "nginx:alpine"
+    cpus: "0.5"
+    mem_limit: "128m"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - app_net
+networks:
+  app_net:
+    driver: bridge
+"""
+        rendered = rb.validate_and_render_compose(base, "shm-app", app_dir, {}, None)
+        self.assertNotIn("shm_size", rendered["services"]["app"])
+
+        for ok_value, expected in (('"512m"', "512m"), ('"1g"', "1g"), ('"64m"', "64m")):
+            text = base.replace(
+                '    mem_limit: "128m"\n', f'    mem_limit: "128m"\n    shm_size: {ok_value}\n'
+            )
+            rendered = rb.validate_and_render_compose(text, "shm-app", app_dir, {}, None)
+            self.assertEqual(rendered["services"]["app"]["shm_size"], expected)
+
+        for bad_value in ('"2g"', '"4096m"', '"1m"', '"lots"', '"512mb"', "true", '"-1m"'):
+            text = base.replace(
+                '    mem_limit: "128m"\n', f'    mem_limit: "128m"\n    shm_size: {bad_value}\n'
+            )
+            with self.assertRaises(rb.BridgeRequestError, msg=bad_value):
+                rb.validate_and_render_compose(text, "shm-app", app_dir, {}, None)
+
+    def test_compose_validator_accepts_t3_template_blueprint(self) -> None:
+        """The compose file VPSAgent writes for the built-in t3-code template passes the bridge."""
+        app_dir = os.path.join(self.apps_root, "t3")
+        os.makedirs(app_dir, exist_ok=True)
+        compose = """# Managed by VPSAgent v2 \u2014 Locked Apartment Blueprint (t3)
+services:
+  app:
+    image: "vpsagent-app-t3:latest"
+    container_name: "vpsagent-app-t3"
+    restart: unless-stopped
+    init: true
+    user: "1000:1000"
+    env_file:
+      - .env
+    volumes:
+      - ./data:/home/dev:rw
+      - ./workspace:/workspace:rw
+    cpus: "2"
+    mem_limit: "4096m"
+    shm_size: "512m"
+    pids_limit: 2048
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - app_net
+networks:
+  app_net:
+    driver: bridge
+"""
+        rendered = rb.validate_and_render_compose(
+            compose, "t3", app_dir, {"APP_SLUG": "t3", "APP_PORT": "3773"}, None,
+            prepare_volumes=True,
+        )
+        app = rendered["services"]["app"]
+        self.assertEqual(app["user"], "1000:1000")
+        self.assertEqual(app["pids_limit"], 2048)
+        self.assertEqual(app["shm_size"], "512m")
+        real_dir = os.path.realpath(app_dir)
+        self.assertEqual(
+            app["volumes"],
+            [
+                f"{os.path.join(real_dir, 'data')}:/home/dev:rw",
+                f"{os.path.join(real_dir, 'workspace')}:/workspace:rw",
+            ],
+        )
+        self.assertTrue(os.path.isdir(os.path.join(app_dir, "data")))
+        self.assertTrue(os.path.isdir(os.path.join(app_dir, "workspace")))
+        self.assertFalse(any("docker.sock" in v for v in app["volumes"]))
+
+        # Root users and process caps above the bridge maximum are still refused.
+        for bad in (
+            compose.replace('user: "1000:1000"', 'user: "0:0"'),
+            compose.replace('user: "1000:1000"', 'user: "root"'),
+            compose.replace("pids_limit: 2048", "pids_limit: 8192"),
+            compose.replace("./workspace:/workspace:rw", "/var/run/docker.sock:/workspace:rw"),
+        ):
+            with self.assertRaises(rb.BridgeRequestError):
+                rb.validate_and_render_compose(bad, "t3", app_dir, {}, None)
+
     def test_build_git_succeeds_redacts_logs_and_enforces_timeout_and_missing_dockerfile(self) -> None:
         git_sh, docker_sh = _write_fake_git_and_docker(self.tmp)
         svc = rb.RuntimeService(

@@ -53,6 +53,39 @@ export const AppStatusSchema = z.enum([
 ]);
 export type AppStatus = z.infer<typeof AppStatusSchema>;
 
+export const AppTemplateIdSchema = z.enum(["t3-code"]);
+export type AppTemplateId = z.infer<typeof AppTemplateIdSchema>;
+
+/**
+ * Optional container runtime knobs kept with each app so every re-deploy, rebuild,
+ * settings change and rollback regenerates the same Locked Apartment blueprint.
+ * `null` / `false` always means "use the safe VPSAgent default".
+ */
+export const AppRuntimeOptionsSchema = z.object({
+  /** Built-in preset this app was created from (e.g. "t3-code"). */
+  template: AppTemplateIdSchema.nullable().default(null),
+  /** Numeric non-root "uid" or "uid:gid" the app container runs as. */
+  runAsUser: z.string().min(1).max(23).nullable().default(null),
+  /** Where the kept `./data` folder is mounted inside the container (default /app/data). */
+  dataMountTarget: z.string().min(1).max(64).nullable().default(null),
+  /** Also keep a `./workspace` folder mounted at /workspace. */
+  mountWorkspace: z.boolean().default(false),
+  /** Max processes inside the app container (default 512). */
+  pidsLimit: z.number().int().nullable().default(null),
+  /** Shared memory (/dev/shm) size in MB, e.g. for headless Chrome (default Docker's 64 MB). */
+  shmSizeMb: z.number().int().nullable().default(null),
+});
+export type AppRuntimeOptions = z.infer<typeof AppRuntimeOptionsSchema>;
+
+export const DEFAULT_APP_RUNTIME_OPTIONS: AppRuntimeOptions = Object.freeze({
+  template: null,
+  runAsUser: null,
+  dataMountTarget: null,
+  mountWorkspace: false,
+  pidsLimit: null,
+  shmSizeMb: null,
+}) as AppRuntimeOptions;
+
 export const AppRecordSchema = z.object({
   slug: z.string().min(2).max(48),
   name: z.string().min(1).max(100),
@@ -82,6 +115,9 @@ export const AppRecordSchema = z.object({
   previewOfSlug: z.string().min(2).max(48).nullable().default(null),
   previewBranch: z.string().min(1).max(120).nullable().default(null),
   previewExpiresAt: z.string().nullable().default(null),
+  runtimeOptions: AppRuntimeOptionsSchema.default(() => ({
+    ...DEFAULT_APP_RUNTIME_OPTIONS,
+  })),
   createdAt: z.string(),
   updatedAt: z.string(),
 });

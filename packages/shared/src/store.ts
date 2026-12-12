@@ -31,6 +31,8 @@ import {
   AppEnvRequestSchema,
   type AppRecord,
   AppRecordSchema,
+  type AppRuntimeOptions,
+  AppRuntimeOptionsSchema,
   type AppStatus,
   type ApprovalActionType,
   type ApprovalRequest,
@@ -55,7 +57,19 @@ import {
   SetupStateSchema,
   type TelemetrySample,
   TelemetrySampleSchema,
+  DEFAULT_APP_RUNTIME_OPTIONS,
 } from "./types.js";
+
+/** Reads stored runtime options, falling back to safe defaults for legacy or damaged rows. */
+function parseRuntimeOptionsJson(raw: string | null | undefined): AppRuntimeOptions {
+  if (!raw) return { ...DEFAULT_APP_RUNTIME_OPTIONS };
+  try {
+    const parsed = AppRuntimeOptionsSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : { ...DEFAULT_APP_RUNTIME_OPTIONS };
+  } catch {
+    return { ...DEFAULT_APP_RUNTIME_OPTIONS };
+  }
+}
 
 interface AppRow {
   slug: string;
@@ -87,6 +101,7 @@ interface AppRow {
   preview_of_slug: string | null;
   preview_branch: string | null;
   preview_expires_at: string | null;
+  runtime_options_json: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -604,6 +619,7 @@ export class RegistryStore {
     this.ensureColumn("apps", "preview_of_slug", "TEXT");
     this.ensureColumn("apps", "preview_branch", "TEXT");
     this.ensureColumn("apps", "preview_expires_at", "TEXT");
+    this.ensureColumn("apps", "runtime_options_json", "TEXT");
     this.ensureColumn("approval_requests", "token_id", "TEXT");
     this.ensureColumn("audit_events", "actor_token_id", "TEXT");
     this.ensureColumn(
@@ -970,6 +986,7 @@ export class RegistryStore {
       | "previewOfSlug"
       | "previewBranch"
       | "previewExpiresAt"
+      | "runtimeOptions"
     > & {
       probeHttp?: boolean;
       probePath?: string;
@@ -985,6 +1002,7 @@ export class RegistryStore {
       previewOfSlug?: string | null;
       previewBranch?: string | null;
       previewExpiresAt?: string | null;
+      runtimeOptions?: AppRuntimeOptions;
       createdAt?: string;
       updatedAt?: string;
     },
@@ -1043,6 +1061,8 @@ export class RegistryStore {
         input.previewExpiresAt !== undefined
           ? input.previewExpiresAt
           : (existing?.previewExpiresAt ?? null),
+      runtimeOptions: input.runtimeOptions ??
+        existing?.runtimeOptions ?? { ...DEFAULT_APP_RUNTIME_OPTIONS },
       createdAt: existing?.createdAt ?? input.createdAt ?? now,
       updatedAt: input.updatedAt ?? now,
     });
@@ -1056,8 +1076,8 @@ export class RegistryStore {
           env_example_keys_json, git_credential_id, webhook_enabled,
           webhook_last_triggered_at, previous_commit_sha, previous_image,
           rollback_available, preview_of_slug, preview_branch, preview_expires_at,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          runtime_options_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(slug) DO UPDATE SET
           name = excluded.name,
           source_type = excluded.source_type,
@@ -1086,6 +1106,7 @@ export class RegistryStore {
           preview_of_slug = excluded.preview_of_slug,
           preview_branch = excluded.preview_branch,
           preview_expires_at = excluded.preview_expires_at,
+          runtime_options_json = excluded.runtime_options_json,
           updated_at = excluded.updated_at`,
       )
       .run(
@@ -1117,6 +1138,7 @@ export class RegistryStore {
         record.previewOfSlug,
         record.previewBranch,
         record.previewExpiresAt,
+        JSON.stringify(record.runtimeOptions),
         record.createdAt,
         record.updatedAt,
       );
@@ -1356,6 +1378,7 @@ export class RegistryStore {
       previewOfSlug: row.preview_of_slug ?? null,
       previewBranch: row.preview_branch ?? null,
       previewExpiresAt: row.preview_expires_at ?? null,
+      runtimeOptions: parseRuntimeOptionsJson(row.runtime_options_json),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };

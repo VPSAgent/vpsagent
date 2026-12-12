@@ -276,6 +276,7 @@ ALLOWED_SERVICE_KEYS = frozenset(
         "cpus",
         "mem_limit",
         "pids_limit",
+        "shm_size",
         "logging",
         "cap_drop",
         "security_opt",
@@ -287,6 +288,10 @@ ALLOWED_SERVICE_KEYS = frozenset(
 DEFAULT_PIDS_LIMIT = 512
 MIN_PIDS_LIMIT = 16
 MAX_PIDS_LIMIT = 4096
+# Shared memory (/dev/shm) cap: enough for headless Chrome, never more than 1 GiB.
+MIN_SHM_SIZE_MB = 16
+MAX_SHM_SIZE_MB = 1024
+SHM_SIZE_PATTERN = re.compile(r"^(\d{1,10})([kmgKMG]?)$")
 ALLOWED_LOGGING_DRIVERS = frozenset({"json-file", "local"})
 DEFAULT_LOG_MAX_SIZE = "10m"
 DEFAULT_LOG_MAX_FILE = "3"
@@ -2212,6 +2217,36 @@ def _validate_pids_limit(raw: Any, svc_name: str) -> int:
     return raw
 
 
+def _validate_shm_size(raw: Any, svc_name: str) -> str:
+    """Bounds shared memory so an app cannot pin a large slice of host RAM via /dev/shm."""
+    if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+        raise BridgeRequestError(
+            400, f'shm_size for service "{svc_name}" must be a size such as "512m".'
+        )
+    text = str(raw).strip()
+    m = SHM_SIZE_PATTERN.match(text)
+    if not m:
+        raise BridgeRequestError(
+            400, f'Invalid shm_size "{raw}" for service "{svc_name}".'
+        )
+    num = int(m.group(1))
+    unit = m.group(2).lower()
+    if unit == "g":
+        mb = num * 1024.0
+    elif unit == "m":
+        mb = float(num)
+    elif unit == "k":
+        mb = num / 1024.0
+    else:
+        mb = num / (1024.0 * 1024.0)
+    if mb < MIN_SHM_SIZE_MB or mb > MAX_SHM_SIZE_MB:
+        raise BridgeRequestError(
+            400,
+            f'shm_size for service "{svc_name}" must be between {MIN_SHM_SIZE_MB}m and {MAX_SHM_SIZE_MB}m.',
+        )
+    return text
+
+
 def _validate_logging(raw: Any, svc_name: str) -> dict[str, Any]:
     """Forces bounded, rotated container logs so a chatty app cannot fill the disk."""
     if raw is None:
@@ -2455,6 +2490,8 @@ def validate_and_render_compose(
             svc_cfg.get("mem_limit"), slug, svc_key
         )
         out_svc["pids_limit"] = _validate_pids_limit(svc_cfg.get("pids_limit"), svc_key)
+        if "shm_size" in svc_cfg:
+            out_svc["shm_size"] = _validate_shm_size(svc_cfg["shm_size"], svc_key)
         out_svc["logging"] = _validate_logging(svc_cfg.get("logging"), svc_key)
 
         cap_drop = svc_cfg.get("cap_drop")

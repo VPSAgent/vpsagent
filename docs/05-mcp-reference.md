@@ -47,10 +47,10 @@ Blocked for `read-only`. Queued for approval under `approval-required`. Run imme
 
 | Tool | Description | Parameters |
 | :--- | :--- | :--- |
-| `deploy_app` | Deploy a Docker image or public/private GitHub repo into a Locked Apartment. Long builds continue in the background and return `deploymentId`. | `slug: string` *(required)*, `name: string` *(required)*, `sourceType: "image" \| "git"` *(required)*, `image?: string`, `gitRepoUrl?: string`, `gitBranch?: string`, `gitCredentialId?: string`, `dockerfilePath?: string` (default `"auto"`), `domain?: string \| null`, `noDomain?: boolean`, `internalPort?: integer`, `probeHttp?: boolean` (default `true`), `probePath?: string` (default `"/"`), `cpuLimit?: string` (default `"0.5"`), `memoryLimitMb?: integer` (default `512`), `companions?: Array<{ type: "postgres" \| "redis", version?: string, envKey?: string }>`, `envVars?: Record<string, string>` |
+| `deploy_app` | Deploy a Docker image or public/private GitHub repo into a Locked Apartment. Long builds continue in the background and return `deploymentId`. With `template: "t3-code"` only `slug` is needed (see [Built-in templates](#built-in-templates)). | `template?: "t3-code"`, `slug: string` *(required)*, `name: string` *(required unless `template`)*, `sourceType: "image" \| "git"` *(required unless `template`)*, `image?: string`, `gitRepoUrl?: string`, `gitBranch?: string`, `gitCredentialId?: string`, `dockerfilePath?: string` (default `"auto"`), `domain?: string \| null`, `noDomain?: boolean`, `internalPort?: integer`, `probeHttp?: boolean` (default `true`), `probePath?: string` (default `"/"`), `cpuLimit?: string` (default `"0.5"`), `memoryLimitMb?: integer` (default `512`), `companions?: Array<{ type: "postgres" \| "redis", version?: string, envKey?: string }>`, `envVars?: Record<string, string>`, `runAsUser?: string` (numeric non-root `"uid"` or `"uid:gid"`), `dataMountTarget?: string` (`"/app/data"` default, `"/data"`, or `"/home/<name>"` with `runAsUser`), `mountWorkspace?: boolean` (keeps `./workspace` at `/workspace`), `pidsLimit?: integer` (`64..4096`, default `512`), `shmSizeMb?: integer` (`16..1024`, default Docker's 64) |
 | `rebuild_app` | Rebuild and restart an existing app (re-cloning Git if applicable). Returns `deploymentId` if build runs in background. | `slug: string` *(required)* |
 | `rollback_app` | Roll back an app to its previous working build/image and verify startup health. | `slug: string` *(required)* |
-| `update_app_settings` | Update an existing app's display name, CPU/RAM limits, internal port, health check path, Git branch, Dockerfile path, image, or Postgres/Redis companions without losing data or secrets. | `slug: string` *(required)*, `name?: string`, `cpuLimit?: string`, `memoryLimitMb?: integer`, `internalPort?: integer`, `probeHttp?: boolean`, `probePath?: string`, `image?: string`, `gitBranch?: string \| null`, `dockerfilePath?: string`, `gitCredentialId?: string \| null`, `companions?: Array<{ type: "postgres" \| "redis", version?: string, envKey?: string }>` |
+| `update_app_settings` | Update an existing app's display name, CPU/RAM limits, internal port, health check path, Git branch, Dockerfile path, image, or Postgres/Redis companions without losing data or secrets. | `slug: string` *(required)*, `name?: string`, `cpuLimit?: string`, `memoryLimitMb?: integer`, `internalPort?: integer`, `probeHttp?: boolean`, `probePath?: string`, `image?: string`, `gitBranch?: string \| null`, `dockerfilePath?: string`, `gitCredentialId?: string \| null`, `companions?: Array<{ type: "postgres" \| "redis", version?: string, envKey?: string }>`, `pidsLimit?: integer \| null`, `shmSizeMb?: integer \| null` (`null` resets to the default) |
 | `update_app_env` | Set or remove encrypted environment variables for an app and re-apply its `.env` file. | `slug: string` *(required)*, `vars?: Array<{ key: string, value: string, isSecret?: boolean }>`, `deleteKeys?: string[]` |
 | `set_app_domain` | Connect a public HTTPS domain to an app, or pass `null` to unroute it. | `slug: string` *(required)*, `domain: string \| null` *(required)* |
 | `start_app` | Start a stopped app container. | `slug: string` *(required)* |
@@ -58,6 +58,26 @@ Blocked for `read-only`. Queued for approval under `approval-required`. Run imme
 | `stop_app` | Stop an app container. | `slug: string` *(required)* |
 | `delete_app` | Stop and remove an app, its Caddy route, and optionally its files. **Requires approval** for `approval-required` and `safe-auto-deploy`. | `slug: string` *(required)*, `removeFiles?: boolean` (default `true`) |
 | `exec_in_app` | Run a shell command inside a running app container or companion service (`postgres`, `redis`). | `slug: string` *(required)*, `command: string` *(required)*, `service?: string` (default `"app"`), `timeoutSeconds?: integer` (`1..180`, default `30`) |
+
+### Built-in templates
+
+A template is a ready-made recipe for `deploy_app`. VPSAgent builds it with the normal Git pipeline from its own public repository (`templates/<name>/Dockerfile`), with the same Locked Apartment rules as any app: no root, no Docker socket, no host ports.
+
+| Template | What it runs | Defaults |
+| :--- | :--- | :--- |
+| `t3-code` | A full [T3 Code](https://github.com/pingdotgg/t3code) server: Ubuntu 24.04, Node 24, pnpm, Python + uv, gh, git, ripgrep, jq, tmux, build tools, headless-Chrome libraries and fonts. Runs as non-root `dev` (uid 1000). | Private (no domain), 2 CPUs, 4 GB RAM, `pidsLimit` 2048, `shmSizeMb` 512, kept `/home/dev` and `/workspace` folders, 10-minute build window |
+
+```json
+deploy_app({ "template": "t3-code", "slug": "t3" })
+```
+
+After the deployment succeeds:
+
+1. Call `exec_in_app` with `t3 pair --base-dir /home/dev/.t3` and give the owner the pairing link it prints (valid 5 minutes; add `--ttl 30m` for longer). No domain is needed: T3 Code opens its own outbound tunnel and linked environments are switched on at first boot.
+2. For keys such as `GH_TOKEN`, call `request_app_env` and share the dashboard link. Never ask for secrets in chat.
+3. To update T3 Code, call `rebuild_app`.
+
+You may still set `name`, `gitBranch`, `cpuLimit`, `memoryLimitMb`, `pidsLimit`, `shmSizeMb`, `domain`/`noDomain` and `envVars`. The repository, Dockerfile, port, user and kept folders are fixed by the template.
 
 ---
 
