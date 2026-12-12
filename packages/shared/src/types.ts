@@ -74,6 +74,11 @@ export const AppRecordSchema = z.object({
   detectedRuntime: z.string().max(48).nullable().default(null),
   envExampleKeys: z.array(z.string().min(1).max(128)).default([]),
   gitCredentialId: z.string().max(64).nullable().default(null),
+  webhookEnabled: z.boolean().default(false),
+  webhookLastTriggeredAt: z.string().nullable().default(null),
+  previousCommitSha: z.string().max(64).nullable().default(null),
+  previousImage: z.string().max(255).nullable().default(null),
+  rollbackAvailable: z.boolean().default(false),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -101,7 +106,11 @@ export const DeploymentStatusSchema = z.enum([
 ]);
 export type DeploymentStatus = z.infer<typeof DeploymentStatusSchema>;
 
-export const DeploymentActionSchema = z.enum(["deploy_app", "rebuild_app"]);
+export const DeploymentActionSchema = z.enum([
+  "deploy_app",
+  "rebuild_app",
+  "rollback_app",
+]);
 export type DeploymentAction = z.infer<typeof DeploymentActionSchema>;
 
 export const DeploymentRecordSchema = z.object({
@@ -135,6 +144,24 @@ export const AppEnvEntrySchema = z.object({
 });
 export type AppEnvEntry = z.infer<typeof AppEnvEntrySchema>;
 
+export const RequestedEnvKeySchema = z.object({
+  key: z.string().min(1).max(128),
+  description: z.string().max(240).optional(),
+  isSecret: z.boolean().default(true),
+  required: z.boolean().default(true),
+});
+export type RequestedEnvKey = z.infer<typeof RequestedEnvKeySchema>;
+
+export const AppEnvRequestSchema = z.object({
+  slug: z.string().min(2).max(48),
+  note: z.string().max(400).nullable().default(null),
+  keys: z.array(RequestedEnvKeySchema).max(60),
+  rebuildAfterSave: z.boolean().default(false),
+  requestedBy: z.string().min(1).max(80),
+  updatedAt: z.string(),
+});
+export type AppEnvRequest = z.infer<typeof AppEnvRequestSchema>;
+
 export const ActorSchema = z.enum(["user", "agent", "system"]);
 export type Actor = z.infer<typeof ActorSchema>;
 
@@ -165,6 +192,8 @@ export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>;
 export const ApprovalActionTypeSchema = z.enum([
   "deploy_app",
   "rebuild_app",
+  "rollback_app",
+  "update_app_settings",
   "update_env",
   "set_domain",
   "start_app",
@@ -179,6 +208,28 @@ export const ApprovalActionTypeSchema = z.enum([
   "docker_cleanup",
 ]);
 export type ApprovalActionType = z.infer<typeof ApprovalActionTypeSchema>;
+
+export const ApprovalExecutionReviewSchema = z.object({
+  kind: z.enum([
+    "host_command",
+    "app_command",
+    "file_write",
+    "container_command",
+  ]),
+  label: z.string(),
+  text: z.string(),
+  path: z.string().optional(),
+  cwd: z.string().nullable().optional(),
+  service: z.string().optional(),
+  append: z.boolean().optional(),
+  createDirs: z.boolean().optional(),
+  bytes: z.number().int().nonnegative().optional(),
+  containsPossibleSecrets: z.boolean(),
+  payloadSha256: z.string(),
+});
+export type ApprovalExecutionReview = z.infer<
+  typeof ApprovalExecutionReviewSchema
+>;
 
 export const ApprovalRequestSchema = z.object({
   id: z.string().min(1),
@@ -197,6 +248,8 @@ export const ApprovalRequestSchema = z.object({
   createdAt: z.string(),
   decidedAt: z.string().nullable(),
   executedAt: z.string().nullable(),
+  /** When a pending request auto-expires; null once decided. */
+  expiresAt: z.string().nullable().default(null),
 });
 export type ApprovalRequest = z.infer<typeof ApprovalRequestSchema>;
 
@@ -217,15 +270,60 @@ export const SetupStateSchema = z.object({
 });
 export type SetupState = z.infer<typeof SetupStateSchema>;
 
+export const CpuBreakdownSchema = z.object({
+  userPercent: z.number().min(0).max(100),
+  systemPercent: z.number().min(0).max(100),
+  iowaitPercent: z.number().min(0).max(100),
+  stealPercent: z.number().min(0).max(100),
+  idlePercent: z.number().min(0).max(100),
+});
+export type CpuBreakdown = z.infer<typeof CpuBreakdownSchema>;
+
+export const PressureMetricSchema = z.object({
+  someAvg10: z.number().nonnegative(),
+  someAvg60: z.number().nonnegative(),
+  someAvg300: z.number().nonnegative(),
+  fullAvg10: z.number().nonnegative().nullable().default(null),
+  fullAvg60: z.number().nonnegative().nullable().default(null),
+  fullAvg300: z.number().nonnegative().nullable().default(null),
+});
+export type PressureMetric = z.infer<typeof PressureMetricSchema>;
+
+export const HostPressureSchema = z.object({
+  cpu: PressureMetricSchema.nullable().default(null),
+  memory: PressureMetricSchema.nullable().default(null),
+  io: PressureMetricSchema.nullable().default(null),
+});
+export type HostPressure = z.infer<typeof HostPressureSchema>;
+
+export const HostIoRatesSchema = z.object({
+  diskReadKbPerSec: z.number().nonnegative(),
+  diskWriteKbPerSec: z.number().nonnegative(),
+  netRxKbPerSec: z.number().nonnegative(),
+  netTxKbPerSec: z.number().nonnegative(),
+});
+export type HostIoRates = z.infer<typeof HostIoRatesSchema>;
+
 export const SystemMetricsSchema = z.object({
   hostname: z.string(),
   platform: z.string(),
   uptimeSeconds: z.number().nonnegative(),
   cpuCount: z.number().int().positive(),
   loadAverage1m: z.number().nonnegative(),
+  loadAverage5m: z.number().nonnegative().optional(),
+  loadAverage15m: z.number().nonnegative().optional(),
+  cpuUsagePercent: z.number().min(0).max(100).optional(),
+  cpuBreakdown: CpuBreakdownSchema.optional(),
   memoryTotalMb: z.number().nonnegative(),
   memoryUsedMb: z.number().nonnegative(),
+  memoryAvailableMb: z.number().nonnegative().optional(),
+  memoryCachedMb: z.number().nonnegative().optional(),
   memoryUsagePercent: z.number().min(0).max(100),
+  swapTotalMb: z.number().nonnegative().optional(),
+  swapUsedMb: z.number().nonnegative().optional(),
+  swapUsagePercent: z.number().min(0).max(100).optional(),
+  io: HostIoRatesSchema.optional(),
+  pressure: HostPressureSchema.optional(),
   collectedAt: z.string(),
 });
 export type SystemMetrics = z.infer<typeof SystemMetricsSchema>;
@@ -238,3 +336,160 @@ export const DiskMetricsSchema = z.object({
   mount: z.string(),
 });
 export type DiskMetrics = z.infer<typeof DiskMetricsSchema>;
+
+export const ContainerResourceRoleSchema = z.enum([
+  "app",
+  "companion",
+  "core",
+  "other",
+]);
+export type ContainerResourceRole = z.infer<typeof ContainerResourceRoleSchema>;
+
+export const ContainerResourceStatSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  appSlug: z.string().nullable().default(null),
+  role: ContainerResourceRoleSchema.default("other"),
+  cpuPercent: z.number().nonnegative(),
+  memoryUsedMb: z.number().nonnegative(),
+  memoryLimitMb: z.number().nonnegative().nullable().default(null),
+  memoryPercent: z.number().nonnegative(),
+  netRxMb: z.number().nonnegative().default(0),
+  netTxMb: z.number().nonnegative().default(0),
+  blockReadMb: z.number().nonnegative().default(0),
+  blockWriteMb: z.number().nonnegative().default(0),
+  pids: z.number().int().nonnegative().default(0),
+});
+export type ContainerResourceStat = z.infer<typeof ContainerResourceStatSchema>;
+
+export const HostProcessStatSchema = z.object({
+  pid: z.number().int().nonnegative(),
+  name: z.string(),
+  cpuPercent: z.number().nonnegative(),
+  memoryPercent: z.number().nonnegative(),
+  memoryMb: z.number().nonnegative(),
+  state: z.string().default(""),
+});
+export type HostProcessStat = z.infer<typeof HostProcessStatSchema>;
+
+export const TelemetryRangeSchema = z.enum(["15m", "1h", "6h", "24h"]);
+export type TelemetryRange = z.infer<typeof TelemetryRangeSchema>;
+
+export const TelemetrySampleSchema = z.object({
+  collectedAt: z.string(),
+  cpuPercent: z.number().min(0).max(100),
+  cpuUserPercent: z.number().min(0).max(100).nullable().default(null),
+  cpuSystemPercent: z.number().min(0).max(100).nullable().default(null),
+  cpuIowaitPercent: z.number().min(0).max(100).nullable().default(null),
+  cpuStealPercent: z.number().min(0).max(100).nullable().default(null),
+  load1m: z.number().nonnegative(),
+  load5m: z.number().nonnegative().nullable().default(null),
+  load15m: z.number().nonnegative().nullable().default(null),
+  memoryUsedMb: z.number().nonnegative(),
+  memoryTotalMb: z.number().nonnegative(),
+  memoryPercent: z.number().min(0).max(100),
+  swapUsedMb: z.number().nonnegative().nullable().default(null),
+  swapTotalMb: z.number().nonnegative().nullable().default(null),
+  swapPercent: z.number().min(0).max(100).nullable().default(null),
+  diskUsedGb: z.number().nonnegative(),
+  diskTotalGb: z.number().nonnegative(),
+  diskPercent: z.number().min(0).max(100),
+  diskReadKbPerSec: z.number().nonnegative().nullable().default(null),
+  diskWriteKbPerSec: z.number().nonnegative().nullable().default(null),
+  netRxKbPerSec: z.number().nonnegative().nullable().default(null),
+  netTxKbPerSec: z.number().nonnegative().nullable().default(null),
+  psiCpuSome10: z.number().nonnegative().nullable().default(null),
+  psiMemorySome10: z.number().nonnegative().nullable().default(null),
+  psiIoSome10: z.number().nonnegative().nullable().default(null),
+});
+export type TelemetrySample = z.infer<typeof TelemetrySampleSchema>;
+
+export const TelemetrySeriesSummarySchema = z.object({
+  min: z.number(),
+  avg: z.number(),
+  p95: z.number(),
+  max: z.number(),
+});
+export type TelemetrySeriesSummary = z.infer<
+  typeof TelemetrySeriesSummarySchema
+>;
+
+export const TelemetryHistorySummarySchema = z.object({
+  sampleCount: z.number().int().nonnegative(),
+  oldestAt: z.string().nullable(),
+  newestAt: z.string().nullable(),
+  cpuPercent: TelemetrySeriesSummarySchema.nullable(),
+  cpuStealPercent: TelemetrySeriesSummarySchema.nullable(),
+  cpuIowaitPercent: TelemetrySeriesSummarySchema.nullable(),
+  load1m: TelemetrySeriesSummarySchema.nullable(),
+  memoryPercent: TelemetrySeriesSummarySchema.nullable(),
+  swapPercent: TelemetrySeriesSummarySchema.nullable(),
+  diskPercent: TelemetrySeriesSummarySchema.nullable(),
+  diskWriteKbPerSec: TelemetrySeriesSummarySchema.nullable(),
+  netRxKbPerSec: TelemetrySeriesSummarySchema.nullable(),
+  netTxKbPerSec: TelemetrySeriesSummarySchema.nullable(),
+});
+export type TelemetryHistorySummary = z.infer<
+  typeof TelemetryHistorySummarySchema
+>;
+
+export const PerformanceInsightSeveritySchema = z.enum(["ok", "warn", "high"]);
+export type PerformanceInsightSeverity = z.infer<
+  typeof PerformanceInsightSeveritySchema
+>;
+
+export const PerformanceInsightCategorySchema = z.enum([
+  "cpu",
+  "memory",
+  "swap",
+  "disk",
+  "io",
+  "container",
+]);
+export type PerformanceInsightCategory = z.infer<
+  typeof PerformanceInsightCategorySchema
+>;
+
+export const PerformanceInsightSchema = z.object({
+  id: z.string(),
+  severity: PerformanceInsightSeveritySchema,
+  category: PerformanceInsightCategorySchema,
+  title: z.string(),
+  detail: z.string(),
+  appSlug: z.string().nullable().default(null),
+});
+export type PerformanceInsight = z.infer<typeof PerformanceInsightSchema>;
+
+export const NotificationChannelSchema = z.enum([
+  "none",
+  "discord",
+  "slack",
+  "telegram",
+  "webhook",
+]);
+export type NotificationChannel = z.infer<typeof NotificationChannelSchema>;
+
+export const NotificationSettingsSchema = z.object({
+  enabled: z.boolean().default(false),
+  channel: NotificationChannelSchema.default("none"),
+  hasTargetSecret: z.boolean().default(false),
+  targetHint: z.string().nullable().default(null),
+  telegramChatId: z.string().max(64).nullable().default(null),
+  notifyOnApproval: z.boolean().default(true),
+  notifyOnAppDown: z.boolean().default(true),
+  notifyOnDeployFailure: z.boolean().default(true),
+  lastSentAt: z.string().nullable().default(null),
+  lastError: z.string().nullable().default(null),
+});
+export type NotificationSettings = z.infer<typeof NotificationSettingsSchema>;
+
+export interface NotificationRuntimeConfig {
+  enabled: boolean;
+  channel: NotificationChannel;
+  webhookUrl: string | null;
+  telegramBotToken: string | null;
+  telegramChatId: string | null;
+  notifyOnApproval: boolean;
+  notifyOnAppDown: boolean;
+  notifyOnDeployFailure: boolean;
+}

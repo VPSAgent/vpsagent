@@ -2,8 +2,11 @@ import http from "node:http";
 import https from "node:https";
 import { z } from "zod";
 import {
+  extractBuildTimePublicEnvVars,
+  isBuildTimePublicEnvKey,
   isGithubHttpsRepoUrl,
   redactSecrets,
+  scrubSecretValuesFromText,
   scrubTokenFromText,
   validateAppSlug,
   validateDockerfilePath,
@@ -18,7 +21,10 @@ import {
   type AppRecord,
   type AppStatus,
   AppStatusSchema,
+  ContainerResourceStatSchema,
+  type DeploymentRecord,
   DiskMetricsSchema,
+  HostProcessStatSchema,
   SystemMetricsSchema,
   TlsStatusSchema,
 } from "./types.js";
@@ -93,8 +99,40 @@ export type RuntimeStatusesResult = z.infer<typeof RuntimeStatusesResultSchema>;
 export const RuntimeHealthResultSchema = z.object({
   ok: z.boolean(),
   service: z.string().optional(),
+  hostAdminEnabled: z.boolean().optional(),
+  appsRoot: z.string().optional(),
 });
 export type RuntimeHealthResult = z.infer<typeof RuntimeHealthResultSchema>;
+
+/**
+ * Checks whether the host Runtime Bridge has host-level administration enabled.
+ * Fails closed (`false`) if the bridge omits the flag or cannot be reached.
+ */
+export async function isHostAdminEnabled(
+  bridge: Pick<RuntimeBridge, "health">,
+): Promise<boolean> {
+  try {
+    const res = await bridge.health();
+    return res.ok === true && res.hostAdminEnabled === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Returns the authoritative host apps directory reported by the Runtime Bridge, if available.
+ */
+export async function getBridgeHostAppsRoot(
+  bridge: Pick<RuntimeBridge, "health">,
+): Promise<string | undefined> {
+  try {
+    const res = await bridge.health();
+    const trimmed = res.appsRoot?.trim();
+    return trimmed ? trimmed : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export const RuntimeHostStatsResultSchema = z.object({
   metrics: SystemMetricsSchema,
@@ -102,6 +140,18 @@ export const RuntimeHostStatsResultSchema = z.object({
 });
 export type RuntimeHostStatsResult = z.infer<
   typeof RuntimeHostStatsResultSchema
+>;
+
+export const RuntimeHostPerformanceResultSchema = z.object({
+  metrics: SystemMetricsSchema,
+  disk: DiskMetricsSchema,
+  containers: z.array(ContainerResourceStatSchema).default([]),
+  topProcesses: z.array(HostProcessStatSchema).default([]),
+  dockerStatsAvailable: z.boolean().default(true),
+  collectedAt: z.string(),
+});
+export type RuntimeHostPerformanceResult = z.infer<
+  typeof RuntimeHostPerformanceResultSchema
 >;
 
 export const RuntimeBuildGitResultSchema = z.object({
@@ -116,8 +166,24 @@ export const RuntimeBuildGitResultSchema = z.object({
   usedAuth: z.boolean().optional(),
   suggestedPort: z.number().int().min(1).max(65535).nullable().optional(),
   envExampleKeys: z.array(z.string()).optional(),
+  previousImageSaved: z.boolean().optional(),
 });
 export type RuntimeBuildGitResult = z.infer<typeof RuntimeBuildGitResultSchema>;
+
+export const RuntimeRollbackResultSchema = z.object({
+  ok: z.boolean(),
+  slug: z.string(),
+  status: AppStatusSchema,
+  swapped: z.boolean().default(true),
+});
+export type RuntimeRollbackResult = z.infer<typeof RuntimeRollbackResultSchema>;
+
+export interface RuntimeBinaryDownloadResult {
+  filename: string;
+  contentType: string;
+  bytes: Uint8Array;
+  sizeBytes: number;
+}
 
 export const GitEnvExampleKeySchema = z.object({
   key: z.string().min(1).max(128),
@@ -504,6 +570,8 @@ export interface RuntimeListFilesInput {
   path: string;
   showHidden?: boolean | undefined;
   maxEntries?: number | undefined;
+  restrictToAppsRoot?: boolean | undefined;
+  restrictToSlugs?: string[] | undefined;
 }
 
 export interface RuntimeReadFileInput {
@@ -511,6 +579,8 @@ export interface RuntimeReadFileInput {
   startLine?: number | undefined;
   endLine?: number | undefined;
   maxBytes?: number | undefined;
+  restrictToAppsRoot?: boolean | undefined;
+  restrictToSlugs?: string[] | undefined;
 }
 
 export interface RuntimeWriteFileInput {
@@ -556,6 +626,8 @@ export interface RuntimeBuildGitInput {
   gitToken?: string | null | undefined;
   allowAutoDetect?: boolean | undefined;
   timeoutSeconds?: number | undefined;
+  previousMode?: "save" | "preserve" | "clear" | undefined;
+  buildArgs?: Record<string, string> | undefined;
 }
 
 export interface RuntimeInspectGitInput {
@@ -588,6 +660,7 @@ export interface RuntimeTailscaleConnectInput {
 export interface RuntimeBridge {
   health(): Promise<RuntimeHealthResult>;
   getHostStats(): Promise<RuntimeHostStatsResult>;
+  getHostPerformance?(): Promise<RuntimeHostPerformanceResult>;
   lifecycle(
     slug: string,
     action: RuntimeLifecycleAction,
@@ -648,6 +721,11 @@ export interface RuntimeBridge {
   connectTailscale?(
     input?: RuntimeTailscaleConnectInput,
   ): Promise<RuntimeTailscaleConnectResult>;
+  rollbackApp?(slug: string): Promise<RuntimeRollbackResult>;
+  downloadAppBackup?(slug: string): Promise<RuntimeBinaryDownloadResult>;
+  downloadCoreBackup?(options?: {
+    includeAppData?: boolean | undefined;
+  }): Promise<RuntimeBinaryDownloadResult>;
 }
 
 export class RuntimeBridgeError extends Error {
@@ -736,6 +814,16 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
     return RuntimeHostStatsResultSchema.parse(raw);
   }
 
+  async getHostPerformance(): Promise<RuntimeHostPerformanceResult> {
+    const raw = await this.requestJson(
+      "GET",
+      "/v1/host/performance",
+      undefined,
+      SHORT_TIMEOUT_MS,
+    );
+    return RuntimeHostPerformanceResultSchema.parse(raw);
+  }
+
   async lifecycle(
     slug: string,
     action: RuntimeLifecycleAction,
@@ -795,6 +883,19 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       ? Math.max(SHORT_TIMEOUT_MS, (safeTimeoutSeconds + 30) * 1000)
       : Math.max(this.defaultTimeoutMs, BUILD_TIMEOUT_MS);
 
+    const safeBuildArgs = input.buildArgs
+      ? (() => {
+          for (const key of Object.keys(input.buildArgs)) {
+            if (!isBuildTimePublicEnvKey(key)) {
+              throw new Error(
+                `Build argument "${key}" is not an allowed public build-time variable.`,
+              );
+            }
+          }
+          return extractBuildTimePublicEnvVars(input.buildArgs);
+        })()
+      : undefined;
+
     let raw: unknown;
     try {
       raw = await this.requestJson(
@@ -811,6 +912,10 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
             : {}),
           ...(safeTimeoutSeconds !== undefined
             ? { timeoutSeconds: safeTimeoutSeconds }
+            : {}),
+          ...(input.previousMode ? { previousMode: input.previousMode } : {}),
+          ...(safeBuildArgs && Object.keys(safeBuildArgs).length > 0
+            ? { buildArgs: safeBuildArgs }
             : {}),
         },
         httpTimeoutMs,
@@ -1168,6 +1273,18 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       input.maxEntries !== undefined
         ? z.number().int().min(1).max(500).parse(input.maxEntries)
         : undefined;
+    if (
+      input.restrictToSlugs !== undefined &&
+      input.restrictToSlugs.length === 0
+    ) {
+      throw new Error(
+        "Field 'restrictToSlugs' must be a non-empty list of app slugs when provided.",
+      );
+    }
+    const restrictToSlugs =
+      input.restrictToSlugs !== undefined
+        ? input.restrictToSlugs.map((slug) => validateAppSlug(slug))
+        : undefined;
     const raw = await this.requestJson(
       "POST",
       "/v1/host/files/list",
@@ -1177,6 +1294,8 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
           ? { showHidden: Boolean(input.showHidden) }
           : {}),
         ...(maxEntries !== undefined ? { maxEntries } : {}),
+        ...(input.restrictToAppsRoot ? { restrictToAppsRoot: true } : {}),
+        ...(restrictToSlugs ? { restrictToSlugs } : {}),
       },
       SHORT_TIMEOUT_MS,
     );
@@ -1199,6 +1318,18 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       input.maxBytes !== undefined
         ? z.number().int().min(256).max(131072).parse(input.maxBytes)
         : undefined;
+    if (
+      input.restrictToSlugs !== undefined &&
+      input.restrictToSlugs.length === 0
+    ) {
+      throw new Error(
+        "Field 'restrictToSlugs' must be a non-empty list of app slugs when provided.",
+      );
+    }
+    const restrictToSlugs =
+      input.restrictToSlugs !== undefined
+        ? input.restrictToSlugs.map((slug) => validateAppSlug(slug))
+        : undefined;
     const raw = await this.requestJson(
       "POST",
       "/v1/host/files/read",
@@ -1207,6 +1338,8 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
         ...(startLine !== undefined ? { startLine } : {}),
         ...(endLine !== undefined ? { endLine } : {}),
         ...(maxBytes !== undefined ? { maxBytes } : {}),
+        ...(input.restrictToAppsRoot ? { restrictToAppsRoot: true } : {}),
+        ...(restrictToSlugs ? { restrictToSlugs } : {}),
       },
       SHORT_TIMEOUT_MS,
     );
@@ -1479,6 +1612,208 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
     };
   }
 
+  async rollbackApp(slug: string): Promise<RuntimeRollbackResult> {
+    const safeSlug = validateAppSlug(slug);
+    const raw = await this.requestJson(
+      "POST",
+      "/v1/apps/rollback",
+      { slug: safeSlug },
+      this.defaultTimeoutMs,
+    );
+    return RuntimeRollbackResultSchema.parse(raw);
+  }
+
+  async downloadAppBackup(slug: string): Promise<RuntimeBinaryDownloadResult> {
+    const safeSlug = validateAppSlug(slug);
+    return this.requestBinary(
+      "POST",
+      "/v1/apps/backup",
+      { slug: safeSlug },
+      180_000,
+    );
+  }
+
+  async downloadCoreBackup(options?: {
+    includeAppData?: boolean | undefined;
+  }): Promise<RuntimeBinaryDownloadResult> {
+    return this.requestBinary(
+      "POST",
+      "/v1/core/backup",
+      { includeAppData: Boolean(options?.includeAppData) },
+      240_000,
+    );
+  }
+
+  private async requestBinary(
+    method: "POST",
+    routePath: string,
+    body: Record<string, unknown>,
+    timeoutMs: number,
+    maxBytes = 100 * 1024 * 1024,
+  ): Promise<RuntimeBinaryDownloadResult> {
+    const payload = JSON.stringify(body);
+    const headers: Record<string, string> = {
+      accept: "application/gzip, application/octet-stream, application/json",
+      "content-type": "application/json",
+      "content-length": String(Buffer.byteLength(payload, "utf8")),
+    };
+    if (this.runtimeToken) {
+      headers["x-vpsagent-runtime-token"] = this.runtimeToken;
+    }
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let req: http.ClientRequest | undefined;
+      const timer = setTimeout(() => {
+        req?.destroy();
+        fail(
+          new RuntimeBridgeError(
+            504,
+            `Host runtime bridge timed out after ${timeoutMs}ms.`,
+          ),
+        );
+      }, timeoutMs);
+      timer.unref();
+
+      const fail = (err: RuntimeBridgeError) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      };
+
+      const succeed = (value: RuntimeBinaryDownloadResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      };
+
+      const sanitizeFilename = (rawName: string | undefined): string => {
+        const cleaned = (rawName ?? "").trim().replace(/["\\/]/g, "");
+        const base = cleaned.replace(/[^A-Za-z0-9._-]/g, "_");
+        return base || "vpsagent-backup.tar.gz";
+      };
+
+      const onResponse = (res: http.IncomingMessage) => {
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+
+        res.on("data", (chunk: Buffer) => {
+          totalBytes += chunk.length;
+          if (totalBytes > maxBytes) {
+            res.destroy();
+            fail(
+              new RuntimeBridgeError(
+                413,
+                "Backup archive exceeded maximum allowed transfer size.",
+              ),
+            );
+            return;
+          }
+          chunks.push(chunk);
+        });
+
+        res.on("error", (err) => {
+          fail(
+            new RuntimeBridgeError(
+              502,
+              `Runtime bridge stream error: ${err.message}`,
+            ),
+          );
+        });
+
+        res.on("end", () => {
+          if (settled) return;
+          const buf = Buffer.concat(chunks);
+          const status = res.statusCode ?? 502;
+          if (status >= 400) {
+            let msg = `Runtime bridge failed with HTTP ${status}.`;
+            try {
+              const parsed = JSON.parse(buf.toString("utf8")) as {
+                error?: unknown;
+              };
+              if (typeof parsed.error === "string" && parsed.error.trim()) {
+                msg = parsed.error;
+              }
+            } catch {
+              const txt = buf.toString("utf8").trim();
+              if (txt) msg = txt.slice(0, 300);
+            }
+            fail(new RuntimeBridgeError(status, msg));
+            return;
+          }
+
+          const headerFilename =
+            typeof res.headers["x-vpsagent-backup-filename"] === "string"
+              ? res.headers["x-vpsagent-backup-filename"]
+              : undefined;
+          const disp =
+            typeof res.headers["content-disposition"] === "string"
+              ? res.headers["content-disposition"]
+              : "";
+          const dispMatch = disp.match(/filename="?([^";]+)"?/i);
+          const filename = sanitizeFilename(headerFilename ?? dispMatch?.[1]);
+          const contentType =
+            typeof res.headers["content-type"] === "string"
+              ? res.headers["content-type"]
+              : "application/gzip";
+
+          succeed({
+            filename,
+            contentType,
+            bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+            sizeBytes: buf.byteLength,
+          });
+        });
+      };
+
+      if (this.socketPath) {
+        req = http.request(
+          {
+            socketPath: this.socketPath,
+            path: routePath,
+            method,
+            headers,
+          },
+          onResponse,
+        );
+      } else if (this.parsedBaseUrl) {
+        const basePath = this.parsedBaseUrl.pathname.replace(/\/+$/, "");
+        const transport =
+          this.parsedBaseUrl.protocol === "https:" ? https : http;
+        req = transport.request(
+          {
+            protocol: this.parsedBaseUrl.protocol,
+            hostname: this.parsedBaseUrl.hostname,
+            port: this.parsedBaseUrl.port || undefined,
+            path: `${basePath}${routePath}`,
+            method,
+            headers,
+          },
+          onResponse,
+        );
+      } else {
+        fail(
+          new RuntimeBridgeError(500, "Runtime bridge transport is unconfigured."),
+        );
+        return;
+      }
+
+      req.on("error", (err) => {
+        fail(
+          new RuntimeBridgeError(
+            503,
+            `Host runtime bridge is unavailable: ${err.message}`,
+          ),
+        );
+      });
+
+      req.write(payload);
+      req.end();
+    });
+  }
+
   private async requestJson(
     method: "GET" | "POST",
     routePath: string,
@@ -1715,4 +2050,87 @@ export async function syncAppStatuses(
   } catch {
     return existingApps;
   }
+}
+
+/** Scrubs both regex-matched secrets and an app's known secret env values from log lines. */
+export function scrubAppLogLines(
+  lines: readonly string[],
+  secretValues: readonly string[],
+): string[] {
+  return lines.map((line) => scrubSecretValuesFromText(line, secretValues));
+}
+
+/** Scrubs both regex-matched secrets and an app's known secret env values from command stdout/stderr. */
+export function scrubAppCommandResult(
+  result: RuntimeCommandResult,
+  secretValues: readonly string[],
+): RuntimeCommandResult {
+  return {
+    ...result,
+    stdout: scrubSecretValuesFromText(result.stdout, secretValues),
+    stderr: scrubSecretValuesFromText(result.stderr, secretValues),
+  };
+}
+
+/** Scrubs both regex-matched secrets and an app's known secret env values from container inspect outputs. */
+export function scrubAppInspectResult(
+  inspect: RuntimeInspectResult,
+  secretValues: readonly string[],
+): RuntimeInspectResult {
+  return {
+    ...inspect,
+    containers: inspect.containers.map((c) => ({
+      ...c,
+      lastHealthOutput:
+        c.lastHealthOutput !== null
+          ? scrubSecretValuesFromText(c.lastHealthOutput, secretValues)
+          : null,
+    })),
+    httpProbe: inspect.httpProbe
+      ? {
+          ...inspect.httpProbe,
+          error:
+            inspect.httpProbe.error !== null
+              ? scrubSecretValuesFromText(inspect.httpProbe.error, secretValues)
+              : null,
+        }
+      : null,
+    ...(inspect.hostHttpHealth !== undefined
+      ? {
+          hostHttpHealth: inspect.hostHttpHealth
+            ? {
+                ...inspect.hostHttpHealth,
+                lastOutput:
+                  inspect.hostHttpHealth.lastOutput !== null
+                    ? scrubSecretValuesFromText(
+                        inspect.hostHttpHealth.lastOutput,
+                        secretValues,
+                      )
+                    : null,
+              }
+            : null,
+        }
+      : {}),
+  };
+}
+
+/** Scrubs both regex-matched secrets and an app's known secret env values from a deployment record. */
+export function scrubAppDeploymentRecord(
+  deployment: DeploymentRecord,
+  secretValues: readonly string[],
+): DeploymentRecord {
+  return {
+    ...deployment,
+    phaseDetail:
+      deployment.phaseDetail !== null
+        ? scrubSecretValuesFromText(deployment.phaseDetail, secretValues)
+        : null,
+    buildLogs: deployment.buildLogs.map((line) =>
+      scrubSecretValuesFromText(line, secretValues),
+    ),
+    error:
+      deployment.error !== null
+        ? scrubSecretValuesFromText(deployment.error, secretValues)
+        : null,
+  };
 }

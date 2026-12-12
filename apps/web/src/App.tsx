@@ -12,11 +12,29 @@ import {
   type SystemUpdateStatus,
 } from "./api";
 import { applyInspectStatusToApps } from "./health-display";
-import { Boxes, Inbox, LayoutGrid, LogOut, Settings2, type IconComponent } from "./components/Icons";
+import {
+  Activity,
+  Boxes,
+  Inbox,
+  LayoutGrid,
+  LogOut,
+  Settings2,
+  type IconComponent,
+} from "./components/Icons";
 import { Logo } from "./brand/Logo";
+import {
+  appendResourceSample,
+  loadResourceDisplayMode,
+  mapServerTelemetryToResourceSamples,
+  resolveCpuPercent,
+  saveResourceDisplayMode,
+  type ResourceDisplayMode,
+  type ResourceSample,
+} from "./resource-display";
 
 const loadSetupAndAuth = () => import("./components/SetupAndAuth");
 const loadOverviewTab = () => import("./components/OverviewTab");
+const loadMonitorTab = () => import("./components/MonitorTab");
 const loadAppsTab = () => import("./components/AppsTab");
 const loadApprovalsTab = () => import("./components/ApprovalsTab");
 const loadKeysSettingsTab = () => import("./components/KeysSettingsTab");
@@ -26,6 +44,9 @@ const SetupAndAuth = lazy(() =>
 );
 const OverviewTab = lazy(() =>
   loadOverviewTab().then((m) => ({ default: m.OverviewTab })),
+);
+const MonitorTab = lazy(() =>
+  loadMonitorTab().then((m) => ({ default: m.MonitorTab })),
 );
 const AppsTab = lazy(() =>
   loadAppsTab().then((m) => ({ default: m.AppsTab })),
@@ -39,6 +60,7 @@ const KeysSettingsTab = lazy(() =>
 
 const TAB_PRELOADERS: Record<TabId, () => Promise<unknown>> = {
   overview: loadOverviewTab,
+  monitor: loadMonitorTab,
   apps: loadAppsTab,
   approvals: loadApprovalsTab,
   keys: loadKeysSettingsTab,
@@ -58,8 +80,22 @@ function TabFallback() {
   );
 }
 
-type TabId = "overview" | "apps" | "approvals" | "keys";
-type AppDrawerSection = "deployments" | "logs" | "domain" | "env" | "security";
+type TabId = "overview" | "monitor" | "apps" | "approvals" | "keys";
+type AppDrawerSection =
+  | "deployments"
+  | "logs"
+  | "domain"
+  | "env"
+  | "security"
+  | "settings";
+type KeysFocusSection =
+  | "general"
+  | "access"
+  | "github"
+  | "updates"
+  | "alerts"
+  | "backups"
+  | "account";
 
 interface AppDeepLink {
   slug: string;
@@ -69,7 +105,7 @@ interface AppDeepLink {
 
 function parseAppDeepLink(hash: string): AppDeepLink | null {
   const match = hash.match(
-    /^#?\/?apps\/([a-z0-9][a-z0-9-]{0,46}[a-z0-9])\/(deployments|logs|domain|env|security)$/i,
+    /^#?\/?apps\/([a-z0-9][a-z0-9-]{0,46}[a-z0-9])\/(deployments|logs|domain|env|security|settings)$/i,
   );
   if (!match) return null;
   return {
@@ -78,12 +114,19 @@ function parseAppDeepLink(hash: string): AppDeepLink | null {
   };
 }
 
-function isGithubKeysDeepLink(hash: string): boolean {
-  return /^#?\/?keys\/github$/i.test(hash.trim());
+function parseKeysDeepLink(hash: string): KeysFocusSection | null {
+  const match = hash
+    .trim()
+    .match(/^#?\/?keys\/(general|access|github|updates|alerts|backups|account)$/i);
+  return match ? (match[1]!.toLowerCase() as KeysFocusSection) : null;
 }
 
-function isUpdatesKeysDeepLink(hash: string): boolean {
-  return /^#?\/?keys\/updates$/i.test(hash.trim());
+function isApprovalsDeepLink(hash: string): boolean {
+  return /^#?\/?approvals$/i.test(hash.trim());
+}
+
+function isMonitorDeepLink(hash: string): boolean {
+  return /^#?\/?(monitor|performance)$/i.test(hash.trim());
 }
 
 export function App() {
@@ -91,10 +134,13 @@ export function App() {
   const [connectError, setConnectError] = useState<string | null>(null);
   const [tab, setTab] = useState<TabId>(() => {
     if (typeof window !== "undefined") {
-      if (
-        isGithubKeysDeepLink(window.location.hash) ||
-        isUpdatesKeysDeepLink(window.location.hash)
-      ) {
+      if (isMonitorDeepLink(window.location.hash)) {
+        return "monitor";
+      }
+      if (isApprovalsDeepLink(window.location.hash)) {
+        return "approvals";
+      }
+      if (parseKeysDeepLink(window.location.hash)) {
         return "keys";
       }
       if (parseAppDeepLink(window.location.hash)) return "apps";
@@ -104,25 +150,27 @@ export function App() {
   const [deepLink, setDeepLink] = useState<AppDeepLink | null>(() =>
     typeof window !== "undefined" ? parseAppDeepLink(window.location.hash) : null,
   );
-  const [keysFocusSection, setKeysFocusSection] = useState<
-    "github" | "updates" | null
-  >(() => {
-    if (typeof window !== "undefined") {
-      if (isGithubKeysDeepLink(window.location.hash)) return "github";
-      if (isUpdatesKeysDeepLink(window.location.hash)) return "updates";
-    }
-    return null;
-  });
+  const [keysFocusSection, setKeysFocusSection] =
+    useState<KeysFocusSection | null>(() =>
+      typeof window !== "undefined"
+        ? parseKeysDeepLink(window.location.hash)
+        : null,
+    );
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
   const [approvalsLoaded, setApprovalsLoaded] = useState(false);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [tokens, setTokens] = useState<McpTokenRecord[]>([]);
+  const [hostAdminEnabled, setHostAdminEnabled] = useState(false);
   const [gitCredentials, setGitCredentials] = useState<GitCredentialRecord[]>([]);
   const [snippets, setSnippets] = useState<McpSnippets | null>(null);
   const [systemUpdate, setSystemUpdate] = useState<SystemUpdateStatus | null>(
     null,
   );
+  const [resourceDisplay, setResourceDisplay] = useState<ResourceDisplayMode>(
+    () => loadResourceDisplayMode(),
+  );
+  const [resourceHistory, setResourceHistory] = useState<ResourceSample[]>([]);
   const [loading, setLoading] = useState(true);
   const loadedTabsRef = useRef<{
     approvals: boolean;
@@ -130,22 +178,55 @@ export function App() {
     keys: boolean;
   }>({ approvals: false, gitCredentials: false, keys: false });
 
+  const handleResourceDisplayChange = useCallback(
+    (mode: ResourceDisplayMode) => {
+      setResourceDisplay(mode);
+      saveResourceDisplayMode(mode);
+    },
+    [],
+  );
+
+  const recordOverviewSample = useCallback(
+    (sample: Pick<OverviewResponse, "metrics" | "disk" | "telemetryHistory">) => {
+      if (sample.telemetryHistory && sample.telemetryHistory.length > 0) {
+        setResourceHistory(
+          mapServerTelemetryToResourceSamples(sample.telemetryHistory),
+        );
+        return;
+      }
+      const cpuPercent = resolveCpuPercent(sample.metrics);
+      setResourceHistory((prev) =>
+        appendResourceSample(prev, {
+          timestamp: sample.metrics.collectedAt,
+          cpu: cpuPercent,
+          memory: sample.metrics.memoryUsagePercent,
+          disk: sample.disk.usedPercent,
+        }),
+      );
+    },
+    [],
+  );
+
   useEffect(() => {
     const syncFromHash = () => {
+      if (isMonitorDeepLink(window.location.hash)) {
+        setTab("monitor");
+        return;
+      }
+      if (isApprovalsDeepLink(window.location.hash)) {
+        setTab("approvals");
+        return;
+      }
       const parsed = parseAppDeepLink(window.location.hash);
       if (parsed) {
         setTab("apps");
         setDeepLink(parsed);
         return;
       }
-      if (isGithubKeysDeepLink(window.location.hash)) {
+      const keySection = parseKeysDeepLink(window.location.hash);
+      if (keySection) {
         setTab("keys");
-        setKeysFocusSection("github");
-        return;
-      }
-      if (isUpdatesKeysDeepLink(window.location.hash)) {
-        setTab("keys");
-        setKeysFocusSection("updates");
+        setKeysFocusSection(keySection);
       }
     };
     syncFromHash();
@@ -159,6 +240,7 @@ export function App() {
     try {
       const ov = await api.getOverview();
       setOverview(ov);
+      recordOverviewSample(ov);
     } catch (err) {
       setConnectError(
         err instanceof Error ? err.message : "Could not reach your server.",
@@ -166,7 +248,7 @@ export function App() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [recordOverviewSample]);
 
   const refreshAuditOnly = useCallback(async (auditQuery?: string) => {
     setConnectError(null);
@@ -193,12 +275,13 @@ export function App() {
       loadedTabsRef.current.approvals = true;
       setAuditEvents(aud.events);
       setOverview(ov);
+      recordOverviewSample(ov);
     } catch (err) {
       setConnectError(
         err instanceof Error ? err.message : "Could not reach your server.",
       );
     }
-  }, []);
+  }, [recordOverviewSample]);
 
   const refreshSettings = useCallback(async () => {
     setConnectError(null);
@@ -211,6 +294,7 @@ export function App() {
       ]);
       setSession(sess);
       setTokens(toks.tokens);
+      setHostAdminEnabled(toks.hostAdminEnabled === true);
       setSnippets(snips);
       setGitCredentials(gitCreds.credentials);
       loadedTabsRef.current.keys = true;
@@ -237,6 +321,7 @@ export function App() {
             .catch(() => null),
         ]);
         setOverview(ov);
+        recordOverviewSample(ov);
         if (upd) {
           setSystemUpdate(upd);
         }
@@ -255,7 +340,7 @@ export function App() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [recordOverviewSample]);
 
   useEffect(() => {
     void loadInitial();
@@ -293,6 +378,7 @@ export function App() {
       ])
         .then(([toks, snips, gitCreds]) => {
           setTokens(toks.tokens);
+          setHostAdminEnabled(toks.hostAdminEnabled === true);
           setSnippets(snips);
           setGitCredentials(gitCreds.credentials);
         })
@@ -302,6 +388,79 @@ export function App() {
         });
     }
   }, [session?.authenticated, session?.claimed, tab]);
+
+  useEffect(() => {
+    if (
+      !session?.claimed ||
+      !session?.authenticated ||
+      tab !== "overview" ||
+      resourceDisplay !== "chart"
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void api
+        .getMetrics()
+        .then((sample) => {
+          setOverview((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  metrics: sample.metrics,
+                  disk: sample.disk,
+                  telemetryHistory: sample.telemetryHistory,
+                  insights: sample.insights,
+                  apps: sample.apps,
+                  pendingApprovals: sample.pendingApprovals,
+                }
+              : prev,
+          );
+          setApprovals(sample.approvals);
+          recordOverviewSample(sample);
+        })
+        .catch(() => {
+          // Ignore background poll errors; manual refresh surfaces connectivity issues.
+        });
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [
+    session?.claimed,
+    session?.authenticated,
+    tab,
+    resourceDisplay,
+    recordOverviewSample,
+  ]);
+
+  useEffect(() => {
+    if (
+      !session?.claimed ||
+      !session?.authenticated ||
+      tab !== "approvals" ||
+      !approvalsLoaded
+    ) {
+      return;
+    }
+    let cancelled = false;
+    void api
+      .listApprovals()
+      .then((res) => {
+        if (cancelled) return;
+        setApprovals(res.approvals);
+        const pending = res.approvals.filter(
+          (a) => a.status === "pending",
+        ).length;
+        setOverview((prev) =>
+          prev ? { ...prev, pendingApprovals: pending } : prev,
+        );
+      })
+      .catch(() => {
+        // Non-fatal; manual refresh remains available.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session?.claimed, session?.authenticated, tab, approvalsLoaded]);
 
   const handleInspectSync = useCallback((inspect: InspectResult) => {
     setOverview((prev) =>
@@ -324,6 +483,29 @@ export function App() {
   const handleOpenApp = useCallback((slug: string) => {
     setDeepLink({ slug, section: "deployments" });
     setTab("apps");
+  }, []);
+
+  const handleOpenAppFromMonitor = useCallback(
+    (slug: string) => {
+      setDeepLink({ slug, section: "deployments" });
+      setTab("apps");
+      if (!overview?.apps.some((a) => a.slug === slug)) {
+        void api
+          .listApps()
+          .then((res) => {
+            setOverview((prev) => (prev ? { ...prev, apps: res.apps } : prev));
+          })
+          .catch(() => {
+            // AppsTab will also surface a clear fallback if the app is missing.
+          });
+      }
+    },
+    [overview?.apps],
+  );
+
+  const handleOpenAccessSettings = useCallback(() => {
+    setKeysFocusSection("access");
+    setTab("keys");
   }, []);
 
   const handleConsumeDeepLink = useCallback(() => setDeepLink(null), []);
@@ -365,6 +547,7 @@ export function App() {
   >(
     () => [
       { id: "overview", label: "Overview", icon: LayoutGrid },
+      { id: "monitor", label: "Monitor", icon: Activity },
       { id: "apps", label: "Apps", icon: Boxes },
       {
         id: "approvals",
@@ -556,10 +739,16 @@ export function App() {
             <OverviewTab
               data={overview}
               loading={loading}
+              resourceDisplay={resourceDisplay}
+              resourceHistory={resourceHistory}
               onRefresh={refreshOverview}
               onNavigateTab={setTab}
+              onOpenAccessSettings={handleOpenAccessSettings}
               onOpenApp={handleOpenApp}
             />
+          )}
+          {tab === "monitor" && (
+            <MonitorTab onOpenApp={handleOpenAppFromMonitor} />
           )}
           {tab === "apps" && (
             <AppsTab
@@ -585,16 +774,20 @@ export function App() {
           {tab === "keys" && (
             <KeysSettingsTab
               tokens={tokens}
+              hostAdminEnabled={hostAdminEnabled}
               apps={overview?.apps ?? []}
               gitCredentials={gitCredentials}
               snippets={snippets}
               setup={session.setup}
               publicIp={session.publicIp}
+              resourceDisplay={resourceDisplay}
+              onResourceDisplayChange={handleResourceDisplayChange}
               focusSection={keysFocusSection}
               onConsumeFocusSection={handleConsumeFocusSection}
               initialUpdateStatus={systemUpdate}
               onUpdateStatusChange={setSystemUpdate}
               onRefresh={refreshSettings}
+              onSignedOut={loadInitial}
             />
           )}
         </Suspense>

@@ -35,6 +35,10 @@ describe("Locked Apartment Blueprint generator", () => {
     expect(bp.composeYaml).toContain("security_opt:\n      - no-new-privileges:true");
     expect(bp.composeYaml).toContain('cpus: "0.75"');
     expect(bp.composeYaml).toContain('mem_limit: "256m"');
+    expect(bp.composeYaml).toContain("pids_limit: 512");
+    expect(bp.composeYaml).toContain(
+      'logging:\n      driver: "json-file"\n      options:\n        max-size: "10m"\n        max-file: "3"',
+    );
     expect(bp.composeYaml).toContain("networks:\n      - app_net");
     expect(bp.composeYaml).toContain("networks:\n  app_net:\n    driver: bridge");
     expect(bp.composeYaml).not.toContain("docker.sock");
@@ -92,6 +96,9 @@ describe("Locked Apartment Blueprint generator", () => {
     expect(bp.composeYaml).toContain('container_name: "vpsagent-app-shop-api-postgres"');
     expect(bp.composeYaml).toContain('image: "redis:7-alpine"');
     expect(bp.composeYaml).toContain('container_name: "vpsagent-app-shop-api-redis"');
+    expect(bp.composeYaml).toContain("pids_limit: 256");
+    expect(bp.composeYaml).toContain("pids_limit: 64");
+    expect(bp.composeYaml.match(/max-size: "10m"/g)).toHaveLength(3);
     expect(bp.composeYaml).toContain("depends_on:");
     expect(bp.composeYaml).toContain("condition: service_healthy");
     expect(bp.composeYaml).not.toContain("pg_test_password_1234");

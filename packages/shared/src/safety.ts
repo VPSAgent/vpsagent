@@ -40,10 +40,17 @@ const JSON_SECRET_PATTERN =
   /"([A-Za-z0-9_]*(?:key|token|secret|password|passwd|pass|passphrase|credential|auth)[A-Za-z0-9_]*)"\s*:\s*"([^"]*)"/gi;
 const AUTH_HEADER_PATTERN = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 const KNOWN_TOKEN_PREFIX_PATTERN =
-  /\b(sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|vpsmcp_[A-Za-z0-9_-]{16,}|tskey-[a-z]+-[A-Za-z0-9_-]{8,}|\d{6,12}:AA[A-Za-z0-9_-]{25,})\b/g;
+  /\b(sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|vpsmcp_[A-Za-z0-9_-]{16,}|tskey-[a-z]+-[A-Za-z0-9_-]{8,}|\d{6,12}:AA[A-Za-z0-9_-]{25,})\b/g;
+const JWT_PATTERN =
+  /\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{6,}(?![A-Za-z0-9_-])/g;
+const SLACK_WEBHOOK_PATTERN =
+  /https?:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9_/-]{10,}/gi;
+const DISCORD_WEBHOOK_PATTERN =
+  /https?:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[A-Za-z0-9_-]{10,}/gi;
 const PEM_KEY_PATTERN =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
-const URL_CREDENTIALS_PATTERN = /\b(https?:\/\/)([^:@\s/]+):([^@\s/]+)@/gi;
+const URL_CREDENTIALS_PATTERN =
+  /\b([a-z][a-z0-9+.-]*:\/\/)([^:@\s/]*):([^@\s/]+)@/gi;
 const GIT_TOKEN_PATTERN = /^[A-Za-z0-9_.-]{8,512}$/;
 const TAILSCALE_AUTHKEY_PATTERN = /^tskey-auth-[A-Za-z0-9_-]{8,256}$/;
 const GITHUB_OWNER_REPO_SEGMENT = /^[A-Za-z0-9._-]+$/;
@@ -57,6 +64,37 @@ const BLOCKED_METADATA_HOSTS = new Set([
 
 const SENSITIVE_FIELD_KEY_PATTERN =
   /^(?:.*(?:secret|password|passwd|passphrase|credential|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|bearer[_-]?token|session[_-]?token|git[_-]?token|github[_-]?token|authorization|database_url|redis_url)|token)$/i;
+
+const PROTECTED_HOST_SERVICES = new Set([
+  "vpsagent-runtime",
+  "ssh",
+  "sshd",
+  "docker",
+  "containerd",
+  "tailscaled",
+  "ufw",
+  "systemd-journald",
+  "systemd-networkd",
+  "systemd-resolved",
+  "networking",
+  "ssh.socket",
+  "sshd.socket",
+  "docker.socket",
+  "systemd-journald.socket",
+  "systemd-networkd.socket",
+]);
+
+/**
+ * Returns true if the given systemd unit name refers to a critical host service
+ * that must never be stopped or disabled by AI tools.
+ */
+export function isProtectedHostService(service: string): boolean {
+  let normalized = service.trim().toLowerCase();
+  if (normalized.endsWith(".service")) {
+    normalized = normalized.slice(0, -".service".length);
+  }
+  return PROTECTED_HOST_SERVICES.has(normalized);
+}
 
 /**
  * Validates that an application slug is safe for folder names,
@@ -149,6 +187,237 @@ export function validateEnvKey(key: string): string {
     );
   }
   return key;
+}
+
+export const BUILD_TIME_PUBLIC_ENV_PREFIXES = [
+  "NEXT_PUBLIC_",
+  "VITE_",
+  "PUBLIC_",
+  "NUXT_PUBLIC_",
+  "REACT_APP_",
+  "EXPO_PUBLIC_",
+  "GATSBY_",
+] as const;
+
+export const MAX_BUILD_ARGS = 64;
+export const MAX_BUILD_ARGS_BYTES = 16 * 1024;
+
+/**
+ * Returns true when an environment variable key is a client-side public build-time
+ * variable (e.g. `NEXT_PUBLIC_*`, `VITE_*`) that frontend bundlers inline at build time.
+ * Server secrets are never matched and must never be passed as Docker `--build-arg`s.
+ */
+export function isBuildTimePublicEnvKey(key: string): boolean {
+  if (!ENV_KEY_PATTERN.test(key) || isForbiddenAppEnvKey(key)) {
+    return false;
+  }
+  return BUILD_TIME_PUBLIC_ENV_PREFIXES.some((prefix) => key.startsWith(prefix));
+}
+
+/**
+ * Extracts only safe, public build-time environment variables (e.g. `NEXT_PUBLIC_*`,
+ * `VITE_*`) from an app's env map for forwarding as Docker `--build-arg`s.
+ * Throws a clear error if a build-time public variable contains null bytes/newlines
+ * or if the total count/byte budget is exceeded, rather than silently omitting values.
+ */
+export function extractBuildTimePublicEnvVars(
+  envMap: Record<string, string>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  let count = 0;
+  let totalBytes = 0;
+  for (const key of Object.keys(envMap).sort()) {
+    if (!isBuildTimePublicEnvKey(key)) {
+      continue;
+    }
+    const value = envMap[key];
+    if (typeof value !== "string") {
+      continue;
+    }
+    if (value.includes("\0") || value.includes("\n") || value.includes("\r")) {
+      throw new Error(
+        `Build-time public variable "${key}" cannot contain newlines or null bytes.`,
+      );
+    }
+    const entryBytes = Buffer.byteLength(`${key}=${value}\n`, "utf8");
+    if (count >= MAX_BUILD_ARGS) {
+      throw new Error(
+        `Too many build-time public variables (max ${MAX_BUILD_ARGS}).`,
+      );
+    }
+    if (totalBytes + entryBytes > MAX_BUILD_ARGS_BYTES) {
+      throw new Error(
+        `Total size of build-time public variables exceeds ${MAX_BUILD_ARGS_BYTES} bytes (at "${key}").`,
+      );
+    }
+    out[key] = value;
+    count += 1;
+    totalBytes += entryBytes;
+  }
+  return out;
+}
+
+export interface ParsedEnvEntry {
+  key: string;
+  value: string;
+}
+
+export interface ParsedEnvError {
+  line: number;
+  message: string;
+}
+
+function parseQuotedEnvValue(
+  rawVal: string,
+  lineNo: number,
+  key: string,
+): { value: string } | { error: string } {
+  const quote = rawVal[0];
+  if (quote === '"') {
+    let decoded = "";
+    let i = 1;
+    while (i < rawVal.length) {
+      const ch = rawVal[i]!;
+      if (ch === "\\") {
+        if (i + 1 >= rawVal.length) {
+          return {
+            error: `Line ${lineNo}: unterminated double-quoted value for "${key}".`,
+          };
+        }
+        const next = rawVal[i + 1]!;
+        if (next === "n") decoded += "\n";
+        else if (next === "r") decoded += "\r";
+        else if (next === "t") decoded += "\t";
+        else if (next === '"') decoded += '"';
+        else if (next === "\\") decoded += "\\";
+        else decoded += `\\${next}`;
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        const suffix = rawVal.slice(i + 1).trim();
+        if (suffix.length > 0 && !suffix.startsWith("#")) {
+          return {
+            error: `Line ${lineNo}: unexpected characters after closing quote for "${key}".`,
+          };
+        }
+        return { value: decoded };
+      }
+      decoded += ch;
+      i += 1;
+    }
+    return {
+      error: `Line ${lineNo}: unterminated double-quoted value for "${key}".`,
+    };
+  }
+  if (quote === "'") {
+    let decoded = "";
+    let i = 1;
+    while (i < rawVal.length) {
+      const ch = rawVal[i]!;
+      if (ch === "\\" && i + 1 < rawVal.length && rawVal[i + 1] === "'") {
+        const afterQuote = rawVal.slice(i + 2);
+        const afterTrimmed = afterQuote.trim();
+        const isClosingQuote =
+          afterTrimmed.length === 0 ||
+          (/^\s+#/.test(afterQuote) && afterTrimmed.startsWith("#"));
+        if (!isClosingQuote) {
+          decoded += "'";
+          i += 2;
+          continue;
+        }
+      }
+      if (ch === "'") {
+        const suffix = rawVal.slice(i + 1).trim();
+        if (suffix.length > 0 && !suffix.startsWith("#")) {
+          return {
+            error: `Line ${lineNo}: unexpected characters after closing quote for "${key}".`,
+          };
+        }
+        return { value: decoded };
+      }
+      decoded += ch;
+      i += 1;
+    }
+    return {
+      error: `Line ${lineNo}: unterminated single-quoted value for "${key}".`,
+    };
+  }
+  let unquoted = rawVal;
+  const commentIdx = unquoted.search(/\s+#/);
+  if (commentIdx >= 0) {
+    unquoted = unquoted.slice(0, commentIdx).trimEnd();
+  }
+  return { value: unquoted };
+}
+
+/**
+ * Parses a multi-line `.env` text block into validated key/value pairs.
+ * Supports `#` comments, blank lines, optional `export ` prefixes, single/double quotes
+ * (including trailing `#` comments after the closing quote), and inline `#` comments on
+ * unquoted values. Later lines win on duplicate keys.
+ */
+export function parseEnvBlock(rawText: string): {
+  vars: ParsedEnvEntry[];
+  errors: ParsedEnvError[];
+} {
+  const byKey = new Map<string, string>();
+  const errors: ParsedEnvError[] = [];
+  const lines = rawText.split(/\r?\n/);
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineNo = i + 1;
+    let trimmed = lines[i]!.trim();
+    if (!trimmed || trimmed.startsWith("#")) {
+      continue;
+    }
+    if (trimmed.startsWith("export ")) {
+      trimmed = trimmed.slice("export ".length).trim();
+    }
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx <= 0) {
+      errors.push({
+        line: lineNo,
+        message: `Line ${lineNo}: expected KEY=VALUE format.`,
+      });
+      continue;
+    }
+    const key = trimmed.slice(0, eqIdx).trim();
+    if (!ENV_KEY_PATTERN.test(key)) {
+      errors.push({
+        line: lineNo,
+        message: `Line ${lineNo}: invalid key "${key}" (use letters, numbers, and underscores).`,
+      });
+      continue;
+    }
+    if (isForbiddenAppEnvKey(key)) {
+      errors.push({
+        line: lineNo,
+        message: `Line ${lineNo}: "${key}" is reserved and cannot be set.`,
+      });
+      continue;
+    }
+    const rawVal = trimmed.slice(eqIdx + 1).trim();
+    const parsedVal = parseQuotedEnvValue(rawVal, lineNo, key);
+    if ("error" in parsedVal) {
+      errors.push({ line: lineNo, message: parsedVal.error });
+      continue;
+    }
+    const { value } = parsedVal;
+    if (value.includes("\0")) {
+      errors.push({
+        line: lineNo,
+        message: `Line ${lineNo}: value for "${key}" cannot contain null bytes.`,
+      });
+      continue;
+    }
+    byKey.set(key, value);
+  }
+
+  return {
+    vars: Array.from(byKey.entries()).map(([key, value]) => ({ key, value })),
+    errors,
+  };
 }
 
 /**
@@ -545,23 +814,35 @@ export function validateHttpBaseUrl(
 
 /**
  * Validates an outbound HTTP(S) URL AND resolves its DNS records (checking every
- * returned IP address) against the metadata/private-network IP policy.
+ * returned IP address) against the metadata/private-network IP policy, returning
+ * the normalized URL along with the validated target addresses for connection pinning.
  */
-export async function validateHttpTargetWithDns(
+export async function resolveAndValidateHttpTarget(
   rawUrl: string,
   options?: {
     allowPrivateNetwork?: boolean;
     lookupFn?: HostLookupFn;
     preserveTrailingSlash?: boolean;
   },
-): Promise<string> {
+): Promise<{
+  url: string;
+  hostname: string;
+  addresses: Array<{ address: string; family: number }>;
+}> {
   const normalized = validateHttpBaseUrl(rawUrl, options);
   const parsed = new URL(normalized);
   const rawHostname = parsed.hostname.toLowerCase();
   const host = rawHostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "");
 
-  if (net.isIP(host) !== 0 || host.includes(":")) {
-    return normalized;
+  const ipFamily = net.isIP(host);
+  if (ipFamily !== 0 || host.includes(":")) {
+    return {
+      url: normalized,
+      hostname: host,
+      addresses: [
+        { address: host, family: ipFamily || (host.includes(":") ? 6 : 4) },
+      ],
+    };
   }
 
   const records = options?.lookupFn
@@ -576,7 +857,27 @@ export async function validateHttpTargetWithDns(
     assertAllowedIpAddress(record.address, rawHostname, options);
   }
 
-  return normalized;
+  return {
+    url: normalized,
+    hostname: host,
+    addresses: records.map((r) => ({ address: r.address, family: r.family })),
+  };
+}
+
+/**
+ * Validates an outbound HTTP(S) URL AND resolves its DNS records (checking every
+ * returned IP address) against the metadata/private-network IP policy.
+ */
+export async function validateHttpTargetWithDns(
+  rawUrl: string,
+  options?: {
+    allowPrivateNetwork?: boolean;
+    lookupFn?: HostLookupFn;
+    preserveTrailingSlash?: boolean;
+  },
+): Promise<string> {
+  const resolved = await resolveAndValidateHttpTarget(rawUrl, options);
+  return resolved.url;
 }
 
 /**
@@ -711,10 +1012,25 @@ export function redactSecrets(input: string): string {
   if (out.includes("PRIVATE KEY")) {
     out = out.replace(PEM_KEY_PATTERN, "[REDACTED_PRIVATE_KEY]");
   }
-  if (out.includes("://") && out.includes("@")) {
-    out = out.replace(URL_CREDENTIALS_PATTERN, "$1$2:[REDACTED]@");
+  if (out.includes("://")) {
+    if (out.includes("@")) {
+      out = out.replace(URL_CREDENTIALS_PATTERN, "$1$2:[REDACTED]@");
+    }
+    const lower = out.toLowerCase();
+    if (lower.includes("slack.com")) {
+      out = out.replace(
+        SLACK_WEBHOOK_PATTERN,
+        "https://hooks.slack.com/services/[REDACTED]",
+      );
+    }
+    if (lower.includes("discord")) {
+      out = out.replace(
+        DISCORD_WEBHOOK_PATTERN,
+        "https://discord.com/api/webhooks/[REDACTED]",
+      );
+    }
   }
-  if (out.includes(" ")) {
+  if (out.includes(" ") || out.includes("\t")) {
     out = out.replace(AUTH_HEADER_PATTERN, "$1 [REDACTED]");
   }
   if (out.includes('"') && out.includes(":")) {
@@ -727,8 +1043,95 @@ export function redactSecrets(input: string): string {
         `${key}${sep}${sep === ":" ? " " : ""}[REDACTED]`,
     );
   }
-  if (out.includes("-") || out.includes("_") || out.includes(":") || out.includes("AIza")) {
+  if (out.includes("eyJ") && out.includes(".")) {
+    out = out.replace(JWT_PATTERN, "[REDACTED]");
+  }
+  if (
+    out.includes("-") ||
+    out.includes("_") ||
+    out.includes(":") ||
+    out.includes("AIza") ||
+    out.includes("AKIA") ||
+    out.includes("ASIA")
+  ) {
     out = out.replace(KNOWN_TOKEN_PREFIX_PATTERN, "[REDACTED]");
+  }
+  return out;
+}
+
+export const MIN_SCRUB_SECRET_VALUE_LEN = 6;
+
+const COMPANION_PASSWORD_KEYS = new Set([
+  "POSTGRES_PASSWORD",
+  "REDIS_PASSWORD",
+]);
+
+/**
+ * Extracts scrubbable secret strings (>= 6 chars) from an app's env entries,
+ * including URL-encoded forms and embedded URL passwords, sorted longest-first.
+ */
+export function collectScrubbableSecretValues(
+  entries: ReadonlyArray<{ key?: string; value: string; isSecret: boolean }>,
+): string[] {
+  const values = new Set<string>();
+  const addCandidate = (raw: string) => {
+    if (raw.length < MIN_SCRUB_SECRET_VALUE_LEN) {
+      return;
+    }
+    values.add(raw);
+    try {
+      const encoded = encodeURIComponent(raw);
+      if (encoded !== raw && encoded.length >= MIN_SCRUB_SECRET_VALUE_LEN) {
+        values.add(encoded);
+      }
+    } catch {
+      // Ignore malformed UTF-16 surrogates
+    }
+  };
+
+  for (const entry of entries) {
+    const isCompanionPwd = Boolean(
+      entry.key && COMPANION_PASSWORD_KEYS.has(entry.key),
+    );
+    if (!entry.isSecret && !isCompanionPwd) {
+      continue;
+    }
+    const raw = entry.value;
+    if (!raw || raw.length < MIN_SCRUB_SECRET_VALUE_LEN) {
+      continue;
+    }
+    addCandidate(raw);
+    // Also extract embedded password from connection URLs (e.g. DATABASE_URL / REDIS_URL)
+    const urlMatch = raw.match(/^[a-z][a-z0-9+.-]*:\/\/[^:@\s/]*:([^@\s/]+)@/i);
+    if (urlMatch?.[1]) {
+      addCandidate(urlMatch[1]);
+      try {
+        const decoded = decodeURIComponent(urlMatch[1]);
+        if (decoded !== urlMatch[1]) {
+          addCandidate(decoded);
+        }
+      } catch {
+        // Ignore invalid percent-encoding
+      }
+    }
+  }
+
+  return Array.from(values).sort((a, b) => b.length - a.length);
+}
+
+/**
+ * Applies regex secret redaction AND replaces exact occurrences of known secret values
+ * (at least 6 characters long) with `[REDACTED]`.
+ */
+export function scrubSecretValuesFromText(
+  text: string,
+  secretValues: readonly string[],
+): string {
+  let out = redactSecrets(text);
+  for (const val of secretValues) {
+    if (val.length >= MIN_SCRUB_SECRET_VALUE_LEN) {
+      out = out.split(val).join("[REDACTED]");
+    }
   }
   return out;
 }

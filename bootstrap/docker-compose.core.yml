@@ -56,6 +56,7 @@ services:
       - VPSAGENT_ACME_EMAIL=${VPSAGENT_ACME_EMAIL:-admin@example.com}
       - VPSAGENT_DB_PATH=/var/lib/vpsagent/data/registry.db
       - VPSAGENT_APPS_ROOT=/var/lib/vpsagent/apps
+      - VPSAGENT_HOST_APPS_ROOT=${VPSAGENT_APPS_ROOT:-/var/lib/vpsagent/apps}
       - VPSAGENT_WEB_DIST=/srv/vpsagent/apps/web/dist
       - VPSAGENT_RUNTIME_SOCKET=/run/vpsagent/runtime.sock
       - VPSAGENT_RUNTIME_TOKEN=${VPSAGENT_RUNTIME_TOKEN:?VPSAGENT_RUNTIME_TOKEN must be set}

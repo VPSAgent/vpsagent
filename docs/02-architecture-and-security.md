@@ -1,0 +1,155 @@
+# How It Works & Security Model
+
+VPSAgent is built around one core promise: **let your AI agent deploy and manage real apps on your VPS without ever giving it root SSH keys or raw Docker access.**
+
+---
+
+## 1. The Apartment Building Analogy
+
+Think of your server like an apartment building:
+
+| Real-World Concept | What It Is in VPSAgent |
+| :--- | :--- |
+| **The Building** | Your Ubuntu VPS. |
+| **Locked Apartments** | Each app runs in its own isolated Docker container (`vpsagent-app-<slug>`) with strict resource caps, no root capabilities, and its own private network. |
+| **The Front Desk** | `vpsagent-core` — serves the React web dashboard, Control API, and the Remote MCP doorway (`POST /mcp`). |
+| **The Trusted Handyman** | `vpsagent-runtime` (`runtime-bridge.py`) — a small host service that only accepts an allowlist of safe actions over a permissioned Unix socket. |
+| **Visitor Passes** | Scoped AI bearer tokens (`vpsmcp_...`) that control whether an AI can only look, must ask you first, or can deploy automatically. |
+
+---
+
+## 2. System Architecture
+
+`vpsagent-core` **never mounts `/var/run/docker.sock`** and **never mounts `/var/lib/vpsagent/.env`**. All Docker, Caddy, and host operations pass through the host `vpsagent-runtime` daemon (`runtime-bridge.py`) over a Unix socket (`runtime.sock`) authenticated with `VPSAGENT_RUNTIME_TOKEN`.
+
+**Important boundary (what happens if `vpsagent-core` is compromised):**
+AI Visitor Pass scopes (`read-only`, `approval-required`, etc.) and the approval queue are enforced inside `vpsagent-core` to constrain *external AI agents*. If an attacker compromised the `vpsagent-core` container itself, they would hold `runtime.sock` and `VPSAGENT_RUNTIME_TOKEN`. To limit that blast radius, **host administration is turned OFF by default inside the host `vpsagent-runtime` service** (`VPSAGENT_ENABLE_HOST_ADMIN=false` in `/var/lib/vpsagent/.env`, which `vpsagent-core` cannot read or edit) and can only be turned on from the server itself over SSH.
+
+With host administration off (the default):
+- **Blocked by the host Runtime Bridge:** running host shell commands (`/v1/host/exec`), writing or deleting host files (`/v1/host/files/write`, `/v1/host/files/delete`), changing systemd services (`/v1/host/services/manage` for anything other than `status`), and pruning host Docker resources (`/v1/host/docker/cleanup`). `vpsagent-core` also has no route or mount that can flip `VPSAGENT_ENABLE_HOST_ADMIN` or edit `/etc/systemd/system/vpsagent-runtime.service`.
+- **What a compromised `vpsagent-core` CAN still do:** use the remaining Runtime Bridge routes to build, start, stop, remove, roll back, and run commands inside Locked Apartment app containers (still subject to the bridge's Compose validator — no Docker socket, `cap_drop: ALL`, `no-new-privileges`, no arbitrary host bind mounts); change Caddy web routes for apps and the dashboard; read non-secret files in allowed host directories (`/var/lib/vpsagent/apps`, `/srv`, `/opt/apps`, `/tmp/vpsagent-work` — `.env`, keys, and DB files stay blocked) and view host metrics/service status; start a VPSAgent self-update from the configured release/Git source; download app/core backups (which exclude `.env` files); manage Tailscale connection/Serve routing; and read or modify the SQLite registry, app data, and encrypted app secrets inside its own mounted volumes (`./data`, `./config`, `./apps`).
+
+```mermaid
+flowchart TB
+    subgraph External["External Clients"]
+        Browser["You (Web Browser)"]
+        AI["Your AI Agent<br/>(Claude Code, Cursor, Codex)"]
+    end
+
+    subgraph Edge["HTTPS Termination"]
+        Caddy["Caddy 2 (vpsagent-caddy)<br/>Auto Let's Encrypt TLS (80/443)"]
+        TS["Tailscale Serve (Optional)<br/>Private *.ts.net HTTPS"]
+    end
+
+    subgraph Core["vpsagent-core Container (Zero Docker Socket)"]
+        Web["React Dashboard"]
+        API["Hono Control API"]
+        MCP["Remote MCP Gateway (POST /mcp)"]
+        DB[("SQLite WAL<br/>registry.db + AES-256-GCM Secrets")]
+    end
+
+    subgraph Host["Ubuntu Host"]
+        Sock{{"Unix Socket<br/>/var/lib/vpsagent/run/runtime.sock"}}
+        Bridge["vpsagent-runtime.service<br/>(runtime-bridge.py Allowlist)"]
+        subgraph Apt1["Locked Apartment: app-1"]
+            C1["App Container<br/>cap_drop: ALL, CPU/RAM caps"]
+            PG1["Optional Postgres / Redis"]
+        end
+        subgraph Apt2["Locked Apartment: app-2"]
+            C2["App Container"]
+        end
+    end
+
+    Browser -->|HTTPS| Caddy
+    Browser -.->|Private HTTPS| TS
+    AI -->|HTTPS + vpsmcp_ Token| Caddy
+    AI -.->|Private HTTPS + Token| TS
+    Caddy --> Web
+    Caddy --> API
+    Caddy --> MCP
+    TS --> Web
+    TS --> MCP
+    API <--> DB
+    MCP <--> DB
+    API -->|Bearer Runtime Token| Sock
+    MCP -->|Bearer Runtime Token| Sock
+    Sock --> Bridge
+    Bridge -->|Docker Compose v2| Apt1
+    Bridge -->|Docker Compose v2| Apt2
+    Bridge -->|Writes route files| Caddy
+```
+
+---
+
+## 3. "Locked Apartment" Container Isolation
+
+Every app deployed through VPSAgent (whether from a Docker image or a GitHub repository) gets a generated `docker-compose.yml` from `packages/shared/src/compose.ts` with these mandatory guardrails:
+
+| Guardrail | Setting | Why It Matters |
+| :--- | :--- | :--- |
+| **No Linux root capabilities** | `cap_drop: [ALL]` | Prevents privilege escalation inside the container. |
+| **No new privileges** | `no-new-privileges:true` | Blocks `setuid` binaries or capability elevation. |
+| **Zero Docker socket** | Never mounted | Apps cannot inspect, start, or escape into other containers. |
+| **Isolated bridge network** | `vpsagent-<slug>_app_net` | Apps cannot talk to other apps' internal networks or databases. |
+| **CPU & memory caps** | Default `0.5` CPU, `512 MB` RAM | One runaway app cannot crash your entire $5 VPS. |
+| **Non-root auto-builds** | `USER appuser` (`uid 10001`) | Auto-generated Dockerfiles for Node, Python, Next.js, Vite, and Static sites run as an unprivileged user. |
+| **Persistent app storage** | `/var/lib/vpsagent/apps/<slug>/data` → `/app/data` | App data survives rebuilds without touching the rest of the host. |
+| **Private companion DBs** | Postgres 16 / Redis 7 on `app_net` | Databases are never exposed to the public internet and get auto-generated random passwords. |
+
+---
+
+## 4. AI Visitor Passes & Approval Flow
+
+Every AI key you create is a **Visitor Pass** with one of five permission levels, plus an optional list of **allowed app slugs** (`allowedSlugs`) so you can restrict an AI to specific apps only.
+
+**Host administration is OFF by default** on the server (`VPSAGENT_ENABLE_HOST_ADMIN=false`). While it is off, all five host-admin actions (`run_host_command`, `write_file`, `delete_file`, non-status `manage_service`, and `docker_cleanup`) are refused by both the gateway and the host Runtime Bridge (never queued for approval), and creating new `host-admin` passes is disabled. Existing `host-admin` passes keep working for isolated app actions. Read-only host tools (`list_files`, `read_file`, `list_services`, and `manage_service` with `action: "status"`) continue working within pass boundaries. See [Operations Guide → Host Administration Switch](06-api-and-operations.md#turning-host-administration-on-or-off) to enable it over SSH.
+
+| Visitor Pass Level | Read / Inspect (Apps Root) | Read Host Folders (`/srv`, `/opt/apps`, `/tmp/vpsagent-work`) | App Deploy / Restart / Env / Domain | Delete App | Host Admin (`run_host_command`, `write_file`, `delete_file`, non-status `manage_service`, `docker_cleanup`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`read-only`** | Allowed | Blocked | Blocked | Blocked | Blocked |
+| **`approval-required`** *(Recommended)* | Allowed | Blocked | Queued for 1-click Approval | Queued for 1-click Approval | Blocked while host admin is off; queued for Approval when enabled |
+| **`safe-auto-deploy`** | Allowed | Blocked | Runs immediately | Queued for 1-click Approval | Blocked while host admin is off; queued for Approval when enabled |
+| **`auto-approve`** | Allowed | Allowed | Runs immediately | Runs immediately | Blocked while host admin is off; queued for Approval when enabled |
+| **`host-admin`** *(Only creatable when host admin is enabled)* | Allowed | Allowed | Runs immediately | Runs immediately | Blocked while host admin is off; runs immediately when enabled |
+
+**App-Locked Passes (`allowedSlugs` non-empty):**
+- Denied **all** host-level tools (`run_host_command`, `write_file`, `delete_file`, `manage_service`, `docker_cleanup`, and `list_services`), even if created with `host-admin` scope.
+- `read_file` and `list_files` are restricted strictly to the allowed apps' own directories (enforced with symlink-resolving `realpath` checks in the Host Runtime Bridge).
+- `get_audit_history`, `list_approvals`, `list_apps`, `list_deployments`, `get_host_health`, `get_server_info`, and all three MCP resources (`vpsagent://apps/list`, `vpsagent://audit/recent`, `vpsagent://server/overview`) only return records and counts belonging to the pass's allowed apps (excluding global host events, other apps, and private owner setup details).
+
+```mermaid
+flowchart TD
+    Req["AI calls an MCP Tool"] --> Auth{"Valid vpsmcp_ Token<br/>& Allowed App Slug?"}
+    Auth -- No --> Deny["401 / 403 Rejected"]
+    Auth -- Yes --> Type{"Is it a Read-Only tool?"}
+    Type -- Yes --> RunNow["Runs immediately<br/>(secrets redacted)"]
+    Type -- No --> Scope{"Check Visitor Pass Scope"}
+    Scope -- "read-only" --> Block["Blocked: read-only pass"]
+    Scope -- "approval-required<br/>(or action requires approval)" --> Queue["Queued in Approvals Tab<br/>AI can poll wait_for_approval"]
+    Queue --> Human{"You click Approve or Reject"}
+    Human -- Approve --> Exec["Executes via Runtime Bridge<br/>& logs Audit Event"]
+    Human -- Reject --> Stop["Cancelled & logged"]
+    Scope -- "Allowed immediately<br/>for this scope" --> Exec
+```
+
+---
+
+## 5. Secret Protection & Safety Guards
+
+VPSAgent enforces multiple layers of secret hygiene (`packages/shared/src/safety.ts`):
+
+1. **At-Rest Encryption:** App environment secrets and saved GitHub personal access tokens are encrypted with **AES-256-GCM** using `VPSAGENT_ENCRYPTION_SECRET` before being written to SQLite.
+2. **Automatic Log & Output Redaction:** All container logs, build logs, host command output, MCP replies, and audit summaries are scrubbed for:
+   - `Bearer` / `Basic` authorization headers
+   - Known token prefixes (`vpsmcp_`, `ghp_`, `github_pat_`, `sk-`, `sk-ant-`, `xoxb-`, `AIza...`, `tskey-`, etc.)
+   - PEM private keys (`-----BEGIN ... PRIVATE KEY-----`)
+   - Embedded URL credentials (`https://user:pass@...`)
+   - Key/value secrets (`PASSWORD=...`, `SECRET=...`, `API_KEY=...`)
+3. **Protected Host Files:** `read_file` and `write_file` block reading or modifying `.env`, `.env.*`, SSH keys, TLS private keys, and `/var/lib/vpsagent/.env` or `registry.db`.
+4. **Forbidden App Env Keys:** Apps cannot override `VPSAGENT_*`, `VPS_OS_*`, `DOCKER_*`, `LD_*`, `PATH`, `HOME`, `HOSTALIASES`, `IFS`, `ENV`, or `BASH_ENV`.
+5. **SSRF & Path Traversal Prevention:** All app slugs (`2–48` lowercase alphanumeric + hyphens), domain names, Git branches, and container paths are strictly validated. Cloud metadata IPs (`169.254.169.254`, `100.100.100.200`, `metadata.google.internal`) and private/loopback IPs are blocked for external probes.
+6. **Remote MCP Transport Security:** `POST /mcp` requires `https://` (or `X-Forwarded-Proto: https`) for all non-loopback requests and validates the `Host` / `Origin` headers against your configured domain or Tailscale domain.
+
+---
+
+**Next:** [Dashboard User Guide (All 4 Tabs) →](03-dashboard-guide.md)

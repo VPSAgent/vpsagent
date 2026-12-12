@@ -5,6 +5,7 @@ import {
   type Actor,
   type AppRecord,
   AppSourceTypeSchema,
+  type CompanionService,
   CompanionServiceSchema,
   type DeploymentRecord,
   type GithubRepoSummary,
@@ -19,11 +20,14 @@ import {
   type RuntimeManageServiceResult,
   RuntimeServiceActionSchema,
   type RuntimeWriteFileResult,
+  extractBuildTimePublicEnvVars,
   generateApartmentBlueprint,
+  isBuildTimePublicEnvKey,
   isGithubHttpsRepoUrl,
   parseGithubRepoOwnerAndName,
   redactSecrets,
   resolveScopedAppDir,
+  scrubAppCommandResult,
   scrubTokenFromText,
   validateAppSlug,
   validateDockerfilePath,
@@ -34,6 +38,66 @@ import {
   writeApartmentBlueprint,
 } from "@vpsagent/shared";
 import { listGithubReposForToken } from "./github.js";
+import type { NotificationService } from "./notifications.js";
+
+const BASE_COMPANION_CREDENTIAL_KEYS = [
+  "DATABASE_URL",
+  "REDIS_URL",
+  "POSTGRES_PASSWORD",
+  "REDIS_PASSWORD",
+] as const;
+
+function getCompanionCredentialKeys(companions: CompanionService[]): Set<string> {
+  const keys = new Set<string>(BASE_COMPANION_CREDENTIAL_KEYS);
+  for (const comp of companions) {
+    if (comp.envKey) {
+      keys.add(comp.envKey);
+    }
+  }
+  return keys;
+}
+
+function assertSafeNewCompanionEnvKeys(
+  nextCompanions: CompanionService[],
+  existingCompanions: CompanionService[],
+): void {
+  const existingByType = new Map(existingCompanions.map((c) => [c.type, c.envKey]));
+  for (const comp of nextCompanions) {
+    if (!comp.envKey) continue;
+    const prevKey = existingByType.get(comp.type);
+    if (prevKey === comp.envKey) {
+      // Allow unchanged legacy companion aliases so existing apps can still be maintained.
+      continue;
+    }
+    if (isBuildTimePublicEnvKey(comp.envKey)) {
+      throw new RuntimeBridgeError(
+        400,
+        `Companion envKey "${comp.envKey}" cannot use a public frontend prefix (database credentials must stay server-side).`,
+      );
+    }
+  }
+}
+
+function extractBuildArgsOr400(
+  envMap: Record<string, string>,
+  companions: CompanionService[],
+): Record<string, string> {
+  const blocked = getCompanionCredentialKeys(companions);
+  const filtered: Record<string, string> = {};
+  for (const [k, v] of Object.entries(envMap)) {
+    if (!blocked.has(k)) {
+      filtered[k] = v;
+    }
+  }
+  try {
+    return extractBuildTimePublicEnvVars(filtered);
+  } catch (err) {
+    throw new RuntimeBridgeError(
+      400,
+      err instanceof Error ? err.message : "Invalid build-time public variables.",
+    );
+  }
+}
 
 export const DeployAppInputSchema = z.object({
   slug: z.string().min(2).max(48),
@@ -78,6 +142,21 @@ export const UpdateAppEnvInputSchema = z.object({
   deleteKeys: z.array(z.string().min(1).max(128)).default([]),
 });
 export type UpdateAppEnvInput = z.input<typeof UpdateAppEnvInputSchema>;
+
+export const UpdateAppSettingsInputSchema = z.object({
+  name: z.string().trim().min(1).max(100).optional(),
+  cpuLimit: z.string().min(1).max(16).optional(),
+  memoryLimitMb: z.number().int().min(64).max(131072).optional(),
+  internalPort: z.number().int().min(1).max(65535).optional(),
+  probeHttp: z.boolean().optional(),
+  probePath: z.string().min(1).max(128).optional(),
+  image: z.string().min(1).max(255).optional(),
+  gitBranch: z.string().min(1).max(120).nullable().optional(),
+  dockerfilePath: z.string().min(1).max(200).optional(),
+  gitCredentialId: z.string().trim().min(1).max(64).nullable().optional(),
+  companions: z.array(CompanionServiceSchema).optional(),
+});
+export type UpdateAppSettingsInput = z.input<typeof UpdateAppSettingsInputSchema>;
 
 export interface StartDeploymentResult {
   done: boolean;
@@ -147,6 +226,9 @@ export interface AppExecutorOptions {
   buildTimeoutSeconds?: number | undefined;
   githubApiBaseUrl?: string | undefined;
   githubFetchFn?: typeof fetch | undefined;
+  notifier?: NotificationService | undefined;
+  onIntentionalStop?: ((slug: string) => void) | undefined;
+  onAppStarted?: ((slug: string) => void) | undefined;
 }
 
 interface GitAuthCandidate {
@@ -203,7 +285,11 @@ export class AppExecutor {
   private readonly buildTimeoutSeconds: number;
   private readonly githubApiBaseUrl: string | undefined;
   private readonly githubFetchFn: typeof fetch | undefined;
+  private readonly notifier: NotificationService | undefined;
+  private readonly onIntentionalStop: ((slug: string) => void) | undefined;
+  private readonly onAppStarted: ((slug: string) => void) | undefined;
   private readonly activeSlugs = new Set<string>();
+  private readonly pendingWebhookRebuilds = new Set<string>();
 
   constructor(options: AppExecutorOptions) {
     this.store = options.store;
@@ -215,6 +301,9 @@ export class AppExecutor {
     this.buildTimeoutSeconds = options.buildTimeoutSeconds ?? 300;
     this.githubApiBaseUrl = options.githubApiBaseUrl;
     this.githubFetchFn = options.githubFetchFn;
+    this.notifier = options.notifier;
+    this.onIntentionalStop = options.onIntentionalStop;
+    this.onAppStarted = options.onAppStarted;
   }
 
   private acquireSlugLock(slug: string): () => void {
@@ -230,8 +319,53 @@ export class AppExecutor {
       if (!released) {
         released = true;
         this.activeSlugs.delete(slug);
+        if (this.pendingWebhookRebuilds.delete(slug)) {
+          queueMicrotask(() => {
+            const latest = this.store.getApp(slug);
+            if (!latest || latest.sourceType !== "git") {
+              return;
+            }
+            void this.startRebuildApp(slug, "system", { waitMs: 0 }).catch(
+              (err) => {
+                if (err instanceof RuntimeBridgeError && err.statusCode === 409) {
+                  this.pendingWebhookRebuilds.add(slug);
+                }
+              },
+            );
+          });
+        }
       }
     };
+  }
+
+  async queueOrStartWebhookRebuild(slugRaw: string): Promise<{
+    triggered: boolean;
+    queued: boolean;
+    deploymentId?: string;
+    reason?: string;
+  }> {
+    const slug = validateAppSlug(slugRaw);
+    try {
+      const started = await this.startRebuildApp(slug, "system", {
+        waitMs: 0,
+      });
+      return {
+        triggered: true,
+        queued: false,
+        deploymentId: started.deployment.id,
+      };
+    } catch (err) {
+      if (err instanceof RuntimeBridgeError && err.statusCode === 409) {
+        this.pendingWebhookRebuilds.add(slug);
+        return {
+          triggered: false,
+          queued: true,
+          reason:
+            "Rebuild already in progress; queued a follow-up rebuild for the latest push.",
+        };
+      }
+      throw err;
+    }
   }
 
   private async withSlugLock<T>(slug: string, fn: () => Promise<T>): Promise<T> {
@@ -629,6 +763,8 @@ export class AppExecutor {
     let backgroundStarted = false;
     try {
       const existing = this.store.getApp(slug);
+      const priorCommitSha = existing?.lastCommitSha ?? null;
+      const priorImage = existing?.image ?? null;
       if (input.createOnly && existing) {
         throw new RuntimeBridgeError(
           409,
@@ -664,6 +800,10 @@ export class AppExecutor {
       delete mergedUserEnv.APP_SLUG;
       delete mergedUserEnv.APP_PORT;
 
+      // Reject any newly configured or changed companion alias with a public frontend prefix
+      // while allowing unchanged legacy aliases to keep existing apps maintainable.
+      assertSafeNewCompanionEnvKeys(input.companions, existing?.companions ?? []);
+
       // Validate the full blueprint AND the 64 KiB .env size cap BEFORE mutating SQLite or disk!
       const blueprint = generateApartmentBlueprint({
         slug,
@@ -688,6 +828,26 @@ export class AppExecutor {
             : {}),
         },
       });
+
+      const existingSecretFlags = new Map<string, boolean>(
+        existing
+          ? this.store.listAppEnvVars(slug).map((e) => [e.key, e.isSecret])
+          : [],
+      );
+      const companionCredKeys = getCompanionCredentialKeys(blueprint.companions);
+
+      // Validate prospective Git build-time public vars BEFORE writing blueprint or creating
+      // the app/deployment so invalid multiline or oversized public vars fail synchronously
+      // with HTTP 400 and the dashboard Launch form retains the user's draft.
+      if (input.sourceType === "git") {
+        const prospectivePublicBuildEnv: Record<string, string> = existing
+          ? {
+              ...this.store.getAppPublicEnvMapForBuild(slug),
+              ...input.envVars,
+            }
+          : { ...input.envVars };
+        extractBuildArgsOr400(prospectivePublicBuildEnv, blueprint.companions);
+      }
 
       const appDir = resolveScopedAppDir(this.appsRoot, slug);
       writeApartmentBlueprint(this.appsRoot, blueprint);
@@ -716,10 +876,24 @@ export class AppExecutor {
       });
 
       const envToStore = Object.entries(blueprint.envVars).map(
-        ([key, value]) => ({
-          key,
-          value,
-        }),
+        ([key, value]) => {
+          const isExplicitlyUpdated = Object.prototype.hasOwnProperty.call(
+            input.envVars,
+            key,
+          );
+          const preservedSecret =
+            !isExplicitlyUpdated && existingSecretFlags.has(key)
+              ? existingSecretFlags.get(key)
+              : undefined;
+          const isSecret = companionCredKeys.has(key)
+            ? true
+            : preservedSecret;
+          return {
+            key,
+            value,
+            ...(isSecret !== undefined ? { isSecret } : {}),
+          };
+        },
       );
       if (envToStore.length > 0) {
         this.store.setAppEnvVars(slug, envToStore);
@@ -740,6 +914,12 @@ export class AppExecutor {
             : "Queued Locked Apartment container launch...",
       });
 
+      const previousMode: "clear" | "preserve" | "save" = !existing
+        ? "clear"
+        : existing.status === "error" && existing.rollbackAvailable
+          ? "preserve"
+          : "save";
+
       const runPipeline = async (): Promise<{
         app: AppRecord;
         deployment: DeploymentRecord;
@@ -755,6 +935,10 @@ export class AppExecutor {
                 ? "Cloning private GitHub repository and building image..."
                 : "Cloning GitHub repository and building image...",
             });
+            const buildArgs = extractBuildArgsOr400(
+              this.store.getAppPublicEnvMapForBuild(slug),
+              blueprint.companions,
+            );
             const { value: buildRes, usedCredentialId } =
               await this.runGitWithCandidates(
                 validatedGitUrl,
@@ -770,6 +954,8 @@ export class AppExecutor {
                       safeDockerfile === "Dockerfile" ||
                       safeDockerfile === "auto",
                     timeoutSeconds: this.buildTimeoutSeconds,
+                    previousMode,
+                    ...(Object.keys(buildArgs).length > 0 ? { buildArgs } : {}),
                   }),
               );
             buildLogs = buildRes.buildLogTail;
@@ -822,6 +1008,17 @@ export class AppExecutor {
               internalPort: resolvedPort,
               gitCredentialId: usedCredentialId,
             });
+            if (
+              existing &&
+              previousMode === "save" &&
+              buildRes.previousImageSaved
+            ) {
+              this.store.updateAppRollbackState(slug, {
+                previousCommitSha: priorCommitSha,
+                previousImage: priorImage,
+                rollbackAvailable: true,
+              });
+            }
             this.store.updateDeployment(deployment.id, {
               status: "starting",
               commitSha: buildRes.commitSha ?? null,
@@ -833,6 +1030,18 @@ export class AppExecutor {
                 : `Built image (port ${resolvedPort}). Starting container...`,
             });
           } else {
+            if (
+              existing &&
+              priorImage &&
+              priorImage !== blueprint.imageRef &&
+              previousMode === "save"
+            ) {
+              this.store.updateAppRollbackState(slug, {
+                previousCommitSha: null,
+                previousImage: priorImage,
+                rollbackAvailable: true,
+              });
+            }
             this.store.updateDeployment(deployment.id, {
               status: "starting",
               phaseDetail: "Starting Locked Apartment container...",
@@ -871,6 +1080,7 @@ export class AppExecutor {
             this.store.updateAppDomain(slug, safeDomain);
           }
 
+          this.onAppStarted?.(slug);
           const running = this.store.updateAppStatus(slug, "running")!;
           const succeededDeployment = this.store.updateDeployment(deployment.id, {
             status: "succeeded",
@@ -904,12 +1114,18 @@ export class AppExecutor {
           const errMessage = redactSecrets(
             err instanceof Error ? err.message : String(err),
           );
-          this.store.updateDeployment(deployment.id, {
+          const failedDeployment = this.store.updateDeployment(deployment.id, {
             status: "failed",
             phaseDetail: "Deployment failed.",
             buildLogs: errLogs,
             error: errMessage,
           });
+          this.notifier?.notifyDeployFailed(
+            slug,
+            failedDeployment ?? deployment,
+            errMessage,
+            { appExists: Boolean(existing) },
+          );
 
           if (!existing) {
             try {
@@ -1063,6 +1279,12 @@ export class AppExecutor {
             : "Queued container rebuild...",
       });
 
+      const priorCommitSha = existing.lastCommitSha ?? null;
+      const priorImage = existing.image ?? null;
+      const previousMode: "preserve" | "save" =
+        existing.status === "error" && existing.rollbackAvailable
+          ? "preserve"
+          : "save";
       const runPipeline = async (): Promise<{
         app: AppRecord;
         deployment: DeploymentRecord;
@@ -1082,6 +1304,10 @@ export class AppExecutor {
                 ? "Re-cloning private GitHub repository and rebuilding image..."
                 : "Re-cloning GitHub repository and rebuilding image...",
             });
+            const buildArgs = extractBuildArgsOr400(
+              this.store.getAppPublicEnvMapForBuild(slug),
+              existing.companions,
+            );
             const { value: buildRes, usedCredentialId } =
               await this.runGitWithCandidates(
                 safeRepo,
@@ -1097,6 +1323,8 @@ export class AppExecutor {
                       existing.dockerfilePath === "Dockerfile" ||
                       existing.dockerfilePath === "auto",
                     timeoutSeconds: this.buildTimeoutSeconds,
+                    previousMode,
+                    ...(Object.keys(buildArgs).length > 0 ? { buildArgs } : {}),
                   }),
               );
             buildLogs = buildRes.buildLogTail;
@@ -1109,6 +1337,13 @@ export class AppExecutor {
                 : {}),
               gitCredentialId: usedCredentialId,
             });
+            if (previousMode === "save" && buildRes.previousImageSaved) {
+              this.store.updateAppRollbackState(slug, {
+                previousCommitSha: priorCommitSha,
+                previousImage: priorImage,
+                rollbackAvailable: true,
+              });
+            }
             this.store.updateDeployment(deployment.id, {
               status: "starting",
               commitSha: buildRes.commitSha ?? null,
@@ -1171,6 +1406,7 @@ export class AppExecutor {
             );
           }
 
+          this.onAppStarted?.(slug);
           const updated = this.store.updateAppStatus(slug, "running")!;
           const succeededDeployment = this.store.updateDeployment(deployment.id, {
             status: "succeeded",
@@ -1198,12 +1434,17 @@ export class AppExecutor {
             err instanceof Error ? err.message : String(err),
           );
           this.store.updateAppStatus(slug, "error");
-          this.store.updateDeployment(deployment.id, {
+          const failedDeployment = this.store.updateDeployment(deployment.id, {
             status: "failed",
             phaseDetail: "Rebuild failed.",
             buildLogs: errLogs,
             error: errMessage,
           });
+          this.notifier?.notifyDeployFailed(
+            slug,
+            failedDeployment ?? deployment,
+            errMessage,
+          );
           this.store.recordAudit({
             actor,
             actorTokenId,
@@ -1317,6 +1558,29 @@ export class AppExecutor {
       delete userEnv.APP_SLUG;
       delete userEnv.APP_PORT;
 
+      const touchesPublicBuildVars = validatedVars.some(
+        (v) => isBuildTimePublicEnvKey(v.key) && v.isSecret !== true,
+      );
+      if (existing.sourceType === "git" && touchesPublicBuildVars) {
+        // Validate non-secret public build-time env vars when this edit modifies them so
+        // multiline/oversized public values fail clearly on save without blocking unrelated
+        // runtime-only edits on upgraded apps.
+        const candidatePublicBuildEnv: Record<string, string> = {
+          ...this.store.getAppPublicEnvMapForBuild(slug),
+        };
+        for (const delKey of validatedDeleteKeys) {
+          delete candidatePublicBuildEnv[delKey];
+        }
+        for (const item of validatedVars) {
+          if (item.isSecret === true) {
+            delete candidatePublicBuildEnv[item.key];
+          } else {
+            candidatePublicBuildEnv[item.key] = item.value;
+          }
+        }
+        extractBuildArgsOr400(candidatePublicBuildEnv, existing.companions);
+      }
+
       const blueprint = generateApartmentBlueprint({
         slug,
         sourceType: existing.sourceType,
@@ -1384,6 +1648,10 @@ export class AppExecutor {
       }
       if (validatedVars.length > 0) {
         this.store.setAppEnvVars(slug, validatedVars);
+        this.store.pruneFulfilledEnvRequestKeys(
+          slug,
+          validatedVars.map((v) => v.key),
+        );
       }
 
       const changedKeys = [
@@ -1400,6 +1668,623 @@ export class AppExecutor {
       });
 
       return this.store.getApp(slug)!;
+    });
+  }
+
+  async setAppEnvVisibility(
+    slugRaw: string,
+    keyRaw: string,
+    isSecret: boolean,
+    actor: Actor,
+    actorTokenId?: string | null,
+  ): Promise<{
+    app: AppRecord;
+    needsRebuild: boolean;
+    changedBuildTimeKeys: string[];
+  }> {
+    const slug = validateAppSlug(slugRaw);
+    const key = validateEnvKey(keyRaw);
+    const existing = this.store.getApp(slug);
+    if (!existing) {
+      throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
+    }
+
+    return this.withSlugLock(slug, async () => {
+      const current = this.store.getApp(slug);
+      if (!current) {
+        throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
+      }
+      const runtimeEnv = this.store.getAppEnvMapForRuntime(slug);
+      if (!Object.prototype.hasOwnProperty.call(runtimeEnv, key)) {
+        throw new RuntimeBridgeError(404, `Setting "${key}" not found.`);
+      }
+
+      const isBuildTime = isBuildTimePublicEnvKey(key);
+      if (!isSecret && isBuildTime && current.sourceType === "git") {
+        const companionCredKeys = getCompanionCredentialKeys(current.companions);
+        if (companionCredKeys.has(key)) {
+          throw new RuntimeBridgeError(
+            400,
+            `Setting "${key}" holds companion database credentials and cannot be included in frontend builds.`,
+          );
+        }
+        const prospectivePublicBuildEnv: Record<string, string> = {
+          ...this.store.getAppPublicEnvMapForBuild(slug),
+          [key]: runtimeEnv[key]!,
+        };
+        extractBuildArgsOr400(prospectivePublicBuildEnv, current.companions);
+      }
+
+      const updated = this.store.setAppEnvVarSecretFlag(slug, key, isSecret);
+      if (!updated) {
+        throw new RuntimeBridgeError(404, `Setting "${key}" not found.`);
+      }
+      this.store.recordAudit({
+        actor,
+        actorTokenId: actorTokenId ?? null,
+        action: "update_env_visibility",
+        targetSlug: slug,
+        summary: `Marked environment setting "${key}" as ${isSecret ? "secret" : "public"} for "${slug}"`,
+        riskLevel: "low",
+      });
+      const changedBuildTimeKeys = isBuildTime ? [key] : [];
+      const needsRebuild = current.sourceType === "git" && isBuildTime;
+      return { app: current, needsRebuild, changedBuildTimeKeys };
+    });
+  }
+
+  async updateAppSettings(
+    slugRaw: string,
+    rawInput: UpdateAppSettingsInput,
+    actor: Actor,
+    actorTokenId?: string | null,
+  ): Promise<{ app: AppRecord; needsRebuild: boolean; needsStart: boolean }> {
+    const slug = validateAppSlug(slugRaw);
+    const input = UpdateAppSettingsInputSchema.parse(rawInput);
+    const existing = this.store.getApp(slug);
+    if (!existing) {
+      throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
+    }
+
+    return this.withSlugLock(slug, async () => {
+      const current = this.store.getApp(slug);
+      if (!current) {
+        throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
+      }
+
+      if (current.sourceType === "git" && input.image !== undefined) {
+        throw new RuntimeBridgeError(
+          400,
+          "Cannot set a Docker image on a GitHub-built app.",
+        );
+      }
+      if (
+        current.sourceType === "image" &&
+        (input.gitBranch !== undefined ||
+          input.dockerfilePath !== undefined ||
+          input.gitCredentialId !== undefined)
+      ) {
+        throw new RuntimeBridgeError(
+          400,
+          "Git branch, Dockerfile path, and GitHub credentials only apply to GitHub apps.",
+        );
+      }
+
+      const nextName = input.name ?? current.name;
+      const nextCpuLimit = input.cpuLimit ?? current.cpuLimit;
+      const nextMemoryLimitMb = input.memoryLimitMb ?? current.memoryLimitMb;
+      const nextInternalPort = input.internalPort ?? current.internalPort;
+      const nextProbeHttp = input.probeHttp ?? current.probeHttp;
+      const nextProbePath = input.probePath ?? current.probePath;
+      const nextImage =
+        current.sourceType === "image"
+          ? (input.image?.trim() || current.image)
+          : current.image;
+      const nextGitBranch =
+        current.sourceType === "git"
+          ? input.gitBranch === undefined
+            ? current.gitBranch
+            : input.gitBranch
+              ? validateGitBranch(input.gitBranch)
+              : null
+          : null;
+      const nextDockerfilePath =
+        current.sourceType === "git"
+          ? input.dockerfilePath === undefined
+            ? current.dockerfilePath
+            : input.dockerfilePath === "auto"
+              ? "auto"
+              : validateDockerfilePath(input.dockerfilePath)
+          : current.dockerfilePath;
+
+      let nextGitCredentialId = current.gitCredentialId;
+      if (current.sourceType === "git" && input.gitCredentialId !== undefined) {
+        const cleaned = input.gitCredentialId?.trim() || null;
+        if (cleaned && !this.store.getGitCredential(cleaned)) {
+          throw new RuntimeBridgeError(
+            404,
+            `GitHub access token "${cleaned}" was not found.`,
+          );
+        }
+        nextGitCredentialId = cleaned;
+      }
+
+      const nextCompanions = input.companions ?? current.companions;
+      assertSafeNewCompanionEnvKeys(nextCompanions, current.companions);
+      const currentEnv = this.store.getAppEnvMapForRuntime(slug);
+      const userEnv = { ...currentEnv };
+      delete userEnv.APP_SLUG;
+      delete userEnv.APP_PORT;
+      if (
+        nextInternalPort !== current.internalPort &&
+        userEnv.PORT === String(current.internalPort)
+      ) {
+        userEnv.PORT = String(nextInternalPort);
+      }
+
+      const blueprint = generateApartmentBlueprint({
+        slug,
+        sourceType: current.sourceType,
+        image: current.sourceType === "image" ? nextImage : null,
+        gitRepoUrl: current.gitRepoUrl,
+        gitBranch: nextGitBranch,
+        dockerfilePath: nextDockerfilePath,
+        internalPort: nextInternalPort,
+        probeHttp: nextProbeHttp,
+        probePath: nextProbePath,
+        cpuLimit: nextCpuLimit,
+        memoryLimitMb: nextMemoryLimitMb,
+        companions: nextCompanions,
+        envVars: userEnv,
+        companionSecrets: {
+          ...(currentEnv.POSTGRES_PASSWORD
+            ? { postgresPassword: currentEnv.POSTGRES_PASSWORD }
+            : {}),
+          ...(currentEnv.REDIS_PASSWORD
+            ? { redisPassword: currentEnv.REDIS_PASSWORD }
+            : {}),
+        },
+      });
+
+      const appDir = resolveScopedAppDir(this.appsRoot, slug);
+      const composePath = path.join(appDir, "docker-compose.yml");
+      const envPath = path.join(appDir, ".env");
+      const probeConfigPath = path.join(appDir, "probe.json");
+      const prevCompose = fs.existsSync(composePath)
+        ? fs.readFileSync(composePath, "utf8")
+        : null;
+      const prevEnv = fs.existsSync(envPath)
+        ? fs.readFileSync(envPath, "utf8")
+        : null;
+      const prevProbe = fs.existsSync(probeConfigPath)
+        ? fs.readFileSync(probeConfigPath, "utf8")
+        : null;
+
+      let hasRunningContainer = false;
+      if (current.status === "running" || current.status === "error") {
+        try {
+          const live = await this.bridge.inspectWorkload(slug, {
+            probeHttp: false,
+          });
+          const expectedAppContainerName = `vpsagent-app-${slug}`;
+          const appContainer = live.containers.find(
+            (ct) => ct.name === expectedAppContainerName,
+          );
+          hasRunningContainer = appContainer
+            ? appContainer.running ||
+              appContainer.state.trim().toLowerCase() === "running"
+            : live.containers.some(
+                (ct) =>
+                  ct.running || ct.state.trim().toLowerCase() === "running",
+              );
+        } catch {
+          hasRunningContainer = current.status === "running";
+        }
+      }
+
+      const runtimeSpecChanged =
+        nextImage !== current.image ||
+        nextInternalPort !== current.internalPort ||
+        nextCpuLimit !== current.cpuLimit ||
+        nextMemoryLimitMb !== current.memoryLimitMb ||
+        JSON.stringify(nextCompanions) !== JSON.stringify(current.companions);
+      const probeChanged =
+        nextProbeHttp !== current.probeHttp ||
+        nextProbePath !== current.probePath;
+
+      let lifecycleApplied = false;
+      let nextStatus = current.status;
+      try {
+        writeApartmentBlueprint(this.appsRoot, blueprint);
+        if (hasRunningContainer) {
+          if (runtimeSpecChanged || (nextProbeHttp && probeChanged)) {
+            const lifeRes = await this.bridge.lifecycle(slug, "start");
+            lifecycleApplied = true;
+            nextStatus = lifeRes.status;
+          } else {
+            const statusRes = await this.bridge.lifecycle(slug, "status");
+            nextStatus = statusRes.status;
+          }
+        }
+        if (current.domain && nextInternalPort !== current.internalPort) {
+          await this.bridge.routeCaddy({
+            slug,
+            domain: current.domain,
+            internalPort: nextInternalPort,
+          });
+        }
+      } catch (err) {
+        try {
+          if (prevCompose !== null) {
+            fs.writeFileSync(composePath, prevCompose, {
+              encoding: "utf8",
+              mode: 0o644,
+            });
+          }
+          if (prevEnv !== null) {
+            fs.writeFileSync(envPath, prevEnv, {
+              encoding: "utf8",
+              mode: 0o600,
+            });
+          }
+          if (prevProbe !== null) {
+            fs.writeFileSync(probeConfigPath, prevProbe, {
+              encoding: "utf8",
+              mode: 0o644,
+            });
+          }
+          if (lifecycleApplied) {
+            await this.bridge.lifecycle(slug, "start");
+          }
+        } catch {
+          // Best-effort restore on failure
+        }
+        throw err;
+      }
+
+      const envToStore: Array<{ key: string; value: string }> = [];
+      for (const [k, v] of Object.entries(blueprint.envVars)) {
+        if (currentEnv[k] !== v) {
+          envToStore.push({ key: k, value: v });
+        }
+      }
+      if (envToStore.length > 0) {
+        this.store.setAppEnvVars(slug, envToStore);
+      }
+
+      this.store.upsertApp({
+        slug,
+        name: nextName,
+        sourceType: current.sourceType,
+        image: blueprint.imageRef,
+        gitRepoUrl: current.gitRepoUrl,
+        gitBranch: nextGitBranch,
+        dockerfilePath: nextDockerfilePath,
+        domain: current.domain,
+        folderPath: current.folderPath,
+        internalPort: nextInternalPort,
+        probeHttp: nextProbeHttp,
+        probePath: nextProbePath,
+        status: nextStatus,
+        cpuLimit: nextCpuLimit,
+        memoryLimitMb: nextMemoryLimitMb,
+        companions: blueprint.companions,
+        gitCredentialId: nextGitCredentialId,
+      });
+      if (nextStatus === "running") {
+        this.onAppStarted?.(slug);
+      }
+
+      if (
+        current.sourceType === "image" &&
+        current.image &&
+        current.image !== blueprint.imageRef
+      ) {
+        this.store.updateAppRollbackState(slug, {
+          previousImage: current.image,
+          rollbackAvailable: true,
+        });
+      }
+
+      const needsRebuild =
+        current.sourceType === "git" &&
+        (nextGitBranch !== current.gitBranch ||
+          nextDockerfilePath !== current.dockerfilePath ||
+          nextGitCredentialId !== current.gitCredentialId);
+      const needsStart =
+        !hasRunningContainer && (runtimeSpecChanged || probeChanged);
+
+      this.store.recordAudit({
+        actor,
+        actorTokenId: actorTokenId ?? null,
+        action: "update_app_settings",
+        targetSlug: slug,
+        summary: `Updated app settings for "${slug}" (${nextCpuLimit} CPU, ${nextMemoryLimitMb} MB, port ${nextInternalPort})`,
+        riskLevel: "medium",
+      });
+
+      return { app: this.store.getApp(slug)!, needsRebuild, needsStart };
+    });
+  }
+
+  async rollbackApp(
+    slugRaw: string,
+    actor: Actor,
+    actorTokenId?: string | null,
+  ): Promise<{ app: AppRecord; deployment: DeploymentRecord }> {
+    const slug = validateAppSlug(slugRaw);
+    const existing = this.store.getApp(slug);
+    if (!existing) {
+      throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
+    }
+
+    return this.withSlugLock(slug, async () => {
+      const current = this.store.getApp(slug);
+      if (!current) {
+        throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
+      }
+      if (!current.rollbackAvailable) {
+        throw new RuntimeBridgeError(
+          400,
+          `No previous working version is available to roll back "${slug}".`,
+        );
+      }
+
+      const deployment = this.store.createDeployment({
+        slug,
+        action: "rollback_app",
+        actor,
+        actorTokenId: actorTokenId ?? null,
+        sourceType: current.sourceType,
+        gitRepoUrl: current.gitRepoUrl,
+        gitBranch: current.gitBranch,
+        domain: current.domain,
+        phaseDetail: "Rolling back to previous working version...",
+      });
+
+      const preRollbackStatus = current.status;
+      let restoredPreRollback = false;
+
+      try {
+        if (current.sourceType === "git") {
+          if (!this.bridge.rollbackApp) {
+            throw new RuntimeBridgeError(
+              501,
+              "The host Runtime Bridge needs a one-time update before rollback can run.",
+            );
+          }
+          this.store.updateDeployment(deployment.id, {
+            status: "starting",
+            phaseDetail: "Restoring previous built container image...",
+          });
+          const rbRes = await this.bridge.rollbackApp(slug);
+          this.store.updateDeployment(deployment.id, {
+            status: "verifying",
+            phaseDetail: `Checking app health on internal port ${current.internalPort}...`,
+          });
+          try {
+            const readiness = await this.bridge.waitForReadiness(slug, {
+              internalPort: current.internalPort,
+              probeHttp: current.probeHttp,
+              probePath: current.probePath,
+              timeoutSeconds: this.readinessTimeoutSeconds,
+              pollIntervalMs: this.readinessPollIntervalMs,
+            });
+            if (!readiness.ready) {
+              throw new RuntimeBridgeError(
+                502,
+                readiness.reason ??
+                  `App "${slug}" failed readiness after rollback.`,
+              );
+            }
+          } catch (readinessErr) {
+            if (rbRes.swapped) {
+              try {
+                const restoreRes = await this.bridge.rollbackApp(slug);
+                if (preRollbackStatus === "stopped") {
+                  await this.bridge.lifecycle(slug, "stop");
+                  restoredPreRollback = true;
+                } else {
+                  restoredPreRollback = restoreRes.status === "running";
+                }
+              } catch {
+                // Best-effort restore of pre-rollback image/tags
+              }
+            }
+            throw readinessErr;
+          }
+          const nextSha = current.previousCommitSha;
+          const nextPrevSha = current.lastCommitSha;
+          this.store.updateAppBuildMetadata(slug, { lastCommitSha: nextSha });
+          this.store.updateAppRollbackState(slug, {
+            previousCommitSha: nextPrevSha,
+            rollbackAvailable: rbRes.swapped || Boolean(nextPrevSha),
+          });
+        } else {
+          if (!current.previousImage) {
+            throw new RuntimeBridgeError(
+              400,
+              `No previous Docker image is recorded for "${slug}".`,
+            );
+          }
+          const targetImage = current.previousImage;
+          const currentEnv = this.store.getAppEnvMapForRuntime(slug);
+          const userEnv = { ...currentEnv };
+          delete userEnv.APP_SLUG;
+          delete userEnv.APP_PORT;
+
+          const blueprint = generateApartmentBlueprint({
+            slug,
+            sourceType: "image",
+            image: targetImage,
+            gitRepoUrl: null,
+            gitBranch: null,
+            dockerfilePath: current.dockerfilePath,
+            internalPort: current.internalPort,
+            probeHttp: current.probeHttp,
+            probePath: current.probePath,
+            cpuLimit: current.cpuLimit,
+            memoryLimitMb: current.memoryLimitMb,
+            companions: current.companions,
+            envVars: userEnv,
+            companionSecrets: {
+              ...(currentEnv.POSTGRES_PASSWORD
+                ? { postgresPassword: currentEnv.POSTGRES_PASSWORD }
+                : {}),
+              ...(currentEnv.REDIS_PASSWORD
+                ? { redisPassword: currentEnv.REDIS_PASSWORD }
+                : {}),
+            },
+          });
+
+          const appDir = resolveScopedAppDir(this.appsRoot, slug);
+          const composePath = path.join(appDir, "docker-compose.yml");
+          const envPath = path.join(appDir, ".env");
+          const probeConfigPath = path.join(appDir, "probe.json");
+          const prevCompose = fs.existsSync(composePath)
+            ? fs.readFileSync(composePath, "utf8")
+            : null;
+          const prevEnv = fs.existsSync(envPath)
+            ? fs.readFileSync(envPath, "utf8")
+            : null;
+          const prevProbe = fs.existsSync(probeConfigPath)
+            ? fs.readFileSync(probeConfigPath, "utf8")
+            : null;
+
+          this.store.updateDeployment(deployment.id, {
+            status: "starting",
+            phaseDetail: `Restoring previous Docker image (${targetImage})...`,
+          });
+
+          let lifecycleStarted = false;
+          try {
+            writeApartmentBlueprint(this.appsRoot, blueprint);
+            await this.bridge.lifecycle(slug, "start");
+            lifecycleStarted = true;
+
+            this.store.updateDeployment(deployment.id, {
+              status: "verifying",
+              phaseDetail: `Checking app health on internal port ${current.internalPort}...`,
+            });
+            const readiness = await this.bridge.waitForReadiness(slug, {
+              internalPort: current.internalPort,
+              probeHttp: current.probeHttp,
+              probePath: current.probePath,
+              timeoutSeconds: this.readinessTimeoutSeconds,
+              pollIntervalMs: this.readinessPollIntervalMs,
+            });
+            if (!readiness.ready) {
+              throw new RuntimeBridgeError(
+                502,
+                readiness.reason ??
+                  `App "${slug}" failed readiness after rollback.`,
+              );
+            }
+          } catch (err) {
+            try {
+              if (prevCompose !== null) {
+                fs.writeFileSync(composePath, prevCompose, {
+                  encoding: "utf8",
+                  mode: 0o644,
+                });
+              }
+              if (prevEnv !== null) {
+                fs.writeFileSync(envPath, prevEnv, {
+                  encoding: "utf8",
+                  mode: 0o600,
+                });
+              }
+              if (prevProbe !== null) {
+                fs.writeFileSync(probeConfigPath, prevProbe, {
+                  encoding: "utf8",
+                  mode: 0o644,
+                });
+              }
+              if (lifecycleStarted) {
+                const restoreRes = await this.bridge.lifecycle(
+                  slug,
+                  preRollbackStatus === "stopped" ? "stop" : "start",
+                );
+                restoredPreRollback =
+                  preRollbackStatus === "running"
+                    ? restoreRes.status === "running"
+                    : true;
+              }
+            } catch {
+              // Best-effort restore on failure
+            }
+            throw err;
+          }
+
+          this.store.upsertApp({
+            slug,
+            name: current.name,
+            sourceType: "image",
+            image: targetImage,
+            gitRepoUrl: null,
+            gitBranch: null,
+            dockerfilePath: current.dockerfilePath,
+            domain: current.domain,
+            folderPath: current.folderPath,
+            internalPort: current.internalPort,
+            probeHttp: current.probeHttp,
+            probePath: current.probePath,
+            status: "running",
+            cpuLimit: current.cpuLimit,
+            memoryLimitMb: current.memoryLimitMb,
+            companions: current.companions,
+            previousImage: current.image,
+            rollbackAvailable: Boolean(current.image),
+          });
+        }
+
+        this.onAppStarted?.(slug);
+        const running = this.store.updateAppStatus(slug, "running")!;
+        const finishedDep = this.store.updateDeployment(deployment.id, {
+          status: "succeeded",
+          commitSha: running.lastCommitSha,
+          phaseDetail: running.domain
+            ? `Rollback live at https://${running.domain}`
+            : "Rolled back and running safely.",
+          error: null,
+        })!;
+        this.store.recordAudit({
+          actor,
+          actorTokenId: actorTokenId ?? null,
+          action: "rollback_app",
+          targetSlug: slug,
+          summary: `Rolled back app "${slug}" to previous version`,
+          riskLevel: "medium",
+        });
+        return { app: running, deployment: finishedDep };
+      } catch (err) {
+        const errMessage = redactSecrets(
+          err instanceof Error ? err.message : String(err),
+        );
+        this.store.updateAppStatus(
+          slug,
+          restoredPreRollback ? preRollbackStatus : "error",
+        );
+        const failedDeployment = this.store.updateDeployment(deployment.id, {
+          status: "failed",
+          phaseDetail: "Rollback failed.",
+          error: errMessage,
+        });
+        this.store.recordAudit({
+          actor,
+          actorTokenId: actorTokenId ?? null,
+          action: "rollback_app_failed",
+          targetSlug: slug,
+          summary: `Rollback failed for "${slug}": ${errMessage}`,
+          riskLevel: "high",
+        });
+        this.notifier?.notifyDeployFailed(
+          slug,
+          failedDeployment ?? deployment,
+          errMessage,
+        );
+        throw err;
+      }
     });
   }
 
@@ -1450,6 +2335,11 @@ export class AppExecutor {
     }
 
     return this.withSlugLock(slug, async () => {
+      if (action === "stop") {
+        this.onIntentionalStop?.(slug);
+      } else {
+        this.onAppStarted?.(slug);
+      }
       const res = await this.bridge.lifecycle(slug, action);
       const updated = this.store.updateAppStatus(slug, res.status)!;
       this.store.recordAudit({
@@ -1477,8 +2367,10 @@ export class AppExecutor {
     }
 
     return this.withSlugLock(slug, async () => {
+      this.onIntentionalStop?.(slug);
       await this.bridge.removeWorkload(slug, { removeFiles });
       this.store.deleteApp(slug);
+      this.pendingWebhookRebuilds.delete(slug);
       this.store.recordAudit({
         actor,
         actorTokenId: actorTokenId ?? null,
@@ -1503,12 +2395,14 @@ export class AppExecutor {
       throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
     }
 
-    const result = await this.bridge.execInApp({
+    const rawResult = await this.bridge.execInApp({
       slug,
       command: input.command,
       service: input.service,
       timeoutSeconds: input.timeoutSeconds,
     });
+    const appSecrets = this.store.getAppSecretValuesForScrubbing(slug);
+    const result = scrubAppCommandResult(rawResult, appSecrets);
     const cmdPreview = redactSecrets(input.command).slice(0, 120);
     this.store.recordAudit({
       actor,
@@ -1622,7 +2516,7 @@ export class AppExecutor {
    */
   async executeApprovedRequest(
     approvalId: string,
-    options?: { asyncDeploy?: boolean },
+    options?: { asyncDeploy?: boolean; expectedPayloadSha256?: string },
   ): Promise<{
     ok: boolean;
     summary: string;
@@ -1642,10 +2536,14 @@ export class AppExecutor {
 
     let execPayload: Record<string, unknown> | null = null;
     try {
-      execPayload = this.store.consumeApprovalExecutionPayload(approvalId);
+      execPayload = this.store.consumeApprovalExecutionPayload(approvalId, {
+        expectedSha256: options?.expectedPayloadSha256 ?? null,
+      });
     } catch (err) {
       const msg = redactSecrets(
-        `Sealed execution payload could not be decrypted; refusing to execute from redacted preview (${err instanceof Error ? err.message : String(err)}).`,
+        err instanceof Error && err.name === "ApprovalPayloadMismatchError"
+          ? err.message
+          : `Sealed execution payload could not be decrypted; refusing to execute from redacted preview (${err instanceof Error ? err.message : String(err)}).`,
       );
       this.store.completeApprovalExecution(approvalId, "failed", msg);
       return { ok: false, summary: msg };
@@ -1718,6 +2616,27 @@ export class AppExecutor {
           );
           data = app;
           summary = `Updated environment settings for "${app.slug}"`;
+          break;
+        }
+        case "update_app_settings": {
+          const slug = String(execPayload.slug ?? claimed.targetSlug ?? "");
+          const { slug: _ignored, ...settingsPatch } = execPayload;
+          const res = await this.updateAppSettings(
+            slug,
+            settingsPatch as UpdateAppSettingsInput,
+            "agent",
+            tokenId,
+          );
+          data = res;
+          summary = `Updated app settings for "${res.app.slug}"${res.needsRebuild ? " (rebuild needed)" : ""}`;
+          break;
+        }
+        case "rollback_app": {
+          const slug = String(execPayload.slug ?? claimed.targetSlug ?? "");
+          const res = await this.rollbackApp(slug, "agent", tokenId);
+          deployment = res.deployment;
+          data = res;
+          summary = `Rolled back "${res.app.slug}" (${res.app.status})`;
           break;
         }
         case "set_domain": {

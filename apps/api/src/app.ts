@@ -1,21 +1,38 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { z } from "zod";
 import {
+  type ApprovalExecutionReview,
+  ApprovalExpiredError,
+  ApprovalPayloadMismatchError,
+  type ApprovalRequest,
+  ApprovalTokenRevokedError,
   CreateMcpTokenInputSchema,
   type HostLookupFn,
+  NotificationChannelSchema,
   type RegistryStore,
   type RuntimeBridge,
   RuntimeBridgeError,
   type RuntimeTailscaleStatus,
   type SetupState,
+  TelemetryRangeSchema,
+  analyzePerformanceInsights,
+  buildHostAdminDisabledError,
+  isBuildTimePublicEnvKey,
+  isHostAdminEnabled,
   redactSecrets,
+  scrubAppDeploymentRecord,
+  scrubAppInspectResult,
+  scrubAppLogLines,
   scrubTokenFromText,
   syncAppStatuses,
+  validateAppSlug,
   validateDomain,
   validateTailscaleAuthKey,
 } from "@vpsagent/shared";
@@ -32,6 +49,7 @@ import {
   DeployAppInputSchema,
   InspectGitInputSchema,
   UpdateAppEnvInputSchema,
+  UpdateAppSettingsInputSchema,
 } from "./executor.js";
 import { verifyGithubToken } from "./github.js";
 import {
@@ -42,11 +60,18 @@ import {
   createMcpPostHandler,
   enforceMcpBoundary,
 } from "./mcp-gateway.js";
+import { AppHealthAlerter, NotificationService } from "./notifications.js";
+import {
+  TelemetryCollector,
+  fetchHostPerformanceWithFallback,
+} from "./telemetry.js";
 
 export interface VpsAgentAppOptions {
   store: RegistryStore;
   bridge: RuntimeBridge;
   appsRoot: string;
+  /** Host-side apps directory when different from container mount `appsRoot`. */
+  hostAppsRoot?: string | undefined;
   sessionSecret: string;
   claimToken?: string | undefined;
   webDistDir?: string | undefined;
@@ -63,6 +88,12 @@ export interface VpsAgentAppOptions {
   mcpDeployGraceMs?: number | undefined;
   githubApiBaseUrl?: string | undefined;
   githubFetchFn?: typeof fetch | undefined;
+  notificationFetchFn?: typeof fetch | undefined;
+  telegramApiBaseUrl?: string | undefined;
+  notifier?: NotificationService | undefined;
+  healthAlerter?: AppHealthAlerter | undefined;
+  telemetryCollector?: TelemetryCollector | undefined;
+  executor?: AppExecutor | undefined;
   /** Optional shared instances when running both primary and local-setup listeners in one process. */
   shared?: {
     sessions?: SessionManager | undefined;
@@ -100,6 +131,10 @@ const SetAppDomainBodySchema = z.object({
 const DecisionBodySchema = z.object({
   note: z.string().max(400).optional(),
   async: z.boolean().optional(),
+  expectedPayloadSha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/i, "Invalid payload checksum.")
+    .optional(),
 });
 
 const CreateGitCredentialBodySchema = z.object({
@@ -117,6 +152,20 @@ const TailscaleConnectBodySchema = z.object({
   mode: z.enum(["login", "authkey"]).default("login"),
   authKey: z.string().trim().min(1).max(300).optional(),
 });
+
+/** Blocks injected scripts, framing, and off-site form posts; only Google Fonts is allowed off-origin. */
+export const DASHBOARD_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com",
+  "img-src 'self' data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join("; ");
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -167,11 +216,186 @@ const ApplySystemUpdateBodySchema = z.object({
   source: z.enum(["auto", "release", "git"]).optional(),
 });
 
+const ChangePasswordBodySchema = z.object({
+  currentPassword: z.string().min(1).max(256),
+  newPassword: z
+    .string()
+    .min(8, "New password must be at least 8 characters long.")
+    .max(256),
+});
+
+const LogoutAllBodySchema = z.object({
+  keepCurrent: z.boolean().optional(),
+});
+
+const SystemBackupBodySchema = z.object({
+  includeAppData: z.boolean().optional(),
+});
+
+const UpdateNotificationsBodySchema = z.object({
+  enabled: z.boolean().optional(),
+  channel: NotificationChannelSchema.optional(),
+  webhookUrl: z.string().max(1024).nullable().optional(),
+  telegramBotToken: z.string().max(256).nullable().optional(),
+  telegramChatId: z.string().max(64).nullable().optional(),
+  notifyOnApproval: z.boolean().optional(),
+  notifyOnAppDown: z.boolean().optional(),
+  notifyOnDeployFailure: z.boolean().optional(),
+});
+
+const MAX_GITHUB_WEBHOOK_BYTES = 1024 * 1024;
+const WEBHOOK_RATE_WINDOW_MS = 60_000;
+const WEBHOOK_MAX_REQUESTS_PER_WINDOW = 10;
+
+async function readBoundedRequestBody(
+  req: Request,
+  maxBytes: number,
+): Promise<Buffer | null> {
+  const rawLength = req.headers.get("content-length");
+  if (rawLength !== null) {
+    const parsedLength = Number.parseInt(rawLength, 10);
+    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+      return null;
+    }
+  }
+  if (!req.body) {
+    return Buffer.alloc(0);
+  }
+  const reader = req.body.getReader();
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(Buffer.from(value));
+      }
+    }
+    return Buffer.concat(chunks, totalBytes);
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 function toStatusCode(code: number): ContentfulStatusCode {
   if (code >= 400 && code <= 599) {
     return code as ContentfulStatusCode;
   }
   return 500;
+}
+
+function listApprovalsWithPending(store: RegistryStore): {
+  approvals: ApprovalRequest[];
+  pendingApprovals: number;
+} {
+  const pendingList = store.listApprovals({ status: "pending", limit: 50 });
+  const recentApprovals = store.listApprovals({ limit: 100 });
+  const seenIds = new Set(recentApprovals.map((a) => a.id));
+  return {
+    approvals: [
+      ...pendingList.filter((a) => !seenIds.has(a.id)),
+      ...recentApprovals,
+    ],
+    pendingApprovals: pendingList.length,
+  };
+}
+
+function buildOwnerApprovalExecutionReview(
+  store: RegistryStore,
+  approval: ApprovalRequest,
+): ApprovalExecutionReview | undefined {
+  if (approval.status !== "pending") {
+    return undefined;
+  }
+  let peeked: { payload: Record<string, unknown>; sha256: string } | null = null;
+  try {
+    peeked = store.peekApprovalExecutionPayload(approval.id);
+  } catch {
+    return undefined;
+  }
+  if (!peeked) {
+    return undefined;
+  }
+  const raw = peeked.payload;
+
+  if (approval.action === "run_host_command") {
+    const text = typeof raw.command === "string" ? raw.command : "";
+    return {
+      kind: "host_command",
+      label: "Exact host command that will run",
+      text,
+      cwd: typeof raw.cwd === "string" ? raw.cwd : null,
+      containsPossibleSecrets: redactSecrets(text) !== text,
+      payloadSha256: peeked.sha256,
+    };
+  }
+
+  if (approval.action === "exec_in_app") {
+    const text = typeof raw.command === "string" ? raw.command : "";
+    return {
+      kind: "app_command",
+      label: "Exact container command that will run",
+      text,
+      service: typeof raw.service === "string" ? raw.service : "app",
+      containsPossibleSecrets: redactSecrets(text) !== text,
+      payloadSha256: peeked.sha256,
+    };
+  }
+
+  if (approval.action === "write_file") {
+    const text = typeof raw.content === "string" ? raw.content : "";
+    return {
+      kind: "file_write",
+      label: raw.append
+        ? "Exact content that will be appended"
+        : "Exact file content that will be written",
+      text,
+      path: typeof raw.path === "string" ? raw.path : "",
+      append: Boolean(raw.append),
+      createDirs: Boolean(raw.createDirs),
+      bytes: Buffer.byteLength(text, "utf8"),
+      containsPossibleSecrets: redactSecrets(text) !== text,
+      payloadSha256: peeked.sha256,
+    };
+  }
+
+  if (approval.action === "deploy_app" && raw.command !== undefined) {
+    const text =
+      typeof raw.command === "string"
+        ? raw.command
+        : Array.isArray(raw.command) && raw.command.length > 0
+          ? JSON.stringify(raw.command)
+          : "";
+    if (text) {
+      return {
+        kind: "container_command",
+        label: "Exact container command that will run",
+        text,
+        containsPossibleSecrets: redactSecrets(text) !== text,
+        payloadSha256: peeked.sha256,
+      };
+    }
+  }
+
+  return undefined;
+}
+
+function attachOwnerApprovalExecutionReviews(
+  store: RegistryStore,
+  approvals: ApprovalRequest[],
+) {
+  return approvals.map((approval) => {
+    const executionReview = buildOwnerApprovalExecutionReview(store, approval);
+    return executionReview ? { ...approval, executionReview } : approval;
+  });
 }
 
 function handleError(err: unknown): {
@@ -180,6 +404,13 @@ function handleError(err: unknown): {
 } {
   if (err instanceof RuntimeBridgeError) {
     return { status: toStatusCode(err.statusCode), error: err.message };
+  }
+  if (
+    err instanceof ApprovalExpiredError ||
+    err instanceof ApprovalPayloadMismatchError ||
+    err instanceof ApprovalTokenRevokedError
+  ) {
+    return { status: 409, error: err.message };
   }
   if (err instanceof z.ZodError) {
     const first = err.issues[0];
@@ -209,6 +440,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   executor: AppExecutor;
   mcpSessions: McpSessionStore;
   assetCache: Map<string, CachedStaticAsset>;
+  notifier: NotificationService;
+  healthAlerter: AppHealthAlerter;
+  telemetryCollector: TelemetryCollector;
   generatedClaimToken: string | null;
 } {
   const { store, bridge } = options;
@@ -230,7 +464,23 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     ? null
     : sessions.ensureClaimToken();
 
+  const notifier =
+    options.notifier ??
+    new NotificationService({
+      store,
+      lookupFn: options.lookupFn,
+      fetchFn: options.notificationFetchFn,
+      telegramApiBaseUrl: options.telegramApiBaseUrl,
+    });
+
+  const healthAlerter =
+    options.healthAlerter ?? new AppHealthAlerter({ store, bridge, notifier });
+
+  const telemetryCollector =
+    options.telemetryCollector ?? new TelemetryCollector({ store, bridge });
+
   const executor =
+    options.executor ??
     options.shared?.executor ??
     new AppExecutor({
       store,
@@ -242,7 +492,11 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       buildTimeoutSeconds: options.buildTimeoutSeconds,
       githubApiBaseUrl: options.githubApiBaseUrl,
       githubFetchFn: options.githubFetchFn,
+      notifier,
+      onIntentionalStop: (slug) => healthAlerter.markIntentionalStop(slug),
+      onAppStarted: (slug) => healthAlerter.clearIntentionalStop(slug),
     });
+  const webhookHitsBySlug = new Map<string, number[]>();
 
   const app = new Hono();
 
@@ -252,6 +506,13 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     c.header("X-Content-Type-Options", "nosniff");
     c.header("X-Frame-Options", "DENY");
     c.header("Referrer-Policy", "no-referrer");
+    c.header("Content-Security-Policy", DASHBOARD_CSP);
+    c.header("Cross-Origin-Opener-Policy", "same-origin");
+    c.header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()");
+    const forwardedProto = c.req.header("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
+    if (forwardedProto === "https" || new URL(c.req.url).protocol === "https:") {
+      c.header("Strict-Transport-Security", "max-age=31536000");
+    }
 
     const res = c.res;
     if (
@@ -304,226 +565,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     });
   });
 
-  // ---------------------------------------------------------------------------
-  // Public Health & Session State
-  // ---------------------------------------------------------------------------
-
-  app.get("/api/health", async (c) => {
-    let bridgeOk = false;
-    try {
-      bridgeOk = (await bridge.health()).ok;
-    } catch {
-      bridgeOk = false;
-    }
-    return c.json({
-      ok: true,
-      service: "vpsagent-api",
-      bridgeOk,
-      claimed: store.getSetupState().claimed,
-    });
-  });
-
-  app.get("/api/auth/session", (c) => {
-    const setup = store.getSetupState();
-    const authenticated = sessions.isAuthenticatedRequest(c);
-    return c.json({
-      claimed: setup.claimed,
-      authenticated,
-      setup,
-      publicIp: options.publicIp ?? null,
-    });
-  });
-
-  // ---------------------------------------------------------------------------
-  // 2-Step First-Boot Setup + Login / Logout (HTTPS or genuine local loopback)
-  // ---------------------------------------------------------------------------
-
-  app.post("/api/setup/claim", async (c) => {
-    let transport: { isHttps: boolean; isLocalLoopback: boolean };
-    try {
-      transport = assertSecureTransport(c, transportOptions);
-    } catch (err) {
-      return c.json(
-        { error: err instanceof Error ? err.message : "HTTPS required." },
-        403,
-      );
-    }
-
-    if (store.getSetupState().claimed) {
-      return c.json(
-        { error: "This VPSAgent server has already been claimed." },
-        409,
-      );
-    }
-    try {
-      const body = ClaimInputSchema.parse(await c.req.json());
-      if (!sessions.verifyClaimToken(body.claimToken)) {
-        return c.json(
-          {
-            error:
-              "Invalid setup link token. Check the link printed by the installer.",
-          },
-          401,
-        );
-      }
-      store.setAdminPassphrase(body.passphrase);
-      sessions.clearStoredClaimToken();
-      const setup = store.updateSetupState({
-        claimed: true,
-        claimedAt: new Date().toISOString(),
-      });
-      store.recordAudit({
-        actor: "user",
-        action: "setup.claimed",
-        summary: "Server claimed and owner login password set",
-        riskLevel: "high",
-      });
-
-      const token = sessions.createSessionToken();
-      c.header(
-        "Set-Cookie",
-        sessions.buildSetSessionCookie(token, transport.isHttps),
-      );
-      return c.json({ ok: true, setup });
-    } catch (err) {
-      const { status, error } = handleError(err);
-      return c.json({ error }, status);
-    }
-  });
-
-  app.post("/api/auth/login", async (c) => {
-    let transport: { isHttps: boolean; isLocalLoopback: boolean };
-    try {
-      transport = assertSecureTransport(c, transportOptions);
-    } catch (err) {
-      return c.json(
-        { error: err instanceof Error ? err.message : "HTTPS required." },
-        403,
-      );
-    }
-
-    if (!store.getSetupState().claimed) {
-      return c.json(
-        { error: "Complete first-time setup before logging in." },
-        409,
-      );
-    }
-    const clientKey =
-      c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || "local";
-    if (!sessions.checkLoginRateLimit(clientKey)) {
-      return c.json(
-        { error: "Too many failed login attempts. Please wait 5 minutes." },
-        429,
-      );
-    }
-    try {
-      const body = LoginInputSchema.parse(await c.req.json());
-      if (!store.verifyAdminPassphrase(body.passphrase)) {
-        sessions.recordLoginFailure(clientKey);
-        return c.json({ error: "Incorrect password." }, 401);
-      }
-      sessions.clearLoginFailures(clientKey);
-      const token = sessions.createSessionToken();
-      c.header(
-        "Set-Cookie",
-        sessions.buildSetSessionCookie(token, transport.isHttps),
-      );
-      return c.json({ ok: true, setup: store.getSetupState() });
-    } catch (err) {
-      const { status, error } = handleError(err);
-      return c.json({ error }, status);
-    }
-  });
-
-  app.post("/api/auth/logout", (c) => {
-    const isSecure = getRequestProtocol(c, trustProxy) === "https";
-    c.header("Set-Cookie", sessions.buildClearSessionCookie(isSecure));
-    return c.json({ ok: true });
-  });
-
-  // ---------------------------------------------------------------------------
-  // Remote MCP Gateway (`POST /mcp` — bearer token auth + HTTPS/Host/Origin)
-  // ---------------------------------------------------------------------------
-
-  const mcpSessions = options.shared?.mcpSessions ?? new McpSessionStore();
-
-  app.post(
-    "/mcp",
-    createMcpPostHandler({
-      store,
-      bridge,
-      executor,
-      transportOptions,
-      mcpDeployGraceMs: options.mcpDeployGraceMs,
-      sessions: mcpSessions,
-    }),
-  );
-
-  // Streamable HTTP spec: return 405 Method Not Allowed on GET /mcp when SSE is not offered
-  app.get("/mcp", async (c) => {
-    const guard = await enforceMcpBoundary(c, store, transportOptions, bridge);
-    if (!guard.ok) {
-      return guard.response;
-    }
-    c.header("Allow", "POST, DELETE");
-    return c.json(
-      { error: "Method Not Allowed: /mcp only accepts POST JSON-RPC requests." },
-      405,
-    );
-  });
-
-  // Streamable HTTP spec: close & invalidate a server-issued session via DELETE /mcp
-  app.delete("/mcp", async (c) => {
-    const guard = await enforceMcpBoundary(c, store, transportOptions, bridge);
-    if (!guard.ok) {
-      return guard.response;
-    }
-    const authHeader = c.req.header("authorization") ?? "";
-    const match = authHeader.match(/^Bearer\s+(.+)$/i);
-    const rawToken = match?.[1]?.trim();
-    const token = rawToken ? store.verifyMcpToken(rawToken) : null;
-    if (!token) {
-      return c.json({ error: "Invalid or missing Bearer token." }, 401);
-    }
-    const sessionId = c.req.header("mcp-session-id")?.trim();
-    if (sessionId && !mcpSessions.close(sessionId, token.id)) {
-      return c.json({ error: "MCP session not found." }, 404);
-    }
-    return c.body(null, 204);
-  });
-
-  // ---------------------------------------------------------------------------
-  // Authenticated Owner Dashboard API (`/api/*`)
-  // ---------------------------------------------------------------------------
-
-  const requireOwner = async (
+  const assertSameOriginRequest = (
     c: Parameters<Parameters<typeof app.use>[1]>[0],
-    next: () => Promise<void>,
-  ) => {
-    if (!sessions.isAuthenticatedRequest(c)) {
-      return c.json({ error: "Authentication required." }, 401);
-    }
-    await next();
-  };
-
-  app.use("/api/setup/domain", requireOwner);
-  app.use("/api/setup/apps-base-domain", requireOwner);
-  app.use("/api/setup/tls-recheck", requireOwner);
-  app.use("/api/overview", requireOwner);
-  app.use("/api/git/*", requireOwner);
-  app.use("/api/deployments/*", requireOwner);
-  app.use("/api/deployments", requireOwner);
-  app.use("/api/apps/*", requireOwner);
-  app.use("/api/apps", requireOwner);
-  app.use("/api/approvals/*", requireOwner);
-  app.use("/api/approvals", requireOwner);
-  app.use("/api/audit", requireOwner);
-  app.use("/api/mcp/*", requireOwner);
-  app.use("/api/system/*", requireOwner);
-  app.use("/api/tailscale/*", requireOwner);
-
-  const assertSameOriginPost = (
-    c: Parameters<Parameters<typeof app.use>[1]>[0],
+    opts: { requireJsonContentType: boolean },
   ): Response | null => {
     const fetchSite = c.req.header("sec-fetch-site")?.trim().toLowerCase();
     if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
@@ -561,7 +605,14 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       }
     }
     const contentType = (c.req.header("content-type") || "").toLowerCase();
-    if (!contentType.includes("application/json")) {
+    if (opts.requireJsonContentType) {
+      if (!contentType.includes("application/json")) {
+        return c.json(
+          { error: "Content-Type: application/json is required." },
+          415,
+        );
+      }
+    } else if (contentType && !contentType.includes("application/json")) {
       return c.json(
         { error: "Content-Type: application/json is required." },
         415,
@@ -569,6 +620,595 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     }
     return null;
   };
+
+  const assertSameOriginPost = (
+    c: Parameters<Parameters<typeof app.use>[1]>[0],
+  ): Response | null =>
+    assertSameOriginRequest(c, { requireJsonContentType: true });
+
+  // Global same-origin CSRF protection for all browser API mutations (excluding public HMAC webhooks)
+  app.use("/api/*", async (c, next) => {
+    const method = c.req.method.toUpperCase();
+    if (
+      (method === "POST" ||
+        method === "PUT" ||
+        method === "PATCH" ||
+        method === "DELETE") &&
+      !c.req.path.startsWith("/api/webhooks/")
+    ) {
+      const blocked = assertSameOriginRequest(c, {
+        requireJsonContentType: false,
+      });
+      if (blocked) {
+        return blocked;
+      }
+    }
+    await next();
+  });
+
+  // Request body size limits (auth endpoints: 16 KB; general API & MCP: 1 MB; webhooks keep their own bounded reader)
+  const authBodyLimit = bodyLimit({
+    maxSize: 16 * 1024,
+    onError: (c) =>
+      c.json(
+        { error: "Request body too large (maximum 16 KB for authentication requests)." },
+        413,
+      ),
+  });
+  const defaultBodyLimit = bodyLimit({
+    maxSize: 1024 * 1024,
+    onError: (c) =>
+      c.json({ error: "Request body too large (maximum 1 MB)." }, 413),
+  });
+  app.use("/api/auth/*", authBodyLimit);
+  app.use("/api/setup/claim", authBodyLimit);
+  app.use("/mcp", defaultBodyLimit);
+  app.use("/api/*", async (c, next) => {
+    if (
+      c.req.path.startsWith("/api/webhooks/") ||
+      c.req.path.startsWith("/api/auth/") ||
+      c.req.path === "/api/setup/claim"
+    ) {
+      await next();
+      return;
+    }
+    return defaultBodyLimit(c, next);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Public Health & Session State
+  // ---------------------------------------------------------------------------
+
+  app.get("/api/health", async (c) => {
+    let bridgeOk = false;
+    try {
+      bridgeOk = (await bridge.health()).ok;
+    } catch {
+      bridgeOk = false;
+    }
+    return c.json({
+      ok: true,
+      service: "vpsagent-api",
+      bridgeOk,
+      claimed: store.getSetupState().claimed,
+    });
+  });
+
+  app.get("/api/auth/session", (c) => {
+    const setup = store.getSetupState();
+    const authenticated = sessions.isAuthenticatedRequest(c);
+    return c.json({
+      claimed: setup.claimed,
+      authenticated,
+      setup,
+      publicIp: options.publicIp ?? null,
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 2-Step First-Boot Setup + Login / Logout (HTTPS or genuine local loopback)
+  // ---------------------------------------------------------------------------
+
+  let claimInProgress = false;
+  let passwordChangeInProgress = false;
+
+  app.post("/api/setup/claim", async (c) => {
+    let transport: { isHttps: boolean; isLocalLoopback: boolean };
+    try {
+      transport = assertSecureTransport(c, transportOptions);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : "HTTPS required." },
+        403,
+      );
+    }
+
+    if (store.getSetupState().claimed || claimInProgress) {
+      return c.json(
+        { error: "This VPSAgent server has already been claimed." },
+        409,
+      );
+    }
+    let acquiredClaimLock = false;
+    try {
+      const body = ClaimInputSchema.parse(await c.req.json());
+      if (store.getSetupState().claimed || claimInProgress) {
+        return c.json(
+          { error: "This VPSAgent server has already been claimed." },
+          409,
+        );
+      }
+      if (!sessions.verifyClaimToken(body.claimToken)) {
+        return c.json(
+          {
+            error:
+              "Invalid setup link token. Check the link printed by the installer.",
+          },
+          401,
+        );
+      }
+      claimInProgress = true;
+      acquiredClaimLock = true;
+      await store.setAdminPassphraseAsync(body.passphrase);
+      sessions.clearStoredClaimToken();
+      const setup = store.updateSetupState({
+        claimed: true,
+        claimedAt: new Date().toISOString(),
+      });
+      store.recordAudit({
+        actor: "user",
+        action: "setup.claimed",
+        summary: "Server claimed and owner login password set",
+        riskLevel: "high",
+      });
+
+      const token = sessions.createSessionToken();
+      c.header(
+        "Set-Cookie",
+        sessions.buildSetSessionCookie(token, transport.isHttps),
+      );
+      return c.json({ ok: true, setup });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    } finally {
+      if (acquiredClaimLock) {
+        claimInProgress = false;
+      }
+    }
+  });
+
+  app.post("/api/auth/login", async (c) => {
+    let transport: { isHttps: boolean; isLocalLoopback: boolean };
+    try {
+      transport = assertSecureTransport(c, transportOptions);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : "HTTPS required." },
+        403,
+      );
+    }
+
+    if (!store.getSetupState().claimed) {
+      return c.json(
+        { error: "Complete first-time setup before logging in." },
+        409,
+      );
+    }
+    const clientKey =
+      c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || "local";
+    if (!sessions.tryAcquireLoginSlot(clientKey)) {
+      return c.json(
+        { error: "Too many failed login attempts. Please wait 5 minutes." },
+        429,
+      );
+    }
+    try {
+      const body = LoginInputSchema.parse(await c.req.json());
+      const sessionVersionBefore = store.getSessionVersion();
+      if (!(await store.verifyAdminPassphraseAsync(body.passphrase))) {
+        sessions.recordLoginFailure(clientKey);
+        return c.json({ error: "Incorrect password." }, 401);
+      }
+      if (store.getSessionVersion() !== sessionVersionBefore) {
+        return c.json(
+          { error: "Password or session state changed. Please sign in again." },
+          401,
+        );
+      }
+      sessions.clearLoginFailures(clientKey);
+      const token = sessions.createSessionToken(sessionVersionBefore);
+      c.header(
+        "Set-Cookie",
+        sessions.buildSetSessionCookie(token, transport.isHttps),
+      );
+      return c.json({ ok: true, setup: store.getSetupState() });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    } finally {
+      sessions.releaseLoginSlot(clientKey);
+    }
+  });
+
+  app.post("/api/auth/logout", (c) => {
+    const isSecure = getRequestProtocol(c, trustProxy) === "https";
+    c.header("Set-Cookie", sessions.buildClearSessionCookie(isSecure));
+    return c.json({ ok: true });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Remote MCP Gateway (`POST /mcp` — bearer token auth + HTTPS/Host/Origin)
+  // ---------------------------------------------------------------------------
+
+  const mcpSessions = options.shared?.mcpSessions ?? new McpSessionStore();
+
+  app.post(
+    "/mcp",
+    createMcpPostHandler({
+      store,
+      bridge,
+      executor,
+      transportOptions,
+      appsRoot: options.appsRoot,
+      hostAppsRoot: options.hostAppsRoot,
+      mcpDeployGraceMs: options.mcpDeployGraceMs,
+      sessions: mcpSessions,
+      notifier,
+      telemetryCollector,
+    }),
+  );
+
+  // Streamable HTTP spec: return 405 Method Not Allowed on GET /mcp when SSE is not offered
+  app.get("/mcp", async (c) => {
+    const guard = await enforceMcpBoundary(c, store, transportOptions, bridge);
+    if (!guard.ok) {
+      return guard.response;
+    }
+    c.header("Allow", "POST, DELETE");
+    return c.json(
+      { error: "Method Not Allowed: /mcp only accepts POST JSON-RPC requests." },
+      405,
+    );
+  });
+
+  // Streamable HTTP spec: close & invalidate a server-issued session via DELETE /mcp
+  app.delete("/mcp", async (c) => {
+    const guard = await enforceMcpBoundary(c, store, transportOptions, bridge);
+    if (!guard.ok) {
+      return guard.response;
+    }
+    const authHeader = c.req.header("authorization") ?? "";
+    const match = authHeader.match(/^Bearer\s+(.+)$/i);
+    const rawToken = match?.[1]?.trim();
+    const token = rawToken ? store.verifyMcpToken(rawToken) : null;
+    if (!token) {
+      return c.json({ error: "Invalid or missing Bearer token." }, 401);
+    }
+    const sessionId = c.req.header("mcp-session-id")?.trim();
+    if (sessionId && !mcpSessions.close(sessionId, token.id)) {
+      return c.json({ error: "MCP session not found." }, 404);
+    }
+    return c.body(null, 204);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Public GitHub Push Webhook Receiver (`POST /api/webhooks/github/:slug`)
+  // Authenticates strictly via HMAC-SHA256 signature (`X-Hub-Signature-256`).
+  // ---------------------------------------------------------------------------
+
+  app.post("/api/webhooks/github/:slug", async (c) => {
+    try {
+      assertSecureTransport(c, transportOptions);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : "HTTPS required." },
+        403,
+      );
+    }
+
+    let slug: string;
+    try {
+      slug = validateAppSlug(c.req.param("slug"));
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : "Invalid app slug." },
+        400,
+      );
+    }
+
+    const appRecord = store.getApp(slug);
+    const webhookSecret = appRecord
+      ? store.getAppWebhookSecretForRuntime(slug)
+      : null;
+    if (
+      !appRecord ||
+      appRecord.sourceType !== "git" ||
+      !appRecord.webhookEnabled ||
+      !webhookSecret
+    ) {
+      return c.json(
+        { error: "GitHub push webhook is not enabled for this app." },
+        404,
+      );
+    }
+
+    const rawBuffer = await readBoundedRequestBody(
+      c.req.raw,
+      MAX_GITHUB_WEBHOOK_BYTES,
+    );
+    if (!rawBuffer) {
+      return c.json({ error: "Webhook payload too large." }, 413);
+    }
+
+    const freshApp = store.getApp(slug);
+    const freshWebhookSecret = freshApp
+      ? store.getAppWebhookSecretForRuntime(slug)
+      : null;
+    if (
+      !freshApp ||
+      freshApp.sourceType !== "git" ||
+      !freshApp.webhookEnabled ||
+      !freshWebhookSecret
+    ) {
+      return c.json(
+        { error: "GitHub push webhook is not enabled for this app." },
+        404,
+      );
+    }
+
+    const sigHeader = (c.req.header("x-hub-signature-256") ?? "").trim().toLowerCase();
+    const expectedSig = `sha256=${crypto
+      .createHmac("sha256", freshWebhookSecret)
+      .update(rawBuffer)
+      .digest("hex")}`;
+    const sigBuf = Buffer.from(sigHeader, "utf8");
+    const expectedBuf = Buffer.from(expectedSig, "utf8");
+    if (
+      !sigHeader.startsWith("sha256=") ||
+      sigBuf.length !== expectedBuf.length ||
+      !crypto.timingSafeEqual(sigBuf, expectedBuf)
+    ) {
+      return c.json({ error: "Invalid webhook signature." }, 401);
+    }
+
+    const now = Date.now();
+    const recentHits = (webhookHitsBySlug.get(slug) ?? []).filter(
+      (ts) => now - ts < WEBHOOK_RATE_WINDOW_MS,
+    );
+    if (recentHits.length >= WEBHOOK_MAX_REQUESTS_PER_WINDOW) {
+      webhookHitsBySlug.set(slug, recentHits);
+      return c.json(
+        { error: "Too many webhook deliveries for this app. Try again shortly." },
+        429,
+      );
+    }
+    recentHits.push(now);
+    webhookHitsBySlug.set(slug, recentHits);
+
+    const eventType = (c.req.header("x-github-event") ?? "").trim().toLowerCase();
+    if (eventType === "ping") {
+      return c.json({ ok: true, event: "ping", slug });
+    }
+    if (eventType !== "push") {
+      return c.json({
+        ok: true,
+        ignored: true,
+        reason: `Ignored GitHub event "${eventType || "unknown"}".`,
+      });
+    }
+
+    let payload: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(rawBuffer.toString("utf8")) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return c.json({ error: "Webhook payload must be a JSON object." }, 400);
+      }
+      payload = parsed as Record<string, unknown>;
+    } catch {
+      return c.json({ error: "Invalid JSON webhook payload." }, 400);
+    }
+
+    if (payload.deleted === true) {
+      return c.json({
+        ok: true,
+        ignored: true,
+        reason: "Branch deletion event ignored.",
+      });
+    }
+
+    const ref = typeof payload.ref === "string" ? payload.ref : "";
+    if (!ref.startsWith("refs/heads/")) {
+      return c.json({
+        ok: true,
+        ignored: true,
+        reason: "Non-branch push ref ignored.",
+      });
+    }
+
+    const pushedBranch = ref.slice("refs/heads/".length);
+    const repoObj =
+      payload.repository && typeof payload.repository === "object"
+        ? (payload.repository as { default_branch?: unknown })
+        : null;
+    const defaultBranch =
+      typeof repoObj?.default_branch === "string" && repoObj.default_branch.trim()
+        ? repoObj.default_branch.trim()
+        : "main";
+    const targetBranch = freshApp.gitBranch || defaultBranch;
+
+    if (pushedBranch !== targetBranch) {
+      return c.json({
+        ok: true,
+        ignored: true,
+        reason: `Push was to "${pushedBranch}", watching "${targetBranch}".`,
+      });
+    }
+
+    store.touchAppWebhookTriggered(slug);
+    store.recordAudit({
+      actor: "system",
+      action: "webhook.push_deploy",
+      targetSlug: slug,
+      summary: `GitHub push to "${pushedBranch}" triggered automatic rebuild for "${slug}"`,
+      riskLevel: "medium",
+    });
+
+    try {
+      const queuedRes = await executor.queueOrStartWebhookRebuild(slug);
+      return c.json(
+        {
+          ok: true,
+          triggered: queuedRes.triggered,
+          queued: queuedRes.queued,
+          ...(queuedRes.deploymentId
+            ? { deploymentId: queuedRes.deploymentId }
+            : {}),
+          ...(queuedRes.reason ? { reason: queuedRes.reason } : {}),
+          branch: pushedBranch,
+        },
+        202,
+      );
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Authenticated Owner Dashboard API (`/api/*`)
+  // ---------------------------------------------------------------------------
+
+  const requireOwner = async (
+    c: Parameters<Parameters<typeof app.use>[1]>[0],
+    next: () => Promise<void>,
+  ) => {
+    if (!sessions.isAuthenticatedRequest(c)) {
+      return c.json({ error: "Authentication required." }, 401);
+    }
+    await next();
+  };
+
+  app.use("/api/auth/change-password", requireOwner);
+  app.use("/api/auth/logout-all", requireOwner);
+  app.use("/api/setup/domain", requireOwner);
+  app.use("/api/setup/apps-base-domain", requireOwner);
+  app.use("/api/setup/tls-recheck", requireOwner);
+  app.use("/api/overview", requireOwner);
+  app.use("/api/metrics", requireOwner);
+  app.use("/api/performance", requireOwner);
+  app.use("/api/git/*", requireOwner);
+  app.use("/api/deployments/*", requireOwner);
+  app.use("/api/deployments", requireOwner);
+  app.use("/api/apps/*", requireOwner);
+  app.use("/api/apps", requireOwner);
+  app.use("/api/approvals/*", requireOwner);
+  app.use("/api/approvals", requireOwner);
+  app.use("/api/audit", requireOwner);
+  app.use("/api/mcp/*", requireOwner);
+  app.use("/api/system/*", requireOwner);
+  app.use("/api/tailscale/*", requireOwner);
+  app.use("/api/notifications/*", requireOwner);
+  app.use("/api/notifications", requireOwner);
+
+  app.post("/api/auth/change-password", async (c) => {
+    let transport: { isHttps: boolean; isLocalLoopback: boolean };
+    try {
+      transport = assertSecureTransport(c, transportOptions);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : "HTTPS required." },
+        403,
+      );
+    }
+    const csrfBlocked = assertSameOriginPost(c);
+    if (csrfBlocked) {
+      return csrfBlocked;
+    }
+    let acquiredPwLock = false;
+    try {
+      const body = ChangePasswordBodySchema.parse(await c.req.json());
+      if (passwordChangeInProgress) {
+        return c.json(
+          { error: "Another password change is already in progress." },
+          409,
+        );
+      }
+      passwordChangeInProgress = true;
+      acquiredPwLock = true;
+      const sessionVersionBefore = store.getSessionVersion();
+      if (!(await store.verifyAdminPassphraseAsync(body.currentPassword))) {
+        return c.json({ error: "Current password is incorrect." }, 401);
+      }
+      if (
+        store.getSessionVersion() !== sessionVersionBefore ||
+        !sessions.isAuthenticatedRequest(c)
+      ) {
+        return c.json({ error: "Authentication required." }, 401);
+      }
+      await store.setAdminPassphraseAsync(body.newPassword);
+      store.bumpSessionVersion();
+      const freshToken = sessions.createSessionToken();
+      c.header(
+        "Set-Cookie",
+        sessions.buildSetSessionCookie(freshToken, transport.isHttps),
+      );
+      store.recordAudit({
+        actor: "user",
+        action: "auth.password_changed",
+        summary: "Changed dashboard password and signed out older sessions",
+        riskLevel: "high",
+      });
+      return c.json({ ok: true });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    } finally {
+      if (acquiredPwLock) {
+        passwordChangeInProgress = false;
+      }
+    }
+  });
+
+  app.post("/api/auth/logout-all", async (c) => {
+    const csrfBlocked = assertSameOriginPost(c);
+    if (csrfBlocked) {
+      return csrfBlocked;
+    }
+    try {
+      let keepCurrent = false;
+      const rawBody = await c.req.text();
+      if (rawBody.trim()) {
+        let parsedJson: unknown;
+        try {
+          parsedJson = JSON.parse(rawBody);
+        } catch {
+          return c.json({ error: "Invalid JSON body." }, 400);
+        }
+        keepCurrent = Boolean(LogoutAllBodySchema.parse(parsedJson).keepCurrent);
+      }
+      store.bumpSessionVersion();
+      const isHttps = getRequestProtocol(c, trustProxy) === "https";
+      if (keepCurrent) {
+        const freshToken = sessions.createSessionToken();
+        c.header("Set-Cookie", sessions.buildSetSessionCookie(freshToken, isHttps));
+      } else {
+        c.header("Set-Cookie", sessions.buildClearSessionCookie(isHttps));
+      }
+      store.recordAudit({
+        actor: "user",
+        action: "auth.sessions_revoked",
+        summary: keepCurrent
+          ? "Signed out all other dashboard sessions"
+          : "Signed out all dashboard sessions",
+        riskLevel: "high",
+      });
+      return c.json({ ok: true, signedOutCurrent: !keepCurrent });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
 
   // Step 2 of first-boot setup (applies directly to Caddy via Runtime Bridge!)
   app.post("/api/setup/domain", async (c) => {
@@ -821,10 +1461,20 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     const limit = Number.isFinite(rawLimit)
       ? Math.min(Math.max(rawLimit, 1), 100)
       : 20;
-    const deployments = store.listDeployments({
-      ...(slug ? { slug } : {}),
-      limit,
-    });
+    const secretCache = new Map<string, string[]>();
+    const deployments = store
+      .listDeployments({
+        ...(slug ? { slug } : {}),
+        limit,
+      })
+      .map((d) => {
+        let secrets = secretCache.get(d.slug);
+        if (!secrets) {
+          secrets = store.getAppSecretValuesForScrubbing(d.slug);
+          secretCache.set(d.slug, secrets);
+        }
+        return scrubAppDeploymentRecord(d, secrets);
+      });
     return c.json({ deployments });
   });
 
@@ -834,8 +1484,12 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       return c.json({ error: "Deployment not found." }, 404);
     }
     const appRecord = store.getApp(deployment.slug);
-    return c.json({
+    const scrubbedDeployment = scrubAppDeploymentRecord(
       deployment,
+      store.getAppSecretValuesForScrubbing(deployment.slug),
+    );
+    return c.json({
+      deployment: scrubbedDeployment,
       app: appRecord,
       missingEnvKeys: executor.getMissingEnvKeys(deployment.slug, appRecord),
     });
@@ -870,15 +1524,92 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         getCoalescedHostStats(),
         getCoalescedAppStatuses(),
       ]);
+      telemetryCollector.recordFromStats(hostStats);
+      const { history: telemetryHistory } = telemetryCollector.getHistory(
+        "1h",
+        60,
+      );
+      const insights = analyzePerformanceInsights({
+        metrics: hostStats.metrics,
+        disk: hostStats.disk,
+      });
       const pendingApprovals = store.countPendingApprovals();
       const activeMcpTokens = store.countActiveMcpTokens();
       return c.json({
         ...hostStats,
+        telemetryHistory,
+        insights,
         apps,
         pendingApprovals,
         activeMcpTokens,
         githubConnected: store.hasGitCredentials(),
         setup: store.getSetupState(),
+      });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.get("/api/metrics", async (c) => {
+    try {
+      const hostStats = await bridge.getHostStats();
+      telemetryCollector.recordFromStats(hostStats);
+      const { history: telemetryHistory } = telemetryCollector.getHistory(
+        "1h",
+        60,
+      );
+      const insights = analyzePerformanceInsights({
+        metrics: hostStats.metrics,
+        disk: hostStats.disk,
+      });
+      const apps = store.listApps();
+      const { approvals: rawApprovals, pendingApprovals } =
+        listApprovalsWithPending(store);
+      const approvals = attachOwnerApprovalExecutionReviews(store, rawApprovals);
+      return c.json({
+        ...hostStats,
+        telemetryHistory,
+        insights,
+        apps,
+        approvals,
+        pendingApprovals,
+      });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  // Tab — Performance Monitor
+  app.get("/api/performance", async (c) => {
+    try {
+      const rawRange = (c.req.query("range") ?? "1h").trim();
+      const parsedRange = TelemetryRangeSchema.safeParse(rawRange);
+      if (!parsedRange.success) {
+        return c.json(
+          { error: 'Invalid range. Use one of: "15m", "1h", "6h", "24h".' },
+          400,
+        );
+      }
+      const range = parsedRange.data;
+      const perf = await fetchHostPerformanceWithFallback(bridge);
+      telemetryCollector.recordFromStats({
+        metrics: perf.metrics,
+        disk: perf.disk,
+      });
+      const { history, summary } = telemetryCollector.getHistory(range, 120);
+      const insights = analyzePerformanceInsights({
+        metrics: perf.metrics,
+        disk: perf.disk,
+        containers: perf.containers,
+      });
+      return c.json({
+        ...perf,
+        range,
+        history,
+        summary,
+        insights,
       });
     } catch (err) {
       const { status, error } = handleError(err);
@@ -918,6 +1649,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     return c.json({
       app: appRecord,
       envVars: store.listAppEnvVars(appRecord.slug),
+      envRequest: store.getAppEnvRequest(appRecord.slug),
     });
   });
 
@@ -982,6 +1714,140 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     }
   });
 
+  app.patch("/api/apps/:slug", async (c) => {
+    try {
+      const body = UpdateAppSettingsInputSchema.parse(await c.req.json());
+      const res = await executor.updateAppSettings(
+        c.req.param("slug"),
+        body,
+        "user",
+      );
+      return c.json(res);
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.post("/api/apps/:slug/rollback", async (c) => {
+    try {
+      const res = await executor.rollbackApp(c.req.param("slug"), "user");
+      return c.json(res);
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.post("/api/apps/:slug/webhook", async (c) => {
+    try {
+      assertSecureTransport(c, transportOptions);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : "HTTPS required." },
+        403,
+      );
+    }
+    const csrfBlocked = assertSameOriginPost(c);
+    if (csrfBlocked) {
+      return csrfBlocked;
+    }
+    try {
+      const slug = validateAppSlug(c.req.param("slug"));
+      const existing = store.getApp(slug);
+      if (!existing) {
+        return c.json({ error: `App "${slug}" not found.` }, 404);
+      }
+      const { app: updated, rawSecret } = store.enableAppWebhook(slug);
+      const setup = store.getSetupState();
+      const publicDomainReady = Boolean(
+        setup.domain && setup.httpsActive && setup.tlsStatus === "active",
+      );
+      const baseHost =
+        setup.domain ||
+        getRequestHost(c, trustProxy) ||
+        "vps.yourdomain.com";
+      const webhookUrl = `https://${baseHost}/api/webhooks/github/${slug}`;
+      store.recordAudit({
+        actor: "user",
+        action: "app.webhook_enabled",
+        targetSlug: slug,
+        summary: `Enabled GitHub push auto-deploy webhook for "${slug}"`,
+        riskLevel: "medium",
+      });
+      return c.json({
+        app: updated,
+        webhookUrl,
+        rawSecret,
+        branch: updated.gitBranch ?? "default",
+        publicDomainReady,
+      });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.delete("/api/apps/:slug/webhook", (c) => {
+    try {
+      const slug = validateAppSlug(c.req.param("slug"));
+      const updated = store.disableAppWebhook(slug);
+      if (!updated) {
+        return c.json({ error: `App "${slug}" not found.` }, 404);
+      }
+      store.recordAudit({
+        actor: "user",
+        action: "app.webhook_disabled",
+        targetSlug: slug,
+        summary: `Disabled GitHub push auto-deploy webhook for "${slug}"`,
+        riskLevel: "low",
+      });
+      return c.json({ app: updated });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.post("/api/apps/:slug/backup", async (c) => {
+    const csrfBlocked = assertSameOriginPost(c);
+    if (csrfBlocked) {
+      return csrfBlocked;
+    }
+    try {
+      const slug = validateAppSlug(c.req.param("slug"));
+      if (!store.getApp(slug)) {
+        return c.json({ error: `App "${slug}" not found.` }, 404);
+      }
+      if (!bridge.downloadAppBackup) {
+        return c.json(
+          {
+            error:
+              "The host Runtime Bridge needs a one-time update before dashboard backups can run.",
+          },
+          501,
+        );
+      }
+      const bak = await bridge.downloadAppBackup(slug);
+      store.recordAudit({
+        actor: "user",
+        action: "app.backup_downloaded",
+        targetSlug: slug,
+        summary: `Downloaded backup archive for "${slug}" (${bak.filename}, excludes secrets)`,
+        riskLevel: "medium",
+      });
+      return c.body(Buffer.from(bak.bytes), 200, {
+        "Content-Type": bak.contentType,
+        "Content-Disposition": `attachment; filename="${bak.filename}"`,
+        "X-VPSAgent-Backup-Filename": bak.filename,
+        "Cache-Control": "no-store",
+      });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
   app.delete("/api/apps/:slug", async (c) => {
     try {
       const removeFiles = c.req.query("removeFiles") !== "false";
@@ -1007,7 +1873,11 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       const detailed = bridge.getLogsDetailed
         ? await bridge.getLogsDetailed(slug, tail)
         : { slug, lines: await bridge.getLogs(slug, tail), truncated: false };
-      return c.json(detailed);
+      const appSecrets = store.getAppSecretValuesForScrubbing(slug);
+      return c.json({
+        ...detailed,
+        lines: scrubAppLogLines(detailed.lines, appSecrets),
+      });
     } catch (err) {
       const { status, error } = handleError(err);
       return c.json({ error }, status);
@@ -1018,7 +1888,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     try {
       const slug = c.req.param("slug");
       const appRecord = store.getApp(slug);
-      const inspect = await bridge.inspectWorkload(slug, {
+      const rawInspect = await bridge.inspectWorkload(slug, {
         probeHttp:
           c.req.query("probe") === "false"
             ? false
@@ -1026,6 +1896,10 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         internalPort: appRecord?.internalPort ?? 8080,
         probePath: appRecord?.probePath ?? "/",
       });
+      const inspect = scrubAppInspectResult(
+        rawInspect,
+        store.getAppSecretValuesForScrubbing(slug),
+      );
       return c.json({ inspect });
     } catch (err) {
       const { status, error } = handleError(err);
@@ -1057,6 +1931,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     return c.json({
       envVars: store.listAppEnvVars(slug),
       missingEnvKeys: executor.getMissingEnvKeys(slug, appRecord),
+      envRequest: store.getAppEnvRequest(slug),
     });
   });
 
@@ -1065,10 +1940,22 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       const slug = c.req.param("slug");
       const body = UpdateAppEnvInputSchema.parse(await c.req.json());
       const updated = await executor.updateAppEnv(slug, body, "user");
+      const changedKeys = [
+        ...body.vars.map((v) => v.key),
+        ...body.deleteKeys,
+      ];
+      const changedBuildTimeKeys = Array.from(
+        new Set(changedKeys.filter((k) => isBuildTimePublicEnvKey(k))),
+      );
+      const needsRebuild =
+        updated.sourceType === "git" && changedBuildTimeKeys.length > 0;
       return c.json({
         app: updated,
         envVars: store.listAppEnvVars(slug),
         missingEnvKeys: executor.getMissingEnvKeys(slug, updated),
+        envRequest: store.getAppEnvRequest(slug),
+        needsRebuild,
+        changedBuildTimeKeys,
       });
     } catch (err) {
       const { status, error } = handleError(err);
@@ -1085,15 +1972,53 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         { vars: [], deleteKeys: [key] },
         "user",
       );
+      const changedBuildTimeKeys = isBuildTimePublicEnvKey(key) ? [key] : [];
+      const needsRebuild =
+        updated.sourceType === "git" && changedBuildTimeKeys.length > 0;
       return c.json({
         app: updated,
         envVars: store.listAppEnvVars(slug),
         missingEnvKeys: executor.getMissingEnvKeys(slug, updated),
+        envRequest: store.getAppEnvRequest(slug),
+        needsRebuild,
+        changedBuildTimeKeys,
       });
     } catch (err) {
       const { status, error } = handleError(err);
       return c.json({ error }, status);
     }
+  });
+
+  app.patch("/api/apps/:slug/env/:key/visibility", async (c) => {
+    try {
+      const slug = c.req.param("slug");
+      const key = c.req.param("key");
+      const { isSecret } = z
+        .object({ isSecret: z.boolean() })
+        .parse(await c.req.json());
+      const { app: appRecord, needsRebuild, changedBuildTimeKeys } =
+        await executor.setAppEnvVisibility(slug, key, isSecret, "user");
+      return c.json({
+        app: appRecord,
+        envVars: store.listAppEnvVars(slug),
+        missingEnvKeys: executor.getMissingEnvKeys(slug),
+        envRequest: store.getAppEnvRequest(slug),
+        needsRebuild,
+        changedBuildTimeKeys,
+      });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.delete("/api/apps/:slug/env-request", (c) => {
+    const slug = c.req.param("slug");
+    if (!store.getApp(slug)) {
+      return c.json({ error: "App not found." }, 404);
+    }
+    store.clearAppEnvRequest(slug);
+    return c.json({ ok: true, envRequest: null });
   });
 
   // Tab 3 — Approvals & History
@@ -1111,9 +2036,10 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
             | "executed"
             | "failed")
         : undefined;
-    const approvals = store.listApprovals(
-      status ? { status, limit: 100 } : { limit: 100 },
-    );
+    const rawApprovals = status
+      ? store.listApprovals({ status, limit: 100 })
+      : listApprovalsWithPending(store).approvals;
+    const approvals = attachOwnerApprovalExecutionReviews(store, rawApprovals);
     return c.json({ approvals });
   });
 
@@ -1122,17 +2048,30 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       const id = c.req.param("id");
       let note: string | undefined;
       let asyncDeploy = c.req.query("async") === "true";
-      try {
-        const parsed = DecisionBodySchema.parse(await c.req.json());
+      let expectedPayloadSha256: string | undefined;
+      const rawBody = await c.req.text();
+      if (rawBody.trim().length > 0) {
+        let jsonBody: unknown;
+        try {
+          jsonBody = JSON.parse(rawBody);
+        } catch {
+          return c.json({ error: "Invalid JSON body." }, 400);
+        }
+        const parsed = DecisionBodySchema.parse(jsonBody);
         note = parsed.note;
         if (parsed.async) {
           asyncDeploy = true;
         }
-      } catch {
-        // Optional body
+        expectedPayloadSha256 = parsed.expectedPayloadSha256;
       }
 
-      const decided = store.decideApproval(id, "approved", "owner", note);
+      const decided = store.decideApproval(
+        id,
+        "approved",
+        "owner",
+        note,
+        expectedPayloadSha256 ? { expectedPayloadSha256 } : undefined,
+      );
       if (!decided) {
         return c.json({ error: "Approval request not found." }, 404);
       }
@@ -1148,6 +2087,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
 
       const execution = await executor.executeApprovedRequest(id, {
         asyncDeploy,
+        ...(expectedPayloadSha256 ? { expectedPayloadSha256 } : {}),
       });
       const finalRecord = store.getApproval(id);
       return c.json(
@@ -1212,8 +2152,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   });
 
   // Tab 4 — AI Keys & Settings (creating raw keys requires HTTPS or genuine local loopback)
-  app.get("/api/mcp/tokens", (c) => {
-    return c.json({ tokens: store.listMcpTokens() });
+  app.get("/api/mcp/tokens", async (c) => {
+    const hostAdminEnabled = await isHostAdminEnabled(bridge);
+    return c.json({ tokens: store.listMcpTokens(), hostAdminEnabled });
   });
 
   app.post("/api/mcp/tokens", async (c) => {
@@ -1227,13 +2168,24 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     }
     try {
       const input = CreateMcpTokenInputSchema.parse(await c.req.json());
+      if (input.scope === "host-admin" && !(await isHostAdminEnabled(bridge))) {
+        return c.json(
+          {
+            error: `Cannot create a "Full admin (root)" access key because ${buildHostAdminDisabledError()}`,
+          },
+          403,
+        );
+      }
       const { record, rawToken } = store.createMcpToken(input);
       store.recordAudit({
         actor: "user",
         actorTokenId: record.id,
         action: "mcp.token_created",
         summary: `Created ${record.scope} AI pass "${record.name}" (${record.tokenPrefix}...)`,
-        riskLevel: record.scope === "auto-approve" ? "high" : "medium",
+        riskLevel:
+          record.scope === "host-admin" || record.scope === "auto-approve"
+            ? "high"
+            : "medium",
       });
       return c.json({ token: record, rawToken }, 201);
     } catch (err) {
@@ -1681,6 +2633,192 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   });
 
   // ---------------------------------------------------------------------------
+  // Server-Wide Backup & Instant Alerts
+  // ---------------------------------------------------------------------------
+
+  app.post("/api/system/backup", async (c) => {
+    const csrfBlocked = assertSameOriginPost(c);
+    if (csrfBlocked) {
+      return csrfBlocked;
+    }
+    try {
+      let includeAppData = false;
+      const rawBody = await c.req.text();
+      if (rawBody.trim()) {
+        let parsedJson: unknown;
+        try {
+          parsedJson = JSON.parse(rawBody);
+        } catch {
+          return c.json({ error: "Invalid JSON body." }, 400);
+        }
+        includeAppData = Boolean(
+          SystemBackupBodySchema.parse(parsedJson).includeAppData,
+        );
+      }
+      if (!bridge.downloadCoreBackup) {
+        return c.json(
+          {
+            error:
+              "The host Runtime Bridge needs a one-time update before server backups can run.",
+          },
+          501,
+        );
+      }
+      const bak = await bridge.downloadCoreBackup({ includeAppData });
+      store.recordAudit({
+        actor: "user",
+        action: "system.backup_downloaded",
+        summary: `Downloaded server backup (${bak.filename}, includeAppData=${String(includeAppData)}, excludes secrets)`,
+        riskLevel: "high",
+      });
+      return c.body(Buffer.from(bak.bytes), 200, {
+        "Content-Type": bak.contentType,
+        "Content-Disposition": `attachment; filename="${bak.filename}"`,
+        "X-VPSAgent-Backup-Filename": bak.filename,
+        "Cache-Control": "no-store",
+      });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.get("/api/notifications", (c) => {
+    return c.json({ settings: store.getNotificationSettings() });
+  });
+
+  app.put("/api/notifications", async (c) => {
+    try {
+      assertSecureTransport(c, transportOptions);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : "HTTPS required." },
+        403,
+      );
+    }
+    const csrfBlocked = assertSameOriginPost(c);
+    if (csrfBlocked) {
+      return csrfBlocked;
+    }
+    try {
+      const body = UpdateNotificationsBodySchema.parse(await c.req.json());
+      const current = store.getNotificationSettings();
+      const targetChannel = body.channel ?? current.channel;
+      const isWebhookChannel = (ch: typeof targetChannel) =>
+        ch === "discord" || ch === "slack" || ch === "webhook";
+      const webhookProviderChanged =
+        isWebhookChannel(targetChannel) && targetChannel !== current.channel;
+      const normalized = await notifier.validateAndNormalizeTarget({
+        channel: targetChannel,
+        webhookUrl: body.webhookUrl,
+        telegramBotToken: body.telegramBotToken,
+        telegramChatId: body.telegramChatId,
+      });
+      const clearStaleWebhookUrl =
+        webhookProviderChanged && normalized.webhookUrl === undefined;
+
+      const willEnable =
+        targetChannel === "none" ? false : (body.enabled ?? current.enabled);
+      if (willEnable) {
+        const runtimeBefore = store.getNotificationConfigForRuntime();
+        if (targetChannel === "telegram") {
+          const effectiveToken =
+            normalized.telegramBotToken !== undefined
+              ? normalized.telegramBotToken
+              : runtimeBefore.telegramBotToken;
+          const effectiveChatId =
+            normalized.telegramChatId !== undefined
+              ? normalized.telegramChatId
+              : runtimeBefore.telegramChatId;
+          if (!effectiveToken || !effectiveChatId) {
+            return c.json(
+              {
+                error:
+                  "Enter both a Telegram bot token and chat ID before enabling Telegram alerts.",
+              },
+              400,
+            );
+          }
+        } else {
+          const effectiveUrl =
+            normalized.webhookUrl !== undefined
+              ? normalized.webhookUrl
+              : clearStaleWebhookUrl
+                ? null
+                : runtimeBefore.webhookUrl;
+          if (!effectiveUrl) {
+            return c.json(
+              {
+                error: webhookProviderChanged
+                  ? "Enter a webhook URL for the selected alert channel before enabling alerts."
+                  : "Enter a webhook URL before enabling alerts.",
+              },
+              400,
+            );
+          }
+        }
+      }
+
+      const nextWebhookUrl =
+        normalized.webhookUrl !== undefined
+          ? normalized.webhookUrl
+          : clearStaleWebhookUrl
+            ? null
+            : undefined;
+
+      const settings = store.updateNotificationSettings({
+        ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
+        ...(body.channel !== undefined ? { channel: body.channel } : {}),
+        ...(nextWebhookUrl !== undefined ? { webhookUrl: nextWebhookUrl } : {}),
+        ...(normalized.telegramBotToken !== undefined
+          ? { telegramBotToken: normalized.telegramBotToken }
+          : {}),
+        ...(normalized.telegramChatId !== undefined
+          ? { telegramChatId: normalized.telegramChatId }
+          : {}),
+        ...(body.notifyOnApproval !== undefined
+          ? { notifyOnApproval: body.notifyOnApproval }
+          : {}),
+        ...(body.notifyOnAppDown !== undefined
+          ? { notifyOnAppDown: body.notifyOnAppDown }
+          : {}),
+        ...(body.notifyOnDeployFailure !== undefined
+          ? { notifyOnDeployFailure: body.notifyOnDeployFailure }
+          : {}),
+      });
+      store.recordAudit({
+        actor: "user",
+        action: "notifications.updated",
+        summary: settings.enabled
+          ? `Updated instant alerts (${settings.channel})`
+          : `Paused instant alerts (channel: ${settings.channel})`,
+        riskLevel: "medium",
+      });
+      return c.json({ settings });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.post("/api/notifications/test", async (c) => {
+    const csrfBlocked = assertSameOriginPost(c);
+    if (csrfBlocked) {
+      return csrfBlocked;
+    }
+    const result = await notifier.sendMessage({
+      kind: "test",
+      title: "VPSAgent Test Alert",
+      body: "Your instant alerts are connected and working.",
+    });
+    return c.json({
+      ok: result.ok,
+      error: result.error ?? null,
+      settings: store.getNotificationSettings(),
+    });
+  });
+
+  // ---------------------------------------------------------------------------
   // Static Dashboard Serving (production single-container bundle)
   // ---------------------------------------------------------------------------
 
@@ -1790,5 +2928,15 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     });
   }
 
-  return { app, sessions, executor, mcpSessions, assetCache, generatedClaimToken };
+  return {
+    app,
+    sessions,
+    executor,
+    mcpSessions,
+    assetCache,
+    notifier,
+    healthAlerter,
+    telemetryCollector,
+    generatedClaimToken,
+  };
 }

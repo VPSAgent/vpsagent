@@ -11,9 +11,13 @@ import {
   hashMcpToken,
 } from "./mcp.js";
 import {
+  collectScrubbableSecretValues,
   formatGitTokenHint,
+  isBuildTimePublicEnvKey,
+  isForbiddenAppEnvKey,
   redactSecrets,
   redactStructuredValue,
+  scrubSecretValuesFromText,
   validateAppSlug,
   validateDomain,
   validateEnvKey,
@@ -22,6 +26,8 @@ import {
 import {
   type Actor,
   type AppEnvEntry,
+  type AppEnvRequest,
+  AppEnvRequestSchema,
   type AppRecord,
   AppRecordSchema,
   type AppStatus,
@@ -37,9 +43,17 @@ import {
   type DeploymentStatus,
   type GitCredentialRecord,
   type GitProvider,
+  type NotificationChannel,
+  NotificationChannelSchema,
+  type NotificationRuntimeConfig,
+  type NotificationSettings,
+  NotificationSettingsSchema,
+  type RequestedEnvKey,
   type RiskLevel,
   type SetupState,
   SetupStateSchema,
+  type TelemetrySample,
+  TelemetrySampleSchema,
 } from "./types.js";
 
 interface AppRow {
@@ -63,6 +77,12 @@ interface AppRow {
   detected_runtime: string | null;
   env_example_keys_json: string;
   git_credential_id: string | null;
+  webhook_enabled: number;
+  webhook_secret_enc: string | null;
+  webhook_last_triggered_at: string | null;
+  previous_commit_sha: string | null;
+  previous_image: string | null;
+  rollback_available: number;
   created_at: string;
   updated_at: string;
 }
@@ -127,6 +147,7 @@ interface ApprovalRow {
   created_at: string;
   decided_at: string | null;
   executed_at: string | null;
+  execution_payload_sha256: string | null;
 }
 
 interface AuditRow {
@@ -155,7 +176,85 @@ interface McpTokenRow {
 export interface RegistryStoreOptions {
   /** Optional secret used to derive an AES-256-GCM key for encrypting app `.env` values at rest. */
   encryptionSecret?: string;
+  /** How long a pending approval stays decidable before it auto-expires (default 24 hours). */
+  approvalTtlMs?: number;
 }
+
+/** Thrown when someone tries to decide an approval that already auto-expired. */
+export class ApprovalExpiredError extends Error {
+  constructor(readonly approvalId: string) {
+    super(
+      `Approval "${approvalId}" expired before a decision was made. Ask the agent to request it again.`,
+    );
+    this.name = "ApprovalExpiredError";
+  }
+}
+
+/** Thrown when an approval's sealed execution payload does not match its recorded SHA-256 checksum. */
+export class ApprovalPayloadMismatchError extends Error {
+  constructor(readonly approvalId: string) {
+    super(
+      `Approval "${approvalId}" payload checksum mismatch — refusing to execute because the request does not match what was reviewed.`,
+    );
+    this.name = "ApprovalPayloadMismatchError";
+  }
+}
+
+function hashLegacyExecutionPayload(serializedJson: string): string {
+  return crypto.createHash("sha256").update(serializedJson, "utf8").digest("hex");
+}
+
+function hashExecutionPayload(
+  serializedJson: string,
+  encryptionKey: Buffer | null,
+): string {
+  if (encryptionKey) {
+    return crypto
+      .createHmac("sha256", encryptionKey)
+      .update("vpsagent-approval-mac-v1:", "utf8")
+      .update(serializedJson, "utf8")
+      .digest("hex");
+  }
+  return hashLegacyExecutionPayload(serializedJson);
+}
+
+function timingSafeHexMatch(a: string, b: string): boolean {
+  const bufA = Buffer.from(a.toLowerCase(), "utf8");
+  const bufB = Buffer.from(b.toLowerCase(), "utf8");
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
+
+function scryptAsync(
+  passphrase: string,
+  salt: string,
+  keylen: number,
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(passphrase, salt, keylen, (err, derivedKey) => {
+      if (err) {
+        reject(err);
+      } else {
+        resolve(derivedKey);
+      }
+    });
+  });
+}
+
+/** Thrown when someone tries to decide or execute an approval whose AI pass was revoked or removed. */
+export class ApprovalTokenRevokedError extends Error {
+  constructor(readonly approvalId: string) {
+    super(
+      `Approval "${approvalId}" was cancelled because the AI pass that requested it has been revoked.`,
+    );
+    this.name = "ApprovalTokenRevokedError";
+  }
+}
+
+export const DEFAULT_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
+export const APPROVAL_EXPIRED_NOTE =
+  "Expired automatically: no decision was made in time. Ask the agent to request it again.";
+export const APPROVAL_TOKEN_REVOKED_NOTE =
+  "Cancelled: AI pass was revoked.";
 
 const DEFAULT_SETUP_STATE: SetupState = {
   claimed: false,
@@ -243,6 +342,7 @@ export class RegistryStore {
   >();
   private auditWriteCount = 0;
   private deploymentWriteCount = 0;
+  private readonly approvalTtlMs: number;
 
   constructor(dbPath: string, options?: RegistryStoreOptions) {
     if (dbPath !== ":memory:") {
@@ -251,6 +351,10 @@ export class RegistryStore {
     this.encryptionKey = options?.encryptionSecret
       ? deriveEncryptionKey(options.encryptionSecret)
       : null;
+    this.approvalTtlMs = Math.max(
+      options?.approvalTtlMs ?? DEFAULT_APPROVAL_TTL_MS,
+      1000,
+    );
     this.db = new DatabaseSync(dbPath);
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA synchronous = NORMAL;");
@@ -293,6 +397,13 @@ export class RegistryStore {
         last_commit_sha TEXT,
         detected_runtime TEXT,
         env_example_keys_json TEXT NOT NULL DEFAULT '[]',
+        git_credential_id TEXT,
+        webhook_enabled INTEGER NOT NULL DEFAULT 0,
+        webhook_secret_enc TEXT,
+        webhook_last_triggered_at TEXT,
+        previous_commit_sha TEXT,
+        previous_image TEXT,
+        rollback_available INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -306,10 +417,19 @@ export class RegistryStore {
         PRIMARY KEY (app_slug, key)
       );
 
+      CREATE TABLE IF NOT EXISTS app_env_requests (
+        app_slug TEXT PRIMARY KEY REFERENCES apps(slug) ON DELETE CASCADE,
+        note TEXT,
+        keys_json TEXT NOT NULL,
+        rebuild_after_save INTEGER NOT NULL DEFAULT 0,
+        requested_by TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS deployments (
         id TEXT PRIMARY KEY,
         slug TEXT NOT NULL,
-        action TEXT NOT NULL CHECK (action IN ('deploy_app', 'rebuild_app')),
+        action TEXT NOT NULL CHECK (action IN ('deploy_app', 'rebuild_app', 'rollback_app')),
         status TEXT NOT NULL CHECK (status IN ('queued', 'cloning', 'building', 'starting', 'verifying', 'succeeded', 'failed')),
         actor TEXT NOT NULL CHECK (actor IN ('user', 'agent', 'system')),
         actor_token_id TEXT,
@@ -351,7 +471,8 @@ export class RegistryStore {
         created_at TEXT NOT NULL,
         decided_at TEXT,
         executed_at TEXT,
-        execution_owner TEXT
+        execution_owner TEXT,
+        execution_payload_sha256 TEXT
       );
 
       CREATE TABLE IF NOT EXISTS approval_execution_payloads (
@@ -416,6 +537,37 @@ export class RegistryStore {
         updated_at TEXT NOT NULL,
         last_used_at TEXT
       );
+
+      CREATE TABLE IF NOT EXISTS telemetry_samples (
+        collected_at TEXT PRIMARY KEY,
+        cpu_percent REAL NOT NULL,
+        cpu_user_percent REAL,
+        cpu_system_percent REAL,
+        cpu_iowait_percent REAL,
+        cpu_steal_percent REAL,
+        load_1m REAL NOT NULL,
+        load_5m REAL,
+        load_15m REAL,
+        memory_used_mb REAL NOT NULL,
+        memory_total_mb REAL NOT NULL,
+        memory_percent REAL NOT NULL,
+        swap_used_mb REAL,
+        swap_total_mb REAL,
+        swap_percent REAL,
+        disk_used_gb REAL NOT NULL,
+        disk_total_gb REAL NOT NULL,
+        disk_percent REAL NOT NULL,
+        disk_read_kbps REAL,
+        disk_write_kbps REAL,
+        net_rx_kbps REAL,
+        net_tx_kbps REAL,
+        psi_cpu_some10 REAL,
+        psi_memory_some10 REAL,
+        psi_io_some10 REAL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_telemetry_collected_at
+        ON telemetry_samples (collected_at DESC);
     `);
     this.ensureColumn("apps", "probe_http", "INTEGER NOT NULL DEFAULT 1");
     this.ensureColumn("apps", "probe_path", "TEXT NOT NULL DEFAULT '/'");
@@ -427,6 +579,12 @@ export class RegistryStore {
       "TEXT NOT NULL DEFAULT '[]'",
     );
     this.ensureColumn("apps", "git_credential_id", "TEXT");
+    this.ensureColumn("apps", "webhook_enabled", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("apps", "webhook_secret_enc", "TEXT");
+    this.ensureColumn("apps", "webhook_last_triggered_at", "TEXT");
+    this.ensureColumn("apps", "previous_commit_sha", "TEXT");
+    this.ensureColumn("apps", "previous_image", "TEXT");
+    this.ensureColumn("apps", "rollback_available", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("approval_requests", "token_id", "TEXT");
     this.ensureColumn("audit_events", "actor_token_id", "TEXT");
     this.ensureColumn(
@@ -435,6 +593,180 @@ export class RegistryStore {
       "TEXT NOT NULL DEFAULT '[]'",
     );
     this.migrateScopeCheckConstraints();
+    this.ensureColumn(
+      "approval_requests",
+      "execution_payload_sha256",
+      "TEXT",
+    );
+    this.backfillApprovalPayloadChecksums();
+    this.migrateDeploymentActionConstraint();
+  }
+
+  private static readonly APPROVAL_HMAC_MIGRATION_KEY =
+    "migration.approval_payload_hmac_v1";
+
+  private backfillApprovalPayloadChecksums(): void {
+    const BATCH_SIZE = 16;
+    const update = this.db.prepare(
+      "UPDATE approval_requests SET execution_payload_sha256 = ? WHERE id = ?",
+    );
+
+    // 1. Backfill any rows missing a checksum in bounded cursor batches so
+    //    startup memory stays bounded regardless of queue size.
+    const selectMissing = this.db.prepare(
+      `SELECT a.id, p.payload_enc
+       FROM approval_requests a
+       JOIN approval_execution_payloads p ON p.approval_id = a.id
+       WHERE a.execution_payload_sha256 IS NULL AND a.id > ?
+       ORDER BY a.id ASC
+       LIMIT ?`,
+    );
+    let lastMissingId = "";
+    for (;;) {
+      const batch = selectMissing.all(lastMissingId, BATCH_SIZE) as Array<{
+        id: string;
+        payload_enc: string;
+      }>;
+      if (batch.length === 0) {
+        break;
+      }
+      for (const row of batch) {
+        lastMissingId = row.id;
+        try {
+          const serialized = decryptValue(row.payload_enc, this.encryptionKey);
+          update.run(hashExecutionPayload(serialized, this.encryptionKey), row.id);
+        } catch {
+          // Leave NULL so execution refuses to run an undecryptable legacy payload.
+        }
+      }
+    }
+
+    // 2. One-time upgrade from legacy unkeyed SHA-256 to keyed HMAC-SHA256
+    //    when an encryption key is configured. Processes rows in bounded cursor
+    //    batches and records completion so later startups never reload payloads
+    //    that already use keyed checksums.
+    if (!this.encryptionKey) {
+      return;
+    }
+    const migrationDone = this.db
+      .prepare("SELECT value_json FROM system_settings WHERE key = ?")
+      .get(RegistryStore.APPROVAL_HMAC_MIGRATION_KEY) as
+      | { value_json: string }
+      | undefined;
+    if (migrationDone) {
+      return;
+    }
+
+    const selectLegacy = this.db.prepare(
+      `SELECT a.id, a.execution_payload_sha256, p.payload_enc
+       FROM approval_requests a
+       JOIN approval_execution_payloads p ON p.approval_id = a.id
+       WHERE a.execution_payload_sha256 IS NOT NULL AND a.id > ?
+       ORDER BY a.id ASC
+       LIMIT ?`,
+    );
+    let lastLegacyId = "";
+    for (;;) {
+      const batch = selectLegacy.all(lastLegacyId, BATCH_SIZE) as Array<{
+        id: string;
+        execution_payload_sha256: string;
+        payload_enc: string;
+      }>;
+      if (batch.length === 0) {
+        break;
+      }
+      for (const row of batch) {
+        lastLegacyId = row.id;
+        try {
+          const serialized = decryptValue(row.payload_enc, this.encryptionKey);
+          const currentMac = hashExecutionPayload(serialized, this.encryptionKey);
+          if (
+            !timingSafeHexMatch(row.execution_payload_sha256, currentMac) &&
+            timingSafeHexMatch(
+              row.execution_payload_sha256,
+              hashLegacyExecutionPayload(serialized),
+            )
+          ) {
+            update.run(currentMac, row.id);
+          }
+        } catch {
+          // Leave row untouched so undecryptable/tampered payloads remain rejected.
+        }
+      }
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO system_settings (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      )
+      .run(
+        RegistryStore.APPROVAL_HMAC_MIGRATION_KEY,
+        JSON.stringify({ completed: true }),
+        new Date().toISOString(),
+      );
+  }
+
+  private migrateDeploymentActionConstraint(): void {
+    const depTable = this.db
+      .prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'deployments'",
+      )
+      .get() as { sql?: string } | undefined;
+    if (depTable?.sql && !depTable.sql.includes("rollback_app")) {
+      this.db.exec("PRAGMA foreign_keys = OFF;");
+      try {
+        this.db.exec(`
+          BEGIN;
+          CREATE TABLE deployments_new (
+            id TEXT PRIMARY KEY,
+            slug TEXT NOT NULL,
+            action TEXT NOT NULL CHECK (action IN ('deploy_app', 'rebuild_app', 'rollback_app')),
+            status TEXT NOT NULL CHECK (status IN ('queued', 'cloning', 'building', 'starting', 'verifying', 'succeeded', 'failed')),
+            actor TEXT NOT NULL CHECK (actor IN ('user', 'agent', 'system')),
+            actor_token_id TEXT,
+            source_type TEXT NOT NULL CHECK (source_type IN ('image', 'git')),
+            git_repo_url TEXT,
+            git_branch TEXT,
+            commit_sha TEXT,
+            detected_runtime TEXT,
+            used_auto_dockerfile INTEGER NOT NULL DEFAULT 0,
+            domain TEXT,
+            phase_detail TEXT,
+            build_logs_json TEXT NOT NULL DEFAULT '[]',
+            error_message TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            finished_at TEXT
+          );
+          INSERT INTO deployments_new (
+            id, slug, action, status, actor, actor_token_id, source_type,
+            git_repo_url, git_branch, commit_sha, detected_runtime,
+            used_auto_dockerfile, domain, phase_detail, build_logs_json,
+            error_message, created_at, updated_at, finished_at
+          )
+            SELECT
+              id, slug, action, status, actor, actor_token_id, source_type,
+              git_repo_url, git_branch, commit_sha, detected_runtime,
+              used_auto_dockerfile, domain, phase_detail, build_logs_json,
+              error_message, created_at, updated_at, finished_at
+            FROM deployments;
+          DROP TABLE deployments;
+          ALTER TABLE deployments_new RENAME TO deployments;
+          CREATE INDEX IF NOT EXISTS idx_deployments_slug_created
+            ON deployments (slug, created_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_deployments_created
+            ON deployments (created_at DESC);
+          COMMIT;
+        `);
+      } catch (err) {
+        this.db.exec("ROLLBACK;");
+        throw err;
+      } finally {
+        this.db.exec("PRAGMA foreign_keys = ON;");
+      }
+    }
   }
 
   private migrateScopeCheckConstraints(): void {
@@ -593,6 +925,11 @@ export class RegistryStore {
       | "detectedRuntime"
       | "envExampleKeys"
       | "gitCredentialId"
+      | "webhookEnabled"
+      | "webhookLastTriggeredAt"
+      | "previousCommitSha"
+      | "previousImage"
+      | "rollbackAvailable"
     > & {
       probeHttp?: boolean;
       probePath?: string;
@@ -600,6 +937,11 @@ export class RegistryStore {
       detectedRuntime?: string | null;
       envExampleKeys?: string[];
       gitCredentialId?: string | null;
+      webhookEnabled?: boolean;
+      webhookLastTriggeredAt?: string | null;
+      previousCommitSha?: string | null;
+      previousImage?: string | null;
+      rollbackAvailable?: boolean;
       createdAt?: string;
       updatedAt?: string;
     },
@@ -631,6 +973,21 @@ export class RegistryStore {
         input.gitCredentialId !== undefined
           ? input.gitCredentialId
           : (existing?.gitCredentialId ?? null),
+      webhookEnabled: input.webhookEnabled ?? existing?.webhookEnabled ?? false,
+      webhookLastTriggeredAt:
+        input.webhookLastTriggeredAt !== undefined
+          ? input.webhookLastTriggeredAt
+          : (existing?.webhookLastTriggeredAt ?? null),
+      previousCommitSha:
+        input.previousCommitSha !== undefined
+          ? input.previousCommitSha
+          : (existing?.previousCommitSha ?? null),
+      previousImage:
+        input.previousImage !== undefined
+          ? input.previousImage
+          : (existing?.previousImage ?? null),
+      rollbackAvailable:
+        input.rollbackAvailable ?? existing?.rollbackAvailable ?? false,
       createdAt: existing?.createdAt ?? input.createdAt ?? now,
       updatedAt: input.updatedAt ?? now,
     });
@@ -641,8 +998,10 @@ export class RegistryStore {
           slug, name, source_type, image, git_repo_url, git_branch, dockerfile_path,
           domain, folder_path, internal_port, probe_http, probe_path, status, cpu_limit,
           memory_limit_mb, companions_json, last_commit_sha, detected_runtime,
-          env_example_keys_json, git_credential_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          env_example_keys_json, git_credential_id, webhook_enabled,
+          webhook_last_triggered_at, previous_commit_sha, previous_image,
+          rollback_available, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(slug) DO UPDATE SET
           name = excluded.name,
           source_type = excluded.source_type,
@@ -663,6 +1022,11 @@ export class RegistryStore {
           detected_runtime = excluded.detected_runtime,
           env_example_keys_json = excluded.env_example_keys_json,
           git_credential_id = excluded.git_credential_id,
+          webhook_enabled = excluded.webhook_enabled,
+          webhook_last_triggered_at = excluded.webhook_last_triggered_at,
+          previous_commit_sha = excluded.previous_commit_sha,
+          previous_image = excluded.previous_image,
+          rollback_available = excluded.rollback_available,
           updated_at = excluded.updated_at`,
       )
       .run(
@@ -686,6 +1050,11 @@ export class RegistryStore {
         record.detectedRuntime,
         JSON.stringify(record.envExampleKeys),
         record.gitCredentialId,
+        record.webhookEnabled ? 1 : 0,
+        record.webhookLastTriggeredAt,
+        record.previousCommitSha,
+        record.previousImage,
+        record.rollbackAvailable ? 1 : 0,
         record.createdAt,
         record.updatedAt,
       );
@@ -827,6 +1196,11 @@ export class RegistryStore {
       detectedRuntime: row.detected_runtime ?? null,
       envExampleKeys,
       gitCredentialId: row.git_credential_id ?? null,
+      webhookEnabled: (row.webhook_enabled ?? 0) !== 0,
+      webhookLastTriggeredAt: row.webhook_last_triggered_at ?? null,
+      previousCommitSha: row.previous_commit_sha ?? null,
+      previousImage: row.previous_image ?? null,
+      rollbackAvailable: (row.rollback_available ?? 0) !== 0,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -934,11 +1308,14 @@ export class RegistryStore {
       return null;
     }
     const now = new Date().toISOString();
+    const appSecrets = this.getAppSecretValuesForScrubbing(existing.slug);
     const nextLogs =
       patch.buildLogs !== undefined
         ? patch.buildLogs
             .slice(-120)
-            .map((line) => redactSecrets(line).slice(0, 1000))
+            .map((line) =>
+              scrubSecretValuesFromText(line, appSecrets).slice(0, 1000),
+            )
         : existing.buildLogs;
     const nextStatus = patch.status ?? existing.status;
     const nextFinishedAt =
@@ -967,13 +1344,16 @@ export class RegistryStore {
         patch.domain !== undefined ? patch.domain : existing.domain,
         patch.phaseDetail !== undefined
           ? patch.phaseDetail
-            ? redactSecrets(patch.phaseDetail).slice(0, 500)
+            ? scrubSecretValuesFromText(patch.phaseDetail, appSecrets).slice(
+                0,
+                500,
+              )
             : null
           : existing.phaseDetail,
         JSON.stringify(nextLogs),
         patch.error !== undefined
           ? patch.error
-            ? redactSecrets(patch.error).slice(0, 1000)
+            ? scrubSecretValuesFromText(patch.error, appSecrets).slice(0, 1000)
             : null
           : existing.error,
         now,
@@ -1060,7 +1440,9 @@ export class RegistryStore {
 
     const prepared = vars.map((item) => {
       const safeKey = validateEnvKey(item.key);
-      const isSecret = item.isSecret ?? ENV_SECRET_KEY_HINT.test(safeKey);
+      const isSecret =
+        item.isSecret ??
+        (!isBuildTimePublicEnvKey(safeKey) && ENV_SECRET_KEY_HINT.test(safeKey));
       const encrypted = encryptValue(item.value, this.encryptionKey);
       return { safeKey, isSecret, encrypted };
     });
@@ -1095,6 +1477,24 @@ export class RegistryStore {
     return rows.map((row) => row.key);
   }
 
+  /**
+   * Updates only the `is_secret` flag of an existing saved env var without exposing
+   * or altering its encrypted value (used e.g. to opt an upgraded `NEXT_PUBLIC_*`
+   * key into build-time forwarding with explicit owner consent).
+   */
+  setAppEnvVarSecretFlag(
+    slug: string,
+    key: string,
+    isSecret: boolean,
+  ): boolean {
+    const safeKey = validateEnvKey(key);
+    const now = new Date().toISOString();
+    const res = this.stmt(
+      "UPDATE app_env_vars SET is_secret = ?, updated_at = ? WHERE app_slug = ? AND key = ?",
+    ).run(isSecret ? 1 : 0, now, slug, safeKey);
+    return Number(res.changes) > 0;
+  }
+
   /** Returns masked env metadata safe for Dashboard and MCP responses (never plaintext). */
   listAppEnvVars(slug: string): AppEnvEntry[] {
     const rows = this.stmt(
@@ -1124,6 +1524,223 @@ export class RegistryStore {
       out[row.key] = decryptValue(row.value_enc, this.encryptionKey);
     }
     return out;
+  }
+
+  /**
+   * Internal output-scrubbing helper: returns an app's secret env values (>= 6 chars,
+   * plus companion DB/Redis passwords and their URL-encoded forms) sorted longest-first
+   * so logs, exec output, inspect output, and build logs never leak app secrets.
+   */
+  getAppSecretValuesForScrubbing(slug: string): string[] {
+    const rows = this.db
+      .prepare(
+        "SELECT key, value_enc, is_secret FROM app_env_vars WHERE app_slug = ?",
+      )
+      .all(slug) as unknown as Array<{
+      key: string;
+      value_enc: string;
+      is_secret: number;
+    }>;
+    if (rows.length === 0) {
+      return [];
+    }
+    const entries: Array<{ key: string; value: string; isSecret: boolean }> = [];
+    for (const row of rows) {
+      const isSecret = row.is_secret === 1;
+      if (
+        !isSecret &&
+        row.key !== "POSTGRES_PASSWORD" &&
+        row.key !== "REDIS_PASSWORD"
+      ) {
+        continue;
+      }
+      try {
+        entries.push({
+          key: row.key,
+          value: decryptValue(row.value_enc, this.encryptionKey),
+          isSecret,
+        });
+      } catch {
+        // Skip undecryptable rows gracefully
+      }
+    }
+    return collectScrubbableSecretValues(entries);
+  }
+
+  /**
+   * Internal build helper: returns ONLY non-secret (`is_secret = 0`) env vars so
+   * any variable explicitly marked as secret is never forwarded as a Docker `--build-arg`.
+   */
+  getAppPublicEnvMapForBuild(slug: string): Record<string, string> {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM app_env_vars WHERE app_slug = ? AND is_secret = 0 ORDER BY key ASC",
+      )
+      .all(slug) as unknown as AppEnvRow[];
+    const out: Record<string, string> = {};
+    for (const row of rows) {
+      out[row.key] = decryptValue(row.value_enc, this.encryptionKey);
+    }
+    return out;
+  }
+
+  /**
+   * Stores a pending environment variable checklist requested by an AI agent so the
+   * server owner can enter values (especially secrets) directly in the dashboard
+   * without ever pasting secret values into chat.
+   */
+  upsertAppEnvRequest(input: {
+    slug: string;
+    note?: string | null | undefined;
+    keys: Array<{
+      key: string;
+      description?: string | undefined;
+      isSecret?: boolean | undefined;
+      required?: boolean | undefined;
+    }>;
+    rebuildAfterSave?: boolean | undefined;
+    requestedBy: string;
+  }): AppEnvRequest {
+    const slug = validateAppSlug(input.slug);
+    const app = this.getApp(slug);
+    if (!app) {
+      throw new Error(`App "${slug}" not found.`);
+    }
+    const deduped = new Map<string, RequestedEnvKey>();
+    for (const item of input.keys) {
+      const safeKey = validateEnvKey(item.key.trim());
+      if (isForbiddenAppEnvKey(safeKey)) {
+        throw new Error(
+          `Environment variable "${safeKey}" is reserved and cannot be requested.`,
+        );
+      }
+      const isPublicBuildVar = isBuildTimePublicEnvKey(safeKey);
+      const isSecret =
+        item.isSecret ??
+        (!isPublicBuildVar && ENV_SECRET_KEY_HINT.test(safeKey));
+      const cleanDesc = item.description?.trim()
+        ? redactSecrets(item.description.trim()).slice(0, 240)
+        : undefined;
+      deduped.set(safeKey, {
+        key: safeKey,
+        ...(cleanDesc ? { description: cleanDesc } : {}),
+        isSecret,
+        required: item.required ?? true,
+      });
+    }
+    const keys = Array.from(deduped.values()).slice(0, 60);
+    if (keys.length === 0) {
+      throw new Error("At least one environment variable key is required.");
+    }
+    const cleanNote = input.note?.trim()
+      ? redactSecrets(input.note.trim()).slice(0, 400)
+      : null;
+    const hasBuildTimeKey = keys.some((k) => isBuildTimePublicEnvKey(k.key));
+    const rebuildAfterSave = input.rebuildAfterSave ?? hasBuildTimeKey;
+    const requestedBy = input.requestedBy.trim().slice(0, 80) || "agent";
+    const now = new Date().toISOString();
+
+    this.db
+      .prepare(
+        `INSERT INTO app_env_requests (app_slug, note, keys_json, rebuild_after_save, requested_by, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(app_slug) DO UPDATE SET
+           note = excluded.note,
+           keys_json = excluded.keys_json,
+           rebuild_after_save = excluded.rebuild_after_save,
+           requested_by = excluded.requested_by,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        slug,
+        cleanNote,
+        JSON.stringify(keys),
+        rebuildAfterSave ? 1 : 0,
+        requestedBy,
+        now,
+      );
+
+    return AppEnvRequestSchema.parse({
+      slug,
+      note: cleanNote,
+      keys,
+      rebuildAfterSave,
+      requestedBy,
+      updatedAt: now,
+    });
+  }
+
+  getAppEnvRequest(slug: string): AppEnvRequest | null {
+    const row = this.db
+      .prepare("SELECT * FROM app_env_requests WHERE app_slug = ?")
+      .get(slug) as
+      | {
+          app_slug: string;
+          note: string | null;
+          keys_json: string;
+          rebuild_after_save: number;
+          requested_by: string;
+          updated_at: string;
+        }
+      | undefined;
+    if (!row) {
+      return null;
+    }
+    let keys: RequestedEnvKey[] = [];
+    try {
+      keys = JSON.parse(row.keys_json) as RequestedEnvKey[];
+    } catch {
+      keys = [];
+    }
+    return AppEnvRequestSchema.parse({
+      slug: row.app_slug,
+      note: row.note ?? null,
+      keys,
+      rebuildAfterSave: row.rebuild_after_save === 1,
+      requestedBy: row.requested_by,
+      updatedAt: row.updated_at,
+    });
+  }
+
+  clearAppEnvRequest(slug: string): boolean {
+    const res = this.db
+      .prepare("DELETE FROM app_env_requests WHERE app_slug = ?")
+      .run(slug);
+    return Number(res.changes) > 0;
+  }
+
+  /**
+   * Removes any requested keys that have just been saved by the user, clearing the
+   * pending request completely once all requested keys are fulfilled.
+   */
+  pruneFulfilledEnvRequestKeys(
+    slug: string,
+    savedKeys: string[],
+  ): AppEnvRequest | null {
+    const existing = this.getAppEnvRequest(slug);
+    if (!existing || savedKeys.length === 0) {
+      return existing;
+    }
+    const savedSet = new Set(savedKeys);
+    const remaining = existing.keys.filter((item) => !savedSet.has(item.key));
+    if (remaining.length === 0) {
+      this.clearAppEnvRequest(slug);
+      return null;
+    }
+    if (remaining.length === existing.keys.length) {
+      return existing;
+    }
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        "UPDATE app_env_requests SET keys_json = ?, updated_at = ? WHERE app_slug = ?",
+      )
+      .run(JSON.stringify(remaining), now, slug);
+    return {
+      ...existing,
+      keys: remaining,
+      updatedAt: now,
+    };
   }
 
   // ---------------------------------------------------------------------------
@@ -1156,14 +1773,20 @@ export class RegistryStore {
       unknown
     >;
     const riskLevel = input.riskLevel ?? "medium";
+    const serializedExecPayload = input.executionPayload
+      ? JSON.stringify(input.executionPayload)
+      : null;
+    const executionPayloadSha256 = serializedExecPayload
+      ? hashExecutionPayload(serializedExecPayload, this.encryptionKey)
+      : null;
 
     this.db
       .prepare(
         `INSERT INTO approval_requests (
           id, action, target_slug, summary, payload_json, requested_by, token_id, token_scope,
           status, risk_level, decided_by, decision_note, result_summary,
-          created_at, decided_at, executed_at, execution_owner
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, ?, NULL, NULL, NULL)`,
+          created_at, decided_at, executed_at, execution_owner, execution_payload_sha256
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, ?, NULL, NULL, NULL, ?)`,
       )
       .run(
         id,
@@ -1176,11 +1799,12 @@ export class RegistryStore {
         input.tokenScope,
         riskLevel,
         now,
+        executionPayloadSha256,
       );
 
-    if (input.executionPayload) {
+    if (serializedExecPayload) {
       const encrypted = encryptValue(
-        JSON.stringify(input.executionPayload),
+        serializedExecPayload,
         this.encryptionKey,
       );
       this.db
@@ -1194,20 +1818,114 @@ export class RegistryStore {
     return this.getApproval(id)!;
   }
 
-  /** Internal executor helper: retrieves and consumes the encrypted execution payload for an approved request. */
-  consumeApprovalExecutionPayload(id: string): Record<string, unknown> | null {
+  /** Returns the recorded SHA-256 checksum of a request's sealed execution payload, if any. */
+  getApprovalExecutionPayloadSha256(id: string): string | null {
+    const row = this.stmt(
+      "SELECT execution_payload_sha256 FROM approval_requests WHERE id = ?",
+    ).get(id) as { execution_payload_sha256: string | null } | undefined;
+    return row?.execution_payload_sha256 ?? null;
+  }
+
+  /**
+   * Non-consuming owner-review helper: decrypts a PENDING approval's sealed execution payload
+   * and verifies it against the recorded SHA-256 checksum. Never expose this to AI agents.
+   */
+  peekApprovalExecutionPayload(
+    id: string,
+  ): { payload: Record<string, unknown>; sha256: string } | null {
+    this.expireStaleApprovals();
+    const meta = this.stmt(
+      "SELECT status, execution_payload_sha256 FROM approval_requests WHERE id = ?",
+    ).get(id) as
+      | { status: ApprovalStatus; execution_payload_sha256: string | null }
+      | undefined;
+    if (!meta || meta.status !== "pending") {
+      return null;
+    }
+    const row = this.stmt(
+      "SELECT payload_enc FROM approval_execution_payloads WHERE approval_id = ?",
+    ).get(id) as { payload_enc: string } | undefined;
+    if (!row) {
+      return null;
+    }
+    const serialized = decryptValue(row.payload_enc, this.encryptionKey);
+    const actualSha = hashExecutionPayload(serialized, this.encryptionKey);
+    if (
+      !meta.execution_payload_sha256 ||
+      !timingSafeHexMatch(meta.execution_payload_sha256, actualSha)
+    ) {
+      throw new ApprovalPayloadMismatchError(id);
+    }
+    return {
+      payload: JSON.parse(serialized) as Record<string, unknown>,
+      sha256: actualSha,
+    };
+  }
+
+  /** Internal executor helper: retrieves, verifies SHA-256 integrity, and consumes the encrypted execution payload for an approved request. */
+  consumeApprovalExecutionPayload(
+    id: string,
+    options?: { expectedSha256?: string | null },
+  ): Record<string, unknown> | null {
+    const meta = this.stmt(
+      "SELECT execution_payload_sha256 FROM approval_requests WHERE id = ?",
+    ).get(id) as { execution_payload_sha256: string | null } | undefined;
     const row = this.stmt(
       "DELETE FROM approval_execution_payloads WHERE approval_id = ? RETURNING payload_enc",
     ).get(id) as { payload_enc: string } | undefined;
     if (!row) {
       return null;
     }
-    return JSON.parse(
-      decryptValue(row.payload_enc, this.encryptionKey),
-    ) as Record<string, unknown>;
+    const serialized = decryptValue(row.payload_enc, this.encryptionKey);
+    const actualSha = hashExecutionPayload(serialized, this.encryptionKey);
+    if (
+      !meta?.execution_payload_sha256 ||
+      !timingSafeHexMatch(meta.execution_payload_sha256, actualSha)
+    ) {
+      throw new ApprovalPayloadMismatchError(id);
+    }
+    if (
+      options?.expectedSha256 &&
+      !timingSafeHexMatch(options.expectedSha256, actualSha)
+    ) {
+      throw new ApprovalPayloadMismatchError(id);
+    }
+    return JSON.parse(serialized) as Record<string, unknown>;
+  }
+
+  /** Rejects pending approvals older than the TTL so stale requests can never be approved and run. */
+  expireStaleApprovals(now: Date = new Date()): number {
+    const cutoff = new Date(now.getTime() - this.approvalTtlMs).toISOString();
+    const stale = this.stmt(
+      "SELECT id FROM approval_requests WHERE status = 'pending' AND created_at <= ?",
+    ).all(cutoff) as Array<{ id: string }>;
+    if (stale.length === 0) {
+      return 0;
+    }
+    const decidedAt = now.toISOString();
+    const expire = this.stmt(
+      `UPDATE approval_requests
+       SET status = 'rejected', decided_by = 'system', decision_note = ?, decided_at = ?
+       WHERE id = ? AND status = 'pending'`,
+    );
+    const dropPayload = this.stmt(
+      "DELETE FROM approval_execution_payloads WHERE approval_id = ?",
+    );
+    for (const { id } of stale) {
+      expire.run(APPROVAL_EXPIRED_NOTE, decidedAt, id);
+      dropPayload.run(id);
+      if (this.approvalListeners.has(id)) {
+        const row = this.stmt(
+          "SELECT * FROM approval_requests WHERE id = ?",
+        ).get(id) as ApprovalRow | undefined;
+        if (row) this.emitApprovalUpdated(this.mapApprovalRow(row));
+      }
+    }
+    return stale.length;
   }
 
   countPendingApprovals(): number {
+    this.expireStaleApprovals();
     const row = this.stmt(
       "SELECT COUNT(*) AS cnt FROM approval_requests WHERE status = 'pending'",
     ).get() as { cnt: number };
@@ -1215,6 +1933,7 @@ export class RegistryStore {
   }
 
   getApproval(id: string): ApprovalRequest | null {
+    this.expireStaleApprovals();
     const row = this.stmt("SELECT * FROM approval_requests WHERE id = ?").get(
       id,
     ) as ApprovalRow | undefined;
@@ -1226,6 +1945,7 @@ export class RegistryStore {
     limit?: number;
   }): ApprovalRequest[] {
     const limit = Math.min(Math.max(options?.limit ?? 50, 1), 200);
+    this.expireStaleApprovals();
     const rows = options?.status
       ? (this.stmt(
           "SELECT * FROM approval_requests WHERE status = ? ORDER BY created_at DESC LIMIT ?",
@@ -1241,6 +1961,7 @@ export class RegistryStore {
     decision: "approved" | "rejected",
     decidedBy: string,
     note?: string,
+    options?: { expectedPayloadSha256?: string },
   ): ApprovalRequest | null {
     const existing = this.getApproval(id);
     if (!existing) {
@@ -1251,10 +1972,49 @@ export class RegistryStore {
         "Read-only approval records cannot be approved or executed.",
       );
     }
+    if (
+      existing.status === "rejected" &&
+      existing.decisionNote === APPROVAL_EXPIRED_NOTE
+    ) {
+      throw new ApprovalExpiredError(id);
+    }
+    if (
+      existing.status === "rejected" &&
+      existing.decisionNote === APPROVAL_TOKEN_REVOKED_NOTE
+    ) {
+      throw new ApprovalTokenRevokedError(id);
+    }
     if (existing.status !== "pending") {
       throw new Error(
         `Approval "${id}" is already "${existing.status}" and cannot be decided again.`,
       );
+    }
+    if (
+      decision === "approved" &&
+      existing.tokenId &&
+      !this.isMcpTokenActive(existing.tokenId)
+    ) {
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE approval_requests
+           SET status = 'rejected', decided_by = 'system', decision_note = ?, decided_at = ?
+           WHERE id = ? AND status = 'pending'`,
+        )
+        .run(APPROVAL_TOKEN_REVOKED_NOTE, now, id);
+      this.db
+        .prepare("DELETE FROM approval_execution_payloads WHERE approval_id = ?")
+        .run(id);
+      throw new ApprovalTokenRevokedError(id);
+    }
+    if (decision === "approved" && options?.expectedPayloadSha256) {
+      const recordedSha = this.getApprovalExecutionPayloadSha256(id);
+      if (
+        !recordedSha ||
+        !timingSafeHexMatch(recordedSha, options.expectedPayloadSha256)
+      ) {
+        throw new ApprovalPayloadMismatchError(id);
+      }
     }
     const now = new Date().toISOString();
     const safeNote = note ? redactSecrets(note).slice(0, 500) : null;
@@ -1283,6 +2043,13 @@ export class RegistryStore {
     }
     if (!canScopeMutate(existing.tokenScope)) {
       throw new Error("Read-only approval records cannot be executed.");
+    }
+    if (existing.tokenId && !this.isMcpTokenActive(existing.tokenId)) {
+      this.db
+        .prepare("DELETE FROM approval_execution_payloads WHERE approval_id = ?")
+        .run(id);
+      this.completeApprovalExecution(id, "failed", APPROVAL_TOKEN_REVOKED_NOTE);
+      throw new ApprovalTokenRevokedError(id);
     }
     const res = this.db
       .prepare(
@@ -1337,6 +2104,12 @@ export class RegistryStore {
       createdAt: row.created_at,
       decidedAt: row.decided_at,
       executedAt: row.executed_at,
+      expiresAt:
+        row.status === "pending"
+          ? new Date(
+              new Date(row.created_at).getTime() + this.approvalTtlMs,
+            ).toISOString()
+          : null,
     };
   }
 
@@ -1396,12 +2169,20 @@ export class RegistryStore {
   listAuditEvents(options?: {
     limit?: number;
     targetSlug?: string;
+    allowedSlugs?: string[];
     query?: string;
   }): AuditEvent[] {
     const limit = Math.min(Math.max(options?.limit ?? 100, 1), 500);
     const trimmedQuery = options?.query?.trim().toLowerCase() || "";
-    let rows: AuditRow[];
+    const allowedSlugs =
+      options?.allowedSlugs && options.allowedSlugs.length > 0
+        ? options.allowedSlugs
+        : null;
+    if (options?.targetSlug && allowedSlugs && !allowedSlugs.includes(options.targetSlug)) {
+      return [];
+    }
 
+    let rows: AuditRow[];
     if (trimmedQuery) {
       const escaped = trimmedQuery.replace(/[\\%_]/g, "\\$&");
       const pattern = `%${escaped}%`;
@@ -1418,6 +2199,22 @@ export class RegistryStore {
           pattern,
           limit,
         ) as unknown as AuditRow[];
+      } else if (allowedSlugs) {
+        const placeholders = allowedSlugs.map(() => "?").join(", ");
+        rows = this.db
+          .prepare(
+            `SELECT * FROM audit_events
+             WHERE target_slug IN (${placeholders})
+               AND (LOWER(summary) LIKE ? ESCAPE '\\' OR LOWER(action) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(target_slug, '')) LIKE ? ESCAPE '\\')
+             ORDER BY created_at DESC LIMIT ?`,
+          )
+          .all(
+            ...allowedSlugs,
+            pattern,
+            pattern,
+            pattern,
+            limit,
+          ) as unknown as AuditRow[];
       } else {
         rows = this.stmt(
           `SELECT * FROM audit_events
@@ -1431,6 +2228,13 @@ export class RegistryStore {
       rows = this.stmt(
         "SELECT * FROM audit_events WHERE target_slug = ? ORDER BY created_at DESC LIMIT ?",
       ).all(options.targetSlug, limit) as unknown as AuditRow[];
+    } else if (allowedSlugs) {
+      const placeholders = allowedSlugs.map(() => "?").join(", ");
+      rows = this.db
+        .prepare(
+          `SELECT * FROM audit_events WHERE target_slug IN (${placeholders}) ORDER BY created_at DESC LIMIT ?`,
+        )
+        .all(...allowedSlugs, limit) as unknown as AuditRow[];
     } else {
       rows = this.stmt(
         "SELECT * FROM audit_events ORDER BY created_at DESC LIMIT ?",
@@ -1552,12 +2356,62 @@ export class RegistryStore {
     };
   }
 
+  isMcpTokenActive(id: string): boolean {
+    const row = this.db
+      .prepare("SELECT revoked_at FROM mcp_tokens WHERE id = ?")
+      .get(id) as { revoked_at: string | null } | undefined;
+    return Boolean(row && row.revoked_at === null);
+  }
+
   revokeMcpToken(id: string): boolean {
     const now = new Date().toISOString();
     const res = this.stmt(
       "UPDATE mcp_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
     ).run(now, id);
-    return Number(res.changes) > 0;
+    if (Number(res.changes) === 0) {
+      return false;
+    }
+
+    const pendingRows = this.stmt(
+      "SELECT id, action, target_slug FROM approval_requests WHERE token_id = ? AND status = 'pending'",
+    ).all(id) as Array<{
+      id: string;
+      action: ApprovalActionType;
+      target_slug: string | null;
+    }>;
+
+    if (pendingRows.length > 0) {
+      const rejectStmt = this.stmt(
+        `UPDATE approval_requests
+         SET status = 'rejected', decided_by = 'system', decision_note = ?, decided_at = ?
+         WHERE id = ? AND status = 'pending'`,
+      );
+      const dropPayloadStmt = this.stmt(
+        "DELETE FROM approval_execution_payloads WHERE approval_id = ?",
+      );
+      for (const row of pendingRows) {
+        rejectStmt.run(APPROVAL_TOKEN_REVOKED_NOTE, now, row.id);
+        dropPayloadStmt.run(row.id);
+        if (this.approvalListeners.has(row.id)) {
+          const updatedRow = this.stmt(
+            "SELECT * FROM approval_requests WHERE id = ?",
+          ).get(row.id) as ApprovalRow | undefined;
+          if (updatedRow) {
+            this.emitApprovalUpdated(this.mapApprovalRow(updatedRow));
+          }
+        }
+        this.recordAudit({
+          actor: "system",
+          actorTokenId: id,
+          action: "approval.cancelled_token_revoked",
+          targetSlug: row.target_slug,
+          summary: `Cancelled pending ${row.action} (${row.id}): AI pass was revoked`,
+          riskLevel: "medium",
+        });
+      }
+    }
+
+    return true;
   }
 
   // ---------------------------------------------------------------------------
@@ -1647,6 +2501,19 @@ export class RegistryStore {
     }
     const salt = crypto.randomBytes(16).toString("hex");
     const derived = crypto.scryptSync(passphrase, salt, 64).toString("hex");
+    this.saveAdminPassphraseHash(salt, derived);
+  }
+
+  async setAdminPassphraseAsync(passphrase: string): Promise<void> {
+    if (passphrase.length < 8) {
+      throw new Error("Admin passphrase must be at least 8 characters.");
+    }
+    const salt = crypto.randomBytes(16).toString("hex");
+    const derived = (await scryptAsync(passphrase, salt, 64)).toString("hex");
+    this.saveAdminPassphraseHash(salt, derived);
+  }
+
+  private saveAdminPassphraseHash(salt: string, hash: string): void {
     const now = new Date().toISOString();
     this.db
       .prepare(
@@ -1654,21 +2521,49 @@ export class RegistryStore {
          VALUES ('admin_passphrase', ?, ?)
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
       )
-      .run(JSON.stringify({ salt, hash: derived }), now);
+      .run(JSON.stringify({ salt, hash }), now);
   }
 
-  verifyAdminPassphrase(passphrase: string): boolean {
+  private getStoredAdminPassphrase(): { salt: string; hash: string } | null {
     const row = this.db
       .prepare(
         "SELECT value_json FROM system_settings WHERE key = 'admin_passphrase'",
       )
       .get() as { value_json: string } | undefined;
     if (!row) {
+      return null;
+    }
+    return JSON.parse(row.value_json) as { salt: string; hash: string };
+  }
+
+  verifyAdminPassphrase(passphrase: string): boolean {
+    const parsed = this.getStoredAdminPassphrase();
+    if (!parsed) {
       return false;
     }
-    const parsed = JSON.parse(row.value_json) as { salt: string; hash: string };
     const candidate = crypto.scryptSync(passphrase, parsed.salt, 64);
     const stored = Buffer.from(parsed.hash, "hex");
+    if (candidate.length !== stored.length) {
+      return false;
+    }
+    return crypto.timingSafeEqual(candidate, stored);
+  }
+
+  async verifyAdminPassphraseAsync(passphrase: string): Promise<boolean> {
+    const parsed = this.getStoredAdminPassphrase();
+    if (!parsed) {
+      return false;
+    }
+    const candidate = await scryptAsync(passphrase, parsed.salt, 64);
+    const current = this.getStoredAdminPassphrase();
+    if (
+      !current ||
+      current.salt !== parsed.salt ||
+      current.hash !== parsed.hash
+    ) {
+      return false;
+    }
+    const stored = Buffer.from(current.hash, "hex");
     if (candidate.length !== stored.length) {
       return false;
     }
@@ -1898,5 +2793,483 @@ export class RegistryStore {
       throw err;
     }
     return deleted;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Session Versioning (invalidates older cookies on password change / logout all)
+  // ---------------------------------------------------------------------------
+
+  getSessionVersion(): number {
+    const stored = this.getSetting<{ version?: unknown }>("session_version");
+    const ver = stored?.version;
+    if (typeof ver === "number" && Number.isInteger(ver) && ver >= 1) {
+      return ver;
+    }
+    return 1;
+  }
+
+  bumpSessionVersion(): number {
+    let nextVersion = 2;
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const current = this.getSessionVersion();
+      nextVersion = Math.max(1, current) + 1;
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `INSERT INTO system_settings (key, value_json, updated_at)
+           VALUES ('session_version', ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+        )
+        .run(JSON.stringify({ version: nextVersion }), now);
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      this.db.exec("ROLLBACK;");
+      throw err;
+    }
+    return nextVersion;
+  }
+
+  // ---------------------------------------------------------------------------
+  // App Webhooks & Rollback Metadata
+  // ---------------------------------------------------------------------------
+
+  enableAppWebhook(slug: string): { app: AppRecord; rawSecret: string } {
+    const safeSlug = validateAppSlug(slug);
+    const existing = this.getApp(safeSlug);
+    if (!existing) {
+      throw new Error(`App "${safeSlug}" not found.`);
+    }
+    if (existing.sourceType !== "git") {
+      throw new Error(
+        `App "${safeSlug}" uses a Docker image and does not support GitHub push webhooks.`,
+      );
+    }
+    const rawSecret = `whsec_${crypto.randomBytes(24).toString("hex")}`;
+    const secretEnc = encryptValue(rawSecret, this.encryptionKey);
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE apps
+         SET webhook_enabled = 1, webhook_secret_enc = ?, updated_at = ?
+         WHERE slug = ?`,
+      )
+      .run(secretEnc, now, safeSlug);
+    return { app: this.getApp(safeSlug)!, rawSecret };
+  }
+
+  disableAppWebhook(slug: string): AppRecord | null {
+    const safeSlug = validateAppSlug(slug);
+    const existing = this.getApp(safeSlug);
+    if (!existing) {
+      return null;
+    }
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE apps
+         SET webhook_enabled = 0, webhook_secret_enc = NULL, updated_at = ?
+         WHERE slug = ?`,
+      )
+      .run(now, safeSlug);
+    return this.getApp(safeSlug);
+  }
+
+  /** Internal runtime helper: decrypts webhook secret strictly for HMAC-SHA256 verification. */
+  getAppWebhookSecretForRuntime(slug: string): string | null {
+    const safeSlug = validateAppSlug(slug);
+    const row = this.db
+      .prepare(
+        "SELECT webhook_enabled, webhook_secret_enc FROM apps WHERE slug = ?",
+      )
+      .get(safeSlug) as
+      | { webhook_enabled: number; webhook_secret_enc: string | null }
+      | undefined;
+    if (!row || row.webhook_enabled === 0 || !row.webhook_secret_enc) {
+      return null;
+    }
+    return decryptValue(row.webhook_secret_enc, this.encryptionKey);
+  }
+
+  touchAppWebhookTriggered(slug: string): void {
+    const safeSlug = validateAppSlug(slug);
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        "UPDATE apps SET webhook_last_triggered_at = ?, updated_at = ? WHERE slug = ?",
+      )
+      .run(now, now, safeSlug);
+  }
+
+  updateAppRollbackState(
+    slug: string,
+    patch: {
+      previousCommitSha?: string | null;
+      previousImage?: string | null;
+      rollbackAvailable?: boolean;
+    },
+  ): AppRecord | null {
+    const safeSlug = validateAppSlug(slug);
+    const existing = this.getApp(safeSlug);
+    if (!existing) {
+      return null;
+    }
+    const nextPrevSha =
+      patch.previousCommitSha !== undefined
+        ? patch.previousCommitSha
+        : existing.previousCommitSha;
+    const nextPrevImage =
+      patch.previousImage !== undefined
+        ? patch.previousImage
+        : existing.previousImage;
+    const nextAvailable =
+      patch.rollbackAvailable !== undefined
+        ? patch.rollbackAvailable
+        : existing.rollbackAvailable;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE apps
+         SET previous_commit_sha = ?, previous_image = ?, rollback_available = ?, updated_at = ?
+         WHERE slug = ?`,
+      )
+      .run(nextPrevSha, nextPrevImage, nextAvailable ? 1 : 0, now, safeSlug);
+    return this.getApp(safeSlug);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Encrypted Alert / Notification Settings
+  // ---------------------------------------------------------------------------
+
+  private readStoredNotificationSettings(): {
+    enabled: boolean;
+    channel: NotificationChannel;
+    webhookUrlEnc: string | null;
+    webhookHint: string | null;
+    telegramBotTokenEnc: string | null;
+    telegramHint: string | null;
+    telegramChatId: string | null;
+    notifyOnApproval: boolean;
+    notifyOnAppDown: boolean;
+    notifyOnDeployFailure: boolean;
+    lastSentAt: string | null;
+    lastError: string | null;
+  } {
+    const raw = this.getSetting<Record<string, unknown>>("notification_settings");
+    if (!raw || typeof raw !== "object") {
+      return {
+        enabled: false,
+        channel: "none",
+        webhookUrlEnc: null,
+        webhookHint: null,
+        telegramBotTokenEnc: null,
+        telegramHint: null,
+        telegramChatId: null,
+        notifyOnApproval: true,
+        notifyOnAppDown: true,
+        notifyOnDeployFailure: true,
+        lastSentAt: null,
+        lastError: null,
+      };
+    }
+    const channelParsed = NotificationChannelSchema.safeParse(raw.channel);
+    return {
+      enabled: Boolean(raw.enabled),
+      channel: channelParsed.success ? channelParsed.data : "none",
+      webhookUrlEnc:
+        typeof raw.webhookUrlEnc === "string" ? raw.webhookUrlEnc : null,
+      webhookHint: typeof raw.webhookHint === "string" ? raw.webhookHint : null,
+      telegramBotTokenEnc:
+        typeof raw.telegramBotTokenEnc === "string"
+          ? raw.telegramBotTokenEnc
+          : null,
+      telegramHint:
+        typeof raw.telegramHint === "string" ? raw.telegramHint : null,
+      telegramChatId:
+        typeof raw.telegramChatId === "string" ? raw.telegramChatId : null,
+      notifyOnApproval:
+        typeof raw.notifyOnApproval === "boolean" ? raw.notifyOnApproval : true,
+      notifyOnAppDown:
+        typeof raw.notifyOnAppDown === "boolean" ? raw.notifyOnAppDown : true,
+      notifyOnDeployFailure:
+        typeof raw.notifyOnDeployFailure === "boolean"
+          ? raw.notifyOnDeployFailure
+          : true,
+      lastSentAt: typeof raw.lastSentAt === "string" ? raw.lastSentAt : null,
+      lastError: typeof raw.lastError === "string" ? raw.lastError : null,
+    };
+  }
+
+  private formatWebhookHint(url: string): string {
+    try {
+      const u = new URL(url);
+      const tail = u.pathname.replace(/\/+$/, "").slice(-4);
+      return `${u.origin}/...••••${tail || ""}`;
+    } catch {
+      return "https://...••••";
+    }
+  }
+
+  private formatTelegramTokenHint(token: string): string {
+    const last4 = token.trim().slice(-4);
+    return `bot••••${last4}`;
+  }
+
+  getNotificationSettings(): NotificationSettings {
+    const stored = this.readStoredNotificationSettings();
+    const isTelegram = stored.channel === "telegram";
+    const isWebhook =
+      stored.channel === "discord" ||
+      stored.channel === "slack" ||
+      stored.channel === "webhook";
+    const hasTargetSecret = isTelegram
+      ? Boolean(stored.telegramBotTokenEnc && stored.telegramChatId)
+      : isWebhook
+        ? Boolean(stored.webhookUrlEnc)
+        : false;
+    const targetHint = isTelegram
+      ? stored.telegramHint
+      : isWebhook
+        ? stored.webhookHint
+        : null;
+    return NotificationSettingsSchema.parse({
+      enabled: stored.enabled,
+      channel: stored.channel,
+      hasTargetSecret,
+      targetHint,
+      telegramChatId: stored.telegramChatId,
+      notifyOnApproval: stored.notifyOnApproval,
+      notifyOnAppDown: stored.notifyOnAppDown,
+      notifyOnDeployFailure: stored.notifyOnDeployFailure,
+      lastSentAt: stored.lastSentAt,
+      lastError: stored.lastError,
+    });
+  }
+
+  /** Internal runtime helper: decrypts webhook URL or Telegram bot token for outbound delivery. */
+  getNotificationConfigForRuntime(): NotificationRuntimeConfig {
+    const stored = this.readStoredNotificationSettings();
+    return {
+      enabled: stored.enabled,
+      channel: stored.channel,
+      webhookUrl: stored.webhookUrlEnc
+        ? decryptValue(stored.webhookUrlEnc, this.encryptionKey)
+        : null,
+      telegramBotToken: stored.telegramBotTokenEnc
+        ? decryptValue(stored.telegramBotTokenEnc, this.encryptionKey)
+        : null,
+      telegramChatId: stored.telegramChatId,
+      notifyOnApproval: stored.notifyOnApproval,
+      notifyOnAppDown: stored.notifyOnAppDown,
+      notifyOnDeployFailure: stored.notifyOnDeployFailure,
+    };
+  }
+
+  updateNotificationSettings(input: {
+    enabled?: boolean;
+    channel?: NotificationChannel;
+    webhookUrl?: string | null;
+    telegramBotToken?: string | null;
+    telegramChatId?: string | null;
+    notifyOnApproval?: boolean;
+    notifyOnAppDown?: boolean;
+    notifyOnDeployFailure?: boolean;
+  }): NotificationSettings {
+    const current = this.readStoredNotificationSettings();
+    const nextChannel = input.channel ?? current.channel;
+    const nextEnabled =
+      nextChannel === "none" ? false : (input.enabled ?? current.enabled);
+
+    let nextWebhookUrlEnc = current.webhookUrlEnc;
+    let nextWebhookHint = current.webhookHint;
+    if (input.webhookUrl !== undefined) {
+      const cleaned = input.webhookUrl?.trim() ?? "";
+      if (!cleaned) {
+        nextWebhookUrlEnc = null;
+        nextWebhookHint = null;
+      } else {
+        nextWebhookUrlEnc = encryptValue(cleaned, this.encryptionKey);
+        nextWebhookHint = this.formatWebhookHint(cleaned);
+      }
+    }
+
+    let nextTelegramBotTokenEnc = current.telegramBotTokenEnc;
+    let nextTelegramHint = current.telegramHint;
+    if (input.telegramBotToken !== undefined) {
+      const cleaned = input.telegramBotToken?.trim() ?? "";
+      if (!cleaned) {
+        nextTelegramBotTokenEnc = null;
+        nextTelegramHint = null;
+      } else {
+        nextTelegramBotTokenEnc = encryptValue(cleaned, this.encryptionKey);
+        nextTelegramHint = this.formatTelegramTokenHint(cleaned);
+      }
+    }
+
+    const nextTelegramChatId =
+      input.telegramChatId === undefined
+        ? current.telegramChatId
+        : input.telegramChatId?.trim() || null;
+
+    this.setSetting("notification_settings", {
+      enabled: nextEnabled,
+      channel: nextChannel,
+      webhookUrlEnc: nextWebhookUrlEnc,
+      webhookHint: nextWebhookHint,
+      telegramBotTokenEnc: nextTelegramBotTokenEnc,
+      telegramHint: nextTelegramHint,
+      telegramChatId: nextTelegramChatId,
+      notifyOnApproval: input.notifyOnApproval ?? current.notifyOnApproval,
+      notifyOnAppDown: input.notifyOnAppDown ?? current.notifyOnAppDown,
+      notifyOnDeployFailure:
+        input.notifyOnDeployFailure ?? current.notifyOnDeployFailure,
+      lastSentAt: current.lastSentAt,
+      lastError: null,
+    });
+    return this.getNotificationSettings();
+  }
+
+  recordNotificationDelivery(ok: boolean, error?: string | null): void {
+    const current = this.readStoredNotificationSettings();
+    const now = new Date().toISOString();
+    this.setSetting("notification_settings", {
+      ...current,
+      lastSentAt: ok ? now : current.lastSentAt,
+      lastError: ok
+        ? null
+        : error
+          ? redactSecrets(error).slice(0, 300)
+          : "Notification delivery failed.",
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Persistent Host Telemetry History
+  // ---------------------------------------------------------------------------
+
+  recordTelemetrySample(sample: TelemetrySample): void {
+    const parsed = TelemetrySampleSchema.parse(sample);
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO telemetry_samples (
+          collected_at,
+          cpu_percent, cpu_user_percent, cpu_system_percent, cpu_iowait_percent, cpu_steal_percent,
+          load_1m, load_5m, load_15m,
+          memory_used_mb, memory_total_mb, memory_percent,
+          swap_used_mb, swap_total_mb, swap_percent,
+          disk_used_gb, disk_total_gb, disk_percent,
+          disk_read_kbps, disk_write_kbps, net_rx_kbps, net_tx_kbps,
+          psi_cpu_some10, psi_memory_some10, psi_io_some10
+        ) VALUES (
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        )`,
+      )
+      .run(
+        parsed.collectedAt,
+        parsed.cpuPercent,
+        parsed.cpuUserPercent,
+        parsed.cpuSystemPercent,
+        parsed.cpuIowaitPercent,
+        parsed.cpuStealPercent,
+        parsed.load1m,
+        parsed.load5m,
+        parsed.load15m,
+        parsed.memoryUsedMb,
+        parsed.memoryTotalMb,
+        parsed.memoryPercent,
+        parsed.swapUsedMb,
+        parsed.swapTotalMb,
+        parsed.swapPercent,
+        parsed.diskUsedGb,
+        parsed.diskTotalGb,
+        parsed.diskPercent,
+        parsed.diskReadKbPerSec,
+        parsed.diskWriteKbPerSec,
+        parsed.netRxKbPerSec,
+        parsed.netTxKbPerSec,
+        parsed.psiCpuSome10,
+        parsed.psiMemorySome10,
+        parsed.psiIoSome10,
+      );
+  }
+
+  listTelemetrySamples(options?: {
+    sinceIso?: string | undefined;
+    limit?: number | undefined;
+  }): TelemetrySample[] {
+    const defaultLimit = options?.sinceIso ? 25_000 : 3_000;
+    const limit = Math.min(
+      Math.max(Math.trunc(options?.limit ?? defaultLimit), 1),
+      25_000,
+    );
+    const rows = options?.sinceIso
+      ? (this.db
+          .prepare(
+            `SELECT * FROM (
+              SELECT * FROM telemetry_samples
+              WHERE collected_at >= ?
+              ORDER BY collected_at DESC
+              LIMIT ?
+            ) ORDER BY collected_at ASC`,
+          )
+          .all(options.sinceIso, limit) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(
+            `SELECT * FROM (
+              SELECT * FROM telemetry_samples
+              ORDER BY collected_at DESC
+              LIMIT ?
+            ) ORDER BY collected_at ASC`,
+          )
+          .all(limit) as Array<Record<string, unknown>>);
+
+    return rows.map((row) =>
+      TelemetrySampleSchema.parse({
+        collectedAt: String(row.collected_at),
+        cpuPercent: Number(row.cpu_percent),
+        cpuUserPercent:
+          row.cpu_user_percent === null ? null : Number(row.cpu_user_percent),
+        cpuSystemPercent:
+          row.cpu_system_percent === null ? null : Number(row.cpu_system_percent),
+        cpuIowaitPercent:
+          row.cpu_iowait_percent === null ? null : Number(row.cpu_iowait_percent),
+        cpuStealPercent:
+          row.cpu_steal_percent === null ? null : Number(row.cpu_steal_percent),
+        load1m: Number(row.load_1m),
+        load5m: row.load_5m === null ? null : Number(row.load_5m),
+        load15m: row.load_15m === null ? null : Number(row.load_15m),
+        memoryUsedMb: Number(row.memory_used_mb),
+        memoryTotalMb: Number(row.memory_total_mb),
+        memoryPercent: Number(row.memory_percent),
+        swapUsedMb: row.swap_used_mb === null ? null : Number(row.swap_used_mb),
+        swapTotalMb:
+          row.swap_total_mb === null ? null : Number(row.swap_total_mb),
+        swapPercent: row.swap_percent === null ? null : Number(row.swap_percent),
+        diskUsedGb: Number(row.disk_used_gb),
+        diskTotalGb: Number(row.disk_total_gb),
+        diskPercent: Number(row.disk_percent),
+        diskReadKbPerSec:
+          row.disk_read_kbps === null ? null : Number(row.disk_read_kbps),
+        diskWriteKbPerSec:
+          row.disk_write_kbps === null ? null : Number(row.disk_write_kbps),
+        netRxKbPerSec:
+          row.net_rx_kbps === null ? null : Number(row.net_rx_kbps),
+        netTxKbPerSec:
+          row.net_tx_kbps === null ? null : Number(row.net_tx_kbps),
+        psiCpuSome10:
+          row.psi_cpu_some10 === null ? null : Number(row.psi_cpu_some10),
+        psiMemorySome10:
+          row.psi_memory_some10 === null ? null : Number(row.psi_memory_some10),
+        psiIoSome10:
+          row.psi_io_some10 === null ? null : Number(row.psi_io_some10),
+      }),
+    );
+  }
+
+  pruneTelemetrySamples(olderThanIso: string): number {
+    const res = this.db
+      .prepare("DELETE FROM telemetry_samples WHERE collected_at < ?")
+      .run(olderThanIso);
+    return Number(res.changes ?? 0);
   }
 }

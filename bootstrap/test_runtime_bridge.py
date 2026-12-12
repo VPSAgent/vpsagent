@@ -9,9 +9,11 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import threading
@@ -261,6 +263,53 @@ networks:
         with self.assertRaises(rb.BridgeRequestError):
             rb.validate_and_render_compose(sock_compose, "shop-api", app_dir, env_map, None)
 
+    def test_compose_validator_injects_and_bounds_pids_and_log_caps(self) -> None:
+        app_dir = os.path.join(self.apps_root, "caps-app")
+        os.makedirs(app_dir, exist_ok=True)
+        base = """services:
+  app:
+    image: "nginx:alpine"
+    cpus: "0.5"
+    mem_limit: "128m"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - app_net
+networks:
+  app_net:
+    driver: bridge
+"""
+        # Legacy recipes without caps get safe defaults injected.
+        rendered = rb.validate_and_render_compose(base, "caps-app", app_dir, {}, None)
+        app = rendered["services"]["app"]
+        self.assertEqual(app["pids_limit"], rb.DEFAULT_PIDS_LIMIT)
+        self.assertEqual(
+            app["logging"],
+            {"driver": "json-file", "options": {"max-size": "10m", "max-file": "3"}},
+        )
+
+        explicit = base.replace(
+            '    mem_limit: "128m"\n',
+            '    mem_limit: "128m"\n    pids_limit: 64\n    logging:\n      driver: "local"\n      options:\n        max-size: "5m"\n        max-file: "2"\n',
+        )
+        rendered = rb.validate_and_render_compose(explicit, "caps-app", app_dir, {}, None)
+        self.assertEqual(rendered["services"]["app"]["pids_limit"], 64)
+        self.assertEqual(rendered["services"]["app"]["logging"]["driver"], "local")
+
+        bad_variants = [
+            base.replace('    mem_limit: "128m"\n', '    mem_limit: "128m"\n    pids_limit: -1\n'),
+            base.replace('    mem_limit: "128m"\n', '    mem_limit: "128m"\n    pids_limit: 100000\n'),
+            base.replace('    mem_limit: "128m"\n', '    mem_limit: "128m"\n    logging:\n      driver: "syslog"\n'),
+            base.replace('    mem_limit: "128m"\n', '    mem_limit: "128m"\n    logging:\n      driver: "json-file"\n      options:\n        max-size: "5g"\n'),
+            base.replace('    mem_limit: "128m"\n', '    mem_limit: "128m"\n    logging:\n      driver: "json-file"\n      options:\n        max-file: "500"\n'),
+            base.replace('    mem_limit: "128m"\n', '    mem_limit: "128m"\n    logging:\n      driver: "json-file"\n      options:\n        syslog-address: "tcp://1.2.3.4:514"\n'),
+        ]
+        for variant in bad_variants:
+            with self.assertRaises(rb.BridgeRequestError):
+                rb.validate_and_render_compose(variant, "caps-app", app_dir, {}, None)
+
     def test_build_git_succeeds_redacts_logs_and_enforces_timeout_and_missing_dockerfile(self) -> None:
         git_sh, docker_sh = _write_fake_git_and_docker(self.tmp)
         svc = rb.RuntimeService(
@@ -425,6 +474,8 @@ sys.exit(0)
         content = Path(dash_caddy).read_text(encoding="utf-8")
         self.assertIn("vps.example.com {", content)
         self.assertIn("tls ops@example.com", content)
+        self.assertIn("request_body {", content)
+        self.assertIn("max_size 2MB", content)
 
         # Failed TLS issuance reports httpsActive=False and tlsStatus="failed" even though Caddy reloaded
         tls_state["result"] = (False, "failed", "TLS handshake failed: unknown ca")
@@ -1093,6 +1144,7 @@ sys.exit(1)
             caddy_apps_dir=self.caddy_dir,
             caddy_container="vpsagent-caddy",
             allow_unauthenticated=True,
+            enable_host_admin=True,
             allowed_file_roots=[self.apps_root],
         )
 
@@ -4484,6 +4536,1454 @@ sys.exit(0)
         )
         for leaked in ("admin", "supersecret", "querysecret", "frag"):
             self.assertNotIn(leaked, str(root_cred_status))
+
+
+class TestReleaseAlpha2Features(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.mkdtemp(prefix="vpsagent-alpha2-py-")
+        self.vpsagent_root = os.path.join(self.tmp_dir, "vpsagent")
+        self.apps_root = os.path.join(self.vpsagent_root, "apps")
+        self.caddy_core_dir = os.path.join(self.vpsagent_root, "caddy", "core.d")
+        self.caddy_apps_dir = os.path.join(self.vpsagent_root, "caddy", "apps.d")
+        os.makedirs(self.apps_root, exist_ok=True)
+        os.makedirs(self.caddy_core_dir, exist_ok=True)
+        os.makedirs(self.caddy_apps_dir, exist_ok=True)
+        self.state_file = os.path.join(self.tmp_dir, "docker-state.json")
+        self.calls_file = os.path.join(self.tmp_dir, "docker-calls.jsonl")
+        Path(self.state_file).write_text(
+            json.dumps(
+                {
+                    "images": {},
+                    "allImageIds": [],
+                    "buildSeq": 0,
+                    "failBuild": False,
+                    "runningProjects": [],
+                    "serviceStates": {},
+                    "failPgDump": False,
+                    "oversizedPgDump": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        git_py = os.path.join(self.tmp_dir, "fake_git.py")
+        Path(git_py).write_text(
+            """import os, sys
+args = sys.argv[1:]
+if "clone" in args:
+    dst = args[-1]
+    os.makedirs(dst, exist_ok=True)
+    with open(os.path.join(dst, "Dockerfile"), "w", encoding="utf-8") as fh:
+        fh.write("FROM alpine:3.20\\n")
+    sys.exit(0)
+if "rev-parse" in args:
+    if "--abbrev-ref" in args:
+        print("main")
+    else:
+        print("deadbeef1234567890abcdef1234567890abcdef")
+    sys.exit(0)
+sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+        self.git_sh = os.path.join(self.tmp_dir, "fake-git")
+        Path(self.git_sh).write_text(
+            f'#!/usr/bin/env sh\nexec "{sys.executable}" "{git_py}" "$@"\n',
+            encoding="utf-8",
+        )
+        os.chmod(self.git_sh, 0o755)
+
+        docker_py = os.path.join(self.tmp_dir, "fake_docker.py")
+        Path(docker_py).write_text(
+            f"""import json, os, sys
+state_file = {self.state_file!r}
+calls_file = {self.calls_file!r}
+args = sys.argv[1:]
+with open(calls_file, "a", encoding="utf-8") as cfh:
+    cfh.write(json.dumps(args) + "\\n")
+
+with open(state_file, "r", encoding="utf-8") as fh:
+    st = json.load(fh)
+
+def save():
+    with open(state_file, "w", encoding="utf-8") as fh:
+        json.dump(st, fh)
+
+if args[:1] == ["build"]:
+    if st.get("failBuild"):
+        sys.stderr.write("Simulated build error\\n")
+        sys.exit(1)
+    tag = args[args.index("-t") + 1]
+    st["buildSeq"] += 1
+    img_id = f"sha256:img{{st['buildSeq']}}"
+    st["images"][tag] = img_id
+    if img_id not in st.setdefault("allImageIds", []):
+        st["allImageIds"].append(img_id)
+    save()
+    print(f"Built {{tag}} -> {{st['images'][tag]}}")
+    sys.exit(0)
+
+if args[:2] == ["image", "inspect"]:
+    ref = args[-1]
+    img_id = st["images"].get(ref)
+    if not img_id:
+        sys.exit(1)
+    print(img_id)
+    sys.exit(0)
+
+if args[:1] == ["tag"]:
+    src, dst = args[1], args[2]
+    # Support tagging by sha256 id or tag name
+    resolved = src if src.startswith("sha256:") else st["images"].get(src)
+    if not resolved:
+        sys.exit(1)
+    st["images"][dst] = resolved
+    save()
+    sys.exit(0)
+
+if args[:1] == ["rmi"]:
+    for target in args[1:]:
+        if not target.startswith("-"):
+            st["images"].pop(target, None)
+    save()
+    sys.exit(0)
+
+if args[:2] == ["image", "prune"]:
+    if "-a" not in args:
+        referenced = set(st["images"].values())
+        st["allImageIds"] = [i for i in st.get("allImageIds", []) if i in referenced]
+        save()
+    print("Total reclaimed space: 12MB")
+    sys.exit(0)
+
+if args[:2] in (["container", "prune"], ["builder", "prune"], ["volume", "prune"]):
+    print("Total reclaimed space: 0B")
+    sys.exit(0)
+
+if args[:1] == ["compose"]:
+    proj = args[args.index("-p") + 1] if "-p" in args else ""
+    if "up" in args:
+        if proj not in st["runningProjects"]:
+            st["runningProjects"].append(proj)
+        save()
+        sys.exit(0)
+    if "ps" in args:
+        svc_rows = st.get("serviceStates", {{}}).get(proj)
+        if svc_rows is not None:
+            target_svc = args[-1] if args[-1] in ("postgres", "redis", "app") else None
+            for row in svc_rows:
+                if target_svc is None or row.get("Service") == target_svc:
+                    print(json.dumps(row))
+        elif proj in st["runningProjects"]:
+            print(json.dumps({{"Name": proj, "State": "running", "Health": "healthy", "ExitCode": 0}}))
+        sys.exit(0)
+    if "exec" in args:
+        if st.get("failPgDump"):
+            sys.stderr.write("pg_dump: simulated connection refused\\n")
+            sys.exit(1)
+        if st.get("oversizedPgDump"):
+            chunk = b"X" * (1024 * 1024)
+            try:
+                for _ in range(210):
+                    sys.stdout.buffer.write(chunk)
+                    sys.stdout.buffer.flush()
+            except BrokenPipeError:
+                pass
+            sys.exit(0)
+        if st.get("noisyPgDumpStderr"):
+            # >128 KiB of stderr exceeds typical 64 KiB OS pipe buffer; must not deadlock stdout
+            sys.stderr.write("NOTICE: verbose pg_dump trace\\n" * 6000)
+            sys.stderr.flush()
+        sys.stdout.write("-- PostgreSQL database dump\\nSELECT 1;\\n")
+        sys.exit(0)
+
+sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+        self.docker_sh = os.path.join(self.tmp_dir, "fake-docker")
+        Path(self.docker_sh).write_text(
+            f'#!/usr/bin/env sh\nexec "{sys.executable}" "{docker_py}" "$@"\n',
+            encoding="utf-8",
+        )
+        os.chmod(self.docker_sh, 0o755)
+
+        self.svc = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=self.caddy_apps_dir,
+            caddy_core_dir=self.caddy_core_dir,
+            caddy_container="vpsagent-caddy",
+            docker_bin=self.docker_sh,
+            git_bin=self.git_sh,
+            vpsagent_root=self.vpsagent_root,
+            runtime_token="alpha2-python-bridge-secret-token",
+            enable_host_admin=True,
+            dns_resolver=lambda _host, _port: ["140.82.121.4"],
+        )
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def _write_minimal_app(self, slug: str, *, with_postgres: bool = False) -> None:
+        app_dir = os.path.join(self.apps_root, slug)
+        os.makedirs(os.path.join(app_dir, "data"), exist_ok=True)
+        compose_lines = [
+            "services:",
+            "  app:",
+            f'    image: "vpsagent-app-{slug}:latest"',
+            f'    container_name: "vpsagent-app-{slug}"',
+            "    restart: unless-stopped",
+            "    env_file:",
+            "      - .env",
+            "    volumes:",
+            "      - ./data:/app/data:rw",
+            '    cpus: "0.5"',
+            '    mem_limit: "256m"',
+            "    cap_drop:",
+            "      - ALL",
+            "    security_opt:",
+            "      - no-new-privileges:true",
+            "    networks:",
+            "      - app_net",
+        ]
+        if with_postgres:
+            os.makedirs(os.path.join(app_dir, "data", "postgres"), exist_ok=True)
+            Path(os.path.join(app_dir, "data", "postgres", "PG_VERSION")).write_text(
+                "16\n", encoding="utf-8"
+            )
+            compose_lines.extend(
+                [
+                    "  postgres:",
+                    '    image: "postgres:16-alpine"',
+                    f'    container_name: "vpsagent-app-{slug}-postgres"',
+                    "    restart: unless-stopped",
+                    '    user: "70:70"',
+                    "    volumes:",
+                    "      - ./data/postgres:/var/lib/postgresql/data:rw",
+                    '    cpus: "0.5"',
+                    '    mem_limit: "256m"',
+                    "    cap_drop:",
+                    "      - ALL",
+                    "    security_opt:",
+                    "      - no-new-privileges:true",
+                    "    networks:",
+                    "      - app_net",
+                ]
+            )
+        compose_lines.extend(["networks:", "  app_net:", "    driver: bridge", ""])
+        Path(os.path.join(app_dir, "docker-compose.yml")).write_text(
+            "\n".join(compose_lines), encoding="utf-8"
+        )
+        Path(os.path.join(app_dir, ".env")).write_text(
+            "APP_PORT='8080'\nTOP_SECRET='never-put-in-backup'\nPOSTGRES_DB='app_db'\nPOSTGRES_USER='vps_user'\nPOSTGRES_PASSWORD='pg_secret_password'\n",
+            encoding="utf-8",
+        )
+        Path(os.path.join(app_dir, "probe.json")).write_text(
+            json.dumps({"probeHttp": True, "internalPort": 8080, "probePath": "/"}),
+            encoding="utf-8",
+        )
+        Path(os.path.join(app_dir, "data", "hello.txt")).write_text(
+            "persistent app data", encoding="utf-8"
+        )
+
+    def test_build_git_rollback_and_protected_docker_cleanup(self) -> None:
+        self._write_minimal_app("demo-rb")
+        with self.assertRaises(rb.BridgeRequestError) as cm_missing:
+            self.svc.rollback_app({"slug": "demo-rb"})
+        self.assertEqual(cm_missing.exception.status_code, 404)
+
+        # Build #1 -> no previous image yet
+        b1 = self.svc.build_git(
+            {
+                "slug": "demo-rb",
+                "gitRepoUrl": "https://github.com/acme/demo-rb.git",
+            }
+        )
+        self.assertFalse(b1["previousImageSaved"])
+
+        # Build #2 -> saves build #1 as :previous
+        b2 = self.svc.build_git(
+            {
+                "slug": "demo-rb",
+                "gitRepoUrl": "https://github.com/acme/demo-rb.git",
+            }
+        )
+        self.assertTrue(b2["previousImageSaved"])
+        st = json.loads(Path(self.state_file).read_text(encoding="utf-8"))
+        self.assertEqual(st["images"]["vpsagent-app-demo-rb:latest"], "sha256:img2")
+        self.assertEqual(st["images"]["vpsagent-app-demo-rb:previous"], "sha256:img1")
+
+        # Failed build #3 leaves :latest and :previous intact
+        st["failBuild"] = True
+        Path(self.state_file).write_text(json.dumps(st), encoding="utf-8")
+        with self.assertRaises(rb.BridgeRequestError):
+            self.svc.build_git(
+                {
+                    "slug": "demo-rb",
+                    "gitRepoUrl": "https://github.com/acme/demo-rb.git",
+                }
+            )
+        st_after_fail = json.loads(Path(self.state_file).read_text(encoding="utf-8"))
+        self.assertEqual(
+            st_after_fail["images"]["vpsagent-app-demo-rb:previous"], "sha256:img1"
+        )
+
+        # docker_cleanup protects vpsagent.managed=true images
+        self.svc.docker_cleanup({"pruneImages": True})
+        calls = [
+            json.loads(line)
+            for line in Path(self.calls_file).read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertIn(
+            ["image", "prune", "-af", "--filter", "label!=vpsagent.managed=true"],
+            calls,
+        )
+
+        # Rollback swaps :previous <-> :latest and brings compose up
+        rb_res = self.svc.rollback_app({"slug": "demo-rb"})
+        self.assertTrue(rb_res["ok"])
+        self.assertTrue(rb_res["swapped"])
+        self.assertEqual(rb_res["status"], "running")
+        st_after_rb = json.loads(Path(self.state_file).read_text(encoding="utf-8"))
+        self.assertEqual(
+            st_after_rb["images"]["vpsagent-app-demo-rb:latest"], "sha256:img1"
+        )
+        self.assertEqual(
+            st_after_rb["images"]["vpsagent-app-demo-rb:previous"], "sha256:img2"
+        )
+
+        # Build #3 supersedes img2 -> docker_cleanup reclaims dangling img2 while keeping :latest (img3) & :previous (img1)
+        st_after_rb["failBuild"] = False
+        Path(self.state_file).write_text(json.dumps(st_after_rb), encoding="utf-8")
+        b3 = self.svc.build_git(
+            {
+                "slug": "demo-rb",
+                "gitRepoUrl": "https://github.com/acme/demo-rb.git",
+            }
+        )
+        self.assertTrue(b3["previousImageSaved"])
+        self.svc.docker_cleanup({"pruneImages": True})
+        calls_after = [
+            json.loads(line)
+            for line in Path(self.calls_file).read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertIn(["image", "prune", "-f"], calls_after)
+        st_after_prune = json.loads(Path(self.state_file).read_text(encoding="utf-8"))
+        self.assertEqual(
+            sorted(st_after_prune["allImageIds"]), ["sha256:img1", "sha256:img3"]
+        )
+
+        # previousMode="preserve" keeps :previous intact; previousMode="clear" removes :previous
+        b4 = self.svc.build_git(
+            {
+                "slug": "demo-rb",
+                "gitRepoUrl": "https://github.com/acme/demo-rb.git",
+                "previousMode": "preserve",
+            }
+        )
+        self.assertFalse(b4["previousImageSaved"])
+        st_preserve = json.loads(Path(self.state_file).read_text(encoding="utf-8"))
+        self.assertEqual(
+            st_preserve["images"]["vpsagent-app-demo-rb:previous"], "sha256:img1"
+        )
+
+        b5 = self.svc.build_git(
+            {
+                "slug": "demo-rb",
+                "gitRepoUrl": "https://github.com/acme/demo-rb.git",
+                "previousMode": "clear",
+            }
+        )
+        self.assertFalse(b5["previousImageSaved"])
+        st_clear = json.loads(Path(self.state_file).read_text(encoding="utf-8"))
+        self.assertNotIn("vpsagent-app-demo-rb:previous", st_clear["images"])
+        self.assertIn("vpsagent-app-demo-rb:latest", st_clear["images"])
+
+        # remove_workload deletes both :latest and :previous tags
+        self.svc.remove_workload({"slug": "demo-rb", "removeFiles": True})
+        st_removed = json.loads(Path(self.state_file).read_text(encoding="utf-8"))
+        self.assertNotIn("vpsagent-app-demo-rb:latest", st_removed["images"])
+        self.assertNotIn("vpsagent-app-demo-rb:previous", st_removed["images"])
+
+    def test_backups_exclude_env_secrets_and_symlinks_and_include_dumps(self) -> None:
+        self._write_minimal_app("pg-app", with_postgres=True)
+        # Mark pg-app as running in fake docker so pg_dump executes
+        st = json.loads(Path(self.state_file).read_text(encoding="utf-8"))
+        st["runningProjects"] = ["vpsagent-pg-app"]
+        Path(self.state_file).write_text(json.dumps(st), encoding="utf-8")
+
+        # Add secret .pem and symlink inside data/ to verify exclusion
+        Path(os.path.join(self.apps_root, "pg-app", "data", "private.pem")).write_text(
+            "PRIVATE KEY", encoding="utf-8"
+        )
+        os.symlink(
+            "/etc/passwd",
+            os.path.join(self.apps_root, "pg-app", "data", "escape-link"),
+        )
+
+        # Create SQLite registry.db & Caddy route files
+        data_dir = os.path.join(self.vpsagent_root, "data")
+        os.makedirs(data_dir, exist_ok=True)
+        db_path = os.path.join(data_dir, "registry.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE sample (id INTEGER PRIMARY KEY, name TEXT)")
+        conn.execute("INSERT INTO sample (name) VALUES ('ok')")
+        conn.commit()
+        conn.close()
+        Path(os.path.join(self.caddy_apps_dir, "pg-app.caddy")).write_text(
+            "pg.example.com {\n  reverse_proxy vpsagent-app-pg-app:8080\n}\n",
+            encoding="utf-8",
+        )
+        Path(os.path.join(self.vpsagent_root, ".env")).write_text(
+            "VPSAGENT_ENCRYPTION_SECRET=super-secret-master-key\n",
+            encoding="utf-8",
+        )
+
+        app_tar, app_name = self.svc.create_app_backup({"slug": "pg-app"})
+        try:
+            self.assertTrue(app_name.endswith(".tar.gz"))
+            with tarfile.open(app_tar, "r:gz") as tf:
+                names = tf.getnames()
+            self.assertTrue(any(n.endswith("/manifest.json") for n in names))
+            self.assertTrue(any(n.endswith("/RESTORE.txt") for n in names))
+            self.assertTrue(any(n.endswith("/docker-compose.yml") for n in names))
+            self.assertTrue(any(n.endswith("/postgres.sql") for n in names))
+            self.assertTrue(any(n.endswith("/data/hello.txt") for n in names))
+            self.assertFalse(any(".env" in n for n in names))
+            self.assertFalse(any("private.pem" in n for n in names))
+            self.assertFalse(any("escape-link" in n for n in names))
+            # Hot PG data dir skipped when pg_dump succeeded
+            self.assertFalse(any("data/postgres" in n for n in names))
+        finally:
+            if os.path.exists(app_tar):
+                os.unlink(app_tar)
+
+        core_tar, core_name = self.svc.create_core_backup({"includeAppData": True})
+        try:
+            self.assertTrue(core_name.endswith(".tar.gz"))
+            with tarfile.open(core_tar, "r:gz") as tf:
+                names = tf.getnames()
+            self.assertTrue(any(n.endswith("/registry.db") for n in names))
+            self.assertTrue(any(n.endswith("/caddy/apps.d/pg-app.caddy") for n in names))
+            self.assertTrue(any(n.endswith("/apps/pg-app/postgres.sql") for n in names))
+            self.assertFalse(any(".env" in n for n in names))
+        finally:
+            if os.path.exists(core_tar):
+                os.unlink(core_tar)
+
+        # Even if the app container crashed (overall status=error) while Postgres is running,
+        # backup MUST still run pg_dump and NEVER copy live data/postgres files.
+        st_pg = json.loads(Path(self.state_file).read_text(encoding="utf-8"))
+        st_pg["serviceStates"] = {
+            "vpsagent-pg-app": [
+                {
+                    "Service": "app",
+                    "Name": "vpsagent-app-pg-app",
+                    "State": "exited",
+                    "Health": "unhealthy",
+                    "ExitCode": 1,
+                },
+                {
+                    "Service": "postgres",
+                    "Name": "vpsagent-app-pg-app-postgres",
+                    "State": "running",
+                    "Health": "healthy",
+                    "ExitCode": 0,
+                },
+            ]
+        }
+        Path(self.state_file).write_text(json.dumps(st_pg), encoding="utf-8")
+        crashed_app_tar, _ = self.svc.create_app_backup({"slug": "pg-app"})
+        try:
+            with tarfile.open(crashed_app_tar, "r:gz") as tf:
+                crashed_names = tf.getnames()
+            self.assertTrue(any(n.endswith("/postgres.sql") for n in crashed_names))
+            self.assertFalse(any("data/postgres" in n for n in crashed_names))
+        finally:
+            if os.path.exists(crashed_app_tar):
+                os.unlink(crashed_app_tar)
+
+        # Failed pg_dump against a running Postgres must fail 502 instead of copying live DB files
+        st_pg["failPgDump"] = True
+        Path(self.state_file).write_text(json.dumps(st_pg), encoding="utf-8")
+        with self.assertRaises(rb.BridgeRequestError) as cm_dump_fail:
+            self.svc.create_app_backup({"slug": "pg-app"})
+        self.assertEqual(cm_dump_fail.exception.status_code, 502)
+
+        # Oversized pg_dump (>200 MB) must abort mid-stream with 413
+        st_pg["failPgDump"] = False
+        st_pg["oversizedPgDump"] = True
+        Path(self.state_file).write_text(json.dumps(st_pg), encoding="utf-8")
+        with self.assertRaises(rb.BridgeRequestError) as cm_dump_big:
+            self.svc.create_app_backup({"slug": "pg-app"})
+        self.assertEqual(cm_dump_big.exception.status_code, 413)
+
+        # Heavy stderr output (>128 KiB) must drain concurrently without deadlocking pg_dump
+        st_pg["oversizedPgDump"] = False
+        st_pg["noisyPgDumpStderr"] = True
+        Path(self.state_file).write_text(json.dumps(st_pg), encoding="utf-8")
+        noisy_tar, _ = self.svc.create_app_backup({"slug": "pg-app"})
+        try:
+            with tarfile.open(noisy_tar, "r:gz") as tf:
+                noisy_names = tf.getnames()
+                manifest_raw = tf.extractfile(
+                    next(n for n in noisy_names if n.endswith("/manifest.json"))
+                )
+                assert manifest_raw is not None
+                noisy_manifest = json.loads(manifest_raw.read().decode("utf-8"))
+            self.assertEqual(noisy_manifest["postgresDump"], "pg_dump")
+            self.assertTrue(any(n.endswith("/postgres.sql") for n in noisy_names))
+        finally:
+            if os.path.exists(noisy_tar):
+                os.unlink(noisy_tar)
+
+    def test_disabling_probe_http_clears_cached_unhealthy_status(self) -> None:
+        self._write_minimal_app("probe-off")
+        st = json.loads(Path(self.state_file).read_text(encoding="utf-8"))
+        st["runningProjects"] = ["vpsagent-probe-off"]
+        Path(self.state_file).write_text(json.dumps(st), encoding="utf-8")
+
+        for _ in range(3):
+            self.svc._record_host_health(
+                "probe-off",
+                "/",
+                {"statusCode": 502, "ok": False, "error": "bad gateway"},
+            )
+        self.assertEqual(
+            self.svc._resolve_overall_status("probe-off", "running"), "error"
+        )
+
+        Path(os.path.join(self.apps_root, "probe-off", "probe.json")).write_text(
+            json.dumps({"probeHttp": False, "internalPort": 8080, "probePath": "/"}),
+            encoding="utf-8",
+        )
+        self.assertIsNone(self.svc.run_recurring_health_check_once("probe-off"))
+        self.assertIsNone(self.svc._get_host_health("probe-off"))
+        self.assertEqual(
+            self.svc._resolve_overall_status("probe-off", "running"), "running"
+        )
+
+    def test_reset_password_cli_updates_hash_and_bumps_session_version(self) -> None:
+        data_dir = os.path.join(self.vpsagent_root, "data")
+        os.makedirs(data_dir, exist_ok=True)
+        db_path = os.path.join(data_dir, "registry.db")
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            """
+            CREATE TABLE system_settings (
+              key TEXT PRIMARY KEY,
+              value_json TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            CREATE TABLE audit_events (
+              id TEXT PRIMARY KEY,
+              actor TEXT NOT NULL,
+              actor_token_id TEXT,
+              action TEXT NOT NULL,
+              target_slug TEXT,
+              summary TEXT NOT NULL,
+              risk_level TEXT NOT NULL,
+              created_at TEXT NOT NULL
+            );
+            INSERT INTO system_settings (key, value_json, updated_at)
+            VALUES ('setup_state', '{"claimed": false}', '2026-11-26T00:00:00Z');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        # Unclaimed DB must reject password reset
+        proc_unclaimed = subprocess.run(
+            [
+                sys.executable,
+                str(BRIDGE_PATH),
+                "--reset-password",
+                "--db-path",
+                db_path,
+                "--password-stdin",
+            ],
+            input="new-valid-password-123\n",
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertNotEqual(proc_unclaimed.returncode, 0)
+
+        # Claim DB, then reset password via CLI
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "UPDATE system_settings SET value_json = ? WHERE key = 'setup_state'",
+            (json.dumps({"claimed": True}),),
+        )
+        conn.commit()
+        conn.close()
+
+        proc_ok = subprocess.run(
+            [
+                sys.executable,
+                str(BRIDGE_PATH),
+                "--reset-password",
+                "--db-path",
+                db_path,
+                "--password-stdin",
+            ],
+            input="new-valid-password-123\n",
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(proc_ok.returncode, 0, msg=proc_ok.stderr)
+
+        conn = sqlite3.connect(db_path)
+        pw_row = conn.execute(
+            "SELECT value_json FROM system_settings WHERE key = 'admin_passphrase'"
+        ).fetchone()
+        ver_row = conn.execute(
+            "SELECT value_json FROM system_settings WHERE key = 'session_version'"
+        ).fetchone()
+        audit_row = conn.execute(
+            "SELECT action FROM audit_events WHERE action = 'auth.password_reset_cli'"
+        ).fetchone()
+        conn.close()
+
+        self.assertIsNotNone(pw_row)
+        self.assertIsNotNone(ver_row)
+        self.assertIsNotNone(audit_row)
+        self.assertEqual(json.loads(ver_row[0])["version"], 2)
+
+    def test_validate_build_args_and_auto_dockerfile_arg_injection(self) -> None:
+        # Allowed public build-time vars pass validation
+        validated = rb.validate_build_args(
+            {
+                "NEXT_PUBLIC_SUPABASE_URL": "https://demo.supabase.co",
+                "NEXT_PUBLIC_SUPABASE_ANON_KEY": "anon-key-123",
+                "VITE_API_URL": "https://api.example.com",
+            }
+        )
+        self.assertEqual(
+            validated,
+            {
+                "NEXT_PUBLIC_SUPABASE_URL": "https://demo.supabase.co",
+                "NEXT_PUBLIC_SUPABASE_ANON_KEY": "anon-key-123",
+                "VITE_API_URL": "https://api.example.com",
+            },
+        )
+
+        # Server secrets and forbidden keys are strictly rejected
+        for bad_args in (
+            {"SUPABASE_SERVICE_ROLE_KEY": "secret"},
+            {"DATABASE_URL": "postgres://secret"},
+            {"VPSAGENT_TOKEN": "secret"},
+            {"NEXT_PUBLIC_BAD": "line1\nline2"},
+        ):
+            with self.assertRaises(rb.BridgeRequestError):
+                rb.validate_build_args(bad_args)
+
+        # Auto-detected Next.js and Vite Dockerfiles declare ARG lines before RUN build
+        with tempfile.TemporaryDirectory() as tmp:
+            next_dir = os.path.join(tmp, "next-app")
+            os.makedirs(next_dir)
+            with open(os.path.join(next_dir, "package.json"), "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "name": "next-app",
+                        "dependencies": {"next": "15.0.0", "react": "19.0.0"},
+                        "scripts": {"build": "next build"},
+                    },
+                    fh,
+                )
+            next_info = rb._inspect_cloned_repo(
+                next_dir,
+                "https://github.com/acme/next-app",
+                "main",
+                "abc123",
+                "auto",
+                build_arg_keys=["NEXT_PUBLIC_SUPABASE_URL", "NEXT_PUBLIC_SUPABASE_ANON_KEY"],
+            )
+            df = next_info["generatedDockerfile"]
+            self.assertIn("ARG NEXT_PUBLIC_SUPABASE_ANON_KEY\n", df)
+            self.assertIn("ARG NEXT_PUBLIC_SUPABASE_URL\n", df)
+            self.assertLess(
+                df.index("ARG NEXT_PUBLIC_SUPABASE_URL"),
+                df.index("RUN npm run build"),
+            )
+
+            vite_dir = os.path.join(tmp, "vite-app")
+            os.makedirs(vite_dir)
+            with open(os.path.join(vite_dir, "package.json"), "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "name": "vite-app",
+                        "devDependencies": {"vite": "6.0.0"},
+                        "scripts": {"build": "vite build"},
+                    },
+                    fh,
+                )
+            vite_info = rb._inspect_cloned_repo(
+                vite_dir,
+                "https://github.com/acme/vite-app",
+                "main",
+                "def456",
+                "auto",
+                build_arg_keys=["VITE_API_URL"],
+            )
+            vite_df = vite_info["generatedDockerfile"]
+            self.assertIn("ARG VITE_API_URL\n", vite_df)
+            self.assertLess(
+                vite_df.index("ARG VITE_API_URL"),
+                vite_df.index("RUN npm run build"),
+            )
+
+    def test_file_scope_restrictions_and_symlink_realpath_enforcement(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vpsagent-file-scope-") as tmp:
+            apps_root = os.path.join(tmp, "apps")
+            extra_root = os.path.join(tmp, "srv")
+            caddy_dir = os.path.join(tmp, "caddy")
+            os.makedirs(os.path.join(apps_root, "app-a"), exist_ok=True)
+            os.makedirs(os.path.join(apps_root, "app-b"), exist_ok=True)
+            os.makedirs(extra_root, exist_ok=True)
+            os.makedirs(caddy_dir, exist_ok=True)
+
+            Path(os.path.join(apps_root, "app-a", "ok.txt")).write_text(
+                "app-a content\n", encoding="utf-8"
+            )
+            Path(os.path.join(apps_root, "app-b", "data.db")).write_text(
+                "app-b private data\n", encoding="utf-8"
+            )
+            Path(os.path.join(extra_root, "host.txt")).write_text(
+                "host srv data\n", encoding="utf-8"
+            )
+            # Symlink inside app-a pointing to app-b and to extra_root
+            symlink_to_b = os.path.join(apps_root, "app-a", "escape-b")
+            os.symlink(os.path.join(apps_root, "app-b", "data.db"), symlink_to_b)
+            symlink_to_srv = os.path.join(apps_root, "app-a", "escape-srv")
+            os.symlink(os.path.join(extra_root, "host.txt"), symlink_to_srv)
+            symlink_dir_to_b = os.path.join(apps_root, "app-a", "dir-b")
+            os.symlink(os.path.join(apps_root, "app-b"), symlink_dir_to_b)
+
+            svc = rb.RuntimeService(
+                apps_root=apps_root,
+                caddy_apps_dir=caddy_dir,
+                caddy_container="vpsagent-caddy",
+                runtime_token="secret-token-for-unit-test-1234",
+                allowed_file_roots=[apps_root, extra_root],
+            )
+
+            # restrictToSlugs allows own file and directory
+            res = svc.read_file(
+                {
+                    "path": os.path.join(apps_root, "app-a", "ok.txt"),
+                    "restrictToSlugs": ["app-a"],
+                }
+            )
+            self.assertIn("app-a content", res["content"])
+            listed = svc.list_files(
+                {
+                    "path": os.path.join(apps_root, "app-a"),
+                    "restrictToSlugs": ["app-a"],
+                }
+            )
+            self.assertEqual(listed["path"], os.path.join(apps_root, "app-a"))
+
+            # restrictToSlugs blocks other app, host root, and symlink escapes
+            for bad_path in (
+                os.path.join(apps_root, "app-b", "data.db"),
+                os.path.join(extra_root, "host.txt"),
+                symlink_to_b,
+                symlink_to_srv,
+            ):
+                with self.assertRaises(rb.BridgeRequestError) as ctx:
+                    svc.read_file({"path": bad_path, "restrictToSlugs": ["app-a"]})
+                self.assertEqual(ctx.exception.status_code, 403)
+
+            with self.assertRaises(rb.BridgeRequestError) as ctx:
+                svc.list_files({"path": symlink_dir_to_b, "restrictToSlugs": ["app-a"]})
+            self.assertEqual(ctx.exception.status_code, 403)
+
+            # restrictToAppsRoot allows apps_root but blocks extra_root and symlink into extra_root
+            ok_any_app = svc.read_file(
+                {
+                    "path": os.path.join(apps_root, "app-b", "data.db"),
+                    "restrictToAppsRoot": True,
+                }
+            )
+            self.assertIn("app-b private data", ok_any_app["content"])
+
+            for bad_path in (os.path.join(extra_root, "host.txt"), symlink_to_srv):
+                with self.assertRaises(rb.BridgeRequestError) as ctx:
+                    svc.read_file({"path": bad_path, "restrictToAppsRoot": True})
+                self.assertEqual(ctx.exception.status_code, 403)
+
+    def test_manage_service_protects_critical_services_from_stop_and_disable(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vpsagent-svc-protect-") as tmp:
+            svc = rb.RuntimeService(
+                apps_root=os.path.join(tmp, "apps"),
+                caddy_apps_dir=os.path.join(tmp, "caddy"),
+                caddy_container="vpsagent-caddy",
+                runtime_token="secret-token-for-unit-test-1234",
+                enable_host_admin=True,
+            )
+            ran_cmds: list[list[str]] = []
+
+            def fake_run_cmd(cmd, **_kwargs):
+                ran_cmds.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout="active\n", stderr="")
+
+            svc._run_cmd = fake_run_cmd  # type: ignore[method-assign]
+
+            protected = [
+                "ssh",
+                "SSH.service",
+                "ssh.socket",
+                "sshd",
+                "sshd.service",
+                "sshd.socket",
+                "docker",
+                "DOCKER.SERVICE",
+                "docker.socket",
+                "containerd",
+                "containerd.service",
+                "tailscaled",
+                "ufw",
+                "systemd-journald",
+                "systemd-journald.socket",
+                "systemd-networkd",
+                "systemd-networkd.socket",
+                "systemd-resolved",
+                "networking",
+                "vpsagent-runtime",
+                "vpsagent-runtime.service",
+            ]
+            for unit in protected:
+                for action in ("stop", "disable"):
+                    with self.assertRaises(rb.BridgeRequestError) as ctx:
+                        svc.manage_service({"service": unit, "action": action})
+                    self.assertEqual(ctx.exception.status_code, 403)
+            self.assertEqual(ran_cmds, [])
+
+            # restart, reload, and status stay allowed on protected services
+            for action in ("restart", "reload", "status"):
+                res = svc.manage_service({"service": "ssh.service", "action": action})
+                self.assertTrue(res["ok"])
+            # stopping a non-protected service stays allowed
+            res_nginx = svc.manage_service({"service": "nginx.service", "action": "stop"})
+            self.assertTrue(res_nginx["ok"])
+
+    def test_redact_secrets_closes_db_stripe_aws_webhook_and_jwt_gaps(self) -> None:
+        samples = [
+            (
+                "DATABASE_URL=postgresql://appuser:fakeDbPass123@postgres:5432/appdb",
+                "fakeDbPass123",
+                "postgresql://appuser:[REDACTED]@postgres:5432/appdb",
+            ),
+            (
+                "REDIS_URL=redis://:fakeRedisPass99@redis:6379/0",
+                "fakeRedisPass99",
+                "redis://:[REDACTED]@redis:6379/0",
+            ),
+            (
+                "mongodb+srv://mongo:fakeMongoSecret88@cluster.example.net/db",
+                "fakeMongoSecret88",
+                "mongodb+srv://mongo:[REDACTED]@cluster.example.net/db",
+            ),
+            (
+                "sk_live_FakeStripeKey1234567890 sk_test_FakeStripeTest123456 rk_live_FakeRestricted123456",
+                "FakeStripeKey1234567890",
+                "[REDACTED]",
+            ),
+            (
+                "AKIAIOSFODNN7EXAMPLE ASIAIOSFODNN7EXAMPLE",
+                "AKIAIOSFODNN7EXAMPLE",
+                "[REDACTED]",
+            ),
+            (
+                "https://hooks.slack.com/services/T00000000/B00000000/FakeSlackToken123456789",
+                "FakeSlackToken123456789",
+                "https://hooks.slack.com/services/[REDACTED]",
+            ),
+            (
+                "https://discord.com/api/webhooks/123456789012345678/FakeDiscordWebhookToken_abc123",
+                "FakeDiscordWebhookToken_abc123",
+                "https://discord.com/api/webhooks/[REDACTED]",
+            ),
+            (
+                "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.FakeJwtSignature123456789",
+                "FakeJwtSignature123456789",
+                "[REDACTED]",
+            ),
+        ]
+        for raw, leaked, expected_contains in samples:
+            out = rb.redact_secrets(raw)
+            self.assertNotIn(leaked, out)
+            self.assertIn(expected_contains, out)
+
+        stripe_out = rb.redact_secrets(samples[3][0])
+        self.assertNotIn("FakeStripeTest123456", stripe_out)
+        self.assertNotIn("FakeRestricted123456", stripe_out)
+        aws_out = rb.redact_secrets(samples[4][0])
+        self.assertNotIn("ASIAIOSFODNN7EXAMPLE", aws_out)
+
+    def test_host_admin_disabled_by_default_blocks_all_five_actions_and_keeps_readonly_working(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory(prefix="vpsagent-host-admin-off-") as tmp:
+            apps_root = os.path.join(tmp, "apps")
+            caddy_dir = os.path.join(tmp, "caddy", "apps.d")
+            blog_dir = os.path.join(apps_root, "blog")
+            os.makedirs(blog_dir, exist_ok=True)
+            os.makedirs(caddy_dir, exist_ok=True)
+            existing_file = os.path.join(blog_dir, "hello.txt")
+            Path(existing_file).write_text("safe content\n", encoding="utf-8")
+
+            token = "host-admin-off-test-token-123456"
+            svc = rb.RuntimeService(
+                apps_root=apps_root,
+                caddy_apps_dir=caddy_dir,
+                caddy_container="vpsagent-caddy",
+                runtime_token=token,
+                allowed_file_roots=[apps_root],
+            )
+            self.assertFalse(svc.enable_host_admin)
+
+            ran_cmds: list[list[str]] = []
+
+            def fake_run_cmd(cmd, **_kwargs):
+                ran_cmds.append(cmd)
+                if cmd[:2] == ["systemctl", "list-units"]:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout="nginx.service loaded active running A high performance web server\n",
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(cmd, 0, stdout="active\n", stderr="")
+
+            def fake_run_docker(args, **_kwargs):
+                ran_cmds.append(["docker", *args])
+                return subprocess.CompletedProcess(["docker", *args], 0, stdout="Total reclaimed space: 0B\n", stderr="")
+
+            svc._run_cmd = fake_run_cmd  # type: ignore[method-assign]
+            svc._run_docker = fake_run_docker  # type: ignore[method-assign]
+
+            handler_cls = rb.make_handler(svc)
+            server = rb.ThreadingTcpHttpServer(("127.0.0.1", 0), handler_cls)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def req(method: str, path: str, body: dict | None = None):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    headers = {"X-VPSAgent-Runtime-Token": token}
+                    payload = None
+                    if body is not None:
+                        payload = json.dumps(body).encode("utf-8")
+                        headers["Content-Type"] = "application/json"
+                        headers["Content-Length"] = str(len(payload))
+                    conn.request(method, path, body=payload, headers=headers)
+                    resp = conn.getresponse()
+                    raw = resp.read().decode("utf-8")
+                    conn.close()
+                    return resp.status, json.loads(raw)
+
+                # /health reports hostAdminEnabled: False
+                st_health, health_body = req("GET", "/health")
+                self.assertEqual(st_health, 200)
+                self.assertEqual(health_body["ok"], True)
+                self.assertIs(health_body["hostAdminEnabled"], False)
+
+                # All 5 host-admin actions return 403 with plain-English instructions
+                blocked_calls = [
+                    ("/v1/host/exec", {"command": "echo should-not-run"}),
+                    (
+                        "/v1/host/files/write",
+                        {"path": os.path.join(blog_dir, "new.txt"), "content": "nope"},
+                    ),
+                    ("/v1/host/files/delete", {"path": existing_file}),
+                    ("/v1/host/services/manage", {"service": "nginx", "action": "restart"}),
+                    ("/v1/host/services/manage", {"service": "nginx", "action": "stop"}),
+                    ("/v1/host/services/manage", {"service": "nginx", "action": "start"}),
+                    ("/v1/host/services/manage", {"service": "nginx", "action": "reload"}),
+                    ("/v1/host/services/manage", {"service": "nginx", "action": "enable"}),
+                    ("/v1/host/services/manage", {"service": "nginx", "action": "disable"}),
+                    ("/v1/host/docker/cleanup", {"pruneImages": True}),
+                ]
+                for route, payload in blocked_calls:
+                    status, data = req("POST", route, payload)
+                    self.assertEqual(status, 403, msg=f"expected 403 for {route} {payload}")
+                    self.assertIn("Host administration is turned off", data["error"])
+                    self.assertIn("--enable-host-admin", data["error"])
+                    self.assertIn("VPSAGENT_ENABLE_HOST_ADMIN=true", data["error"])
+
+                # No side effects happened
+                self.assertFalse(os.path.exists(os.path.join(blog_dir, "new.txt")))
+                self.assertTrue(os.path.exists(existing_file))
+                self.assertEqual(ran_cmds, [])
+
+                # Read-only host endpoints KEEP WORKING while host admin is off
+                st_stats, _ = req("GET", "/v1/host/stats")
+                self.assertEqual(st_stats, 200)
+
+                st_list, list_data = req("POST", "/v1/host/files/list", {"path": blog_dir})
+                self.assertEqual(st_list, 200)
+                self.assertEqual([e["name"] for e in list_data["entries"]], ["hello.txt"])
+
+                st_read, read_data = req("POST", "/v1/host/files/read", {"path": existing_file})
+                self.assertEqual(st_read, 200)
+                self.assertIn("safe content", read_data["content"])
+
+                st_svcs, svcs_data = req("POST", "/v1/host/services/list", {})
+                self.assertEqual(st_svcs, 200)
+                self.assertEqual(svcs_data["services"][0]["name"], "nginx.service")
+
+                st_status, status_data = req(
+                    "POST",
+                    "/v1/host/services/manage",
+                    {"service": "nginx", "action": "status"},
+                )
+                self.assertEqual(st_status, 200)
+                self.assertTrue(status_data["ok"])
+                self.assertEqual(status_data["action"], "status")
+            finally:
+                server.shutdown()
+                server.server_close()
+
+        # Verify CLI / env parsing for --enable-host-admin and VPSAGENT_ENABLE_HOST_ADMIN
+        old_env = os.environ.get("VPSAGENT_ENABLE_HOST_ADMIN")
+        try:
+            os.environ.pop("VPSAGENT_ENABLE_HOST_ADMIN", None)
+            self.assertFalse(rb.parse_args([]).enable_host_admin)
+            self.assertTrue(rb.parse_args(["--enable-host-admin"]).enable_host_admin)
+
+            for falsy in ("", "false", "0", "no", "maybe"):
+                os.environ["VPSAGENT_ENABLE_HOST_ADMIN"] = falsy
+                self.assertFalse(rb.parse_args([]).enable_host_admin)
+
+            for truthy in ("true", "TRUE", "1", "yes"):
+                os.environ["VPSAGENT_ENABLE_HOST_ADMIN"] = truthy
+                self.assertTrue(rb.parse_args([]).enable_host_admin)
+                self.assertFalse(
+                    rb.parse_args(["--no-enable-host-admin"]).enable_host_admin
+                )
+        finally:
+            if old_env is None:
+                os.environ.pop("VPSAGENT_ENABLE_HOST_ADMIN", None)
+            else:
+                os.environ["VPSAGENT_ENABLE_HOST_ADMIN"] = old_env
+
+    def test_app_directory_symlink_alias_and_cli_set_host_admin(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vpsagent-alias-cli-") as tmp:
+            apps_root = os.path.join(tmp, "apps")
+            caddy_dir = os.path.join(tmp, "caddy", "apps.d")
+            billing_dir = os.path.join(apps_root, "billing")
+            os.makedirs(os.path.join(billing_dir, "data"), exist_ok=True)
+            os.makedirs(caddy_dir, exist_ok=True)
+            billing_file = os.path.join(billing_dir, "data", "customers.csv")
+            Path(billing_file).write_text("alice@billing.example,4242\n", encoding="utf-8")
+
+            # Make apps/blog a symlink alias pointing directly to apps/billing
+            blog_alias = os.path.join(apps_root, "blog")
+            os.symlink(billing_dir, blog_alias)
+
+            svc = rb.RuntimeService(
+                apps_root=apps_root,
+                caddy_apps_dir=caddy_dir,
+                caddy_container="vpsagent-caddy",
+                runtime_token="alias-test-runtime-token-123456",
+                allowed_file_roots=[apps_root],
+            )
+            with self.assertRaises(rb.BridgeRequestError) as cm_read:
+                svc.read_file(
+                    {
+                        "path": os.path.join(blog_alias, "data", "customers.csv"),
+                        "restrictToSlugs": ["blog"],
+                    }
+                )
+            self.assertEqual(cm_read.exception.status_code, 403)
+
+            with self.assertRaises(rb.BridgeRequestError) as cm_list:
+                svc.list_files(
+                    {
+                        "path": os.path.join(blog_alias, "data"),
+                        "restrictToSlugs": ["blog"],
+                    }
+                )
+            self.assertEqual(cm_list.exception.status_code, 403)
+
+            # Verify CLI --set-host-admin on / off atomically updates .env with mode 0600 and refuses symlinks
+            env_file = os.path.join(tmp, ".env")
+            Path(env_file).write_text(
+                "VPSAGENT_RUNTIME_TOKEN=fake_token_keep_me\nVPSAGENT_ENABLE_HOST_ADMIN=false\n",
+                encoding="utf-8",
+            )
+            os.chmod(env_file, 0o600)
+
+            rc_on = rb.main(["--set-host-admin", "on", "--env-file", env_file])
+            self.assertEqual(rc_on, 0)
+            self.assertEqual(stat.S_IMODE(os.stat(env_file).st_mode), 0o600)
+            env_text_on = Path(env_file).read_text(encoding="utf-8")
+            self.assertIn("VPSAGENT_ENABLE_HOST_ADMIN=true\n", env_text_on)
+            self.assertIn("VPSAGENT_RUNTIME_TOKEN=fake_token_keep_me\n", env_text_on)
+
+            rc_off = rb.main(["--set-host-admin", "off", "--env-file", env_file])
+            self.assertEqual(rc_off, 0)
+            self.assertIn(
+                "VPSAGENT_ENABLE_HOST_ADMIN=false\n",
+                Path(env_file).read_text(encoding="utf-8"),
+            )
+
+            env_link = os.path.join(tmp, ".env.link")
+            os.symlink(env_file, env_link)
+            rc_link = rb.main(["--set-host-admin", "on", "--env-file", env_link])
+            self.assertEqual(rc_link, 1)
+
+    def test_fifo_nonblocking_and_narrow_file_allowlist(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vpsagent-fifo-narrow-") as tmp:
+            apps_root = os.path.join(tmp, "apps")
+            caddy_dir = os.path.join(tmp, "caddy", "apps.d")
+            blog_public = os.path.join(apps_root, "blog", "public")
+            blog_private = os.path.join(apps_root, "blog", "private.txt")
+            outside_file = os.path.join(tmp, "outside.txt")
+            os.makedirs(blog_public, exist_ok=True)
+            os.makedirs(caddy_dir, exist_ok=True)
+            index_file = os.path.join(blog_public, "index.html")
+            Path(index_file).write_text("<h1>hello</h1>\n", encoding="utf-8")
+            Path(blog_private).write_text("private\n", encoding="utf-8")
+            Path(outside_file).write_text("outside\n", encoding="utf-8")
+
+            # Create a named pipe (FIFO) with no writer inside blog/public
+            fifo_path = os.path.join(blog_public, "stall.pipe")
+            os.mkfifo(fifo_path)
+
+            # Configure an allowlist narrower than the app folder itself
+            svc = rb.RuntimeService(
+                apps_root=apps_root,
+                caddy_apps_dir=caddy_dir,
+                caddy_container="vpsagent-caddy",
+                runtime_token="fifo-narrow-runtime-token-123456",
+                allowed_file_roots=[blog_public],
+            )
+
+            # Reading a named pipe must fail fast with 400 rather than blocking
+            t0 = time.monotonic()
+            with self.assertRaises(rb.BridgeRequestError) as cm_fifo:
+                svc.read_file({"path": fifo_path, "restrictToSlugs": ["blog"]})
+            elapsed = time.monotonic() - t0
+            self.assertEqual(cm_fifo.exception.status_code, 400)
+            self.assertLess(elapsed, 2.0)
+
+            # Scoped list_files and read_file inside the narrower allowlist succeed
+            listed = svc.list_files({"path": blog_public, "restrictToSlugs": ["blog"]})
+            names = [entry["name"] for entry in listed["entries"]]
+            self.assertIn("index.html", names)
+
+            read_slug = svc.read_file(
+                {"path": index_file, "restrictToSlugs": ["blog"]}
+            )
+            self.assertEqual(read_slug["content"], "<h1>hello</h1>")
+
+            read_apps = svc.read_file(
+                {"path": index_file, "restrictToAppsRoot": True}
+            )
+            self.assertEqual(read_apps["content"], "<h1>hello</h1>")
+
+            # Files inside blog but outside the narrower host allowlist stay blocked
+            with self.assertRaises(rb.BridgeRequestError) as cm_priv:
+                svc.read_file({"path": blog_private, "restrictToSlugs": ["blog"]})
+            self.assertEqual(cm_priv.exception.status_code, 403)
+
+            # Symlinks inside blog/public escaping outside stay blocked
+            escape_link = os.path.join(blog_public, "escape.txt")
+            os.symlink(outside_file, escape_link)
+            with self.assertRaises(rb.BridgeRequestError) as cm_esc:
+                svc.read_file({"path": escape_link, "restrictToSlugs": ["blog"]})
+            self.assertEqual(cm_esc.exception.status_code, 403)
+
+            # Nested allowlist inside a protected directory (.env.d) must still be blocked
+            srv_root = os.path.join(tmp, "srv")
+            nested_protected = os.path.join(srv_root, ".env.d", "public")
+            os.makedirs(nested_protected, exist_ok=True)
+            nested_file = os.path.join(nested_protected, "notes.txt")
+            Path(nested_file).write_text("hidden\n", encoding="utf-8")
+
+            svc_nested = rb.RuntimeService(
+                apps_root=apps_root,
+                caddy_apps_dir=caddy_dir,
+                caddy_container="vpsagent-caddy",
+                runtime_token="nested-protected-token-123456",
+                allowed_file_roots=[srv_root, nested_protected],
+            )
+            with self.assertRaises(rb.BridgeRequestError) as cm_nested_read:
+                svc_nested.read_file({"path": nested_file})
+            self.assertEqual(cm_nested_read.exception.status_code, 403)
+
+            with self.assertRaises(rb.BridgeRequestError) as cm_nested_list:
+                svc_nested.list_files({"path": nested_protected})
+            self.assertEqual(cm_nested_list.exception.status_code, 403)
+
+
+class HostPerformanceTelemetryTests(unittest.TestCase):
+    def test_proc_parsers_and_cpu_breakdown(self) -> None:
+        s1 = rb.parse_proc_stat_cpu("cpu  100 10 50 700 40 5 5 90 0 0\ncpu0 50 5 25 350 20 2 3 45 0 0\n")
+        s2 = rb.parse_proc_stat_cpu("cpu  150 15 70 720 60 5 5 110 0 0\n")
+        self.assertIsNotNone(s1)
+        self.assertIsNotNone(s2)
+        res = rb.compute_cpu_breakdown(s1, s2)
+        self.assertIsNotNone(res)
+        busy_pct, breakdown = res
+        # d_user=55, d_sys=20, d_iowait=20, d_steal=20, d_idle=20 -> total=135
+        self.assertGreater(busy_pct, 80.0)
+        self.assertAlmostEqual(breakdown["stealPercent"], round((20 / 135) * 100, 1))
+        self.assertAlmostEqual(breakdown["iowaitPercent"], round((20 / 135) * 100, 1))
+
+        diskstats = (
+            "   7       0 loop0 100 0 800 0 0 0 0 0 0 0 0\n"
+            " 252       0 vda 100 0 2000 0 50 0 4000 0 0 0 0\n"
+            " 252       1 vda1 100 0 2000 0 50 0 4000 0 0 0 0\n"
+        )
+        r_bytes, w_bytes = rb.parse_proc_diskstats(diskstats)
+        self.assertEqual(r_bytes, 2000 * 512)
+        self.assertEqual(w_bytes, 4000 * 512)
+
+        netdev = (
+            "Inter-|   Receive                                                |  Transmit\n"
+            " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets\n"
+            "    lo: 999999 10 0 0 0 0 0 0 999999 10\n"
+            "docker0: 555555 10 0 0 0 0 0 0 555555 10\n"
+            "veth1234: 444444 10 0 0 0 0 0 0 444444 10\n"
+            "tailscale0: 333333 10 0 0 0 0 0 0 333333 10\n"
+            "   wg0: 222222 10 0 0 0 0 0 0 222222 10\n"
+            "  eth0: 102400 100 0 0 0 0 0 0 204800 120\n"
+        )
+        rx_b, tx_b = rb.parse_proc_net_dev(netdev)
+        self.assertEqual(rx_b, 102400)
+        self.assertEqual(tx_b, 204800)
+
+        psi = rb.parse_proc_pressure_text(
+            "some avg10=4.25 avg60=2.10 avg300=1.05 total=12345\n"
+            "full avg10=1.50 avg60=0.75 avg300=0.25 total=4567\n"
+        )
+        self.assertEqual(
+            psi,
+            {
+                "someAvg10": 4.25,
+                "someAvg60": 2.1,
+                "someAvg300": 1.05,
+                "fullAvg10": 1.5,
+                "fullAvg60": 0.75,
+                "fullAvg300": 0.25,
+            },
+        )
+
+    def test_docker_stats_and_ps_parsers(self) -> None:
+        stats_json = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "ID": "aaaaaaaaaaaa1111",
+                        "Name": "vpsagent-blog-app-1",
+                        "CPUPerc": "42.5%",
+                        "MemUsage": "450MiB / 512MiB",
+                        "MemPerc": "87.89%",
+                        "NetIO": "12.5MB / 3.2MB",
+                        "BlockIO": "100MB / 50MB",
+                        "PIDs": "18",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "ID": "bbbbbbbbbbbb2222",
+                        "Name": "vpsagent-blog-postgres-1",
+                        "CPUPerc": "8.1%",
+                        "MemUsage": "256MiB / 1GiB",
+                        "MemPerc": "25.0%",
+                        "NetIO": "1MB / 2MB",
+                        "BlockIO": "20MB / 40MB",
+                        "PIDs": "9",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "ID": "cccccccccccc3333",
+                        "Name": "vpsagent-api",
+                        "CPUPerc": "3.0%",
+                        "MemUsage": "120MiB / 512MiB",
+                        "MemPerc": "23.4%",
+                        "NetIO": "5MB / 5MB",
+                        "BlockIO": "0B / 0B",
+                        "PIDs": "12",
+                    }
+                ),
+            ]
+        )
+        meta = {
+            "aaaaaaaaaaaa": ("vpsagent-blog", "app"),
+            "bbbbbbbbbbbb": ("vpsagent-blog", "postgres"),
+            "cccccccccccc": ("vpsagent-core", "api"),
+        }
+        rows = rb.parse_docker_stats_output(stats_json, meta)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0]["appSlug"], "blog")
+        self.assertEqual(rows[0]["role"], "app")
+        self.assertEqual(rows[0]["cpuPercent"], 42.5)
+        self.assertEqual(rows[0]["memoryUsedMb"], 450.0)
+        self.assertEqual(rows[0]["memoryLimitMb"], 512.0)
+        self.assertEqual(rows[1]["appSlug"], "blog")
+        self.assertEqual(rows[1]["role"], "companion")
+        self.assertIsNone(rows[2]["appSlug"])
+        self.assertEqual(rows[2]["role"], "core")
+
+        # Unmanaged container spoofed with a vpsagent-* name MUST NOT be mapped to an appSlug
+        self.assertEqual(
+            rb.classify_container_role("vpsagent-blog-app-1", "", ""),
+            (None, "other"),
+        )
+        self.assertEqual(
+            rb.classify_container_role(
+                "vpsagent-unmanaged-app-1",
+                "vpsagent-unmanaged",
+                "app",
+                managed_slugs={"blog"},
+            ),
+            (None, "other"),
+        )
+
+        # Interval /proc/<pid>/stat CPU deltas match by (pid, starttime) and catch live spikes
+        parsed_stat = rb.parse_proc_pid_stat(
+            "101 (node (worker)) R 1 1 1 0 -1 0 0 0 0 0 250 50 0 0 20 0 1 0 99999 0 65536 0"
+        )
+        self.assertIsNotNone(parsed_stat)
+        self.assertEqual(parsed_stat[0], 101)
+        self.assertEqual(parsed_stat[1], "node (worker)")
+        self.assertEqual(parsed_stat[3], 300)
+        self.assertEqual(parsed_stat[4], 99999)
+        self.assertEqual(parsed_stat[5], 65536)
+
+        prev_snap = {
+            (101, 1000): ("worker-spike", "R", 500, 10000),
+            (202, 2000): ("idle-heavy", "S", 90000, 20000),
+            (303, 3000): ("reused-old", "S", 5000, 1000),
+        }
+        curr_snap = {
+            # Spiked by 90 ticks in 1.0s (= 90% CPU) despite tiny lifetime total
+            (101, 1000): ("worker-spike", "R", 590, 10000),
+            # No new ticks in interval (= 0% CPU) despite huge lifetime total
+            (202, 2000): ("idle-heavy", "S", 90000, 20000),
+            # Different starttime for PID 303 -> must not subtract old PID's ticks
+            (303, 9999): ("reused-new", "S", 10, 1000),
+        }
+        procs = rb.compute_process_cpu_deltas(
+            prev_snap,
+            curr_snap,
+            1.0,
+            clk_tck=100.0,
+            page_size=4096,
+            mem_total_kb=8 * 1024 * 1024,
+            limit=10,
+        )
+        self.assertEqual(procs[0]["name"], "worker-spike")
+        self.assertEqual(procs[0]["cpuPercent"], 90.0)
+        reused = next(p for p in procs if p["pid"] == 303)
+        self.assertEqual(reused["cpuPercent"], 0.0)
+
+    def test_host_performance_method_and_caching(self) -> None:
+        from unittest import mock
+
+        calls: list[list[str]] = []
+
+        def fake_run_cmd(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if len(cmd) >= 2 and cmd[1] == "ps":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout="aaa111222333\tvpsagent-demo-app-1\tvpsagent-demo\tapp\n",
+                    stderr="",
+                )
+            if len(cmd) >= 2 and cmd[1] == "stats":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ID": "aaa111222333",
+                            "Name": "vpsagent-demo-app-1",
+                            "CPUPerc": "15.2%",
+                            "MemUsage": "128MiB / 512MiB",
+                            "MemPerc": "25.0%",
+                            "NetIO": "2MB / 1MB",
+                            "BlockIO": "4MB / 2MB",
+                            "PIDs": "7",
+                        }
+                    )
+                    + "\n",
+                    stderr="",
+                )
+            if cmd[0] == "ps":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout="  123 node 14.5 3.2 262144 Sl\n",
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            apps_root = os.path.join(tmp, "apps")
+            demo_dir = os.path.join(apps_root, "demo")
+            os.makedirs(demo_dir, exist_ok=True)
+            Path(os.path.join(demo_dir, "docker-compose.yml")).write_text(
+                "services:\n  app:\n    image: nginx:alpine\n", encoding="utf-8"
+            )
+            svc = rb.RuntimeService(
+                apps_root=apps_root,
+                caddy_apps_dir=os.path.join(tmp, "caddy"),
+                caddy_container="vpsagent-caddy",
+                runtime_token="perf-test-token-123456",
+            )
+            with mock.patch.object(svc, "_run_cmd", side_effect=fake_run_cmd):
+                first = svc.host_performance()
+                self.assertTrue(first["dockerStatsAvailable"])
+                self.assertEqual(len(first["containers"]), 1)
+                self.assertEqual(first["containers"][0]["appSlug"], "demo")
+                self.assertGreaterEqual(len(first["topProcesses"]), 1)
+                self.assertIn("loadAverage5m", first["metrics"])
+                self.assertIn("swapTotalMb", first["metrics"])
+
+                # Second call within TTL hits cache without re-invoking docker/ps
+                call_count_after_first = len(calls)
+                second = svc.host_performance()
+                self.assertEqual(len(calls), call_count_after_first)
+                self.assertEqual(second["collectedAt"], first["collectedAt"])
+
+    def test_per_stream_baselines_and_non_utf8_proc_stat(self) -> None:
+        collector = rb.HostTelemetryCollector(cold_sample_sleep_s=0.0)
+        # First tick: CPU succeeds, disk & net fail -> must NOT lock disk/net at zero forever
+        collector._apply_counters_locked((10, 5, 0, 0, 85, 100), None, None, 100.0)
+        # Second tick at t=110s: disk & net succeed for the first time -> initializes baselines
+        collector._apply_counters_locked(
+            (20, 10, 0, 0, 170, 200), (102400, 204800), (51200, 102400), 110.0
+        )
+        # Third tick at t=120s: disk read fails temporarily while CPU/net succeed
+        collector._apply_counters_locked(
+            (30, 15, 0, 0, 255, 300), None, (153600, 204800), 120.0
+        )
+        # Fourth tick at t=130s (20s since disk baseline at t=110s!): +204800 bytes read -> 200 KB / 20s = 10.0 KB/s
+        collector._apply_counters_locked(
+            (40, 20, 0, 0, 340, 400),
+            (102400 + 204800, 204800),
+            (256000, 307200),
+            130.0,
+        )
+        self.assertAlmostEqual(collector._last_io["diskReadKbPerSec"], 10.0, places=1)
+        self.assertAlmostEqual(collector._last_io["netRxKbPerSec"], 10.0, places=1)
+
+        # Truncated non-UTF-8 bytes in /proc/<pid>/stat must decode with replacement instead of crashing
+        raw_stat = b"4242 (bad\xffname) R 1 1 1 0 -1 0 0 0 0 0 120 30 0 0 20 0 1 0 55555 0 2048 0\n"
+        decoded = raw_stat.decode("utf-8", errors="replace")
+        parsed = rb.parse_proc_pid_stat(decoded)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed[0], 4242)
+        self.assertEqual(parsed[3], 150)
 
 
 if __name__ == "__main__":

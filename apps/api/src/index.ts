@@ -12,6 +12,8 @@ export * from "./auth.js";
 export * from "./executor.js";
 export * from "./github.js";
 export * from "./mcp-gateway.js";
+export * from "./notifications.js";
+export * from "./telemetry.js";
 
 function startServerFromEnv(): void {
   const port = Number.parseInt(process.env.PORT ?? "3001", 10);
@@ -23,6 +25,8 @@ function startServerFromEnv(): void {
     process.env.VPSAGENT_DB_PATH?.trim() || "/var/lib/vpsagent/data/registry.db";
   const appsRoot =
     process.env.VPSAGENT_APPS_ROOT?.trim() || "/var/lib/vpsagent/apps";
+  const hostAppsRoot =
+    process.env.VPSAGENT_HOST_APPS_ROOT?.trim() || undefined;
   const encryptionSecret =
     process.env.VPSAGENT_ENCRYPTION_SECRET?.trim() ||
     process.env.VPSAGENT_SESSION_SECRET?.trim() ||
@@ -80,18 +84,35 @@ function startServerFromEnv(): void {
   }
 
   // 1. Primary Caddy-fronted server (strictly requires HTTPS via X-Forwarded-Proto)
-  const { app, sessions, executor, mcpSessions, assetCache, generatedClaimToken } =
-    createVpsAgentApp({
-      store,
-      bridge,
-      appsRoot,
-      sessionSecret,
-      claimToken: process.env.VPSAGENT_CLAIM_TOKEN,
-      webDistDir: process.env.VPSAGENT_WEB_DIST,
-      publicIp: process.env.VPSAGENT_PUBLIC_IP,
-      trustProxy: process.env.VPSAGENT_TRUST_PROXY === "true",
-      isLocalListener: false,
-    });
+  const {
+    app,
+    sessions,
+    executor,
+    mcpSessions,
+    assetCache,
+    notifier,
+    healthAlerter,
+    telemetryCollector,
+    generatedClaimToken,
+  } = createVpsAgentApp({
+    store,
+    bridge,
+    appsRoot,
+    hostAppsRoot,
+    sessionSecret,
+    claimToken: process.env.VPSAGENT_CLAIM_TOKEN,
+    webDistDir: process.env.VPSAGENT_WEB_DIST,
+    publicIp: process.env.VPSAGENT_PUBLIC_IP,
+    trustProxy: process.env.VPSAGENT_TRUST_PROXY === "true",
+    isLocalListener: false,
+  });
+
+  if (process.env.VPSAGENT_ALERT_POLL_MS !== "0") {
+    healthAlerter.start();
+  }
+  if (process.env.VPSAGENT_TELEMETRY_POLL_MS !== "0") {
+    telemetryCollector.start();
+  }
 
   if (generatedClaimToken) {
     console.log(
@@ -110,12 +131,17 @@ function startServerFromEnv(): void {
       store,
       bridge,
       appsRoot,
+      hostAppsRoot,
       sessionSecret,
       claimToken: process.env.VPSAGENT_CLAIM_TOKEN,
       webDistDir: process.env.VPSAGENT_WEB_DIST,
       publicIp: process.env.VPSAGENT_PUBLIC_IP,
       trustProxy: false,
       isLocalListener: true,
+      executor,
+      notifier,
+      healthAlerter,
+      telemetryCollector,
       shared: { sessions, executor, mcpSessions, assetCache },
     });
     serve({ fetch: localApp.fetch, port: localSetupPort }, (info) => {

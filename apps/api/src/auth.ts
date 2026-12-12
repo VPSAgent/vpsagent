@@ -12,6 +12,7 @@ interface SessionPayload {
   sub: "owner";
   iat: number;
   exp: number;
+  ver?: number;
 }
 
 export interface TransportContextOptions {
@@ -251,6 +252,7 @@ export class SessionManager {
   private readonly store: RegistryStore;
   private readonly envClaimTokenHash: string | null;
   private readonly loginFailures = new Map<string, number[]>();
+  private readonly inFlightLogins = new Map<string, number>();
 
   constructor(options: {
     store: RegistryStore;
@@ -309,12 +311,13 @@ export class SessionManager {
     this.store.setSetting(CLAIM_TOKEN_SETTING_KEY, { hash: "" });
   }
 
-  createSessionToken(): string {
+  createSessionToken(versionOverride?: number): string {
     const nowSec = Math.floor(Date.now() / 1000);
     const payload: SessionPayload = {
       sub: "owner",
       iat: nowSec,
       exp: nowSec + SESSION_TTL_SECONDS,
+      ver: versionOverride ?? this.store.getSessionVersion(),
     };
     const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString(
       "base64url",
@@ -345,7 +348,14 @@ export class SessionManager {
       ) as SessionPayload;
       if (parsed.sub !== "owner") return false;
       const nowSec = Math.floor(Date.now() / 1000);
-      return typeof parsed.exp === "number" && parsed.exp > nowSec;
+      if (typeof parsed.exp !== "number" || parsed.exp <= nowSec) {
+        return false;
+      }
+      const currentVer = this.store.getSessionVersion();
+      if (parsed.ver === currentVer) {
+        return true;
+      }
+      return parsed.ver === undefined && currentVer === 1;
     } catch {
       return false;
     }
@@ -403,17 +413,42 @@ export class SessionManager {
 
   checkLoginRateLimit(clientKey: string): boolean {
     const now = Date.now();
+    const inFlight = this.inFlightLogins.get(clientKey) ?? 0;
     const existing = this.loginFailures.get(clientKey);
     if (!existing || existing.length === 0) {
-      return true;
+      return inFlight < MAX_FAILED_LOGINS;
     }
     const recent = existing.filter((ts) => now - ts < LOGIN_WINDOW_MS);
     if (recent.length === 0) {
       this.loginFailures.delete(clientKey);
-      return true;
+      return inFlight < MAX_FAILED_LOGINS;
     }
     this.loginFailures.set(clientKey, recent);
-    return recent.length < MAX_FAILED_LOGINS;
+    return recent.length + inFlight < MAX_FAILED_LOGINS;
+  }
+
+  /**
+   * Reserves an in-flight login slot synchronously before async password hashing so
+   * concurrent requests from the same client cannot bypass MAX_FAILED_LOGINS.
+   */
+  tryAcquireLoginSlot(clientKey: string): boolean {
+    if (!this.checkLoginRateLimit(clientKey)) {
+      return false;
+    }
+    this.inFlightLogins.set(
+      clientKey,
+      (this.inFlightLogins.get(clientKey) ?? 0) + 1,
+    );
+    return true;
+  }
+
+  releaseLoginSlot(clientKey: string): void {
+    const cur = this.inFlightLogins.get(clientKey) ?? 0;
+    if (cur <= 1) {
+      this.inFlightLogins.delete(clientKey);
+    } else {
+      this.inFlightLogins.set(clientKey, cur - 1);
+    }
   }
 
   recordLoginFailure(clientKey: string): void {

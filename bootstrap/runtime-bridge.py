@@ -8,7 +8,8 @@ the core control container — never exposing /var/run/docker.sock to any contai
 
 Exposes a strict, schema-validated allowlist of operations:
   - GET  /health               (unauthenticated liveness check)
-  - GET  /v1/host/stats        (host CPU, RAM, uptime, and disk metrics)
+  - GET  /v1/host/stats        (host CPU, RAM, swap, I/O, PSI pressure, uptime, and disk metrics)
+  - GET  /v1/host/performance  (host stats + per-container Docker stats + top host processes)
   - POST /v1/apps/lifecycle    (start | stop | restart | status)
   - POST /v1/apps/build-git    (DNS-checked HTTPS Git clone + Dockerfile build with timeout)
   - POST /v1/apps/logs         (tail bounded & secret-redacted logs)
@@ -26,6 +27,8 @@ import base64
 from concurrent.futures import ALL_COMPLETED, ThreadPoolExecutor, wait as wait_futures
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import errno
+import getpass
 import hashlib
 import hmac
 import http.client
@@ -43,6 +46,7 @@ import shutil
 import signal
 import socket
 import socketserver
+import sqlite3
 import ssl
 import stat
 import subprocess
@@ -61,12 +65,54 @@ MAX_HOST_CMD_TIMEOUT_S = 180
 DEFAULT_HOST_CMD_TIMEOUT_S = 30
 MAX_READ_FILE_BYTES = 128 * 1024
 MAX_WRITE_FILE_BYTES = 256 * 1024
+MAX_BACKUP_ARCHIVE_BYTES = 100 * 1024 * 1024
+MAX_BACKUP_STAGING_BYTES = 200 * 1024 * 1024
+BACKUP_SECRET_BASENAME_RE = re.compile(
+    r"^(?:\.env(?:\..*)?|runtime\.token|.*\.(?:pem|key|p12|pfx))$", re.IGNORECASE
+)
 
 SERVICE_UNIT_PATTERN = re.compile(r"^[A-Za-z0-9@._-]{1,128}$")
 ALLOWED_SERVICE_ACTIONS = frozenset(
     {"start", "stop", "restart", "reload", "enable", "disable", "status"}
 )
-PROTECTED_SERVICES = frozenset({"vpsagent-runtime", "vpsagent-runtime.service"})
+ENABLE_HOST_ADMIN_CMD_HINT = (
+    "sudo python3 /var/lib/vpsagent/runtime-bridge.py --set-host-admin on && sudo systemctl restart vpsagent-runtime"
+)
+
+
+def parse_bool_env(raw: str | None) -> bool:
+    if not isinstance(raw, str):
+        return False
+    return raw.strip().lower() in ("1", "true", "yes")
+
+
+PROTECTED_SERVICES = frozenset(
+    {
+        "vpsagent-runtime",
+        "ssh",
+        "sshd",
+        "docker",
+        "containerd",
+        "tailscaled",
+        "ufw",
+        "systemd-journald",
+        "systemd-networkd",
+        "systemd-resolved",
+        "networking",
+        "ssh.socket",
+        "sshd.socket",
+        "docker.socket",
+        "systemd-journald.socket",
+        "systemd-networkd.socket",
+    }
+)
+
+
+def is_protected_service(service: str) -> bool:
+    normalized = service.strip().lower()
+    if normalized.endswith(".service"):
+        normalized = normalized[: -len(".service")]
+    return normalized in PROTECTED_SERVICES
 PROTECTED_DELETE_PATHS = frozenset(
     {
         "/",
@@ -222,6 +268,8 @@ ALLOWED_SERVICE_KEYS = frozenset(
         "volumes",
         "cpus",
         "mem_limit",
+        "pids_limit",
+        "logging",
         "cap_drop",
         "security_opt",
         "networks",
@@ -229,6 +277,15 @@ ALLOWED_SERVICE_KEYS = frozenset(
         "depends_on",
     }
 )
+DEFAULT_PIDS_LIMIT = 512
+MIN_PIDS_LIMIT = 16
+MAX_PIDS_LIMIT = 4096
+ALLOWED_LOGGING_DRIVERS = frozenset({"json-file", "local"})
+DEFAULT_LOG_MAX_SIZE = "10m"
+DEFAULT_LOG_MAX_FILE = "3"
+LOG_MAX_SIZE_PATTERN = re.compile(r"^(\d+)([kmKM])$")
+MAX_LOG_SIZE_MB = 100
+MAX_LOG_FILES = 10
 ALLOWED_HEALTHCHECK_KEYS = frozenset(
     {"test", "interval", "timeout", "retries", "start_period"}
 )
@@ -253,11 +310,31 @@ DISALLOWED_ENV_PREFIXES = ("VPSAGENT_", "VPS_OS_", "DOCKER_", "LD_")
 DISALLOWED_ENV_EXACT = frozenset(
     {"PATH", "HOME", "HOSTALIASES", "IFS", "ENV", "BASH_ENV"}
 )
+BUILD_TIME_PUBLIC_ENV_PREFIXES = (
+    "NEXT_PUBLIC_",
+    "VITE_",
+    "PUBLIC_",
+    "NUXT_PUBLIC_",
+    "REACT_APP_",
+    "EXPO_PUBLIC_",
+    "GATSBY_",
+)
+MAX_BUILD_ARGS = 64
+MAX_BUILD_ARGS_BYTES = 16 * 1024
 
 PEM_KEY_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
 )
-URL_CREDS_RE = re.compile(r"\b(https?://)([^:@\s/]+):([^@\s/]+)@", re.IGNORECASE)
+URL_CREDS_RE = re.compile(
+    r"\b([A-Za-z][A-Za-z0-9+.-]*://)([^:@\s/]*):([^@\s/]+)@", re.IGNORECASE
+)
+SLACK_WEBHOOK_RE = re.compile(
+    r"https?://hooks\.slack\.com/services/[A-Za-z0-9_/-]{10,}", re.IGNORECASE
+)
+DISCORD_WEBHOOK_RE = re.compile(
+    r"https?://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]{10,}",
+    re.IGNORECASE,
+)
 AUTH_HEADER_RE = re.compile(
     r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}", re.IGNORECASE
 )
@@ -269,8 +346,11 @@ ENV_OR_YAML_SECRET_RE = re.compile(
     r'\b([A-Za-z0-9_]*(?:key|token|secret|password|passwd|pass|passphrase|credential|auth)[A-Za-z0-9_]*)\s*([:=])\s*(?!\[REDACTED\]@)("[^"]*"|\'[^\']*\'|[^\s,;]+)',
     re.IGNORECASE,
 )
+JWT_RE = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{6,}(?![A-Za-z0-9_-])"
+)
 KNOWN_TOKEN_RE = re.compile(
-    r"\b(sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|vpsmcp_[A-Za-z0-9_-]{16,}|tskey-[a-z]+-[A-Za-z0-9_-]{8,}|\d{6,12}:AA[A-Za-z0-9_-]{25,})\b"
+    r"\b(sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|vpsmcp_[A-Za-z0-9_-]{16,}|tskey-[a-z]+-[A-Za-z0-9_-]{8,}|\d{6,12}:AA[A-Za-z0-9_-]{25,})\b"
 )
 GIT_AUTH_ERROR_RE = re.compile(
     r"(?:authentication failed|could not read username|terminal prompts disabled|repository not found|returned error:\s*40[134]|access denied|invalid username or (?:password|token))",
@@ -423,9 +503,19 @@ def redact_secrets(text: str) -> str:
     result = text
     if "PRIVATE KEY" in result:
         result = PEM_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", result)
-    if "://" in result and "@" in result:
-        result = URL_CREDS_RE.sub(r"\1\2:[REDACTED]@", result)
-    if " " in result:
+    if "://" in result:
+        if "@" in result:
+            result = URL_CREDS_RE.sub(r"\1\2:[REDACTED]@", result)
+        lower = result.lower()
+        if "slack.com" in lower:
+            result = SLACK_WEBHOOK_RE.sub(
+                "https://hooks.slack.com/services/[REDACTED]", result
+            )
+        if "discord" in lower:
+            result = DISCORD_WEBHOOK_RE.sub(
+                "https://discord.com/api/webhooks/[REDACTED]", result
+            )
+    if " " in result or "\t" in result:
         result = AUTH_HEADER_RE.sub(r"\1 [REDACTED]", result)
     if '"' in result and ":" in result:
         result = JSON_SECRET_RE.sub(r'"\1":"[REDACTED]"', result)
@@ -434,7 +524,16 @@ def redact_secrets(text: str) -> str:
             lambda m: f"{m.group(1)}{m.group(2)}{' ' if m.group(2) == ':' else ''}[REDACTED]",
             result,
         )
-    if "-" in result or "_" in result or ":" in result or "AIza" in result:
+    if "eyJ" in result and "." in result:
+        result = JWT_RE.sub("[REDACTED]", result)
+    if (
+        "-" in result
+        or "_" in result
+        or ":" in result
+        or "AIza" in result
+        or "AKIA" in result
+        or "ASIA" in result
+    ):
         result = KNOWN_TOKEN_RE.sub("[REDACTED]", result)
     return result
 
@@ -548,6 +647,54 @@ def validate_probe_path(raw: Any) -> str:
             400, "Field 'probePath' must be a valid HTTP path starting with '/'."
         )
     return raw
+
+
+def validate_build_args(raw: Any) -> dict[str, str]:
+    """
+    Validates optional public build-time Docker build arguments (`NEXT_PUBLIC_*`,
+    `VITE_*`, etc.). Strictly rejects server secrets, forbidden keys, and control
+    characters so secrets can never be baked into Docker image layer history.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise BridgeRequestError(400, "Field 'buildArgs' must be an object of key/value strings.")
+    if len(raw) > MAX_BUILD_ARGS:
+        raise BridgeRequestError(
+            400, f"Too many buildArgs (max {MAX_BUILD_ARGS})."
+        )
+    out: dict[str, str] = {}
+    total_bytes = 0
+    for k, v in raw.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            raise BridgeRequestError(
+                400, "Each entry in 'buildArgs' must have a string key and string value."
+            )
+        if not ENV_KEY_PATTERN.match(k):
+            raise BridgeRequestError(400, f'Invalid buildArg key "{k}".')
+        if k in DISALLOWED_ENV_EXACT or any(
+            k.startswith(prefix) for prefix in DISALLOWED_ENV_PREFIXES
+        ):
+            raise BridgeRequestError(
+                400, f'Reserved environment variable "{k}" cannot be used as a buildArg.'
+            )
+        if not any(k.startswith(prefix) for prefix in BUILD_TIME_PUBLIC_ENV_PREFIXES):
+            raise BridgeRequestError(
+                400,
+                f'Build argument "{k}" is not an allowed public build-time variable (must start with NEXT_PUBLIC_, VITE_, PUBLIC_, NUXT_PUBLIC_, REACT_APP_, EXPO_PUBLIC_, or GATSBY_).',
+            )
+        if "\0" in v or "\n" in v or "\r" in v:
+            raise BridgeRequestError(
+                400, f'Build argument "{k}" cannot contain null bytes or newlines.'
+            )
+        entry_bytes = len(f"{k}={v}\n".encode("utf-8"))
+        if total_bytes + entry_bytes > MAX_BUILD_ARGS_BYTES:
+            raise BridgeRequestError(
+                400, f"Total 'buildArgs' size exceeds {MAX_BUILD_ARGS_BYTES} bytes."
+            )
+        total_bytes += entry_bytes
+        out[k] = v
+    return out
 
 
 def validate_git_branch(raw: Any) -> str | None:
@@ -696,12 +843,19 @@ def _inspect_cloned_repo(
     resolved_branch: str | None,
     commit_sha: str | None,
     dockerfile_rel: str,
+    build_arg_keys: list[str] | None = None,
 ) -> dict[str, Any]:
     """
     Safely inspects a cloned public repository (strictly no symlink escapes, bounded reads,
     never extracts .env.example values) to detect its runtime, port, companion databases,
     required env key names, and optional auto-generated Locked-Apartment Dockerfile.
     """
+    arg_lines = [
+        f"ARG {k}"
+        for k in sorted(set(build_arg_keys or []))
+        if ENV_KEY_PATTERN.match(k)
+        and any(k.startswith(prefix) for prefix in BUILD_TIME_PUBLIC_ENV_PREFIXES)
+    ]
     suggested_slug, suggested_name = _derive_slug_and_name_from_repo_url(repo_url)
     env_example_keys = _extract_env_example_keys(clone_dir)
     env_key_names = {item["key"] for item in env_example_keys}
@@ -815,6 +969,7 @@ def _inspect_cloned_repo(
                     "ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0",
                     *install_lines,
                     "COPY . .",
+                    *arg_lines,
                     f"RUN {build_cmd}",
                     "RUN chown -R node:node /app",
                     "USER node",
@@ -871,6 +1026,7 @@ def _inspect_cloned_repo(
                     "WORKDIR /app",
                     *install_lines,
                     "COPY . .",
+                    *arg_lines,
                     f"RUN {build_cmd}",
                     "",
                     "FROM nginxinc/nginx-unprivileged:alpine",
@@ -925,6 +1081,7 @@ def _inspect_cloned_repo(
             "COPY . .",
         ]
         if has_build:
+            node_lines.extend(arg_lines)
             node_lines.append(f"RUN {run_prefix} build")
         node_lines.extend(
             [
@@ -1891,6 +2048,69 @@ def _validate_mem_limit(raw: Any, slug: str, svc_name: str) -> str:
     return text
 
 
+def _validate_pids_limit(raw: Any, svc_name: str) -> int:
+    """Caps how many processes a service may start (fork-bomb protection)."""
+    if raw is None:
+        return DEFAULT_PIDS_LIMIT
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise BridgeRequestError(
+            400, f'pids_limit for service "{svc_name}" must be an integer.'
+        )
+    if raw < MIN_PIDS_LIMIT or raw > MAX_PIDS_LIMIT:
+        raise BridgeRequestError(
+            400,
+            f'pids_limit for service "{svc_name}" must be between {MIN_PIDS_LIMIT} and {MAX_PIDS_LIMIT}.',
+        )
+    return raw
+
+
+def _validate_logging(raw: Any, svc_name: str) -> dict[str, Any]:
+    """Forces bounded, rotated container logs so a chatty app cannot fill the disk."""
+    if raw is None:
+        return {
+            "driver": "json-file",
+            "options": {
+                "max-size": DEFAULT_LOG_MAX_SIZE,
+                "max-file": DEFAULT_LOG_MAX_FILE,
+            },
+        }
+    if not isinstance(raw, dict) or set(raw.keys()) - {"driver", "options"}:
+        raise BridgeRequestError(
+            400, f'Invalid logging configuration for service "{svc_name}".'
+        )
+    driver = raw.get("driver", "json-file")
+    if driver not in ALLOWED_LOGGING_DRIVERS:
+        raise BridgeRequestError(
+            400,
+            f'Service "{svc_name}" logging driver must be one of: {", ".join(sorted(ALLOWED_LOGGING_DRIVERS))}.',
+        )
+    options = raw.get("options") or {}
+    if not isinstance(options, dict) or set(options.keys()) - {"max-size", "max-file"}:
+        raise BridgeRequestError(
+            400,
+            f'Service "{svc_name}" logging options may only set max-size and max-file.',
+        )
+    max_size = str(options.get("max-size", DEFAULT_LOG_MAX_SIZE)).strip()
+    m_size = LOG_MAX_SIZE_PATTERN.match(max_size)
+    if not m_size:
+        raise BridgeRequestError(
+            400, f'Invalid logging max-size "{max_size}" for service "{svc_name}".'
+        )
+    size_mb = int(m_size.group(1)) / (1024.0 if m_size.group(2).lower() == "k" else 1.0)
+    if size_mb <= 0 or size_mb > MAX_LOG_SIZE_MB:
+        raise BridgeRequestError(
+            400,
+            f'logging max-size for service "{svc_name}" must be at most {MAX_LOG_SIZE_MB}m.',
+        )
+    max_file = str(options.get("max-file", DEFAULT_LOG_MAX_FILE)).strip()
+    if not max_file.isdigit() or not (1 <= int(max_file) <= MAX_LOG_FILES):
+        raise BridgeRequestError(
+            400,
+            f'logging max-file for service "{svc_name}" must be between 1 and {MAX_LOG_FILES}.',
+        )
+    return {"driver": driver, "options": {"max-size": max_size, "max-file": max_file}}
+
+
 def _validate_no_symlink_volume_source(app_dir: str, rel_path: str, slug: str) -> str:
     real_app_dir = os.path.realpath(app_dir)
     current = real_app_dir
@@ -2086,6 +2306,8 @@ def validate_and_render_compose(
         out_svc["mem_limit"] = _validate_mem_limit(
             svc_cfg.get("mem_limit"), slug, svc_key
         )
+        out_svc["pids_limit"] = _validate_pids_limit(svc_cfg.get("pids_limit"), svc_key)
+        out_svc["logging"] = _validate_logging(svc_cfg.get("logging"), svc_key)
 
         cap_drop = svc_cfg.get("cap_drop")
         if not isinstance(cap_drop, list) or "ALL" not in [
@@ -2421,96 +2643,852 @@ def _extract_domains_from_caddy_text(text: str) -> set[str]:
     return domains
 
 
+WHOLE_DISK_DEVICE_RE = re.compile(
+    r"^(?:sd[a-z]+|vd[a-z]+|xvd[a-z]+|hd[a-z]+|nvme\d+n\d+)$"
+)
+IGNORED_NET_PREFIXES = (
+    "lo",
+    "docker",
+    "veth",
+    "br-",
+    "virbr",
+    "cni",
+    "flannel",
+    "tailscale",
+    "wg",
+    "tun",
+    "tap",
+    "utun",
+    "sit",
+    "gre",
+)
+HUMAN_SIZE_RE = re.compile(
+    r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)?\s*$"
+)
+PSI_VALUE_RE = re.compile(r"\b(avg10|avg60|avg300)=([0-9]+(?:\.[0-9]+)?)")
+
+
+def parse_proc_stat_cpu(text: str) -> tuple[int, int, int, int, int, int] | None:
+    """Parses the aggregate `cpu` line of /proc/stat -> (user, system, iowait, steal, idle, total)."""
+    for line in text.splitlines():
+        if not line.startswith("cpu "):
+            continue
+        parts = line.split()[1:]
+        if len(parts) < 4:
+            return None
+        try:
+            vals = [int(p) for p in parts]
+        except ValueError:
+            return None
+        user = vals[0] + (vals[1] if len(vals) > 1 else 0)
+        system = (
+            vals[2]
+            + (vals[5] if len(vals) > 5 else 0)
+            + (vals[6] if len(vals) > 6 else 0)
+        )
+        idle = vals[3]
+        iowait = vals[4] if len(vals) > 4 else 0
+        steal = vals[7] if len(vals) > 7 else 0
+        total = user + system + idle + iowait + steal
+        return (user, system, iowait, steal, idle, total)
+    return None
+
+def compute_cpu_breakdown(
+    prev: tuple[int, int, int, int, int, int],
+    curr: tuple[int, int, int, int, int, int],
+) -> tuple[float, dict[str, float]] | None:
+    d_user = max(0, curr[0] - prev[0])
+    d_sys = max(0, curr[1] - prev[1])
+    d_iowait = max(0, curr[2] - prev[2])
+    d_steal = max(0, curr[3] - prev[3])
+    d_idle = max(0, curr[4] - prev[4])
+    d_total = d_user + d_sys + d_iowait + d_steal + d_idle
+    if d_total <= 0:
+        return None
+    user_pct = round(min(100.0, (d_user / d_total) * 100.0), 1)
+    sys_pct = round(min(100.0, (d_sys / d_total) * 100.0), 1)
+    iowait_pct = round(min(100.0, (d_iowait / d_total) * 100.0), 1)
+    steal_pct = round(min(100.0, (d_steal / d_total) * 100.0), 1)
+    idle_pct = round(min(100.0, (d_idle / d_total) * 100.0), 1)
+    busy_pct = round(min(100.0, max(0.0, ((d_total - d_idle) / d_total) * 100.0)), 1)
+    return (
+        busy_pct,
+        {
+            "userPercent": user_pct,
+            "systemPercent": sys_pct,
+            "iowaitPercent": iowait_pct,
+            "stealPercent": steal_pct,
+            "idlePercent": idle_pct,
+        },
+    )
+
+
+def parse_proc_diskstats(text: str) -> tuple[int, int]:
+    """Parses /proc/diskstats into total (read_bytes, write_bytes) avoiding partition double-counting."""
+    whole_read = 0
+    whole_write = 0
+    whole_found = False
+    fallback_read = 0
+    fallback_write = 0
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 10:
+            continue
+        dev = parts[2]
+        if dev.startswith(("loop", "ram", "zram")):
+            continue
+        try:
+            sectors_read = int(parts[5])
+            sectors_written = int(parts[9])
+        except ValueError:
+            continue
+        if WHOLE_DISK_DEVICE_RE.match(dev):
+            whole_found = True
+            whole_read += sectors_read * 512
+            whole_write += sectors_written * 512
+        else:
+            fallback_read += sectors_read * 512
+            fallback_write += sectors_written * 512
+    if whole_found:
+        return (whole_read, whole_write)
+    return (fallback_read, fallback_write)
+
+
+def parse_proc_net_dev(text: str) -> tuple[int, int]:
+    """Parses /proc/net/dev into external (rx_bytes, tx_bytes), ignoring loopback & Docker bridges."""
+    rx_total = 0
+    tx_total = 0
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        iface, rest = line.split(":", 1)
+        name = iface.strip()
+        if not name or name == "lo" or name.startswith(IGNORED_NET_PREFIXES):
+            continue
+        cols = rest.split()
+        if len(cols) < 9:
+            continue
+        try:
+            rx_total += int(cols[0])
+            tx_total += int(cols[8])
+        except ValueError:
+            continue
+    return (rx_total, tx_total)
+
+
+def parse_proc_pressure_text(text: str) -> dict[str, float | None] | None:
+    """Parses a single /proc/pressure/{cpu,memory,io} file."""
+    some: dict[str, float] = {}
+    full: dict[str, float] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("some "):
+            for key, val in PSI_VALUE_RE.findall(stripped):
+                some[key] = round(float(val), 2)
+        elif stripped.startswith("full "):
+            for key, val in PSI_VALUE_RE.findall(stripped):
+                full[key] = round(float(val), 2)
+    if "avg10" not in some:
+        return None
+    return {
+        "someAvg10": some.get("avg10", 0.0),
+        "someAvg60": some.get("avg60", 0.0),
+        "someAvg300": some.get("avg300", 0.0),
+        "fullAvg10": full.get("avg10") if "avg10" in full else None,
+        "fullAvg60": full.get("avg60") if "avg60" in full else None,
+        "fullAvg300": full.get("avg300") if "avg300" in full else None,
+    }
+
+
+def read_host_pressure() -> dict[str, dict[str, float | None] | None]:
+    result: dict[str, dict[str, float | None] | None] = {
+        "cpu": None,
+        "memory": None,
+        "io": None,
+    }
+    for key in ("cpu", "memory", "io"):
+        try:
+            with open(f"/proc/pressure/{key}", "r", encoding="utf-8") as fh:
+                result[key] = parse_proc_pressure_text(fh.read())
+        except OSError:
+            result[key] = None
+    return result
+
+
+def parse_human_size_to_mb(raw: str) -> float:
+    """Parses Docker stats byte strings like '128.4MiB', '1.2GiB', '45.6kB', '0B' into MB."""
+    match = HUMAN_SIZE_RE.match(raw or "")
+    if not match:
+        return 0.0
+    value = float(match.group(1))
+    unit = (match.group(2) or "B").strip()
+    scale_map = {
+        "B": 1.0 / (1024.0 * 1024.0),
+        "KiB": 1.0 / 1024.0,
+        "MiB": 1.0,
+        "GiB": 1024.0,
+        "TiB": 1024.0 * 1024.0,
+        "kB": 1000.0 / (1024.0 * 1024.0),
+        "KB": 1000.0 / (1024.0 * 1024.0),
+        "MB": 1_000_000.0 / (1024.0 * 1024.0),
+        "GB": 1_000_000_000.0 / (1024.0 * 1024.0),
+        "TB": 1_000_000_000_000.0 / (1024.0 * 1024.0),
+    }
+    factor = scale_map.get(unit)
+    if factor is None:
+        factor = scale_map.get(unit.upper(), 1.0 / (1024.0 * 1024.0))
+    return round(max(0.0, value * factor), 2)
+
+
+def parse_docker_pair_to_mb(raw: str) -> tuple[float, float]:
+    """Parses '12.4MB / 3.1MB' or '128MiB / 512MiB' pairs."""
+    if not raw or "/" not in raw:
+        return (0.0, 0.0)
+    left, right = raw.split("/", 1)
+    return (parse_human_size_to_mb(left), parse_human_size_to_mb(right))
+
+
+def parse_percent_string(raw: str) -> float:
+    cleaned = (raw or "").strip().rstrip("%").strip()
+    try:
+        return round(max(0.0, float(cleaned)), 2)
+    except ValueError:
+        return 0.0
+
+
+def classify_container_role(
+    name: str,
+    compose_project: str = "",
+    compose_service: str = "",
+    managed_slugs: set[str] | None = None,
+) -> tuple[str | None, str]:
+    """
+    Maps a Docker container to (appSlug, role) where role in app|companion|core|other.
+    Security: Never assigns an appSlug from an untrusted container name alone — requires
+    authoritative Compose project & service labels (and managed_slugs membership when supplied).
+    """
+    proj = (compose_project or "").strip().lower()
+    svc = (compose_service or "").strip().lower()
+    cname = (name or "").strip().lstrip("/")
+    cname_lower = cname.lower()
+
+    if (
+        proj in ("vpsagent", "vpsagent-core", "bootstrap")
+        or cname_lower in ("vpsagent-api", "vpsagent-caddy", "vpsagent-core")
+        or cname_lower.startswith("vpsagent-core-")
+    ):
+        return (None, "core")
+
+    if proj.startswith("vpsagent-") and svc in ("app", "postgres", "redis"):
+        slug = proj[len("vpsagent-") :]
+        if SLUG_PATTERN.match(slug) and (
+            managed_slugs is None or slug in managed_slugs
+        ):
+            if svc in ("postgres", "redis"):
+                return (slug, "companion")
+            return (slug, "app")
+
+    return (None, "other")
+
+
+def parse_docker_stats_output(
+    stats_stdout: str,
+    container_meta: dict[str, tuple[str, str]] | None = None,
+    managed_slugs: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Parses `docker stats --no-stream --format '{{json .}}'` lines into structured records."""
+    meta = container_meta or {}
+    rows: list[dict[str, Any]] = []
+    for line in stats_stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        cid = str(obj.get("ID") or obj.get("Container") or "").strip()
+        cname = str(obj.get("Name") or cid).strip().lstrip("/")
+        if not cid and not cname:
+            continue
+
+        proj, svc = meta.get(cid) or meta.get(cid[:12]) or meta.get(cname) or ("", "")
+        app_slug, role = classify_container_role(
+            cname, proj, svc, managed_slugs=managed_slugs
+        )
+        mem_used_mb, mem_limit_mb = parse_docker_pair_to_mb(str(obj.get("MemUsage") or ""))
+        net_rx_mb, net_tx_mb = parse_docker_pair_to_mb(str(obj.get("NetIO") or ""))
+        blk_read_mb, blk_write_mb = parse_docker_pair_to_mb(str(obj.get("BlockIO") or ""))
+        try:
+            pids = max(0, int(str(obj.get("PIDs") or "0").strip()))
+        except ValueError:
+            pids = 0
+
+        rows.append(
+            {
+                "id": cid[:12] if cid else cname,
+                "name": cname,
+                "appSlug": app_slug,
+                "role": role,
+                "cpuPercent": parse_percent_string(str(obj.get("CPUPerc") or "0%")),
+                "memoryUsedMb": mem_used_mb,
+                "memoryLimitMb": mem_limit_mb if mem_limit_mb > 0 else None,
+                "memoryPercent": parse_percent_string(str(obj.get("MemPerc") or "0%")),
+                "netRxMb": net_rx_mb,
+                "netTxMb": net_tx_mb,
+                "blockReadMb": blk_read_mb,
+                "blockWriteMb": blk_write_mb,
+                "pids": pids,
+            }
+        )
+
+    rows.sort(key=lambda r: (r["cpuPercent"], r["memoryUsedMb"]), reverse=True)
+    return rows
+
+
+def parse_proc_pid_stat(
+    stat_text: str,
+) -> tuple[int, str, str, int, int, int] | None:
+    """
+    Parses a single /proc/<pid>/stat line into:
+      (pid, comm, state, cpu_ticks, starttime_ticks, rss_pages)
+    Uses short `comm` name only — never touches cmdline or environment variables.
+    """
+    lparen = stat_text.find("(")
+    rparen = stat_text.rfind(")")
+    if lparen <= 0 or rparen <= lparen:
+        return None
+    try:
+        pid = int(stat_text[:lparen].strip())
+    except ValueError:
+        return None
+    comm = stat_text[lparen + 1 : rparen].strip()[:40]
+    after = stat_text[rparen + 1 :].split()
+    # Field indices after "(comm)": 0=state(3), 11=utime(14), 12=stime(15), 19=starttime(22), 21=rss(24)
+    if len(after) < 22 or not comm:
+        return None
+    try:
+        state = after[0][:8]
+        utime = int(after[11])
+        stime = int(after[12])
+        starttime = int(after[19])
+        rss_pages = max(0, int(after[21]))
+    except ValueError:
+        return None
+    return (pid, comm, state, max(0, utime + stime), starttime, rss_pages)
+
+
+def compute_process_cpu_deltas(
+    prev_snapshot: dict[tuple[int, int], tuple[str, str, int, int]],
+    curr_snapshot: dict[tuple[int, int], tuple[str, str, int, int]],
+    elapsed_s: float,
+    *,
+    clk_tck: float = 100.0,
+    page_size: int = 4096,
+    mem_total_kb: int = 0,
+    limit: int = 12,
+) -> list[dict[str, Any]]:
+    """
+    Computes live interval CPU% for processes matched by (pid, starttime_ticks)
+    so PID reuse never corrupts deltas and spikes on long-running workers rank accurately.
+    """
+    all_procs: list[dict[str, Any]] = []
+    safe_elapsed = max(0.01, float(elapsed_s))
+    safe_clk = max(1.0, float(clk_tck))
+    for key, (comm, state, cpu_ticks, rss_pages) in curr_snapshot.items():
+        pid = key[0]
+        prev = prev_snapshot.get(key)
+        if prev is not None:
+            d_ticks = max(0, cpu_ticks - prev[2])
+            cpu_pct = round((d_ticks / safe_clk) / safe_elapsed * 100.0, 1)
+        else:
+            cpu_pct = 0.0
+        rss_kb = (rss_pages * page_size) / 1024.0
+        mem_mb = round(rss_kb / 1024.0, 1)
+        mem_pct = (
+            round(min(100.0, max(0.0, (rss_kb / mem_total_kb) * 100.0)), 1)
+            if mem_total_kb > 0
+            else 0.0
+        )
+        if cpu_pct == 0.0 and rss_pages == 0:
+            continue
+        all_procs.append(
+            {
+                "pid": pid,
+                "name": comm,
+                "cpuPercent": cpu_pct,
+                "memoryPercent": mem_pct,
+                "memoryMb": mem_mb,
+                "state": state,
+            }
+        )
+
+    by_cpu = sorted(
+        all_procs, key=lambda p: (p["cpuPercent"], p["memoryMb"]), reverse=True
+    )
+    by_mem = sorted(
+        all_procs, key=lambda p: (p["memoryMb"], p["cpuPercent"]), reverse=True
+    )
+
+    picked: list[dict[str, Any]] = []
+    seen_pids: set[int] = set()
+    for bucket in (by_cpu[:8], by_mem[:8]):
+        for proc in bucket:
+            if proc["pid"] in seen_pids:
+                continue
+            seen_pids.add(proc["pid"])
+            picked.append(proc)
+            if len(picked) >= limit:
+                break
+        if len(picked) >= limit:
+            break
+
+    picked.sort(key=lambda p: (p["cpuPercent"], p["memoryMb"]), reverse=True)
+    return picked[:limit]
+
+
+class ProcessCpuTracker:
+    """Thread-safe /proc/<pid>/stat interval CPU tracker keyed by (pid, starttime)."""
+
+    def __init__(self, cold_sample_sleep_s: float = 0.1) -> None:
+        self._lock = threading.Lock()
+        self._cold_sample_sleep_s = max(0.0, float(cold_sample_sleep_s))
+        self._prev_snapshot: dict[tuple[int, int], tuple[str, str, int, int]] | None = None
+        self._prev_mono: float | None = None
+        self._last_result: list[dict[str, Any]] = []
+        try:
+            self._clk_tck = float(os.sysconf("SC_CLK_TCK"))
+        except (AttributeError, ValueError, OSError):
+            self._clk_tck = 100.0
+        try:
+            self._page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        except (AttributeError, ValueError, OSError):
+            self._page_size = 4096
+
+    @staticmethod
+    def _read_mem_total_kb() -> int:
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if line.startswith("MemTotal:"):
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            return int(parts[1])
+        except OSError:
+            pass
+        return 0
+
+    @staticmethod
+    def _scan_proc() -> dict[tuple[int, int], tuple[str, str, int, int]]:
+        snap: dict[tuple[int, int], tuple[str, str, int, int]] = {}
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return snap
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            try:
+                with open(
+                    f"/proc/{entry}/stat", "r", encoding="utf-8", errors="replace"
+                ) as fh:
+                    parsed = parse_proc_pid_stat(fh.read())
+            except (OSError, UnicodeError):
+                continue
+            if parsed is None:
+                continue
+            pid, comm, state, cpu_ticks, starttime, rss_pages = parsed
+            snap[(pid, starttime)] = (comm, state, cpu_ticks, rss_pages)
+        return snap
+
+    def collect(self, limit: int = 12) -> list[dict[str, Any]]:
+        need_cold_sleep = False
+        with self._lock:
+            now = time.monotonic()
+            curr = self._scan_proc()
+            if not curr:
+                return []
+            if self._prev_snapshot is None:
+                self._prev_snapshot = curr
+                self._prev_mono = now
+                need_cold_sleep = self._cold_sample_sleep_s > 0
+            else:
+                elapsed = (
+                    now - self._prev_mono if self._prev_mono is not None else 0.0
+                )
+                if elapsed >= 0.05:
+                    mem_total_kb = self._read_mem_total_kb()
+                    self._last_result = compute_process_cpu_deltas(
+                        self._prev_snapshot,
+                        curr,
+                        elapsed,
+                        clk_tck=self._clk_tck,
+                        page_size=self._page_size,
+                        mem_total_kb=mem_total_kb,
+                        limit=limit,
+                    )
+                    self._prev_snapshot = curr
+                    self._prev_mono = now
+                return list(self._last_result)
+
+        if need_cold_sleep:
+            time.sleep(self._cold_sample_sleep_s)
+
+        with self._lock:
+            now = time.monotonic()
+            curr = self._scan_proc()
+            if not curr:
+                return list(self._last_result)
+            elapsed = (
+                now - self._prev_mono if self._prev_mono is not None else 0.0
+            )
+            if self._prev_snapshot is not None and elapsed >= 0.05:
+                mem_total_kb = self._read_mem_total_kb()
+                self._last_result = compute_process_cpu_deltas(
+                    self._prev_snapshot,
+                    curr,
+                    elapsed,
+                    clk_tck=self._clk_tck,
+                    page_size=self._page_size,
+                    mem_total_kb=mem_total_kb,
+                    limit=limit,
+                )
+                self._prev_snapshot = curr
+                self._prev_mono = now
+            return list(self._last_result)
+
+
+def parse_ps_output(stdout: str, limit: int = 12) -> list[dict[str, Any]]:
+    """Legacy fallback parser kept for unit tests and non-Linux hosts."""
+    all_procs: list[dict[str, Any]] = []
+    for line in stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 6:
+            continue
+        try:
+            pid = int(parts[0])
+            cpu = max(0.0, round(float(parts[-4]), 1))
+            mem_pct = max(0.0, round(float(parts[-3]), 1))
+            rss_kb = max(0, int(parts[-2]))
+            state = parts[-1][:8]
+            comm = " ".join(parts[1:-4]).strip()[:40]
+        except ValueError:
+            continue
+        if not comm or comm == "ps":
+            continue
+        if cpu == 0.0 and rss_kb == 0:
+            continue
+        all_procs.append(
+            {
+                "pid": pid,
+                "name": comm,
+                "cpuPercent": cpu,
+                "memoryPercent": mem_pct,
+                "memoryMb": round(rss_kb / 1024.0, 1),
+                "state": state,
+            }
+        )
+
+    by_cpu = sorted(all_procs, key=lambda p: (p["cpuPercent"], p["memoryMb"]), reverse=True)
+    by_mem = sorted(all_procs, key=lambda p: (p["memoryMb"], p["cpuPercent"]), reverse=True)
+
+    picked: list[dict[str, Any]] = []
+    seen_pids: set[int] = set()
+    for bucket in (by_cpu[:8], by_mem[:8]):
+        for proc in bucket:
+            if proc["pid"] in seen_pids:
+                continue
+            seen_pids.add(proc["pid"])
+            picked.append(proc)
+            if len(picked) >= limit:
+                break
+        if len(picked) >= limit:
+            break
+
+    picked.sort(key=lambda p: (p["cpuPercent"], p["memoryMb"]), reverse=True)
+    return picked[:limit]
+
+
 _HOST_PLATFORM = f"{platform.system().lower()}-{platform.machine()}"
 _HOST_CPU_COUNT = max(1, os.cpu_count() or 1)
-_MEMINFO_NEEDED_KEYS = frozenset({"MemTotal", "MemAvailable", "MemFree", "Buffers", "Cached"})
+_MEMINFO_NEEDED_KEYS = frozenset(
+    {"MemTotal", "MemAvailable", "MemFree", "Buffers", "Cached", "SReclaimable", "SwapTotal", "SwapFree"}
+)
 
 
-def collect_host_stats(disk_mount: str = "/") -> dict[str, Any]:
-    """Collects host CPU, RAM, uptime, and disk metrics using Python stdlib only."""
-    uptime_seconds = 0.0
-    try:
-        with open("/proc/uptime", "r", encoding="utf-8") as fh:
-            uptime_seconds = max(0.0, float(fh.read().split()[0]))
-    except (OSError, ValueError, IndexError):
-        uptime_seconds = 0.0
+class HostTelemetryCollector:
+    """Thread-safe, zero-subprocess host /proc telemetry collector with per-stream delta baselines."""
 
-    load_1m = 0.0
-    if hasattr(os, "getloadavg"):
+    def __init__(self, cold_sample_sleep_s: float = 0.08) -> None:
+        self._lock = threading.Lock()
+        self._cold_sample_sleep_s = max(0.0, float(cold_sample_sleep_s))
+        self._prev_cpu: tuple[tuple[int, int, int, int, int, int], float] | None = None
+        self._prev_disk: tuple[tuple[int, int], float] | None = None
+        self._prev_net: tuple[tuple[int, int], float] | None = None
+        self._last_cpu_pct: float | None = None
+        self._last_cpu_breakdown: dict[str, float] | None = None
+        self._last_io: dict[str, float] = {
+            "diskReadKbPerSec": 0.0,
+            "diskWriteKbPerSec": 0.0,
+            "netRxKbPerSec": 0.0,
+            "netTxKbPerSec": 0.0,
+        }
+
+    @staticmethod
+    def _read_counters() -> tuple[
+        tuple[int, int, int, int, int, int] | None,
+        tuple[int, int] | None,
+        tuple[int, int] | None,
+        float,
+    ]:
+        now = time.monotonic()
+        cpu_now: tuple[int, int, int, int, int, int] | None = None
+        disk_now: tuple[int, int] | None = None
+        net_now: tuple[int, int] | None = None
+
         try:
-            load_1m = max(0.0, round(float(os.getloadavg()[0]), 2))
+            with open("/proc/stat", "r", encoding="utf-8", errors="replace") as fh:
+                cpu_now = parse_proc_stat_cpu(fh.read())
         except OSError:
-            load_1m = 0.0
+            cpu_now = None
 
-    mem_total_kb = 0
-    mem_avail_kb = 0
-    try:
-        meminfo: dict[str, int] = {}
-        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
-            for line in fh:
-                key, sep, rest = line.partition(":")
-                if not sep:
-                    continue
-                key = key.strip()
-                if key not in _MEMINFO_NEEDED_KEYS:
-                    continue
-                val_tokens = rest.strip().split()
-                if val_tokens and val_tokens[0].isdigit():
-                    meminfo[key] = int(val_tokens[0])
-                if "MemTotal" in meminfo and "MemAvailable" in meminfo:
-                    break
-        mem_total_kb = meminfo.get("MemTotal", 0)
-        if "MemAvailable" in meminfo:
-            mem_avail_kb = meminfo["MemAvailable"]
-        else:
-            mem_avail_kb = (
-                meminfo.get("MemFree", 0)
-                + meminfo.get("Buffers", 0)
-                + meminfo.get("Cached", 0)
+        try:
+            with open("/proc/diskstats", "r", encoding="utf-8", errors="replace") as fh:
+                disk_now = parse_proc_diskstats(fh.read())
+        except OSError:
+            disk_now = None
+
+        try:
+            with open("/proc/net/dev", "r", encoding="utf-8", errors="replace") as fh:
+                net_now = parse_proc_net_dev(fh.read())
+        except OSError:
+            net_now = None
+
+        return (cpu_now, disk_now, net_now, now)
+
+    def _apply_counters_locked(
+        self,
+        cpu_now: tuple[int, int, int, int, int, int] | None,
+        disk_now: tuple[int, int] | None,
+        net_now: tuple[int, int] | None,
+        now: float,
+    ) -> bool:
+        """
+        Applies newly read counters under self._lock using independent per-stream
+        baselines and timestamps. Returns True if a cold-start sleep is needed.
+        """
+        need_cold_sleep = False
+
+        if cpu_now is not None:
+            if self._prev_cpu is None:
+                self._prev_cpu = (cpu_now, now)
+                need_cold_sleep = self._cold_sample_sleep_s > 0
+            else:
+                prev_val, prev_ts = self._prev_cpu
+                if now - prev_ts >= 0.05:
+                    res = compute_cpu_breakdown(prev_val, cpu_now)
+                    if res is not None:
+                        self._last_cpu_pct, self._last_cpu_breakdown = res
+                    self._prev_cpu = (cpu_now, now)
+
+        if disk_now is not None:
+            if self._prev_disk is None:
+                self._prev_disk = (disk_now, now)
+            else:
+                prev_val, prev_ts = self._prev_disk
+                elapsed = now - prev_ts
+                if elapsed >= 0.05:
+                    d_read = max(0, disk_now[0] - prev_val[0])
+                    d_write = max(0, disk_now[1] - prev_val[1])
+                    self._last_io["diskReadKbPerSec"] = round(
+                        (d_read / 1024.0) / elapsed, 1
+                    )
+                    self._last_io["diskWriteKbPerSec"] = round(
+                        (d_write / 1024.0) / elapsed, 1
+                    )
+                    self._prev_disk = (disk_now, now)
+
+        if net_now is not None:
+            if self._prev_net is None:
+                self._prev_net = (net_now, now)
+            else:
+                prev_val, prev_ts = self._prev_net
+                elapsed = now - prev_ts
+                if elapsed >= 0.05:
+                    d_rx = max(0, net_now[0] - prev_val[0])
+                    d_tx = max(0, net_now[1] - prev_val[1])
+                    self._last_io["netRxKbPerSec"] = round(
+                        (d_rx / 1024.0) / elapsed, 1
+                    )
+                    self._last_io["netTxKbPerSec"] = round(
+                        (d_tx / 1024.0) / elapsed, 1
+                    )
+                    self._prev_net = (net_now, now)
+
+        return need_cold_sleep
+
+    def _sample_deltas(self) -> tuple[float | None, dict[str, float] | None, dict[str, float]]:
+        with self._lock:
+            cpu_now, disk_now, net_now, now = self._read_counters()
+            need_cold_sleep = self._apply_counters_locked(
+                cpu_now, disk_now, net_now, now
             )
-    except OSError:
+            if not need_cold_sleep:
+                return (
+                    self._last_cpu_pct,
+                    dict(self._last_cpu_breakdown)
+                    if self._last_cpu_breakdown is not None
+                    else None,
+                    dict(self._last_io),
+                )
+
+        time.sleep(self._cold_sample_sleep_s)
+
+        with self._lock:
+            cpu_now, disk_now, net_now, now = self._read_counters()
+            self._apply_counters_locked(cpu_now, disk_now, net_now, now)
+            return (
+                self._last_cpu_pct,
+                dict(self._last_cpu_breakdown)
+                if self._last_cpu_breakdown is not None
+                else None,
+                dict(self._last_io),
+            )
+
+    def collect(self, disk_mount: str = "/") -> dict[str, Any]:
+        """Collects rich host CPU, RAM, swap, I/O, PSI pressure, uptime, and disk metrics."""
+        uptime_seconds = 0.0
+        try:
+            with open("/proc/uptime", "r", encoding="utf-8") as fh:
+                uptime_seconds = max(0.0, float(fh.read().split()[0]))
+        except (OSError, ValueError, IndexError):
+            uptime_seconds = 0.0
+
+        load_1m = 0.0
+        load_5m = 0.0
+        load_15m = 0.0
+        if hasattr(os, "getloadavg"):
+            try:
+                l1, l5, l15 = os.getloadavg()
+                load_1m = max(0.0, round(float(l1), 2))
+                load_5m = max(0.0, round(float(l5), 2))
+                load_15m = max(0.0, round(float(l15), 2))
+            except OSError:
+                load_1m = load_5m = load_15m = 0.0
+
         mem_total_kb = 0
         mem_avail_kb = 0
+        mem_cached_kb = 0
+        swap_total_kb = 0
+        swap_free_kb = 0
+        try:
+            meminfo: dict[str, int] = {}
+            with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    colon = line.find(":")
+                    if colon <= 0:
+                        continue
+                    key = line[:colon].strip()
+                    if key not in _MEMINFO_NEEDED_KEYS:
+                        continue
+                    val_tokens = line[colon + 1 :].split()
+                    if val_tokens and val_tokens[0].isdigit():
+                        meminfo[key] = int(val_tokens[0])
+                        if len(meminfo) == len(_MEMINFO_NEEDED_KEYS):
+                            break
+            mem_total_kb = meminfo.get("MemTotal", 0)
+            mem_cached_kb = (
+                meminfo.get("Buffers", 0)
+                + meminfo.get("Cached", 0)
+                + meminfo.get("SReclaimable", 0)
+            )
+            if "MemAvailable" in meminfo:
+                mem_avail_kb = meminfo["MemAvailable"]
+            else:
+                mem_avail_kb = meminfo.get("MemFree", 0) + mem_cached_kb
+            swap_total_kb = meminfo.get("SwapTotal", 0)
+            swap_free_kb = meminfo.get("SwapFree", 0)
+        except OSError:
+            mem_total_kb = mem_avail_kb = mem_cached_kb = 0
+            swap_total_kb = swap_free_kb = 0
 
-    mem_total_mb = round(mem_total_kb / 1024.0, 1)
-    mem_used_mb = round(max(0, mem_total_kb - mem_avail_kb) / 1024.0, 1)
-    mem_pct = (
-        round(min(100.0, max(0.0, (mem_used_mb / mem_total_mb) * 100.0)), 1)
-        if mem_total_mb > 0
-        else 0.0
-    )
+        mem_total_mb = round(mem_total_kb / 1024.0, 1)
+        mem_avail_mb = round(max(0, mem_avail_kb) / 1024.0, 1)
+        mem_cached_mb = round(max(0, mem_cached_kb) / 1024.0, 1)
+        mem_used_mb = round(max(0, mem_total_kb - mem_avail_kb) / 1024.0, 1)
+        mem_pct = (
+            round(min(100.0, max(0.0, (mem_used_mb / mem_total_mb) * 100.0)), 1)
+            if mem_total_mb > 0
+            else 0.0
+        )
 
-    mount_target = disk_mount if os.path.exists(disk_mount) else "/"
-    usage = shutil.disk_usage(mount_target)
-    total_gb = round(usage.total / (1024.0**3), 2)
-    used_gb = round(usage.used / (1024.0**3), 2)
-    free_gb = round(usage.free / (1024.0**3), 2)
-    used_pct = (
-        round(min(100.0, max(0.0, (usage.used / usage.total) * 100.0)), 1)
-        if usage.total > 0
-        else 0.0
-    )
+        swap_total_mb = round(max(0, swap_total_kb) / 1024.0, 1)
+        swap_used_mb = round(max(0, swap_total_kb - swap_free_kb) / 1024.0, 1)
+        swap_pct = (
+            round(min(100.0, max(0.0, (swap_used_mb / swap_total_mb) * 100.0)), 1)
+            if swap_total_mb > 0
+            else 0.0
+        )
 
-    return {
-        "metrics": {
+        cpu_usage_pct, cpu_breakdown, io_rates = self._sample_deltas()
+        pressure = read_host_pressure()
+
+        mount_target = disk_mount if os.path.exists(disk_mount) else "/"
+        usage = shutil.disk_usage(mount_target)
+        total_gb = round(usage.total / (1024.0**3), 2)
+        used_gb = round(usage.used / (1024.0**3), 2)
+        free_gb = round(usage.free / (1024.0**3), 2)
+        used_pct = (
+            round(min(100.0, max(0.0, (usage.used / usage.total) * 100.0)), 1)
+            if usage.total > 0
+            else 0.0
+        )
+
+        metrics: dict[str, Any] = {
             "hostname": socket.gethostname(),
             "platform": _HOST_PLATFORM,
             "uptimeSeconds": round(uptime_seconds, 1),
             "cpuCount": _HOST_CPU_COUNT,
             "loadAverage1m": load_1m,
+            "loadAverage5m": load_5m,
+            "loadAverage15m": load_15m,
             "memoryTotalMb": mem_total_mb,
             "memoryUsedMb": mem_used_mb,
+            "memoryAvailableMb": mem_avail_mb,
+            "memoryCachedMb": mem_cached_mb,
             "memoryUsagePercent": mem_pct,
+            "swapTotalMb": swap_total_mb,
+            "swapUsedMb": swap_used_mb,
+            "swapUsagePercent": swap_pct,
+            "io": io_rates,
+            "pressure": pressure,
             "collectedAt": datetime.now(timezone.utc).isoformat(),
-        },
-        "disk": {
-            "totalGb": total_gb,
-            "usedGb": used_gb,
-            "freeGb": free_gb,
-            "usedPercent": used_pct,
-            "mount": mount_target,
-        },
-    }
+        }
+        if cpu_usage_pct is not None:
+            metrics["cpuUsagePercent"] = cpu_usage_pct
+        if cpu_breakdown is not None:
+            metrics["cpuBreakdown"] = cpu_breakdown
+
+        return {
+            "metrics": metrics,
+            "disk": {
+                "totalGb": total_gb,
+                "usedGb": used_gb,
+                "freeGb": free_gb,
+                "usedPercent": used_pct,
+                "mount": mount_target,
+            },
+        }
+
+
+_DEFAULT_TELEMETRY_COLLECTOR = HostTelemetryCollector()
+
+
+def collect_host_stats(disk_mount: str = "/") -> dict[str, Any]:
+    """Collects host CPU, RAM, swap, I/O, pressure, uptime, and disk metrics using Python stdlib only."""
+    return _DEFAULT_TELEMETRY_COLLECTOR.collect(disk_mount)
 
 
 class _SlugLockEntry:
@@ -3008,6 +3986,7 @@ class RuntimeService:
         release_github_token: str | None = None,
         runtime_token: str | None = None,
         allow_unauthenticated: bool = False,
+        enable_host_admin: bool = False,
         status_deadline_s: float = DEFAULT_STATUS_DEADLINE_S,
         health_interval_s: float = DEFAULT_HEALTH_INTERVAL_S,
         health_retries: int = DEFAULT_HEALTH_RETRIES,
@@ -3130,6 +4109,7 @@ class RuntimeService:
         self.release_github_token: str | None = raw_gh_token or None
         self.runtime_token = cleaned_token
         self.allow_unauthenticated = allow_unauthenticated
+        self.enable_host_admin = bool(enable_host_admin)
         self.status_deadline_s = max(0.2, float(status_deadline_s))
         self.health_interval_s = max(0.2, float(health_interval_s))
         self.health_retries = max(1, int(health_retries))
@@ -3159,6 +4139,11 @@ class RuntimeService:
             self.vpsagent_root, "run", "update-status.json"
         )
         self._update_state: dict[str, Any] = self._load_persisted_update_state()
+        self._telemetry_collector = HostTelemetryCollector()
+        self._process_tracker = ProcessCpuTracker()
+        self._perf_lock = threading.Lock()
+        self._perf_cache: tuple[float, dict[str, Any]] | None = None
+        self._perf_cache_ttl_s = 5.0
 
     def _read_app_probe_config(self, app_dir: str, slug: str) -> dict[str, Any] | None:
         probe_file = os.path.join(app_dir, "probe.json")
@@ -3199,6 +4184,17 @@ class RuntimeService:
         (`/v1/apps/statuses`), lifecycle status, and Safety Check (`/v1/apps/inspect`).
         """
         if docker_status == "running":
+            app_dir = resolve_scoped_app_dir(
+                self.apps_root, slug, require_exists=False
+            )
+            probe_cfg = (
+                self._read_app_probe_config(app_dir, slug)
+                if os.path.isdir(app_dir)
+                else None
+            )
+            if probe_cfg is not None and not probe_cfg["probeHttp"]:
+                self._clear_host_health(slug)
+                return docker_status
             host_health = self._get_host_health(slug)
             if host_health is not None and host_health.get("status") == "unhealthy":
                 return "error"
@@ -3254,6 +4250,7 @@ class RuntimeService:
             return None
         cfg = self._read_app_probe_config(app_dir, safe_slug)
         if cfg is None or not cfg["probeHttp"]:
+            self._clear_host_health(safe_slug)
             return None
 
         inspected = self.inspect_workload(
@@ -3540,7 +4537,95 @@ class RuntimeService:
         return derive_app_status(parse_compose_ps_output(proc.stdout))
 
     def host_stats(self) -> dict[str, Any]:
-        return collect_host_stats("/")
+        return self._telemetry_collector.collect("/")
+
+    def _list_managed_slugs(self) -> set[str]:
+        slugs: set[str] = set()
+        try:
+            for entry in os.listdir(self.apps_root):
+                if not SLUG_PATTERN.match(entry):
+                    continue
+                compose_file = os.path.join(self.apps_root, entry, "docker-compose.yml")
+                if os.path.isfile(compose_file) and not os.path.islink(compose_file):
+                    slugs.add(entry)
+        except OSError:
+            pass
+        return slugs
+
+    def _collect_container_stats(self) -> tuple[list[dict[str, Any]], bool]:
+        container_meta: dict[str, tuple[str, str]] = {}
+        try:
+            ps_proc = self._run_docker(
+                [
+                    "ps",
+                    "--no-trunc",
+                    "--format",
+                    '{{.ID}}\t{{.Names}}\t{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.service"}}',
+                ],
+                timeout=8,
+                check=False,
+            )
+            if ps_proc.returncode == 0:
+                for line in ps_proc.stdout.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) < 2:
+                        continue
+                    cid = parts[0].strip()
+                    cname = parts[1].strip().lstrip("/")
+                    proj = parts[2].strip() if len(parts) > 2 else ""
+                    svc = parts[3].strip() if len(parts) > 3 else ""
+                    if cid:
+                        container_meta[cid] = (proj, svc)
+                        container_meta[cid[:12]] = (proj, svc)
+                    if cname:
+                        container_meta[cname] = (proj, svc)
+
+            stats_proc = self._run_docker(
+                ["stats", "--no-stream", "--format", "{{json .}}"],
+                timeout=10,
+                check=False,
+            )
+            if stats_proc.returncode != 0:
+                return ([], False)
+            managed_slugs = self._list_managed_slugs()
+            return (
+                parse_docker_stats_output(
+                    stats_proc.stdout,
+                    container_meta,
+                    managed_slugs=managed_slugs,
+                ),
+                True,
+            )
+        except BridgeRequestError:
+            return ([], False)
+
+    def _collect_top_processes(self) -> list[dict[str, Any]]:
+        return self._process_tracker.collect(limit=12)
+
+    def host_performance(self, force_refresh: bool = False) -> dict[str, Any]:
+        """Collects rich host telemetry plus cached per-container stats and top host processes."""
+        now = time.monotonic()
+        with self._perf_lock:
+            if (
+                not force_refresh
+                and self._perf_cache is not None
+                and (now - self._perf_cache[0]) < self._perf_cache_ttl_s
+            ):
+                return self._perf_cache[1]
+
+            stats = self.host_stats()
+            containers, docker_available = self._collect_container_stats()
+            top_processes = self._collect_top_processes()
+            result = {
+                "metrics": stats["metrics"],
+                "disk": stats["disk"],
+                "containers": containers,
+                "topProcesses": top_processes,
+                "dockerStatsAvailable": docker_available,
+                "collectedAt": datetime.now(timezone.utc).isoformat(),
+            }
+            self._perf_cache = (time.monotonic(), result)
+            return result
 
     def lifecycle(self, payload: dict[str, Any]) -> dict[str, Any]:
         slug = validate_slug(payload.get("slug"))
@@ -3774,6 +4859,7 @@ class RuntimeService:
         allow_auto_detect = bool(
             payload.get("allowAutoDetect", dockerfile_rel in ("Dockerfile", "auto"))
         )
+        build_args = validate_build_args(payload.get("buildArgs"))
 
         raw_timeout = payload.get("timeoutSeconds", DEFAULT_BUILD_TIMEOUT_S)
         if (
@@ -3787,12 +4873,35 @@ class RuntimeService:
                 f"Field 'timeoutSeconds' must be between {MIN_BUILD_TIMEOUT_S} and {MAX_BUILD_TIMEOUT_S}.",
             )
         total_timeout_s = float(raw_timeout)
+        raw_previous_mode = payload.get("previousMode", "save")
+        if raw_previous_mode not in ("save", "preserve", "clear"):
+            raise BridgeRequestError(
+                400,
+                "Field 'previousMode' must be one of: save, preserve, clear.",
+            )
+        previous_mode = str(raw_previous_mode)
         image_tag = f"vpsagent-app-{slug}:latest"
 
         t0 = time.monotonic()
         deadline = t0 + total_timeout_s
 
         with self._lock_for(slug):
+            prev_image_id: str | None = None
+            if previous_mode == "clear":
+                self._run_docker(
+                    ["rmi", "-f", f"vpsagent-app-{slug}:previous"],
+                    timeout=15,
+                    check=False,
+                )
+            elif previous_mode == "save":
+                prev_proc = self._run_docker(
+                    ["image", "inspect", "--format", "{{.Id}}", image_tag],
+                    timeout=15,
+                    check=False,
+                )
+                if prev_proc.returncode == 0 and prev_proc.stdout.strip():
+                    prev_image_id = prev_proc.stdout.strip().splitlines()[0].strip()
+
             build_dir = tempfile.mkdtemp(prefix=f"vpsagent-git-{slug}-")
             os.chmod(build_dir, 0o700)
             clone_dir = os.path.join(build_dir, "repo")
@@ -3810,7 +4919,12 @@ class RuntimeService:
                 )
 
                 inspected = _inspect_cloned_repo(
-                    clone_dir, repo_url, resolved_branch, commit_sha, dockerfile_rel
+                    clone_dir,
+                    repo_url,
+                    resolved_branch,
+                    commit_sha,
+                    dockerfile_rel,
+                    build_arg_keys=list(build_args.keys()),
                 )
                 real_clone_dir = os.path.realpath(clone_dir)
                 used_auto_dockerfile = False
@@ -3883,15 +4997,28 @@ class RuntimeService:
                             )
                         os.chmod(dockerignore_path, 0o600)
 
-                build_proc = self._run_docker(
+                docker_build_cmd = [
+                    "build",
+                    "--label",
+                    "vpsagent.managed=true",
+                    "--label",
+                    f"vpsagent.slug={slug}",
+                ]
+                for arg_key in sorted(build_args):
+                    docker_build_cmd.extend(
+                        ["--build-arg", f"{arg_key}={build_args[arg_key]}"]
+                    )
+                docker_build_cmd.extend(
                     [
-                        "build",
                         "-t",
                         image_tag,
                         "-f",
                         real_dockerfile,
                         real_clone_dir,
-                    ],
+                    ]
+                )
+                build_proc = self._run_docker(
+                    docker_build_cmd,
                     timeout=remaining_s,
                     check=False,
                 )
@@ -3905,8 +5032,30 @@ class RuntimeService:
                     if line.strip()
                 ][-MAX_BUILD_LOG_LINES:]
 
+                err_excerpt = (
+                    log_tail[-1] if log_tail else "unknown Docker build error"
+                )
+
+                if build_args and not used_auto_dockerfile:
+                    try:
+                        with open(real_dockerfile, "r", encoding="utf-8", errors="ignore") as dffh:
+                            custom_df_text = dffh.read(MAX_INSPECT_FILE_BYTES)
+                    except OSError:
+                        custom_df_text = ""
+                    missing_df_args = [
+                        k
+                        for k in sorted(build_args)
+                        if not re.search(rf"(?m)^\s*ARG\s+{re.escape(k)}(?:\s|=|$)", custom_df_text)
+                    ]
+                    if missing_df_args:
+                        log_tail = (
+                            log_tail
+                            + [
+                                f"[vpsagent] Note: custom Dockerfile does not declare ARG for {', '.join(missing_df_args)}. Add ARG lines to your build stage if your frontend needs them at build time."
+                            ]
+                        )[-MAX_BUILD_LOG_LINES:]
+
                 if build_proc.returncode != 0:
-                    err_excerpt = log_tail[-1] if log_tail else "unknown Docker build error"
                     raise BridgeRequestError(
                         502,
                         _scrub_secret_values(
@@ -3915,6 +5064,25 @@ class RuntimeService:
                         ),
                         build_log_tail=log_tail,
                     )
+
+                previous_image_saved = False
+                if previous_mode == "save" and prev_image_id:
+                    new_proc = self._run_docker(
+                        ["image", "inspect", "--format", "{{.Id}}", image_tag],
+                        timeout=15,
+                        check=False,
+                    )
+                    new_image_id = (
+                        new_proc.stdout.strip().splitlines()[0].strip()
+                        if new_proc.returncode == 0 and new_proc.stdout.strip()
+                        else ""
+                    )
+                    if new_image_id and new_image_id != prev_image_id:
+                        prev_tag = f"vpsagent-app-{slug}:previous"
+                        tag_proc = self._run_docker(
+                            ["tag", prev_image_id, prev_tag], timeout=15, check=False
+                        )
+                        previous_image_saved = tag_proc.returncode == 0
 
                 return {
                     "ok": True,
@@ -3930,6 +5098,7 @@ class RuntimeService:
                     "envExampleKeys": [
                         item["key"] for item in inspected["envExampleKeys"]
                     ],
+                    "previousImageSaved": previous_image_saved,
                 }
             finally:
                 shutil.rmtree(build_dir, ignore_errors=True)
@@ -4084,6 +5253,9 @@ class RuntimeService:
                     f"{domain} {{\n"
                     f"{tls_line}"
                     "\tencode zstd gzip\n"
+                    "\trequest_body {\n"
+                    "\t\tmax_size 2MB\n"
+                    "\t}\n"
                     "\thandle /mcp {\n"
                     "\t\treverse_proxy vpsagent-core:3001\n"
                     "\t}\n"
@@ -4097,6 +5269,9 @@ class RuntimeService:
                     "# Managed by VPSAgent Host Runtime Bridge (Local-only fallback)\n"
                     "127.0.0.1:80, localhost:80 {\n"
                     "\tencode zstd gzip\n"
+                    "\trequest_body {\n"
+                    "\t\tmax_size 2MB\n"
+                    "\t}\n"
                     "\thandle /mcp {\n"
                     "\t\treverse_proxy vpsagent-core:3001\n"
                     "\t}\n"
@@ -4335,8 +5510,593 @@ class RuntimeService:
             if remove_files and os.path.exists(app_dir):
                 shutil.rmtree(app_dir)
 
+            self._run_docker(
+                [
+                    "rmi",
+                    "-f",
+                    f"vpsagent-app-{slug}:latest",
+                    f"vpsagent-app-{slug}:previous",
+                ],
+                timeout=20,
+                check=False,
+            )
+
             self._clear_host_health(slug)
             return {"ok": True, "slug": slug}
+
+    def rollback_app(self, payload: dict[str, Any]) -> dict[str, Any]:
+        slug = validate_slug(payload.get("slug"))
+        latest_tag = f"vpsagent-app-{slug}:latest"
+        prev_tag = f"vpsagent-app-{slug}:previous"
+
+        with self._lock_for(slug):
+            prev_proc = self._run_docker(
+                ["image", "inspect", "--format", "{{.Id}}", prev_tag],
+                timeout=15,
+                check=False,
+            )
+            if prev_proc.returncode != 0 or not prev_proc.stdout.strip():
+                raise BridgeRequestError(
+                    404,
+                    f'No previous build image is available to roll back "{slug}".',
+                )
+            prev_id = prev_proc.stdout.strip().splitlines()[0].strip()
+
+            cur_proc = self._run_docker(
+                ["image", "inspect", "--format", "{{.Id}}", latest_tag],
+                timeout=15,
+                check=False,
+            )
+            cur_id = (
+                cur_proc.stdout.strip().splitlines()[0].strip()
+                if cur_proc.returncode == 0 and cur_proc.stdout.strip()
+                else None
+            )
+
+            self._run_docker(["tag", prev_id, latest_tag], timeout=15, check=True)
+            swapped = False
+            if cur_id and cur_id != prev_id:
+                swap_proc = self._run_docker(
+                    ["tag", cur_id, prev_tag], timeout=15, check=False
+                )
+                swapped = swap_proc.returncode == 0
+
+            app_dir = resolve_scoped_app_dir(self.apps_root, slug)
+            try:
+                with self._validated_compose_context(
+                    app_dir, slug, prepare_volumes=True
+                ) as (compose_path, project_dir):
+                    base = self._compose_cmd_base(slug, project_dir, compose_path)
+                    self._clear_host_health(slug)
+                    self._run_docker(
+                        [*base, "up", "-d", "--remove-orphans"], timeout=180
+                    )
+                    status = self._compose_status(slug, project_dir, compose_path)
+                    status = self._resolve_overall_status(slug, status)
+            except Exception:
+                if cur_id:
+                    self._run_docker(
+                        ["tag", cur_id, latest_tag], timeout=15, check=False
+                    )
+                self._run_docker(
+                    ["tag", prev_id, prev_tag], timeout=15, check=False
+                )
+                raise
+            return {
+                "ok": True,
+                "slug": slug,
+                "status": status,
+                "swapped": swapped,
+            }
+
+    @staticmethod
+    def _is_backup_excluded_filename(name: str) -> bool:
+        return name in SECRET_FILE_BASENAMES or bool(
+            BACKUP_SECRET_BASENAME_RE.match(name)
+        )
+
+    def _copy_regular_file_for_backup(
+        self, src_path: str, dst_path: str, remaining_budget: list[int]
+    ) -> bool:
+        if not os.path.lexists(src_path) or os.path.islink(src_path):
+            return False
+        if not os.path.isfile(src_path):
+            return False
+        name = os.path.basename(src_path)
+        if self._is_backup_excluded_filename(name):
+            return False
+        st = os.lstat(src_path)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        remaining_budget[0] -= st.st_size
+        if remaining_budget[0] < 0:
+            raise BridgeRequestError(
+                413,
+                "Backup data exceeds maximum staging size limit (200 MB).",
+            )
+        os.makedirs(os.path.dirname(dst_path), mode=0o750, exist_ok=True)
+        shutil.copyfile(src_path, dst_path)
+        return True
+
+    def _copy_safe_tree_for_backup(
+        self,
+        src_dir: str,
+        dst_dir: str,
+        *,
+        remaining_budget: list[int],
+        skip_rel_prefixes: tuple[str, ...] = (),
+    ) -> int:
+        if not os.path.lexists(src_dir) or os.path.islink(src_dir) or not os.path.isdir(src_dir):
+            return 0
+        copied = 0
+        for root, dirs, files in os.walk(src_dir, followlinks=False):
+            rel_root = os.path.relpath(root, src_dir)
+            if rel_root == ".":
+                rel_root = ""
+            # Prune symlinks and skipped prefixes
+            kept_dirs: list[str] = []
+            for d in sorted(dirs):
+                full_d = os.path.join(root, d)
+                if os.path.islink(full_d):
+                    continue
+                rel_d = os.path.join(rel_root, d) if rel_root else d
+                norm_d = rel_d.replace(os.sep, "/")
+                if any(
+                    norm_d == p or norm_d.startswith(p + "/")
+                    for p in skip_rel_prefixes
+                ):
+                    continue
+                kept_dirs.append(d)
+            dirs[:] = kept_dirs
+
+            for fname in sorted(files):
+                full_f = os.path.join(root, fname)
+                if os.path.islink(full_f):
+                    continue
+                if self._is_backup_excluded_filename(fname):
+                    continue
+                rel_f = os.path.join(rel_root, fname) if rel_root else fname
+                out_f = os.path.join(dst_dir, rel_f)
+                if self._copy_regular_file_for_backup(
+                    full_f, out_f, remaining_budget
+                ):
+                    copied += 1
+        return copied
+
+    def _postgres_service_state(
+        self, slug: str, project_dir: str, compose_path: str
+    ) -> str:
+        proc = self._run_docker(
+            [
+                *self._compose_cmd_base(slug, project_dir, compose_path),
+                "ps",
+                "-a",
+                "--format",
+                "json",
+                "postgres",
+            ],
+            timeout=20,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return "unknown"
+        rows = parse_compose_ps_output(proc.stdout)
+        if not rows:
+            return "stopped"
+        matched = [
+            r
+            for r in rows
+            if str(r.get("Service", "")).strip().lower() == "postgres"
+            or "postgres" in str(r.get("Name", "")).strip().lower()
+        ]
+        if not matched:
+            has_service_field = any(
+                bool(str(r.get("Service", "")).strip()) for r in rows
+            )
+            if has_service_field:
+                return "stopped"
+            matched = rows
+        for r in matched:
+            state = str(r.get("State", "")).strip().lower()
+            if state in ("running", "restarting", "paused", "created"):
+                return "running"
+        return "stopped"
+
+    def _collect_app_backup_into(
+        self, slug: str, target_dir: str, remaining_budget: list[int]
+    ) -> dict[str, Any]:
+        app_dir = resolve_scoped_app_dir(self.apps_root, slug, require_exists=True)
+        os.makedirs(target_dir, mode=0o750, exist_ok=True)
+        copied_compose = self._copy_regular_file_for_backup(
+            os.path.join(app_dir, "docker-compose.yml"),
+            os.path.join(target_dir, "docker-compose.yml"),
+            remaining_budget,
+        )
+        self._copy_regular_file_for_backup(
+            os.path.join(app_dir, "probe.json"),
+            os.path.join(target_dir, "probe.json"),
+            remaining_budget,
+        )
+
+        pg_status = "none"
+        pg_state = "none"
+        has_postgres = False
+        compose_path = os.path.join(app_dir, "docker-compose.yml")
+        if os.path.lexists(compose_path) and not os.path.islink(compose_path):
+            try:
+                with self._validated_compose_context(app_dir, slug) as (
+                    tmp_compose,
+                    project_dir,
+                ):
+                    with open(tmp_compose, "r", encoding="utf-8") as cfh:
+                        rendered_doc = json.load(cfh)
+                    services = (
+                        rendered_doc.get("services")
+                        if isinstance(rendered_doc, dict)
+                        else None
+                    )
+                    has_postgres = isinstance(services, dict) and "postgres" in services
+                    if has_postgres:
+                        pg_state = self._postgres_service_state(
+                            slug, project_dir, tmp_compose
+                        )
+                        if pg_state == "running":
+                            dump_path = os.path.join(target_dir, "postgres.sql")
+                            base = self._compose_cmd_base(slug, project_dir, tmp_compose)
+                            proc: subprocess.Popen[bytes] | None = None
+                            timed_out = False
+                            timer: threading.Timer | None = None
+                            stderr_thread: threading.Thread | None = None
+                            stderr_chunks: list[bytes] = []
+                            stderr_kept = 0
+                            try:
+                                proc = subprocess.Popen(
+                                    [
+                                        self.docker_bin,
+                                        *base,
+                                        "exec",
+                                        "-T",
+                                        "postgres",
+                                        "sh",
+                                        "-c",
+                                        'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB"',
+                                    ],
+                                    shell=False,
+                                    env=_sanitized_subprocess_env(),
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE,
+                                )
+
+                                def _kill_on_timeout() -> None:
+                                    nonlocal timed_out
+                                    timed_out = True
+                                    if proc is not None and proc.poll() is None:
+                                        try:
+                                            proc.kill()
+                                        except OSError:
+                                            pass
+
+                                def _drain_stderr() -> None:
+                                    nonlocal stderr_kept
+                                    assert proc is not None and proc.stderr is not None
+                                    try:
+                                        while True:
+                                            err_chunk = proc.stderr.read(4096)
+                                            if not err_chunk:
+                                                break
+                                            if stderr_kept < 4096:
+                                                take = err_chunk[: 4096 - stderr_kept]
+                                                stderr_chunks.append(take)
+                                                stderr_kept += len(take)
+                                    except OSError:
+                                        pass
+
+                                timer = threading.Timer(90.0, _kill_on_timeout)
+                                timer.daemon = True
+                                timer.start()
+
+                                stderr_thread = threading.Thread(
+                                    target=_drain_stderr, daemon=True
+                                )
+                                stderr_thread.start()
+
+                                written = 0
+                                assert proc.stdout is not None
+                                with open(dump_path, "wb") as dfh:
+                                    while True:
+                                        chunk = proc.stdout.read(65536)
+                                        if not chunk:
+                                            break
+                                        if written + len(chunk) > remaining_budget[0]:
+                                            proc.kill()
+                                            raise BridgeRequestError(
+                                                413,
+                                                "Database dump exceeds backup size limit (200 MB).",
+                                            )
+                                        dfh.write(chunk)
+                                        written += len(chunk)
+
+                                rc = proc.wait(timeout=10)
+                                stderr_thread.join(timeout=2)
+                                stderr_bytes = b"".join(stderr_chunks)
+                                if timed_out or rc != 0:
+                                    err_detail = redact_secrets(
+                                        stderr_bytes.decode(
+                                            "utf-8", errors="replace"
+                                        ).strip()
+                                    )[:200]
+                                    raise BridgeRequestError(
+                                        502,
+                                        f'Failed to dump running Postgres database for "{slug}"'
+                                        + (f": {err_detail}" if err_detail else "")
+                                        + "; refusing to copy live database files.",
+                                    )
+                                remaining_budget[0] -= written
+                                pg_status = "pg_dump"
+                            except BridgeRequestError:
+                                if proc is not None and proc.poll() is None:
+                                    proc.kill()
+                                    try:
+                                        proc.wait(timeout=5)
+                                    except (OSError, subprocess.TimeoutExpired):
+                                        pass
+                                if os.path.exists(dump_path):
+                                    os.unlink(dump_path)
+                                raise
+                            except (OSError, subprocess.TimeoutExpired) as exc:
+                                if proc is not None and proc.poll() is None:
+                                    proc.kill()
+                                    try:
+                                        proc.wait(timeout=5)
+                                    except (OSError, subprocess.TimeoutExpired):
+                                        pass
+                                if os.path.exists(dump_path):
+                                    os.unlink(dump_path)
+                                raise BridgeRequestError(
+                                    502,
+                                    f'Failed to dump running Postgres database for "{slug}": {exc}; refusing to copy live database files.',
+                                ) from exc
+                            finally:
+                                if timer is not None:
+                                    timer.cancel()
+                                if proc is not None:
+                                    if proc.stdout is not None:
+                                        proc.stdout.close()
+                                    if proc.stderr is not None:
+                                        proc.stderr.close()
+                                if stderr_thread is not None:
+                                    stderr_thread.join(timeout=1)
+                        elif pg_state == "unknown":
+                            raise BridgeRequestError(
+                                502,
+                                f'Could not verify Postgres container state for "{slug}"; refusing to copy potentially live database files.',
+                            )
+                        else:
+                            pg_status = "skipped_stopped"
+            except BridgeRequestError as exc:
+                if exc.status_code in (413, 502):
+                    raise
+                pg_state = "unknown"
+                pg_status = "skipped_stopped" if has_postgres else "none"
+
+        skip_prefixes = ("postgres",) if (has_postgres and pg_state != "stopped") else ()
+        data_files = self._copy_safe_tree_for_backup(
+            os.path.join(app_dir, "data"),
+            os.path.join(target_dir, "data"),
+            remaining_budget=remaining_budget,
+            skip_rel_prefixes=skip_prefixes,
+        )
+        return {
+            "slug": slug,
+            "composeIncluded": copied_compose,
+            "postgresDump": pg_status,
+            "dataFilesCopied": data_files,
+        }
+
+    def _package_staging_dir_to_tar_gz(
+        self, staging_dir: str, prefix_name: str
+    ) -> str:
+        fd, tar_path = tempfile.mkstemp(prefix="vpsagent-backup-", suffix=".tar.gz")
+        os.close(fd)
+        os.chmod(tar_path, 0o600)
+        try:
+            with tarfile.open(tar_path, "w:gz") as tf:
+                for root, dirs, files in os.walk(staging_dir, followlinks=False):
+                    dirs.sort()
+                    for fname in sorted(files):
+                        full_path = os.path.join(root, fname)
+                        if os.path.islink(full_path):
+                            continue
+                        rel = os.path.relpath(full_path, staging_dir)
+                        arcname = f"{prefix_name}/{rel.replace(os.sep, '/')}"
+                        tf.add(full_path, arcname=arcname, recursive=False)
+            archive_size = os.path.getsize(tar_path)
+            if archive_size > MAX_BACKUP_ARCHIVE_BYTES:
+                raise BridgeRequestError(
+                    413,
+                    "Backup archive exceeds the 100 MB download limit.",
+                )
+            return tar_path
+        except Exception:
+            if os.path.exists(tar_path):
+                os.unlink(tar_path)
+            raise
+
+    def create_app_backup(self, payload: dict[str, Any]) -> tuple[str, str]:
+        slug = validate_slug(payload.get("slug"))
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        archive_stem = f"vpsagent-app-{slug}-{timestamp}"
+        filename = f"{archive_stem}.tar.gz"
+        budget = [MAX_BACKUP_STAGING_BYTES]
+        staging_dir = tempfile.mkdtemp(prefix=f"vpsagent-appbak-{slug}-")
+        os.chmod(staging_dir, 0o700)
+        try:
+            with self._lock_for(slug):
+                info = self._collect_app_backup_into(slug, staging_dir, budget)
+            manifest = {
+                "type": "app-backup",
+                "createdAt": datetime.now(timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z"),
+                "excludesSecrets": True,
+                **info,
+            }
+            with open(
+                os.path.join(staging_dir, "manifest.json"), "w", encoding="utf-8"
+            ) as mfh:
+                json.dump(manifest, mfh, indent=2)
+                mfh.write("\n")
+            with open(
+                os.path.join(staging_dir, "RESTORE.txt"), "w", encoding="utf-8"
+            ) as rfh:
+                rfh.write(
+                    f"VPSAgent App Backup ({slug})\n"
+                    "=============================\n\n"
+                    "For your security, secret environment variables (.env) are NOT inside this archive.\n"
+                    "Keep a separate copy of your app secrets or re-enter them in the dashboard.\n\n"
+                    "Contents:\n"
+                    "- docker-compose.yml & probe.json: container blueprint & health check settings\n"
+                    "- data/: persistent files stored in /app/data\n"
+                    "- postgres.sql (if Postgres was running): clean database dump\n\n"
+                    "To restore a Postgres dump into a running Postgres companion:\n"
+                    f"  docker compose -p vpsagent-{slug} exec -T postgres sh -c 'psql -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\"' < postgres.sql\n"
+                )
+            tar_path = self._package_staging_dir_to_tar_gz(staging_dir, archive_stem)
+            return tar_path, filename
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+    def create_core_backup(self, payload: dict[str, Any]) -> tuple[str, str]:
+        include_app_data = bool(payload.get("includeAppData", False))
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        archive_stem = f"vpsagent-server-backup-{timestamp}"
+        filename = f"{archive_stem}.tar.gz"
+        budget = [MAX_BACKUP_STAGING_BYTES]
+        staging_dir = tempfile.mkdtemp(prefix="vpsagent-corebak-")
+        os.chmod(staging_dir, 0o700)
+        try:
+            db_candidates = [
+                os.path.join(self.vpsagent_root, "data", "registry.db"),
+                os.path.join(self.vpsagent_root, "registry.db"),
+            ]
+            db_path = next(
+                (
+                    p
+                    for p in db_candidates
+                    if os.path.lexists(p)
+                    and not os.path.islink(p)
+                    and os.path.isfile(p)
+                ),
+                None,
+            )
+            registry_included = False
+            if db_path:
+                dst_db = os.path.join(staging_dir, "registry.db")
+                src_conn: sqlite3.Connection | None = None
+                dst_conn: sqlite3.Connection | None = None
+                try:
+                    src_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                    dst_conn = sqlite3.connect(dst_db)
+                    src_conn.backup(dst_conn)
+                    dst_conn.commit()
+                    registry_included = True
+                finally:
+                    if dst_conn is not None:
+                        dst_conn.close()
+                    if src_conn is not None:
+                        src_conn.close()
+                budget[0] -= os.path.getsize(dst_db)
+                if budget[0] < 0:
+                    raise BridgeRequestError(
+                        413, "Registry database exceeds backup staging size limit."
+                    )
+
+            for sub_name, dir_path in (
+                ("core.d", self.caddy_core_dir),
+                ("apps.d", self.caddy_apps_dir),
+            ):
+                if dir_path and os.path.isdir(dir_path) and not os.path.islink(dir_path):
+                    for fname in sorted(os.listdir(dir_path)):
+                        if not fname.endswith(".caddy"):
+                            continue
+                        self._copy_regular_file_for_backup(
+                            os.path.join(dir_path, fname),
+                            os.path.join(staging_dir, "caddy", sub_name, fname),
+                            budget,
+                        )
+
+            app_summaries: list[dict[str, Any]] = []
+            if os.path.isdir(self.apps_root) and not os.path.islink(self.apps_root):
+                for entry in sorted(os.listdir(self.apps_root)):
+                    if not SLUG_PATTERN.match(entry) or entry in RESERVED_SLUGS:
+                        continue
+                    app_dir = os.path.join(self.apps_root, entry)
+                    if os.path.islink(app_dir) or not os.path.isdir(app_dir):
+                        continue
+                    target_app_dir = os.path.join(staging_dir, "apps", entry)
+                    if include_app_data:
+                        with self._lock_for(entry):
+                            info = self._collect_app_backup_into(
+                                entry, target_app_dir, budget
+                            )
+                        app_summaries.append(info)
+                    else:
+                        os.makedirs(target_app_dir, mode=0o750, exist_ok=True)
+                        composed = self._copy_regular_file_for_backup(
+                            os.path.join(app_dir, "docker-compose.yml"),
+                            os.path.join(target_app_dir, "docker-compose.yml"),
+                            budget,
+                        )
+                        self._copy_regular_file_for_backup(
+                            os.path.join(app_dir, "probe.json"),
+                            os.path.join(target_app_dir, "probe.json"),
+                            budget,
+                        )
+                        app_summaries.append(
+                            {
+                                "slug": entry,
+                                "composeIncluded": composed,
+                                "postgresDump": "none",
+                                "dataFilesCopied": 0,
+                            }
+                        )
+
+            manifest = {
+                "type": "core-backup",
+                "createdAt": datetime.now(timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z"),
+                "excludesSecrets": True,
+                "includeAppData": include_app_data,
+                "registryDbIncluded": registry_included,
+                "apps": app_summaries,
+            }
+            with open(
+                os.path.join(staging_dir, "manifest.json"), "w", encoding="utf-8"
+            ) as mfh:
+                json.dump(manifest, mfh, indent=2)
+                mfh.write("\n")
+            with open(
+                os.path.join(staging_dir, "RESTORE.txt"), "w", encoding="utf-8"
+            ) as rfh:
+                rfh.write(
+                    "VPSAgent Server Backup\n"
+                    "======================\n\n"
+                    "IMPORTANT SECURITY NOTE:\n"
+                    "This backup intentionally EXCLUDES /var/lib/vpsagent/.env and per-app .env files\n"
+                    "so encryption keys and raw secrets are never stored in a downloadable file.\n\n"
+                    "If you move to a brand-new server, also save a separate offline copy of\n"
+                    "/var/lib/vpsagent/.env (especially VPSAGENT_ENCRYPTION_SECRET) so VPSAgent can\n"
+                    "decrypt your saved app variables, alert webhooks, and GitHub tokens.\n\n"
+                    "Contents:\n"
+                    "- registry.db: clean SQLite snapshot of apps, deployments, approvals, and settings\n"
+                    "- caddy/: reverse-proxy site routes\n"
+                    "- apps/<slug>/: compose blueprints (plus /data and postgres.sql if selected)\n"
+                )
+            tar_path = self._package_staging_dir_to_tar_gz(staging_dir, archive_stem)
+            return tar_path, filename
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
     def _single_status(self, slug: str) -> tuple[str, str]:
         app_dir = resolve_scoped_app_dir(self.apps_root, slug, require_exists=False)
@@ -4724,6 +6484,9 @@ class RuntimeService:
         # `/v1/apps/statuses` so the Apps list and Safety Check never disagree.
         host_http_health: dict[str, Any] | None = None
         if _apply_host_health:
+            probe_cfg = self._read_app_probe_config(app_dir, slug)
+            if probe_cfg is not None and not probe_cfg["probeHttp"]:
+                self._clear_host_health(slug)
             cached_host_health = self._get_host_health(slug)
             if cached_host_health is not None:
                 host_http_health = {
@@ -4734,7 +6497,6 @@ class RuntimeService:
                     "lastOutput": cached_host_health.get("lastOutput"),
                 }
             else:
-                probe_cfg = self._read_app_probe_config(app_dir, slug)
                 monitoring_enabled = (
                     probe_cfg["probeHttp"]
                     if probe_cfg is not None
@@ -4964,21 +6726,6 @@ class RuntimeService:
     @staticmethod
     def _is_secret_path(target_path: str) -> bool:
         for candidate in (target_path, os.path.realpath(target_path)):
-            base = os.path.basename(candidate)
-            lower_base = base.lower()
-            if (
-                base in SECRET_FILE_BASENAMES
-                or lower_base == ".env"
-                or lower_base.startswith(".env.")
-                or lower_base.endswith(".pem")
-                or lower_base.endswith(".key")
-                or lower_base.endswith(".sqlite")
-                or lower_base.endswith(".sqlite-wal")
-                or lower_base.endswith(".sqlite-shm")
-                or lower_base == "registry.db"
-                or lower_base.startswith("registry.db-")
-            ):
-                return True
             if (
                 candidate in ("/etc/shadow", "/etc/gshadow")
                 or candidate.startswith("/var/lib/vpsagent/run/")
@@ -4987,6 +6734,23 @@ class RuntimeService:
                 or candidate == "/var/lib/vpsagent/data"
             ):
                 return True
+            for part in candidate.split(os.sep):
+                if not part:
+                    continue
+                lower_part = part.lower()
+                if (
+                    part in SECRET_FILE_BASENAMES
+                    or lower_part == ".env"
+                    or lower_part.startswith(".env.")
+                    or lower_part.endswith(".pem")
+                    or lower_part.endswith(".key")
+                    or lower_part.endswith(".sqlite")
+                    or lower_part.endswith(".sqlite-wal")
+                    or lower_part.endswith(".sqlite-shm")
+                    or lower_part == "registry.db"
+                    or lower_part.startswith("registry.db-")
+                ):
+                    return True
         return False
 
     def _assert_not_secret_file(self, abs_path: str) -> None:
@@ -4996,8 +6760,9 @@ class RuntimeService:
                 "Access to sensitive secret or credential files is blocked for safety.",
             )
 
-    def _is_within_allowed_roots(self, resolved_path: str) -> bool:
-        for root in self.allowed_file_roots:
+    @staticmethod
+    def _is_within_roots(resolved_path: str, roots: list[str]) -> bool:
+        for root in roots:
             try:
                 if os.path.commonpath([resolved_path, root]) == root:
                     return True
@@ -5005,8 +6770,206 @@ class RuntimeService:
                 continue
         return False
 
+    def _is_within_allowed_roots(self, resolved_path: str) -> bool:
+        return self._is_within_roots(resolved_path, self.allowed_file_roots)
+
+    def _resolve_restricted_file_roots(self, payload: dict[str, Any]) -> list[str] | None:
+        raw_slugs = payload.get("restrictToSlugs")
+        if raw_slugs is not None:
+            if not isinstance(raw_slugs, list) or len(raw_slugs) == 0:
+                raise BridgeRequestError(
+                    400, "Field 'restrictToSlugs' must be a non-empty list of app slugs."
+                )
+            real_apps_root = os.path.realpath(self.apps_root)
+            roots: list[str] = []
+            for raw_slug in raw_slugs:
+                slug = validate_slug(raw_slug)
+                candidate = os.path.normpath(os.path.join(real_apps_root, slug))
+                if os.path.islink(candidate):
+                    raise BridgeRequestError(
+                        403, f"App folder for '{slug}' cannot be a symbolic link."
+                    )
+                real_candidate = os.path.realpath(candidate)
+                if real_candidate != candidate:
+                    raise BridgeRequestError(
+                        403, f"App folder for '{slug}' escapes its assigned directory."
+                    )
+                roots.append(real_candidate)
+            return roots
+        if payload.get("restrictToAppsRoot") is True:
+            return [os.path.realpath(self.apps_root)]
+        return None
+
+    def _open_scoped_fd(
+        self,
+        target_path: str,
+        *,
+        expect_dir: bool,
+        restricted_roots: list[str] | None = None,
+    ) -> tuple[int, str]:
+        """
+        Validates `target_path` against allowed/restricted roots and opens it via
+        directory-fd traversal with O_NOFOLLOW at every component so concurrent
+        symlink swaps cannot escape the permitted directory between check and open.
+        """
+        resolved = self._assert_allowed_file_path(
+            target_path, restricted_roots=restricted_roots
+        )
+        matching_allowed = [
+            root
+            for root in self.allowed_file_roots
+            if self._is_within_roots(resolved, [root])
+        ]
+        if not matching_allowed:
+            raise BridgeRequestError(
+                403,
+                f"Path '{target_path}' is outside the allowed file scope.",
+            )
+        # Start from the shallowest matching allowed root so nested allowlists
+        # never skip ancestor secret-directory or symlink checks.
+        allowed_root = min(matching_allowed, key=len)
+
+        if restricted_roots is not None:
+            matching_restricted = [
+                root
+                for root in restricted_roots
+                if self._is_within_roots(resolved, [root])
+            ]
+            if not matching_restricted:
+                raise BridgeRequestError(
+                    403,
+                    f"Path '{target_path}' is outside the allowed file scope.",
+                )
+            pass_root = min(matching_restricted, key=len)
+            # Both allowed_root and pass_root are canonical ancestors of resolved;
+            # pick the deeper one as their intersection.
+            base_root = (
+                pass_root if len(pass_root) >= len(allowed_root) else allowed_root
+            )
+        else:
+            base_root = allowed_root
+
+        # Ensure the anchor itself (and all of its ancestors) are not protected.
+        self._assert_not_secret_file(base_root)
+
+        # When restricted_roots is active and base_root lies inside real_apps_root
+        # (either an app folder or a narrower allowlisted subfolder inside it),
+        # anchor at real_apps_root and traverse through the app slug and all
+        # intermediate components with O_NOFOLLOW so symlink swaps cannot redirect
+        # the anchor itself.
+        real_apps_root = os.path.realpath(self.apps_root)
+        anchor_dir = base_root
+        prefix_parts: list[str] = []
+        if (
+            restricted_roots is not None
+            and base_root != real_apps_root
+            and self._is_within_roots(base_root, [real_apps_root])
+        ):
+            anchor_dir = real_apps_root
+            rel_base = os.path.relpath(base_root, real_apps_root)
+            prefix_parts = [p for p in rel_base.split(os.sep) if p and p != "."]
+
+        rel_target = os.path.relpath(resolved, base_root)
+        target_parts = (
+            []
+            if rel_target in ("", ".")
+            else [p for p in rel_target.split(os.sep) if p and p != "."]
+        )
+        all_parts = [*prefix_parts, *target_parts]
+        if any(p == ".." for p in all_parts):
+            raise BridgeRequestError(
+                403, f"Path '{target_path}' escapes the allowed directory."
+            )
+
+        base_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+        dir_flags = base_flags | getattr(os, "O_DIRECTORY", 0)
+        nofollow_flag = getattr(os, "O_NOFOLLOW", 0)
+        nonblock_flag = getattr(os, "O_NONBLOCK", 0)
+
+        try:
+            cur_fd = os.open(anchor_dir, dir_flags)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                raise BridgeRequestError(
+                    404,
+                    f"{'Directory' if expect_dir else 'File'} not found: {target_path}",
+                ) from exc
+            if exc.errno == errno.ENOTDIR:
+                raise BridgeRequestError(
+                    400, f"Path is not a directory: {target_path}"
+                ) from exc
+            raise BridgeRequestError(500, redact_secrets(str(exc))) from exc
+
+        cur_logical = anchor_dir
+        try:
+            if not all_parts:
+                if not expect_dir:
+                    raise BridgeRequestError(
+                        400, f"Path is not a regular file: {target_path}"
+                    )
+                return cur_fd, resolved
+
+            for idx, part in enumerate(all_parts):
+                cur_logical = os.path.join(cur_logical, part)
+                self._assert_not_secret_file(cur_logical)
+                is_last = idx == len(all_parts) - 1
+                if not is_last or expect_dir:
+                    flags = dir_flags | nofollow_flag
+                else:
+                    flags = base_flags | nofollow_flag | nonblock_flag
+                try:
+                    next_fd = os.open(part, flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno == errno.ENOENT:
+                        raise BridgeRequestError(
+                            404,
+                            f"{'Directory' if expect_dir else 'File'} not found: {target_path}",
+                        ) from exc
+                    if exc.errno == errno.ELOOP:
+                        raise BridgeRequestError(
+                            403,
+                            f"Refusing to follow symlink during scoped file access: {target_path}",
+                        ) from exc
+                    if exc.errno == errno.ENOTDIR:
+                        raise BridgeRequestError(
+                            400,
+                            f"Path is not a directory: {target_path}",
+                        ) from exc
+                    if exc.errno == errno.ENXIO:
+                        raise BridgeRequestError(
+                            400,
+                            f"Path is not a regular file: {target_path}",
+                        ) from exc
+                    if exc.errno in (errno.EACCES, errno.EPERM):
+                        raise BridgeRequestError(
+                            403, redact_secrets(str(exc))
+                        ) from exc
+                    raise BridgeRequestError(500, redact_secrets(str(exc))) from exc
+                os.close(cur_fd)
+                cur_fd = next_fd
+
+            st = os.fstat(cur_fd)
+            if expect_dir:
+                if not stat.S_ISDIR(st.st_mode):
+                    raise BridgeRequestError(
+                        400, f"Path is not a directory: {target_path}"
+                    )
+            else:
+                if not stat.S_ISREG(st.st_mode):
+                    raise BridgeRequestError(
+                        400, f"Path is not a regular file: {target_path}"
+                    )
+            return cur_fd, resolved
+        except Exception:
+            os.close(cur_fd)
+            raise
+
     def _assert_allowed_file_path(
-        self, abs_path: str, *, allow_root_self: bool = True
+        self,
+        abs_path: str,
+        *,
+        allow_root_self: bool = True,
+        restricted_roots: list[str] | None = None,
     ) -> str:
         resolved = os.path.realpath(abs_path)
         if not self._is_within_allowed_roots(resolved):
@@ -5014,11 +6977,19 @@ class RuntimeService:
                 403,
                 f"Path '{abs_path}' is outside the allowed file directories ({', '.join(self.allowed_file_roots)}).",
             )
+        if restricted_roots is not None and not self._is_within_roots(
+            resolved, restricted_roots
+        ):
+            raise BridgeRequestError(
+                403,
+                f"Path '{abs_path}' is outside the allowed file scope for this AI pass.",
+            )
         if not allow_root_self and resolved in self.allowed_file_roots:
             raise BridgeRequestError(
                 403, f"Refusing to delete an allowed root directory: {abs_path}"
             )
         self._assert_not_secret_file(abs_path)
+        self._assert_not_secret_file(resolved)
         return resolved
 
     def _run_cmd_bounded(
@@ -5186,7 +7157,19 @@ class RuntimeService:
                     "truncated": truncated,
                 }
 
+    def _require_host_admin(self, action_label: str) -> None:
+        if not self.enable_host_admin:
+            raise BridgeRequestError(
+                403,
+                f"Host administration is turned off on this server, so '{action_label}' is blocked. "
+                "To turn it on, connect to your server over SSH and run "
+                f"`{ENABLE_HOST_ADMIN_CMD_HINT}` "
+                "(or re-run install.sh with `--enable-host-admin`, or set "
+                "VPSAGENT_ENABLE_HOST_ADMIN=true in /var/lib/vpsagent/.env and restart vpsagent-runtime).",
+            )
+
     def host_exec(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_host_admin("run_host_command")
         command = payload.get("command")
         if not isinstance(command, str) or not command.strip() or len(command) > 8000:
             raise BridgeRequestError(
@@ -5224,55 +7207,56 @@ class RuntimeService:
 
     def list_files(self, payload: dict[str, Any]) -> dict[str, Any]:
         target_path = self._validate_abs_path(payload.get("path"))
-        self._assert_allowed_file_path(target_path)
+        restricted_roots = self._resolve_restricted_file_roots(payload)
         show_hidden = bool(payload.get("showHidden", False))
         raw_max = payload.get("maxEntries", 200)
         if not isinstance(raw_max, int) or isinstance(raw_max, bool):
             raise BridgeRequestError(400, "Field 'maxEntries' must be an integer.")
         max_entries = max(1, min(raw_max, 500))
 
-        if not os.path.exists(target_path):
-            raise BridgeRequestError(404, f"Directory not found: {target_path}")
-        if not os.path.isdir(target_path):
-            raise BridgeRequestError(400, f"Path is not a directory: {target_path}")
-
+        dir_fd, _resolved = self._open_scoped_fd(
+            target_path, expect_dir=True, restricted_roots=restricted_roots
+        )
         try:
-            with os.scandir(target_path) as it:
-                raw_entries = list(it)
-        except OSError as exc:
-            raise BridgeRequestError(500, redact_secrets(str(exc))) from exc
-
-        entries: list[dict[str, Any]] = []
-        for item in raw_entries:
-            if not show_hidden and item.name.startswith("."):
-                continue
             try:
-                st = item.stat(follow_symlinks=False)
-                if stat.S_ISLNK(st.st_mode):
-                    entry_type = "symlink"
-                elif stat.S_ISDIR(st.st_mode):
-                    entry_type = "dir"
-                elif stat.S_ISREG(st.st_mode):
-                    entry_type = "file"
-                else:
+                with os.scandir(dir_fd) as it:
+                    raw_entries = list(it)
+            except OSError as exc:
+                raise BridgeRequestError(500, redact_secrets(str(exc))) from exc
+
+            entries: list[dict[str, Any]] = []
+            for item in raw_entries:
+                if not show_hidden and item.name.startswith("."):
+                    continue
+                try:
+                    st = item.stat(follow_symlinks=False)
+                    if stat.S_ISLNK(st.st_mode):
+                        entry_type = "symlink"
+                    elif stat.S_ISDIR(st.st_mode):
+                        entry_type = "dir"
+                    elif stat.S_ISREG(st.st_mode):
+                        entry_type = "file"
+                    else:
+                        entry_type = "other"
+                    size_bytes = int(st.st_size) if entry_type == "file" else 0
+                    mod_at = datetime.fromtimestamp(
+                        st.st_mtime, tz=timezone.utc
+                    ).isoformat()
+                except OSError:
                     entry_type = "other"
-                size_bytes = int(st.st_size) if entry_type == "file" else 0
-                mod_at = datetime.fromtimestamp(
-                    st.st_mtime, tz=timezone.utc
-                ).isoformat()
-            except OSError:
-                entry_type = "other"
-                size_bytes = 0
-                mod_at = None
-            entries.append(
-                {
-                    "name": item.name,
-                    "path": os.path.join(target_path, item.name),
-                    "type": entry_type,
-                    "sizeBytes": size_bytes,
-                    "modifiedAt": mod_at,
-                }
-            )
+                    size_bytes = 0
+                    mod_at = None
+                entries.append(
+                    {
+                        "name": item.name,
+                        "path": os.path.join(target_path, item.name),
+                        "type": entry_type,
+                        "sizeBytes": size_bytes,
+                        "modifiedAt": mod_at,
+                    }
+                )
+        finally:
+            os.close(dir_fd)
 
         entries.sort(key=lambda e: (0 if e["type"] == "dir" else 1, e["name"].lower()))
         truncated = len(entries) > max_entries
@@ -5284,12 +7268,7 @@ class RuntimeService:
 
     def read_file(self, payload: dict[str, Any]) -> dict[str, Any]:
         target_path = self._validate_abs_path(payload.get("path"))
-        self._assert_allowed_file_path(target_path)
-
-        if not os.path.exists(target_path):
-            raise BridgeRequestError(404, f"File not found: {target_path}")
-        if not os.path.isfile(target_path):
-            raise BridgeRequestError(400, f"Path is not a regular file: {target_path}")
+        restricted_roots = self._resolve_restricted_file_roots(payload)
 
         raw_start = payload.get("startLine", 1)
         raw_end = payload.get("endLine")
@@ -5308,9 +7287,12 @@ class RuntimeService:
             raise BridgeRequestError(400, "Field 'maxBytes' must be an integer.")
         max_bytes = max(256, min(raw_max_bytes, MAX_READ_FILE_BYTES))
 
+        file_fd, _resolved = self._open_scoped_fd(
+            target_path, expect_dir=False, restricted_roots=restricted_roots
+        )
         try:
-            size_bytes = os.path.getsize(target_path)
-            with open(target_path, "rb") as fh:
+            with os.fdopen(file_fd, "rb") as fh:
+                size_bytes = os.fstat(fh.fileno()).st_size
                 raw_chunk = fh.read(MAX_READ_SCAN_BYTES + 1)
         except OSError as exc:
             raise BridgeRequestError(500, redact_secrets(str(exc))) from exc
@@ -5339,6 +7321,7 @@ class RuntimeService:
         }
 
     def write_file(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_host_admin("write_file")
         target_path = self._validate_abs_path(payload.get("path"))
         self._assert_allowed_file_path(target_path)
 
@@ -5380,6 +7363,7 @@ class RuntimeService:
         }
 
     def delete_file(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_host_admin("delete_file")
         target_path = self._validate_abs_path(payload.get("path"))
         if target_path in PROTECTED_DELETE_PATHS or os.path.realpath(
             target_path
@@ -5504,10 +7488,12 @@ class RuntimeService:
                 400,
                 "Field 'action' must be one of: start, stop, restart, reload, enable, disable, status.",
             )
-        if service in PROTECTED_SERVICES and action in ("stop", "disable"):
+        if action != "status":
+            self._require_host_admin("manage_service")
+        if is_protected_service(service) and action in ("stop", "disable"):
             raise BridgeRequestError(
                 403,
-                f"Cannot {action} protected service '{service}' because it would disconnect VPSAgent.",
+                f"Cannot {action} protected system service '{service}' because it could lock you out or break VPSAgent.",
             )
 
         cmd = ["systemctl", action, service]
@@ -5533,6 +7519,7 @@ class RuntimeService:
         }
 
     def docker_cleanup(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_host_admin("docker_cleanup")
         prune_images = payload.get("pruneImages", True) is not False
         prune_build_cache = payload.get("pruneBuildCache", True) is not False
         prune_volumes = bool(payload.get("pruneVolumes", False))
@@ -5544,7 +7531,10 @@ class RuntimeService:
             ("containers", ["container", "prune", "-f"]),
         ]
         if prune_images:
-            steps.append(("images", ["image", "prune", "-af"]))
+            steps.append(("dangling-images", ["image", "prune", "-f"]))
+            steps.append(
+                ("images", ["image", "prune", "-af", "--filter", "label!=vpsagent.managed=true"])
+            )
         if prune_build_cache:
             steps.append(("build-cache", ["builder", "prune", "-f"]))
         if prune_volumes:
@@ -8910,6 +10900,31 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
             raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
             self._send_raw_json(status_code, raw)
 
+        def _send_file_stream(
+            self,
+            file_path: str,
+            filename: str,
+            content_type: str = "application/gzip",
+        ) -> None:
+            size = os.path.getsize(file_path)
+            safe_filename = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(filename)) or "backup.tar.gz"
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(size))
+            self.send_header(
+                "Content-Disposition", f'attachment; filename="{safe_filename}"'
+            )
+            self.send_header("X-VPSAgent-Backup-Filename", safe_filename)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            with open(file_path, "rb") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+
         def _require_auth(self) -> bool:
             expected = service.runtime_token
             if not expected:
@@ -8959,13 +10974,31 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:
             if self.path == "/health":
-                self._send_raw_json(200, _HEALTH_RESPONSE_BYTES)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "service": "vpsagent-runtime",
+                        "hostAdminEnabled": service.enable_host_admin,
+                        "appsRoot": os.path.realpath(service.apps_root),
+                    },
+                )
                 return
             if self.path == "/v1/host/stats":
                 if not self._require_auth():
                     return
                 try:
                     self._send_json(200, service.host_stats())
+                except BridgeRequestError as exc:
+                    self._send_json(exc.status_code, {"error": str(exc)})
+                except Exception as exc:  # pragma: no cover
+                    self._send_json(500, {"error": redact_secrets(str(exc))})
+                return
+            if self.path == "/v1/host/performance":
+                if not self._require_auth():
+                    return
+                try:
+                    self._send_json(200, service.host_performance())
                 except BridgeRequestError as exc:
                     self._send_json(exc.status_code, {"error": str(exc)})
                 except Exception as exc:  # pragma: no cover
@@ -9018,6 +11051,22 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, service.start_core_update(payload))
                 elif self.path == "/v1/apps/remove":
                     self._send_json(200, service.remove_workload(payload))
+                elif self.path == "/v1/apps/rollback":
+                    self._send_json(200, service.rollback_app(payload))
+                elif self.path == "/v1/apps/backup":
+                    tar_path, filename = service.create_app_backup(payload)
+                    try:
+                        self._send_file_stream(tar_path, filename)
+                    finally:
+                        if os.path.exists(tar_path):
+                            os.unlink(tar_path)
+                elif self.path == "/v1/core/backup":
+                    tar_path, filename = service.create_core_backup(payload)
+                    try:
+                        self._send_file_stream(tar_path, filename)
+                    finally:
+                        if os.path.exists(tar_path):
+                            os.unlink(tar_path)
                 elif self.path == "/v1/apps/statuses":
                     self._send_json(200, service.statuses(payload))
                 elif self.path == "/v1/apps/inspect":
@@ -9087,6 +11136,133 @@ def prepare_unix_socket(socket_path: str) -> None:
                 f"Refusing to overwrite non-socket file at {socket_path}"
             )
         os.unlink(socket_path)
+
+
+def reset_admin_password_in_db(db_path: str, new_password: str) -> dict[str, Any]:
+    if not isinstance(new_password, str) or len(new_password) < 8 or len(new_password) > 256:
+        raise ValueError("Password must be between 8 and 256 characters long.")
+    if "\x00" in new_password:
+        raise ValueError("Password cannot contain null bytes.")
+    resolved = os.path.abspath(db_path)
+    if not os.path.lexists(resolved) or os.path.islink(resolved) or not os.path.isfile(resolved):
+        raise ValueError(f"Registry database not found at {resolved}.")
+
+    conn = sqlite3.connect(resolved, timeout=5.0)
+    try:
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        setup_row = conn.execute(
+            "SELECT value_json FROM system_settings WHERE key = 'setup_state'"
+        ).fetchone()
+        claimed = False
+        if setup_row and setup_row[0]:
+            try:
+                claimed = bool(json.loads(setup_row[0]).get("claimed"))
+            except (json.JSONDecodeError, AttributeError):
+                claimed = False
+        if not claimed:
+            raise ValueError(
+                "This VPSAgent server has not been claimed yet. Complete first-time setup in your browser."
+            )
+
+        salt = os.urandom(16).hex()
+        derived = hashlib.scrypt(
+            new_password.encode("utf-8"),
+            salt=salt.encode("utf-8"),
+            n=16384,
+            r=8,
+            p=1,
+            dklen=64,
+        ).hex()
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        conn.execute(
+            """
+            INSERT INTO system_settings (key, value_json, updated_at)
+            VALUES ('admin_passphrase', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+            """,
+            (json.dumps({"salt": salt, "hash": derived}), now),
+        )
+
+        ver_row = conn.execute(
+            "SELECT value_json FROM system_settings WHERE key = 'session_version'"
+        ).fetchone()
+        cur_ver = 1
+        if ver_row and ver_row[0]:
+            try:
+                parsed_ver = json.loads(ver_row[0]).get("version")
+                if isinstance(parsed_ver, int) and parsed_ver >= 1:
+                    cur_ver = parsed_ver
+            except (json.JSONDecodeError, AttributeError):
+                cur_ver = 1
+        next_ver = max(1, cur_ver) + 1
+        conn.execute(
+            """
+            INSERT INTO system_settings (key, value_json, updated_at)
+            VALUES ('session_version', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+            """,
+            (json.dumps({"version": next_ver}), now),
+        )
+        conn.execute(
+            """
+            INSERT INTO audit_events (id, actor, actor_token_id, action, target_slug, summary, risk_level, created_at)
+            VALUES (?, 'system', NULL, 'auth.password_reset_cli', NULL, ?, 'high', ?)
+            """,
+            (
+                f"aud_{os.urandom(8).hex()}",
+                "Reset owner login password via server CLI and signed out all existing sessions",
+                now,
+            ),
+        )
+        conn.commit()
+        return {"ok": True, "sessionVersion": next_ver}
+    finally:
+        conn.close()
+
+
+def set_host_admin_in_env(env_path: str, enabled: bool) -> dict[str, Any]:
+    """
+    CLI-only helper (never exposed over HTTP/Unix socket) that updates
+    VPSAGENT_ENABLE_HOST_ADMIN in /var/lib/vpsagent/.env atomically with mode 0600.
+    """
+    resolved = os.path.abspath(env_path)
+    if os.path.islink(resolved):
+        raise ValueError(f"Refusing to modify symlinked env file: {resolved}")
+    if not os.path.isfile(resolved):
+        raise ValueError(f"VPSAgent env file not found at {resolved}.")
+
+    with open(resolved, "r", encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+
+    val = "true" if enabled else "false"
+    updated = False
+    out_lines: list[str] = []
+    for line in lines:
+        if line.startswith("VPSAGENT_ENABLE_HOST_ADMIN="):
+            if not updated:
+                out_lines.append(f"VPSAGENT_ENABLE_HOST_ADMIN={val}")
+                updated = True
+        else:
+            out_lines.append(line)
+    if not updated:
+        out_lines.append(f"VPSAGENT_ENABLE_HOST_ADMIN={val}")
+
+    parent = os.path.dirname(resolved)
+    tmp_path = os.path.join(parent, f".env.tmp.{os.getpid()}.{os.urandom(4).hex()}")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(out_lines) + "\n")
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, resolved)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+    return {"ok": True, "envPath": resolved, "hostAdminEnabled": enabled}
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -9170,6 +11346,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Print JSON output when used with --check-update.",
     )
     parser.add_argument(
+        "--reset-password",
+        action="store_true",
+        help="Reset the owner dashboard password in SQLite and sign out all existing sessions.",
+    )
+    parser.add_argument(
+        "--db-path",
+        default="",
+        help="Path to registry.db for --reset-password (defaults to <vpsagent-root>/data/registry.db).",
+    )
+    parser.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Read the new password from stdin when running --reset-password.",
+    )
+    parser.add_argument(
+        "--set-host-admin",
+        choices=("on", "off"),
+        default=None,
+        help="CLI-only: set VPSAGENT_ENABLE_HOST_ADMIN in <vpsagent-root>/.env to true (on) or false (off) and exit.",
+    )
+    parser.add_argument(
+        "--env-file",
+        default="",
+        help="Path to .env for --set-host-admin (defaults to <vpsagent-root>/.env).",
+    )
+    parser.add_argument(
         "--runtime-token",
         default=os.environ.get("VPSAGENT_RUNTIME_TOKEN", ""),
     )
@@ -9177,6 +11379,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--allow-unauthenticated",
         action="store_true",
         help="Allow starting without VPSAGENT_RUNTIME_TOKEN (tests only).",
+    )
+    parser.add_argument(
+        "--enable-host-admin",
+        action=argparse.BooleanOptionalAction,
+        default=parse_bool_env(os.environ.get("VPSAGENT_ENABLE_HOST_ADMIN")),
+        help="Allow host-level administration endpoints (run_host_command, write_file, delete_file, manage_service mutations, docker_cleanup). Off by default.",
     )
     parser.add_argument(
         "--status-deadline",
@@ -9199,6 +11407,65 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.set_host_admin is not None:
+        root_dir = (
+            args.vpsagent_root
+            or os.environ.get("VPSAGENT_ROOT", "").strip()
+            or (
+                os.path.dirname(os.path.abspath(args.apps_root))
+                if os.path.basename(os.path.abspath(args.apps_root)) == "apps"
+                else "/var/lib/vpsagent"
+            )
+        )
+        env_path = args.env_file.strip() or os.path.join(root_dir, ".env")
+        enabled = args.set_host_admin == "on"
+        try:
+            set_host_admin_in_env(env_path, enabled)
+        except (ValueError, OSError) as exc:
+            sys.stderr.write(f"Failed to update host administration setting: {exc}\n")
+            return 1
+        state_word = "ENABLED" if enabled else "DISABLED"
+        sys.stdout.write(
+            f"Host administration set to {state_word} in {env_path}. "
+            "Run `sudo systemctl restart vpsagent-runtime` to apply.\n"
+        )
+        return 0
+
+    if args.reset_password:
+        root_dir = (
+            args.vpsagent_root
+            or os.environ.get("VPSAGENT_ROOT", "").strip()
+            or (
+                os.path.dirname(os.path.abspath(args.apps_root))
+                if os.path.basename(os.path.abspath(args.apps_root)) == "apps"
+                else "/var/lib/vpsagent"
+            )
+        )
+        db_path = (
+            args.db_path.strip()
+            or os.environ.get("VPSAGENT_DB_PATH", "").strip()
+            or os.path.join(root_dir, "data", "registry.db")
+        )
+        if args.password_stdin:
+            raw_line = sys.stdin.readline()
+            new_pw = raw_line.rstrip("\r\n")
+        else:
+            pw1 = getpass.getpass("New VPSAgent dashboard password (min 8 chars): ")
+            pw2 = getpass.getpass("Confirm new password: ")
+            if pw1 != pw2:
+                sys.stderr.write("Error: passwords did not match.\n")
+                return 1
+            new_pw = pw1
+        try:
+            res = reset_admin_password_in_db(db_path, new_pw)
+        except (ValueError, sqlite3.Error) as exc:
+            sys.stderr.write(f"Password reset failed: {exc}\n")
+            return 1
+        sys.stdout.write(
+            f"Dashboard password updated and all existing sessions signed out (session v{res['sessionVersion']}).\n"
+        )
+        return 0
+
     if args.check_update:
         service = RuntimeService(
             apps_root=args.apps_root,
@@ -9263,6 +11530,7 @@ def main(argv: list[str] | None = None) -> int:
         release_api_base=args.release_api_base or None,
         runtime_token=token or None,
         allow_unauthenticated=bool(args.allow_unauthenticated),
+        enable_host_admin=bool(args.enable_host_admin),
         status_deadline_s=args.status_deadline,
         health_interval_s=args.health_interval,
     )

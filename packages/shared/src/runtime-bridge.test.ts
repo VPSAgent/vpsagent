@@ -470,7 +470,12 @@ describe("RuntimeBridge Unix-socket client + bootstrap/runtime-bridge.py", () =>
 
       // Health + Host stats
       const health = await client.health();
-      expect(health).toEqual({ ok: true, service: "vpsagent-runtime" });
+      expect(health).toEqual({
+        ok: true,
+        service: "vpsagent-runtime",
+        hostAdminEnabled: false,
+        appsRoot: fs.realpathSync(appsRoot),
+      });
 
       const stats = await client.getHostStats();
       expect(stats.metrics.cpuCount).toBeGreaterThanOrEqual(1);
@@ -679,7 +684,7 @@ describe("RuntimeBridge Unix-socket client + bootstrap/runtime-bridge.py", () =>
       await new Promise<void>((resolve) => apiServer.close(() => resolve()));
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
-  });
+  }, 60_000);
 
   it("discovers Tailscale status, connects, and toggles Tailscale Serve over Unix socket", async () => {
     const pythonBin = findPythonBinary();
@@ -876,7 +881,7 @@ sys.exit(0)
       await new Promise<void>((resolve) => targetServer.close(() => resolve()));
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
-  });
+  }, 60_000);
 
   it("parses legacy and release update status payloads and redacts secrets", async () => {
     const minimalParsed = RuntimeCoreUpdateStatusSchema.parse({

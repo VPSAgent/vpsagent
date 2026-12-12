@@ -18,6 +18,15 @@ export function formatRelativeTime(iso: string, now: number = Date.now()): strin
   });
 }
 
+export function formatTimeLeft(iso: string, now: number = Date.now()): string {
+  const then = new Date(iso).getTime();
+  if (Number.isNaN(then)) return iso;
+  const minutes = Math.round((then - now) / 60000);
+  if (minutes <= 0) return "expiring now";
+  if (minutes < 60) return `expires in ${minutes} min`;
+  return `expires in ${Math.round(minutes / 60)} h`;
+}
+
 export function formatFullTime(iso: string): string {
   return new Date(iso).toLocaleString();
 }

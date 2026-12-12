@@ -207,6 +207,7 @@ async function startBridge(options: {
   runtimeToken: string;
   socketPath: string;
   releaseApiBase?: string | undefined;
+  enableHostAdmin?: boolean | undefined;
 }): Promise<{ close: () => Promise<void> }> {
   const child = spawn(
     "python3",
@@ -226,6 +227,7 @@ async function startBridge(options: {
       options.gitBin,
       "--runtime-token",
       options.runtimeToken,
+      ...(options.enableHostAdmin ? ["--enable-host-admin"] : []),
       ...(options.releaseApiBase
         ? ["--release-api-base", options.releaseApiBase]
         : []),
@@ -343,6 +345,7 @@ describe("VPSAgent v2 End-to-End Flow (HTTPS Caddy reload, Security Boundaries, 
       runtimeToken,
       socketPath,
       releaseApiBase: `http://127.0.0.1:${mockReleasePort}`,
+      enableHostAdmin: true,
     });
 
     const bridge = new HttpRuntimeBridgeClient({ socketPath, runtimeToken });

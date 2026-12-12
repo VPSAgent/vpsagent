@@ -105,6 +105,8 @@ export interface AppRecord {
   domain: string | null;
   folderPath: string;
   internalPort: number;
+  probeHttp?: boolean;
+  probePath?: string;
   status: "provisioning" | "building" | "running" | "stopped" | "error";
   cpuLimit: string;
   memoryLimitMb: number;
@@ -113,6 +115,11 @@ export interface AppRecord {
   detectedRuntime: string | null;
   envExampleKeys: string[];
   gitCredentialId: string | null;
+  webhookEnabled?: boolean;
+  webhookLastTriggeredAt?: string | null;
+  previousCommitSha?: string | null;
+  previousImage?: string | null;
+  rollbackAvailable?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -120,7 +127,7 @@ export interface AppRecord {
 export interface DeploymentRecord {
   id: string;
   slug: string;
-  action: "deploy_app" | "rebuild_app";
+  action: "deploy_app" | "rebuild_app" | "rollback_app";
   status:
     | "queued"
     | "cloning"
@@ -173,15 +180,72 @@ export interface AppEnvEntry {
   updatedAt: string;
 }
 
+export interface RequestedEnvKey {
+  key: string;
+  description?: string;
+  isSecret: boolean;
+  required: boolean;
+}
+
+export interface AppEnvRequest {
+  slug: string;
+  note: string | null;
+  keys: RequestedEnvKey[];
+  rebuildAfterSave: boolean;
+  requestedBy: string;
+  updatedAt: string;
+}
+
+export interface CpuBreakdown {
+  userPercent: number;
+  systemPercent: number;
+  iowaitPercent: number;
+  stealPercent: number;
+  idlePercent: number;
+}
+
+export interface PressureMetric {
+  someAvg10: number;
+  someAvg60: number;
+  someAvg300: number;
+  fullAvg10: number | null;
+  fullAvg60: number | null;
+  fullAvg300: number | null;
+}
+
+export interface HostPressure {
+  cpu: PressureMetric | null;
+  memory: PressureMetric | null;
+  io: PressureMetric | null;
+}
+
+export interface HostIoRates {
+  diskReadKbPerSec: number;
+  diskWriteKbPerSec: number;
+  netRxKbPerSec: number;
+  netTxKbPerSec: number;
+}
+
 export interface SystemMetrics {
   hostname: string;
   platform: string;
   uptimeSeconds: number;
   cpuCount: number;
   loadAverage1m: number;
+  loadAverage5m?: number;
+  loadAverage15m?: number;
+  cpuUsagePercent?: number;
+  cpuBreakdown?: CpuBreakdown;
   memoryTotalMb: number;
   memoryUsedMb: number;
+  memoryAvailableMb?: number;
+  memoryCachedMb?: number;
   memoryUsagePercent: number;
+  swapTotalMb?: number;
+  swapUsedMb?: number;
+  swapUsagePercent?: number;
+  io?: HostIoRates;
+  pressure?: HostPressure;
   collectedAt: string;
 }
 
@@ -193,9 +257,111 @@ export interface DiskMetrics {
   mount: string;
 }
 
+export interface ContainerResourceStat {
+  id: string;
+  name: string;
+  appSlug: string | null;
+  role: "app" | "companion" | "core" | "other";
+  cpuPercent: number;
+  memoryUsedMb: number;
+  memoryLimitMb: number | null;
+  memoryPercent: number;
+  netRxMb: number;
+  netTxMb: number;
+  blockReadMb: number;
+  blockWriteMb: number;
+  pids: number;
+}
+
+export interface HostProcessStat {
+  pid: number;
+  name: string;
+  cpuPercent: number;
+  memoryPercent: number;
+  memoryMb: number;
+  state: string;
+}
+
+export type TelemetryRange = "15m" | "1h" | "6h" | "24h";
+
+export interface TelemetrySample {
+  collectedAt: string;
+  cpuPercent: number;
+  cpuUserPercent: number | null;
+  cpuSystemPercent: number | null;
+  cpuIowaitPercent: number | null;
+  cpuStealPercent: number | null;
+  load1m: number;
+  load5m: number | null;
+  load15m: number | null;
+  memoryUsedMb: number;
+  memoryTotalMb: number;
+  memoryPercent: number;
+  swapUsedMb: number | null;
+  swapTotalMb: number | null;
+  swapPercent: number | null;
+  diskUsedGb: number;
+  diskTotalGb: number;
+  diskPercent: number;
+  diskReadKbPerSec: number | null;
+  diskWriteKbPerSec: number | null;
+  netRxKbPerSec: number | null;
+  netTxKbPerSec: number | null;
+  psiCpuSome10: number | null;
+  psiMemorySome10: number | null;
+  psiIoSome10: number | null;
+}
+
+export interface TelemetrySeriesSummary {
+  min: number;
+  avg: number;
+  p95: number;
+  max: number;
+}
+
+export interface TelemetryHistorySummary {
+  sampleCount: number;
+  oldestAt: string | null;
+  newestAt: string | null;
+  cpuPercent: TelemetrySeriesSummary | null;
+  cpuStealPercent: TelemetrySeriesSummary | null;
+  cpuIowaitPercent: TelemetrySeriesSummary | null;
+  load1m: TelemetrySeriesSummary | null;
+  memoryPercent: TelemetrySeriesSummary | null;
+  swapPercent: TelemetrySeriesSummary | null;
+  diskPercent: TelemetrySeriesSummary | null;
+  diskWriteKbPerSec: TelemetrySeriesSummary | null;
+  netRxKbPerSec: TelemetrySeriesSummary | null;
+  netTxKbPerSec: TelemetrySeriesSummary | null;
+}
+
+export interface PerformanceInsight {
+  id: string;
+  severity: "ok" | "warn" | "high";
+  category: "cpu" | "memory" | "swap" | "disk" | "io" | "container";
+  title: string;
+  detail: string;
+  appSlug: string | null;
+}
+
+export interface PerformanceResponse {
+  metrics: SystemMetrics;
+  disk: DiskMetrics;
+  containers: ContainerResourceStat[];
+  topProcesses: HostProcessStat[];
+  dockerStatsAvailable: boolean;
+  range: TelemetryRange;
+  history: TelemetrySample[];
+  summary: TelemetryHistorySummary;
+  insights: PerformanceInsight[];
+  collectedAt: string;
+}
+
 export interface OverviewResponse {
   metrics: SystemMetrics;
   disk: DiskMetrics;
+  telemetryHistory?: TelemetrySample[];
+  insights?: PerformanceInsight[];
   apps: AppRecord[];
   pendingApprovals: number;
   activeMcpTokens: number;
@@ -209,6 +375,20 @@ export type McpTokenScope =
   | "safe-auto-deploy"
   | "auto-approve"
   | "host-admin";
+
+export interface ApprovalExecutionReview {
+  kind: "host_command" | "app_command" | "file_write" | "container_command";
+  label: string;
+  text: string;
+  path?: string;
+  cwd?: string | null;
+  service?: string;
+  append?: boolean;
+  createDirs?: boolean;
+  bytes?: number;
+  containsPossibleSecrets: boolean;
+  payloadSha256: string;
+}
 
 export interface ApprovalRequest {
   id: string;
@@ -226,6 +406,8 @@ export interface ApprovalRequest {
   createdAt: string;
   decidedAt: string | null;
   executedAt: string | null;
+  expiresAt?: string | null;
+  executionReview?: ApprovalExecutionReview;
 }
 
 export interface AuditEvent {
@@ -369,6 +551,26 @@ export interface InspectResult {
   }>;
 }
 
+export type NotificationChannel =
+  | "none"
+  | "discord"
+  | "slack"
+  | "telegram"
+  | "webhook";
+
+export interface NotificationSettings {
+  enabled: boolean;
+  channel: NotificationChannel;
+  hasTargetSecret: boolean;
+  targetHint: string | null;
+  telegramChatId: string | null;
+  notifyOnApproval: boolean;
+  notifyOnAppDown: boolean;
+  notifyOnDeployFailure: boolean;
+  lastSentAt: string | null;
+  lastError: string | null;
+}
+
 async function apiFetch<T>(
   url: string,
   init?: RequestInit,
@@ -401,6 +603,52 @@ async function apiFetch<T>(
     throw new Error(msg);
   }
   return data as T;
+}
+
+async function downloadBackupArchive(
+  url: string,
+  body: Record<string, unknown>,
+  fallbackFilename: string,
+): Promise<{ filename: string; sizeBytes: number }> {
+  const res = await fetch(url, {
+    method: "POST",
+    credentials: "include",
+    headers: {
+      "content-type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    let msg = `Download failed (${res.status}).`;
+    if (text.trim()) {
+      try {
+        const parsed = JSON.parse(text) as { error?: unknown };
+        if (typeof parsed.error === "string" && parsed.error.trim()) {
+          msg = parsed.error;
+        }
+      } catch {
+        // Ignore non-JSON error text
+      }
+    }
+    throw new Error(msg);
+  }
+  const headerName = res.headers.get("x-vpsagent-backup-filename");
+  const disp = res.headers.get("content-disposition") ?? "";
+  const dispMatch = disp.match(/filename="?([^";]+)"?/i);
+  const filename =
+    (headerName || dispMatch?.[1] || fallbackFilename)
+      .replace(/[^A-Za-z0-9._-]/g, "_") || fallbackFilename;
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = objectUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  return { filename, sizeBytes: blob.size };
 }
 
 export const api = {
@@ -452,8 +700,31 @@ export const api = {
       body: JSON.stringify({ passphrase }),
     }),
   logout: () => apiFetch<{ ok: true }>("/api/auth/logout", { method: "POST" }),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    apiFetch<{ ok: true }>("/api/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({ currentPassword, newPassword }),
+    }),
+  logoutAll: (keepCurrent = false) =>
+    apiFetch<{ ok: true; signedOutCurrent: boolean }>("/api/auth/logout-all", {
+      method: "POST",
+      body: JSON.stringify({ keepCurrent }),
+    }),
 
   getOverview: () => apiFetch<OverviewResponse>("/api/overview"),
+  getMetrics: () =>
+    apiFetch<
+      Pick<
+        OverviewResponse,
+        "metrics" | "disk" | "telemetryHistory" | "insights" | "apps" | "pendingApprovals"
+      > & {
+        approvals: ApprovalRequest[];
+      }
+    >("/api/metrics"),
+  getPerformance: (range: TelemetryRange = "1h") =>
+    apiFetch<PerformanceResponse>(
+      `/api/performance?range=${encodeURIComponent(range)}`,
+    ),
   listApps: () => apiFetch<{ apps: AppRecord[] }>("/api/apps"),
   inspectGitRepo: (
     gitRepoUrl: string,
@@ -584,6 +855,92 @@ export const api = {
     apiFetch<{ ok: true }>(`/api/apps/${encodeURIComponent(slug)}?removeFiles=true`, {
       method: "DELETE",
     }),
+  updateAppSettings: (
+    slug: string,
+    patch: {
+      name?: string;
+      cpuLimit?: string;
+      memoryLimitMb?: number;
+      internalPort?: number;
+      probeHttp?: boolean;
+      probePath?: string;
+      image?: string;
+      gitBranch?: string | null;
+      dockerfilePath?: string;
+      gitCredentialId?: string | null;
+      companions?: CompanionService[];
+    },
+  ) =>
+    apiFetch<{ app: AppRecord; needsRebuild: boolean; needsStart?: boolean }>(
+      `/api/apps/${encodeURIComponent(slug)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      },
+    ),
+  rollbackApp: (slug: string) =>
+    apiFetch<{ app: AppRecord; deployment: DeploymentRecord }>(
+      `/api/apps/${encodeURIComponent(slug)}/rollback`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      },
+    ),
+  enableAppWebhook: (slug: string) =>
+    apiFetch<{
+      app: AppRecord;
+      webhookUrl: string;
+      rawSecret: string;
+      branch: string;
+      publicDomainReady: boolean;
+    }>(`/api/apps/${encodeURIComponent(slug)}/webhook`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  disableAppWebhook: (slug: string) =>
+    apiFetch<{ app: AppRecord }>(
+      `/api/apps/${encodeURIComponent(slug)}/webhook`,
+      {
+        method: "DELETE",
+      },
+    ),
+  downloadAppBackup: (slug: string) =>
+    downloadBackupArchive(
+      `/api/apps/${encodeURIComponent(slug)}/backup`,
+      {},
+      `vpsagent-app-${slug}.tar.gz`,
+    ),
+  downloadSystemBackup: (includeAppData = false) =>
+    downloadBackupArchive(
+      "/api/system/backup",
+      { includeAppData },
+      "vpsagent-server-backup.tar.gz",
+    ),
+  getNotifications: () =>
+    apiFetch<{ settings: NotificationSettings }>("/api/notifications"),
+  updateNotifications: (payload: {
+    enabled?: boolean;
+    channel?: NotificationChannel;
+    webhookUrl?: string | null;
+    telegramBotToken?: string | null;
+    telegramChatId?: string | null;
+    notifyOnApproval?: boolean;
+    notifyOnAppDown?: boolean;
+    notifyOnDeployFailure?: boolean;
+  }) =>
+    apiFetch<{ settings: NotificationSettings }>("/api/notifications", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  testNotification: () =>
+    apiFetch<{
+      ok: boolean;
+      error: string | null;
+      settings: NotificationSettings;
+    }>("/api/notifications/test", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
   getAppLogs: (slug: string, tail = 100, signal?: AbortSignal) =>
     apiFetch<{ slug: string; lines: string[] }>(
       `/api/apps/${encodeURIComponent(slug)}/logs?tail=${tail}`,
@@ -603,7 +960,11 @@ export const api = {
       },
     ),
   getAppEnv: (slug: string, signal?: AbortSignal) =>
-    apiFetch<{ envVars: AppEnvEntry[]; missingEnvKeys: string[] }>(
+    apiFetch<{
+      envVars: AppEnvEntry[];
+      missingEnvKeys: string[];
+      envRequest?: AppEnvRequest | null;
+    }>(
       `/api/apps/${encodeURIComponent(slug)}/env`,
       signal ? { signal } : undefined,
     ),
@@ -615,6 +976,9 @@ export const api = {
       app: AppRecord;
       envVars: AppEnvEntry[];
       missingEnvKeys: string[];
+      envRequest?: AppEnvRequest | null;
+      needsRebuild?: boolean;
+      changedBuildTimeKeys?: string[];
     }>(`/api/apps/${encodeURIComponent(slug)}/env`, {
       method: "PUT",
       body: JSON.stringify({ vars, deleteKeys: [] }),
@@ -624,13 +988,43 @@ export const api = {
       app: AppRecord;
       envVars: AppEnvEntry[];
       missingEnvKeys: string[];
+      envRequest?: AppEnvRequest | null;
+      needsRebuild?: boolean;
+      changedBuildTimeKeys?: string[];
     }>(`/api/apps/${encodeURIComponent(slug)}/env/${encodeURIComponent(key)}`, {
       method: "DELETE",
     }),
+  setAppEnvVisibility: (slug: string, key: string, isSecret: boolean) =>
+    apiFetch<{
+      app: AppRecord;
+      envVars: AppEnvEntry[];
+      missingEnvKeys: string[];
+      envRequest?: AppEnvRequest | null;
+      needsRebuild?: boolean;
+      changedBuildTimeKeys?: string[];
+    }>(
+      `/api/apps/${encodeURIComponent(slug)}/env/${encodeURIComponent(key)}/visibility`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ isSecret }),
+      },
+    ),
+  dismissAppEnvRequest: (slug: string) =>
+    apiFetch<{ ok: true; envRequest: null }>(
+      `/api/apps/${encodeURIComponent(slug)}/env-request`,
+      {
+        method: "DELETE",
+      },
+    ),
 
   listApprovals: () =>
     apiFetch<{ approvals: ApprovalRequest[] }>("/api/approvals"),
-  approveRequest: (id: string, note?: string, asyncDeploy = true) =>
+  approveRequest: (
+    id: string,
+    note?: string,
+    asyncDeploy = true,
+    expectedPayloadSha256?: string,
+  ) =>
     apiFetch<{
       ok: boolean;
       approval: ApprovalRequest;
@@ -643,6 +1037,7 @@ export const api = {
         body: JSON.stringify({
           ...(note ? { note } : {}),
           ...(asyncDeploy ? { async: true } : {}),
+          ...(expectedPayloadSha256 ? { expectedPayloadSha256 } : {}),
         }),
       },
     ),
@@ -659,7 +1054,10 @@ export const api = {
       `/api/audit${query ? `?query=${encodeURIComponent(query)}` : ""}`,
     ),
 
-  listTokens: () => apiFetch<{ tokens: McpTokenRecord[] }>("/api/mcp/tokens"),
+  listTokens: () =>
+    apiFetch<{ tokens: McpTokenRecord[]; hostAdminEnabled?: boolean }>(
+      "/api/mcp/tokens",
+    ),
   createToken: (
     name: string,
     scope: McpTokenScope,

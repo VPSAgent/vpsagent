@@ -8,7 +8,7 @@ import {
   isSlugAllowedForToken,
   requiresApprovalForScope,
 } from "./mcp.js";
-import { RegistryStore } from "./store.js";
+import { ApprovalExpiredError, RegistryStore } from "./store.js";
 
 describe("RegistryStore (SQLite WAL)", () => {
   let store: RegistryStore;
@@ -152,6 +152,34 @@ describe("RegistryStore (SQLite WAL)", () => {
       "Deployed demo successfully",
     );
     expect(completed?.status).toBe("executed");
+  });
+
+  it("auto-expires stale pending approvals so they can never be approved later", () => {
+    const req = store.createApproval({
+      action: "delete_app",
+      targetSlug: "demo",
+      summary: "Delete demo",
+      payload: {},
+      executionPayload: { slug: "demo" },
+      requestedBy: "Cursor",
+      tokenScope: "approval-required",
+    });
+    expect(req.expiresAt).not.toBeNull();
+    expect(new Date(req.expiresAt!).getTime()).toBeGreaterThan(Date.now());
+
+    expect(store.expireStaleApprovals()).toBe(0);
+    const later = new Date(Date.now() + 25 * 60 * 60 * 1000);
+    expect(store.expireStaleApprovals(later)).toBe(1);
+
+    const expired = store.getApproval(req.id);
+    expect(expired?.status).toBe("rejected");
+    expect(expired?.decidedBy).toBe("system");
+    expect(expired?.expiresAt).toBeNull();
+    expect(store.consumeApprovalExecutionPayload(req.id)).toBeNull();
+    expect(() => store.decideApproval(req.id, "approved", "admin")).toThrow(
+      ApprovalExpiredError,
+    );
+    expect(store.listApprovals({ status: "pending" })).toHaveLength(0);
   });
 
   it("redacts secrets in audit logs", () => {
@@ -562,6 +590,246 @@ describe("RegistryStore (SQLite WAL)", () => {
     } finally {
       s1.close();
       s2.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("migrates legacy deployments CHECK constraint for rollback_app and manages sessions, webhooks, rollback, and encrypted alerts", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-alpha2-"));
+    const legacyDbFile = path.join(tmpDir, "legacy-deploy.db");
+    try {
+      const legacy = new DatabaseSync(legacyDbFile);
+      legacy.exec(`
+        CREATE TABLE deployments (
+          id TEXT PRIMARY KEY,
+          slug TEXT NOT NULL,
+          action TEXT NOT NULL CHECK (action IN ('deploy_app', 'rebuild_app')),
+          status TEXT NOT NULL CHECK (status IN ('queued', 'cloning', 'building', 'starting', 'verifying', 'succeeded', 'failed')),
+          actor TEXT NOT NULL CHECK (actor IN ('user', 'agent', 'system')),
+          actor_token_id TEXT,
+          source_type TEXT NOT NULL CHECK (source_type IN ('image', 'git')),
+          git_repo_url TEXT,
+          git_branch TEXT,
+          commit_sha TEXT,
+          detected_runtime TEXT,
+          used_auto_dockerfile INTEGER NOT NULL DEFAULT 0,
+          domain TEXT,
+          phase_detail TEXT,
+          build_logs_json TEXT NOT NULL DEFAULT '[]',
+          error_message TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          finished_at TEXT
+        );
+        INSERT INTO deployments (
+          id, slug, action, status, actor, source_type, created_at, updated_at
+        ) VALUES (
+          'dep_existing', 'demo', 'deploy_app', 'succeeded', 'user', 'git',
+          '2026-11-26T00:00:00.000Z', '2026-11-26T00:00:00.000Z'
+        );
+      `);
+      legacy.close();
+
+      const migrated = new RegistryStore(legacyDbFile, {
+        encryptionSecret: "alpha2-store-encryption-secret-32b",
+      });
+      try {
+        expect(migrated.getDeployment("dep_existing")?.action).toBe("deploy_app");
+        const rbDep = migrated.createDeployment({
+          slug: "demo",
+          action: "rollback_app",
+          actor: "user",
+          sourceType: "git",
+        });
+        expect(rbDep.action).toBe("rollback_app");
+
+        // Session version starts at 1 and increments atomically
+        expect(migrated.getSessionVersion()).toBe(1);
+        expect(migrated.bumpSessionVersion()).toBe(2);
+        expect(migrated.getSessionVersion()).toBe(2);
+
+        // App webhook + rollback metadata persist across upsertApp
+        migrated.upsertApp({
+          slug: "git-demo",
+          name: "Git Demo",
+          sourceType: "git",
+          image: "vpsagent-app-git-demo:latest",
+          gitRepoUrl: "https://github.com/acme/git-demo",
+          gitBranch: "main",
+          dockerfilePath: "Dockerfile",
+          domain: null,
+          folderPath: "/apps/git-demo",
+          internalPort: 3000,
+          status: "running",
+          cpuLimit: "0.5",
+          memoryLimitMb: 512,
+          companions: [],
+        });
+
+        const { app: hooked, rawSecret } = migrated.enableAppWebhook("git-demo");
+        expect(hooked.webhookEnabled).toBe(true);
+        expect(rawSecret.startsWith("whsec_")).toBe(true);
+        expect(migrated.getAppWebhookSecretForRuntime("git-demo")).toBe(rawSecret);
+
+        migrated.updateAppRollbackState("git-demo", {
+          previousCommitSha: "1111222233334444",
+          rollbackAvailable: true,
+        });
+
+        // Ordinary upsertApp preserves webhook secret & rollback metadata
+        const reUpserted = migrated.upsertApp({
+          slug: "git-demo",
+          name: "Git Demo Renamed",
+          sourceType: "git",
+          image: "vpsagent-app-git-demo:latest",
+          gitRepoUrl: "https://github.com/acme/git-demo",
+          gitBranch: "main",
+          dockerfilePath: "Dockerfile",
+          domain: null,
+          folderPath: "/apps/git-demo",
+          internalPort: 3000,
+          status: "running",
+          cpuLimit: "1.0",
+          memoryLimitMb: 1024,
+          companions: [],
+        });
+        expect(reUpserted.webhookEnabled).toBe(true);
+        expect(reUpserted.rollbackAvailable).toBe(true);
+        expect(reUpserted.previousCommitSha).toBe("1111222233334444");
+        expect(migrated.getAppWebhookSecretForRuntime("git-demo")).toBe(rawSecret);
+
+        const disabled = migrated.disableAppWebhook("git-demo");
+        expect(disabled?.webhookEnabled).toBe(false);
+        expect(migrated.getAppWebhookSecretForRuntime("git-demo")).toBeNull();
+
+        // Encrypted notification settings mask secrets in public view
+        const webhookUrl = "https://discord.com/api/webhooks/12345/super-secret-token";
+        const savedAlerts = migrated.updateNotificationSettings({
+          enabled: true,
+          channel: "discord",
+          webhookUrl,
+          notifyOnApproval: true,
+          notifyOnAppDown: false,
+        });
+        expect(savedAlerts.enabled).toBe(true);
+        expect(savedAlerts.hasTargetSecret).toBe(true);
+        expect(savedAlerts.targetHint).not.toContain("super-secret-token");
+        expect(JSON.stringify(savedAlerts)).not.toContain("super-secret-token");
+        expect(migrated.getNotificationConfigForRuntime().webhookUrl).toBe(
+          webhookUrl,
+        );
+
+        migrated.recordNotificationDelivery(false, "Failed with Bearer secret999");
+        expect(migrated.getNotificationSettings().lastError).not.toContain(
+          "secret999",
+        );
+
+        // App env checklists: upsert, partial prune, full prune, and public build-time isSecret default
+        const req = migrated.upsertAppEnvRequest({
+          slug: "git-demo",
+          note: "Supabase + Polar",
+          keys: [
+            { key: "NEXT_PUBLIC_SUPABASE_URL", description: "Project URL" },
+            { key: "POLAR_ACCESS_TOKEN", description: "Secret token" },
+          ],
+          requestedBy: "Claude",
+        });
+        expect(req.rebuildAfterSave).toBe(true);
+        expect(req.keys[0]?.isSecret).toBe(false);
+        expect(req.keys[1]?.isSecret).toBe(true);
+
+        const partial = migrated.pruneFulfilledEnvRequestKeys("git-demo", [
+          "NEXT_PUBLIC_SUPABASE_URL",
+        ]);
+        expect(partial?.keys.map((k) => k.key)).toEqual(["POLAR_ACCESS_TOKEN"]);
+
+        const cleared = migrated.pruneFulfilledEnvRequestKeys("git-demo", [
+          "POLAR_ACCESS_TOKEN",
+        ]);
+        expect(cleared).toBeNull();
+        expect(migrated.getAppEnvRequest("git-demo")).toBeNull();
+
+        const storedEnv = migrated.setAppEnvVars("git-demo", [
+          { key: "NEXT_PUBLIC_SUPABASE_ANON_KEY", value: "public-anon-123" },
+          { key: "SUPABASE_SERVICE_ROLE_KEY", value: "secret-role-456" },
+        ]);
+        const anonEntry = storedEnv.find(
+          (e) => e.key === "NEXT_PUBLIC_SUPABASE_ANON_KEY",
+        );
+        const secretEntry = storedEnv.find(
+          (e) => e.key === "SUPABASE_SERVICE_ROLE_KEY",
+        );
+        expect(anonEntry?.isSecret).toBe(false);
+        expect(secretEntry?.isSecret).toBe(true);
+      } finally {
+        migrated.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("persists, queries by window, and prunes telemetry samples", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-telemetry-"));
+    const dbFile = path.join(tmpDir, "registry.db");
+    const store = new RegistryStore(dbFile, {
+      encryptionSecret: "telemetry-store-secret-32-bytes!",
+    });
+    try {
+      const base = {
+        cpuUserPercent: 22.5,
+        cpuSystemPercent: 4.5,
+        cpuIowaitPercent: 1.5,
+        cpuStealPercent: 0.5,
+        load1m: 0.85,
+        load5m: 0.72,
+        load15m: 0.65,
+        memoryUsedMb: 4096,
+        memoryTotalMb: 8192,
+        memoryPercent: 50,
+        swapUsedMb: 128,
+        swapTotalMb: 2048,
+        swapPercent: 6.3,
+        diskUsedGb: 30,
+        diskTotalGb: 80,
+        diskPercent: 37.5,
+        diskReadKbPerSec: 120,
+        diskWriteKbPerSec: 340,
+        netRxKbPerSec: 88,
+        netTxKbPerSec: 94,
+        psiCpuSome10: 1.2,
+        psiMemorySome10: 0.1,
+        psiIoSome10: 0.4,
+      };
+      store.recordTelemetrySample({
+        ...base,
+        collectedAt: "2026-12-07T10:00:00.000Z",
+        cpuPercent: 29,
+      });
+      store.recordTelemetrySample({
+        ...base,
+        collectedAt: "2026-12-07T11:30:00.000Z",
+        cpuPercent: 55,
+      });
+      store.recordTelemetrySample({
+        ...base,
+        collectedAt: "2026-12-07T12:00:00.000Z",
+        cpuPercent: 78,
+      });
+
+      const all = store.listTelemetrySamples();
+      expect(all.map((s) => s.cpuPercent)).toEqual([29, 55, 78]);
+
+      const recent = store.listTelemetrySamples({
+        sinceIso: "2026-12-07T11:00:00.000Z",
+      });
+      expect(recent.map((s) => s.cpuPercent)).toEqual([55, 78]);
+
+      const pruned = store.pruneTelemetrySamples("2026-12-07T11:00:00.000Z");
+      expect(pruned).toBe(1);
+      expect(store.listTelemetrySamples()).toHaveLength(2);
+    } finally {
+      store.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
