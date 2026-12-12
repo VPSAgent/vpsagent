@@ -3,12 +3,14 @@ import path from "node:path";
 import type { Context } from "hono";
 import { z } from "zod";
 import {
+  type AppRecord,
   type ApprovalActionType,
   type McpTokenRecord,
   type RegistryStore,
   type RiskLevel,
   type RuntimeBridge,
   RuntimeBridgeError,
+  type RuntimeTailscaleStatus,
   type TelemetryRange,
   TelemetryRangeSchema,
   analyzePerformanceInsights,
@@ -52,7 +54,7 @@ import {
 import type { NotificationService } from "./notifications.js";
 import {
   TelemetryCollector,
-  fetchHostPerformanceWithFallback,
+  getCoalescedHostPerformance,
 } from "./telemetry.js";
 
 export const SUPPORTED_MCP_PROTOCOL_VERSIONS = [
@@ -1447,6 +1449,115 @@ function isRepoBoundToAllowedApp(
 const tailscaleReconcileLastCheck = new WeakMap<RegistryStore, number>();
 const TAILSCALE_RECONCILE_COOLDOWN_MS = 5_000;
 
+// --- syncAppStatuses singleflight -------------------------------------------
+// 0ms in-flight coalescing (WeakMap keyed on store + bridge) so concurrent
+// list_apps / get_host_health calls from AI agents share ONE host Docker
+// status query instead of each issuing its own. The slot clears the moment
+// the sync settles, so no staleness is introduced between calls.
+const statusSyncInFlight = new WeakMap<
+  RegistryStore,
+  WeakMap<RuntimeBridge, Promise<AppRecord[]>>
+>();
+
+function getCoalescedSyncAppStatuses(
+  store: RegistryStore,
+  bridge: RuntimeBridge,
+): Promise<AppRecord[]> {
+  let byBridge = statusSyncInFlight.get(store);
+  if (!byBridge) {
+    byBridge = new WeakMap<RuntimeBridge, Promise<AppRecord[]>>();
+    statusSyncInFlight.set(store, byBridge);
+  }
+  const inFlight = byBridge.get(bridge);
+  if (inFlight) {
+    return inFlight;
+  }
+  const slot = byBridge;
+  const started = syncAppStatuses(store, bridge).finally(() => {
+    slot.delete(bridge);
+  });
+  slot.set(bridge, started);
+  return started;
+}
+
+// --- get_setup_status tailscale memo ---------------------------------------
+// Caches bridge.getTailscaleStatus() for TAILSCALE_RECONCILE_COOLDOWN_MS keyed
+// on the store plus the setup state's tailscale fingerprint, so a connect/serve
+// flow that updates setup state always triggers an immediate refetch. Errors
+// are never cached (rejections propagate and clear the in-flight slot).
+const tailscaleStatusMemo = new WeakMap<
+  RegistryStore,
+  { key: string; at: number; value: RuntimeTailscaleStatus }
+>();
+const tailscaleStatusInFlight = new WeakMap<
+  RegistryStore,
+  Promise<RuntimeTailscaleStatus>
+>();
+
+function tailscaleMemoKey(store: RegistryStore): string {
+  const setup = store.getSetupState();
+  return `${setup.tailscaleDomain ?? ""}:${setup.tailscaleServeEnabled ? 1 : 0}`;
+}
+
+async function getMemoizedTailscaleStatus(
+  store: RegistryStore,
+  bridge: RuntimeBridge,
+): Promise<RuntimeTailscaleStatus> {
+  const key = tailscaleMemoKey(store);
+  const memo = tailscaleStatusMemo.get(store);
+  const now = Date.now();
+  if (memo && memo.key === key && now - memo.at < TAILSCALE_RECONCILE_COOLDOWN_MS) {
+    return memo.value;
+  }
+  let inFlight = tailscaleStatusInFlight.get(store);
+  if (!inFlight) {
+    inFlight = bridge
+      .getTailscaleStatus!()
+      .then((value) => {
+        tailscaleStatusMemo.set(store, { key, at: Date.now(), value });
+        return value;
+      })
+      .finally(() => {
+        tailscaleStatusInFlight.delete(store);
+      });
+    tailscaleStatusInFlight.set(store, inFlight);
+  }
+  return inFlight;
+}
+
+// --- resolveFileReadRestrictions appsRoot memo ------------------------------
+// Caches the bridge-reported apps root for 60s (WeakMap keyed on the bridge,
+// per AI pass) so repeated list_files / read_file calls with the same pass
+// don't call bridge.health() on every call. Keying on the pass keeps a fresh
+// pass's first file operation on the live health() path so a pass revoked
+// while that call is in flight is still caught by the post-await revocation
+// check below. Only successful non-empty lookups are cached.
+const BRIDGE_APPS_ROOT_TTL_MS = 60_000;
+const bridgeAppsRootMemo = new WeakMap<
+  RuntimeBridge,
+  Map<string, { at: number; value: string }>
+>();
+
+async function getMemoizedBridgeHostAppsRoot(
+  bridge: RuntimeBridge,
+  tokenKey: string,
+): Promise<string | undefined> {
+  let perToken = bridgeAppsRootMemo.get(bridge);
+  if (!perToken) {
+    perToken = new Map();
+    bridgeAppsRootMemo.set(bridge, perToken);
+  }
+  const memo = perToken.get(tokenKey);
+  if (memo && Date.now() - memo.at < BRIDGE_APPS_ROOT_TTL_MS) {
+    return memo.value;
+  }
+  const value = await getBridgeHostAppsRoot(bridge);
+  if (value) {
+    perToken.set(tokenKey, { at: Date.now(), value });
+  }
+  return value;
+}
+
 export async function enforceMcpBoundary(
   c: Context,
   store: RegistryStore,
@@ -1531,7 +1642,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
     deps.telemetryCollector ?? new TelemetryCollector({ store, bridge });
 
   async function listVisibleApps(token: McpTokenRecord) {
-    const allApps = await syncAppStatuses(store, bridge);
+    const allApps = await getCoalescedSyncAppStatuses(store, bridge);
     return allApps.filter((a) => isSlugAllowedForToken(token, a.slug));
   }
 
@@ -1594,7 +1705,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
     token: McpTokenRecord,
     range: TelemetryRange = "1h",
   ) {
-    const perf = await fetchHostPerformanceWithFallback(bridge);
+    const perf = await getCoalescedHostPerformance(bridge);
     telemetryCollector.recordFromStats({
       metrics: perf.metrics,
       disk: perf.disk,
@@ -1702,9 +1813,12 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
       return { ok: true };
     }
 
-    const bridgeAppsRoot = await getBridgeHostAppsRoot(bridge);
-    // Re-verify pass status after awaiting bridge health so a pass revoked
-    // mid-request cannot proceed to read or list host files.
+    const bridgeAppsRoot = await getMemoizedBridgeHostAppsRoot(
+      bridge,
+      token.id,
+    );
+    // Re-verify pass status after awaiting the bridge apps-root lookup so a
+    // pass revoked mid-request cannot proceed to read or list host files.
     if (!store.isMcpTokenActive(token.id)) {
       store.recordAudit({
         actor: "agent",
@@ -2909,7 +3023,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
           let tailscale = null;
           if (bridge.getTailscaleStatus) {
             try {
-              const rawTs = await bridge.getTailscaleStatus();
+              const rawTs = await getMemoizedTailscaleStatus(store, bridge);
               const nextDomain = rawTs.dnsName || null;
               const nextEnabled = Boolean(
                 rawTs.serveEnabled && rawTs.dnsName,

@@ -192,6 +192,50 @@ describe("Static dashboard asset serving optimization", () => {
     expect(refusedWithWildcard.headers.get("vary")).toBe("Accept-Encoding");
   });
 
+  it("serves pre-compressed brotli when preferred over gzip with quality-weighted Accept-Encoding", async () => {
+    const { app } = createVpsAgentApp({
+      store,
+      bridge: createStubBridge(),
+      appsRoot: path.join(tmpDir, "apps"),
+      sessionSecret: "test-session-secret-32-bytes-long",
+      webDistDir: tmpDir,
+    });
+
+    // 1. Brotli accepted → served with Content-Encoding: br
+    const brRes = await app.request("/assets/app-abc123.js", {
+      headers: { "Accept-Encoding": "br, gzip" },
+    });
+    expect(brRes.status).toBe(200);
+    expect(brRes.headers.get("content-encoding")).toBe("br");
+    expect(brRes.headers.get("vary")).toBe("Accept-Encoding");
+    const brDecompressed = zlib
+      .brotliDecompressSync(Buffer.from(await brRes.arrayBuffer()))
+      .toString("utf8");
+    expect(brDecompressed).toContain("console.log(");
+    expect(brDecompressed.length).toBeGreaterThan(4000);
+
+    // 2. Higher-weighted gzip wins over lower-weighted brotli
+    const gzPreferred = await app.request("/assets/app-abc123.js", {
+      headers: { "Accept-Encoding": "gzip;q=1.0, br;q=0.5" },
+    });
+    expect(gzPreferred.headers.get("content-encoding")).toBe("gzip");
+    expect(
+      zlib.gunzipSync(Buffer.from(await gzPreferred.arrayBuffer())).toString("utf8"),
+    ).toBe(brDecompressed);
+
+    // 3. Explicit br;q=0 refusal falls back to gzip
+    const brRefused = await app.request("/assets/app-abc123.js", {
+      headers: { "Accept-Encoding": "gzip, br;q=0" },
+    });
+    expect(brRefused.headers.get("content-encoding")).toBe("gzip");
+
+    // 4. No Accept-Encoding → identity body, decompressed on demand
+    const plainRes = await app.request("/assets/app-abc123.js");
+    expect(plainRes.status).toBe(200);
+    expect(plainRes.headers.get("content-encoding")).toBeNull();
+    expect(await plainRes.text()).toBe(brDecompressed);
+  });
+
   it("compresses large JSON/MCP responses with gzip and wakes wait_for_approval immediately", async () => {
     store.updateSetupState({ claimed: true, claimedAt: new Date().toISOString() });
     const { record: token, rawToken } = store.createMcpToken({

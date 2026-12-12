@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   CheckCircle2,
@@ -56,6 +56,13 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
     }
   }, []);
 
+  // Read the domain from a ref so typing in the domain input does not
+  // re-create this callback (and re-fetch the Tailscale status) per keystroke.
+  const domainRef = useRef(domain);
+  useEffect(() => {
+    domainRef.current = domain;
+  }, [domain]);
+
   const refreshTailscaleStatus = useCallback(async () => {
     setTsLoading(true);
     try {
@@ -69,14 +76,16 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
         !session.setup.domain &&
         (res.status.serveEnabled || res.status.connected)
       ) {
-        setAccessMode((prev) => (prev === "domain" && domain.trim() ? prev : "tailscale"));
+        setAccessMode((prev) =>
+          prev === "domain" && domainRef.current.trim() ? prev : "tailscale",
+        );
       }
     } catch {
       // Non-fatal during setup
     } finally {
       setTsLoading(false);
     }
-  }, [domain, session.setup.domain]);
+  }, [session.setup.domain]);
 
   useEffect(() => {
     if (step === 2) {

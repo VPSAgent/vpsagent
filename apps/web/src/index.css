@@ -88,6 +88,15 @@
   font-variant-numeric: tabular-nums;
 }
 
+/*
+ * Long-list rows: offscreen rows skip layout and paint until scrolled near.
+ * `contain-intrinsic-size` keeps the scrollbar estimate stable while skipped.
+ */
+.cv-auto {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 48px;
+}
+
 @layer components {
   .font-brand {
     font-family: var(--font-brand);

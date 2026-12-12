@@ -90,12 +90,21 @@ if args[:2] in (["container", "prune"], ["image", "prune"], ["builder", "prune"]
 
 if args[:1] == ["ps"]:
     proj = ""
+    all_projects = False
     for item in args:
         if item.startswith("label=com.docker.compose.project="):
             proj = item.split("=", 2)[2]
             break
+        if item == "label=com.docker.compose.project":
+            all_projects = True
     if proj and proj in st.get("projects", {}):
         print(f"cid-{proj}")
+    elif all_projects:
+        for p, status in st.get("projects", {}).items():
+            if status == "running":
+                print(f"cid-{p}\\t{p}\\trunning\\tUp 5 seconds (healthy)")
+            elif status == "error":
+                print(f"cid-{p}\\t{p}\\texited\\tExited (1) 5 seconds ago")
     sys.exit(0)
 
 if args[:1] == ["inspect"]:
@@ -139,7 +148,7 @@ if args[:2] == ["network", "inspect"]:
         sys.exit(1)
     sys.exit(0)
 
-if args[:1] == ["exec"] and "validate" in args:
+if args[:1] == ["exec"] and any("validate" in a for a in args):
     if st.get("failValidate"):
         sys.stderr.write("Error: simulated Caddy validate failure\\n")
         sys.exit(1)
@@ -179,7 +188,10 @@ if "clone" in args:
             fh.write("FROM alpine:3.20\\n")
     sys.exit(0)
 if "rev-parse" in args:
-    if "--abbrev-ref" in args:
+    if "--abbrev-ref" in args and args.count("HEAD") >= 2:
+        print("0123456789abcdef0123456789abcdef01234567")
+        print("main")
+    elif "--abbrev-ref" in args:
         print("main")
     else:
         print("0123456789abcdef0123456789abcdef01234567")

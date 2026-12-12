@@ -41,6 +41,18 @@ export class TelemetryCollector {
   private lastRecordedMs = 0;
   private writesSincePrune = 0;
   private inFlight = false;
+  private readonly historyCache = new Map<
+    string,
+    {
+      writeVersion: number;
+      timeBucket: number;
+      result: {
+        range: TelemetryRange;
+        history: TelemetrySample[];
+        summary: TelemetryHistorySummary;
+      };
+    }
+  >();
 
   constructor(options: TelemetryCollectorOptions) {
     this.store = options.store;
@@ -70,6 +82,8 @@ export class TelemetryCollector {
         this.store.recordTelemetrySample(sample);
         this.lastRecordedMs = nowMs;
         this.writesSincePrune += 1;
+        // A new persisted sample (or prune) always invalidates cached history.
+        this.historyCache.clear();
         if (this.writesSincePrune >= 20) {
           this.writesSincePrune = 0;
           const cutoff = new Date(nowMs - this.retentionMs).toISOString();
@@ -119,6 +133,20 @@ export class TelemetryCollector {
     history: TelemetrySample[];
     summary: TelemetryHistorySummary;
   } {
+    // Short-TTL cache (~10s bucket) validated against the store's monotonic
+    // telemetry write version, so direct store.recordTelemetrySample() /
+    // pruneTelemetrySamples() calls (e.g. in tests) always invalidate instantly.
+    const cacheKey = `${range}:${maxPoints}`;
+    const writeVersion = this.store.getTelemetryWriteVersion();
+    const timeBucket = Math.floor(Date.now() / 10_000);
+    const cached = this.historyCache.get(cacheKey);
+    if (
+      cached &&
+      cached.writeVersion === writeVersion &&
+      cached.timeBucket === timeBucket
+    ) {
+      return cached.result;
+    }
     const sinceIso = getTelemetrySinceIso(range);
     const raw = this.store.listTelemetrySamples({
       sinceIso,
@@ -126,7 +154,9 @@ export class TelemetryCollector {
     });
     const summary = summarizeTelemetryHistory(raw);
     const history = downsampleTelemetrySamples(raw, maxPoints);
-    return { range, history, summary };
+    const result = { range, history, summary };
+    this.historyCache.set(cacheKey, { writeVersion, timeBucket, result });
+    return result;
   }
 }
 
@@ -155,4 +185,31 @@ export async function fetchHostPerformanceWithFallback(
     dockerStatsAvailable: false,
     collectedAt: stats.metrics.collectedAt,
   };
+}
+
+// 0ms in-flight singleflight keyed on the bridge so concurrent /api/performance
+// polls and MCP get_host_performance calls share one host `docker stats`
+// roundtrip. Never caches results or errors: the promise is dropped on settle.
+const coalescedHostPerformanceByBridge = new WeakMap<
+  RuntimeBridge,
+  Promise<RuntimeHostPerformanceResult>
+>();
+
+/**
+ * Coalesces concurrent host performance fetches (shared across the dashboard
+ * /api/performance route and the MCP get_host_performance tool) so parallel
+ * polls trigger only one bridge roundtrip while always returning live data.
+ */
+export function getCoalescedHostPerformance(
+  bridge: RuntimeBridge,
+): Promise<RuntimeHostPerformanceResult> {
+  const inFlight = coalescedHostPerformanceByBridge.get(bridge);
+  if (inFlight) {
+    return inFlight;
+  }
+  const pending = fetchHostPerformanceWithFallback(bridge).finally(() => {
+    coalescedHostPerformanceByBridge.delete(bridge);
+  });
+  coalescedHostPerformanceByBridge.set(bridge, pending);
+  return pending;
 }

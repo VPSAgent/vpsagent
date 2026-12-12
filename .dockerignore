@@ -1,0 +1,11 @@
+.git
+node_modules
+**/node_modules
+**/dist
+**/*.test.*
+docs
+*.html
+!apps/web/index.html
+bootstrap/__pycache__
+.env
+.env.*
