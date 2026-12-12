@@ -107,7 +107,11 @@ export function requiresApprovalForScope(
     return true;
   }
   if (scope === "safe-auto-deploy") {
-    return action === "delete_app" || isHostAdminAction(action);
+    return (
+      action === "delete_app" ||
+      action === "delete_preview" ||
+      isHostAdminAction(action)
+    );
   }
   if (scope === "auto-approve") {
     return isHostAdminAction(action);

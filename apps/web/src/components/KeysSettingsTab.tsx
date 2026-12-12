@@ -27,6 +27,7 @@ import {
 import type { ResourceDisplayMode } from "../resource-display";
 import { describeTailscaleConflict } from "../tailscale-conflict";
 import { PageHeader, buttonPrimary, buttonSecondary } from "./PageHeader";
+import { TwoFactorPanel } from "./TwoFactorPanel";
 
 const TAILSCALE_INSTALL_CMD =
   "curl -fsSL https://tailscale.com/install.sh | sudo sh && sudo tailscale up";
@@ -2600,6 +2601,17 @@ export function KeysSettingsTab({
                   </button>
                 </div>
               </form>
+
+              <TwoFactorPanel
+                onMessage={(msg) => {
+                  setError(null);
+                  setNotice(msg);
+                }}
+                onError={(err) => {
+                  setNotice(null);
+                  setError(err);
+                }}
+              />
 
               <section className="surface-panel rounded-xl p-6 flex flex-wrap items-center justify-between gap-4">
                 <div>

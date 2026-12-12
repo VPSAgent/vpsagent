@@ -4,6 +4,7 @@ import { type RegistryStore, isLoopbackHost } from "@vpsagent/shared";
 
 export const SESSION_COOKIE_NAME = "vpsagent_session";
 const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
+const TWO_FACTOR_CHALLENGE_TTL_SECONDS = 5 * 60;
 const CLAIM_TOKEN_SETTING_KEY = "setup_claim_token_hash";
 const LOGIN_WINDOW_MS = 5 * 60 * 1000;
 const MAX_FAILED_LOGINS = 10;
@@ -13,6 +14,13 @@ interface SessionPayload {
   iat: number;
   exp: number;
   ver?: number;
+}
+
+interface TwoFactorChallengePayload {
+  sub: "owner-2fa";
+  iat: number;
+  exp: number;
+  ver: number;
 }
 
 export interface TransportContextOptions {
@@ -358,6 +366,60 @@ export class SessionManager {
       return parsed.ver === undefined && currentVer === 1;
     } catch {
       return false;
+    }
+  }
+
+  createTwoFactorChallengeToken(versionOverride?: number): string {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const payload: TwoFactorChallengePayload = {
+      sub: "owner-2fa",
+      iat: nowSec,
+      exp: nowSec + TWO_FACTOR_CHALLENGE_TTL_SECONDS,
+      ver: versionOverride ?? this.store.getSessionVersion(),
+    };
+    const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString(
+      "base64url",
+    );
+    const sig = crypto
+      .createHmac("sha256", this.sessionSecret)
+      .update(`2fa:${encoded}`, "utf8")
+      .digest("base64url");
+    return `${encoded}.${sig}`;
+  }
+
+  verifyTwoFactorChallengeToken(
+    token: string | undefined,
+  ): { valid: boolean; sessionVersion: number } {
+    if (!token) return { valid: false, sessionVersion: 0 };
+    const parts = token.split(".");
+    if (parts.length !== 2) return { valid: false, sessionVersion: 0 };
+    const [encoded, sig] = parts;
+    if (!encoded || !sig) return { valid: false, sessionVersion: 0 };
+    const expectedSig = crypto
+      .createHmac("sha256", this.sessionSecret)
+      .update(`2fa:${encoded}`, "utf8")
+      .digest("base64url");
+    if (!timingSafeHexEqual(sig, expectedSig)) {
+      return { valid: false, sessionVersion: 0 };
+    }
+    try {
+      const parsed = JSON.parse(
+        Buffer.from(encoded, "base64url").toString("utf8"),
+      ) as TwoFactorChallengePayload;
+      if (parsed.sub !== "owner-2fa") {
+        return { valid: false, sessionVersion: 0 };
+      }
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (typeof parsed.exp !== "number" || parsed.exp <= nowSec) {
+        return { valid: false, sessionVersion: 0 };
+      }
+      const currentVer = this.store.getSessionVersion();
+      if (parsed.ver !== currentVer) {
+        return { valid: false, sessionVersion: 0 };
+      }
+      return { valid: true, sessionVersion: parsed.ver };
+    } catch {
+      return { valid: false, sessionVersion: 0 };
     }
   }
 

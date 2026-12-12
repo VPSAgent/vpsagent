@@ -35,6 +35,7 @@ import {
 import { formatSafetyCheckHealth, type HealthBadge } from "../health-display";
 import { formatFullTime } from "../format";
 import { AppCard, AppStatus } from "./AppCard";
+import { AppPreviewsPanel } from "./AppPreviewsPanel";
 import { PageHeader, buttonPrimary, buttonSecondary } from "./PageHeader";
 
 // Lazy-split so the ~788-line env editor stays out of the initial AppsTab
@@ -119,6 +120,7 @@ function pickUnusedSlug(
 
 type DrawerSection =
   | "deployments"
+  | "previews"
   | "logs"
   | "domain"
   | "env"
@@ -1833,6 +1835,92 @@ export function AppsTab({
                   </div>
                 </div>
 
+                {app.previewOfSlug && (
+                  <div className="rounded-lg border border-line-strong bg-surface-2 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                    <div className="text-xs text-muted">
+                      <span className="font-medium text-fg">Temporary preview</span>{" "}
+                      of{" "}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const parent = apps.find((a) => a.slug === app.previewOfSlug);
+                          void openDrawerBySlug(
+                            app.previewOfSlug!,
+                            "previews",
+                            parent?.domain ?? null,
+                          );
+                        }}
+                        className="font-mono text-fg hover:underline cursor-pointer"
+                      >
+                        {app.previewOfSlug}
+                      </button>
+                      {app.previewBranch ? ` (${app.previewBranch})` : ""}
+                      {app.previewExpiresAt
+                        ? ` · auto-deletes ${new Date(app.previewExpiresAt).toLocaleString()}`
+                        : ""}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={async () => {
+                          setBusySlug(app.slug);
+                          setError(null);
+                          try {
+                            await api.extendPreview(app.slug, 24);
+                            await onRefresh();
+                            setNotice(`Extended preview "${app.slug}" by 24 hours.`);
+                          } catch (err) {
+                            setError(
+                              err instanceof Error
+                                ? err.message
+                                : "Could not extend preview.",
+                            );
+                          } finally {
+                            setBusySlug(null);
+                          }
+                        }}
+                        className={buttonSecondary}
+                      >
+                        Extend +24h
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={async () => {
+                          if (
+                            !window.confirm(
+                              `Promote branch "${app.previewBranch}" to live app "${app.previewOfSlug}" and rebuild it?`,
+                            )
+                          ) {
+                            return;
+                          }
+                          setBusySlug(app.slug);
+                          setError(null);
+                          try {
+                            await api.promotePreview(app.slug, false);
+                            await onRefresh();
+                            setNotice(
+                              `Promoted "${app.previewBranch}" to "${app.previewOfSlug}" and rebuilt live app.`,
+                            );
+                          } catch (err) {
+                            setError(
+                              err instanceof Error
+                                ? err.message
+                                : "Could not promote preview.",
+                            );
+                          } finally {
+                            setBusySlug(null);
+                          }
+                        }}
+                        className={buttonPrimary}
+                      >
+                        Promote to live
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <dl className="grid grid-cols-2 lg:grid-cols-4 gap-px overflow-hidden rounded-lg border border-line bg-line">
                   {(
                     [
@@ -1868,12 +1956,15 @@ export function AppsTab({
                   {(
                     [
                       ["deployments", "Deploys"],
+                      ...(app.sourceType === "git" && !app.previewOfSlug
+                        ? ([["previews", "Previews"]] as const)
+                        : []),
                       ["logs", "Logs"],
                       ["domain", "Address"],
                       ["env", "Variables"],
                       ["security", "Health"],
                       ["settings", "Settings"],
-                    ] as const
+                    ] as ReadonlyArray<readonly [DrawerSection, string]>
                   ).map(([key, label]) => {
                     const active = section === key;
                     return (
@@ -1901,6 +1992,23 @@ export function AppsTab({
                         <div className="h-4 w-48 rounded skeleton-bar" />
                         <div className="h-16 w-full rounded-lg skeleton-bar" />
                       </div>
+                    ) : section === "previews" ? (
+                      <AppPreviewsPanel
+                        parentApp={app}
+                        appsBaseDomain={appsBaseDomain}
+                        onRefreshApps={onRefresh}
+                        onOpenApp={(slug, domain) =>
+                          void openDrawerBySlug(slug, "deployments", domain)
+                        }
+                        onMessage={(msg) => {
+                          setError(null);
+                          setNotice(msg);
+                        }}
+                        onError={(err) => {
+                          setNotice(null);
+                          setError(err);
+                        }}
+                      />
                     ) : section === "deployments" ? (
                       <div className="space-y-3">
                         <div className="flex items-center justify-between">

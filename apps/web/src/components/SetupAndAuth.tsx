@@ -31,6 +31,8 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
   const [claimToken, setClaimToken] = useState(() => extractClaimFromHash());
   const [passphrase, setPassphrase] = useState("");
   const [confirmPassphrase, setConfirmPassphrase] = useState("");
+  const [twoFactorChallenge, setTwoFactorChallenge] = useState<string | null>(null);
+  const [twoFactorCode, setTwoFactorCode] = useState("");
   const [domain, setDomain] = useState(session.setup.domain ?? "");
   const [acmeEmail, setAcmeEmail] = useState(session.setup.acmeEmail ?? "");
   const [accessMode, setAccessMode] = useState<"domain" | "tailscale">(() =>
@@ -99,10 +101,34 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
       setError(null);
       setBusy(true);
       try {
-        await api.login(passphrase);
+        const res = await api.login(passphrase);
+        if (res.requiresTwoFactor && res.challengeToken) {
+          setTwoFactorChallenge(res.challengeToken);
+          setTwoFactorCode("");
+          return;
+        }
         await onAuthenticated();
       } catch (err) {
         setError(err instanceof Error ? err.message : "Could not sign in.");
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    const handleVerifyTwoFactor = async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!twoFactorChallenge) return;
+      setError(null);
+      setBusy(true);
+      try {
+        await api.verifyTwoFactorLogin(twoFactorChallenge, twoFactorCode.trim());
+        setTwoFactorChallenge(null);
+        setTwoFactorCode("");
+        await onAuthenticated();
+      } catch (err) {
+        setError(
+          err instanceof Error ? err.message : "Invalid authentication code.",
+        );
       } finally {
         setBusy(false);
       }
@@ -113,39 +139,94 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
         <div className="surface-panel w-full max-w-md rounded-lg p-8">
           <div className="mb-8 space-y-5">
             <Logo markSize={48} textClassName="text-[32px]" className="gap-3.5" />
-            <h1 className="text-sm text-muted">Sign in to your server</h1>
+            <h1 className="text-sm text-muted">
+              {twoFactorChallenge
+                ? "Enter your two-factor code"
+                : "Sign in to your server"}
+            </h1>
           </div>
 
-          <form onSubmit={handleLogin} className="space-y-4">
-            <div>
-              <label className="block text-xs font-medium text-muted mb-1.5">
-                Owner password
-              </label>
-              <input
-                type="password"
-                value={passphrase}
-                onChange={(e) => setPassphrase(e.target.value)}
-                placeholder="Enter your dashboard password"
-                required
-                autoFocus
-                className="field-input w-full rounded-lg px-3.5 py-2.5 text-sm"
-              />
-            </div>
-
-            {error && (
-              <div className="rounded-lg border border-line-strong px-3.5 py-2.5 text-xs text-muted hover:text-bad">
-                {error}
+          {twoFactorChallenge ? (
+            <form onSubmit={handleVerifyTwoFactor} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-muted mb-1.5">
+                  Authenticator or recovery code
+                </label>
+                <input
+                  type="text"
+                  inputMode="text"
+                  autoComplete="one-time-code"
+                  value={twoFactorCode}
+                  onChange={(e) => setTwoFactorCode(e.target.value)}
+                  placeholder="123456 or ABCD-EFGH"
+                  required
+                  autoFocus
+                  className="field-input w-full rounded-lg px-3.5 py-2.5 text-sm font-mono tracking-wider"
+                />
+                <p className="mt-1.5 text-[11px] text-muted">
+                  Open your authenticator app and enter the 6-digit code, or use a one-time backup recovery code.
+                </p>
               </div>
-            )}
 
-            <button
-              type="submit"
-              disabled={busy}
-              className="btn-press w-full rounded-lg bg-primary px-4 py-2.5 text-sm font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
-            >
-              {busy ? "Signing in..." : "Sign in"}
-            </button>
-          </form>
+              {error && (
+                <div className="rounded-lg border border-line-strong px-3.5 py-2.5 text-xs text-bad">
+                  {error}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={busy}
+                className="btn-press w-full rounded-lg bg-primary px-4 py-2.5 text-sm font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
+              >
+                {busy ? "Verifying..." : "Verify & sign in"}
+              </button>
+
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setTwoFactorChallenge(null);
+                  setTwoFactorCode("");
+                  setError(null);
+                }}
+                className="w-full rounded-lg border border-line px-4 py-2 text-xs font-medium text-muted hover:text-fg hover:border-line-strong cursor-pointer"
+              >
+                Back to password
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleLogin} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-muted mb-1.5">
+                  Owner password
+                </label>
+                <input
+                  type="password"
+                  value={passphrase}
+                  onChange={(e) => setPassphrase(e.target.value)}
+                  placeholder="Enter your dashboard password"
+                  required
+                  autoFocus
+                  className="field-input w-full rounded-lg px-3.5 py-2.5 text-sm"
+                />
+              </div>
+
+              {error && (
+                <div className="rounded-lg border border-line-strong px-3.5 py-2.5 text-xs text-muted hover:text-bad">
+                  {error}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={busy}
+                className="btn-press w-full rounded-lg bg-primary px-4 py-2.5 text-sm font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
+              >
+                {busy ? "Signing in..." : "Sign in"}
+              </button>
+            </form>
+          )}
         </div>
       </div>
     );

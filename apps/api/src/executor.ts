@@ -20,6 +20,9 @@ import {
   type RuntimeManageServiceResult,
   RuntimeServiceActionSchema,
   type RuntimeWriteFileResult,
+  buildPreviewSlug,
+  clampPreviewTtlHours,
+  computePreviewExpiryIso,
   extractBuildTimePublicEnvVars,
   generateApartmentBlueprint,
   isBuildTimePublicEnvKey,
@@ -99,6 +102,37 @@ function extractBuildArgsOr400(
   }
 }
 
+export const CreatePreviewInputSchema = z.object({
+  parentSlug: z.string().trim().min(2).max(48),
+  branch: z.string().trim().min(1).max(120),
+  ttlHours: z.number().int().min(1).max(168).optional(),
+  domain: z.string().trim().min(1).max(253).nullable().optional(),
+  copyEnv: z.boolean().optional().default(true),
+  env: z
+    .array(
+      z.object({
+        key: z.string().min(1).max(128),
+        value: z.string().max(16384),
+        isSecret: z.boolean().optional(),
+      }),
+    )
+    .max(50)
+    .optional(),
+});
+export type CreatePreviewInput = z.input<typeof CreatePreviewInputSchema>;
+
+export const ExtendPreviewInputSchema = z.object({
+  slug: z.string().trim().min(2).max(48),
+  ttlHours: z.number().int().min(1).max(168).default(24),
+});
+export type ExtendPreviewInput = z.input<typeof ExtendPreviewInputSchema>;
+
+export const PromotePreviewInputSchema = z.object({
+  slug: z.string().trim().min(2).max(48),
+  deletePreviewAfter: z.boolean().optional().default(false),
+});
+export type PromotePreviewInput = z.input<typeof PromotePreviewInputSchema>;
+
 export const DeployAppInputSchema = z.object({
   slug: z.string().min(2).max(48),
   name: z.string().trim().min(1).max(100),
@@ -117,6 +151,7 @@ export const DeployAppInputSchema = z.object({
   memoryLimitMb: z.number().int().min(64).max(131072).default(512),
   companions: z.array(CompanionServiceSchema).default([]),
   envVars: z.record(z.string(), z.string()).default({}),
+  envSecretFlags: z.record(z.string(), z.boolean()).optional(),
   createOnly: z.boolean().optional(),
 });
 export type DeployAppInput = z.input<typeof DeployAppInputSchema>;
@@ -877,6 +912,7 @@ export class AppExecutor {
 
       const envToStore = Object.entries(blueprint.envVars).map(
         ([key, value]) => {
+          const explicitFlag = input.envSecretFlags?.[key];
           const isExplicitlyUpdated = Object.prototype.hasOwnProperty.call(
             input.envVars,
             key,
@@ -887,7 +923,9 @@ export class AppExecutor {
               : undefined;
           const isSecret = companionCredKeys.has(key)
             ? true
-            : preservedSecret;
+            : explicitFlag !== undefined
+              ? explicitFlag
+              : preservedSecret;
           return {
             key,
             value,
@@ -1234,6 +1272,8 @@ export class AppExecutor {
       actorTokenId?: string | null;
       waitMs?: number;
       throwOnImmediateFailure?: boolean;
+      branchOverride?: string;
+      restoreOnFailure?: boolean;
     },
   ): Promise<StartDeploymentResult> {
     const slug = validateAppSlug(slugRaw);
@@ -1279,6 +1319,7 @@ export class AppExecutor {
             : "Queued container rebuild...",
       });
 
+      const targetBranch = options?.branchOverride ?? existing.gitBranch;
       const priorCommitSha = existing.lastCommitSha ?? null;
       const priorImage = existing.image ?? null;
       const previousMode: "preserve" | "save" =
@@ -1290,6 +1331,8 @@ export class AppExecutor {
         deployment: DeploymentRecord;
       }> => {
         let buildLogs: string[] = [];
+        let buildSavedPreviousImage = false;
+        let rewroteBlueprint = false;
         try {
           const currentEnv = this.store.getAppEnvMapForRuntime(slug);
           const userEnv = { ...currentEnv };
@@ -1316,7 +1359,7 @@ export class AppExecutor {
                   this.bridge.buildGitImage({
                     slug,
                     gitRepoUrl: safeRepo,
-                    gitBranch: existing.gitBranch,
+                    gitBranch: targetBranch,
                     dockerfilePath: existing.dockerfilePath,
                     ...(candidate.token ? { gitToken: candidate.token } : {}),
                     allowAutoDetect:
@@ -1328,6 +1371,7 @@ export class AppExecutor {
                   }),
               );
             buildLogs = buildRes.buildLogTail;
+            buildSavedPreviousImage = Boolean(buildRes.previousImageSaved);
             this.store.updateAppBuildMetadata(slug, {
               lastCommitSha: buildRes.commitSha ?? null,
               detectedRuntime:
@@ -1364,7 +1408,7 @@ export class AppExecutor {
             sourceType: existing.sourceType,
             image: existing.sourceType === "image" ? existing.image : null,
             gitRepoUrl: existing.gitRepoUrl,
-            gitBranch: existing.gitBranch,
+            gitBranch: targetBranch,
             dockerfilePath: existing.dockerfilePath,
             internalPort: existing.internalPort,
             probeHttp: existing.probeHttp,
@@ -1383,6 +1427,7 @@ export class AppExecutor {
             },
           });
           writeApartmentBlueprint(this.appsRoot, blueprint);
+          rewroteBlueprint = true;
 
           await this.bridge.lifecycle(slug, "start");
 
@@ -1406,6 +1451,9 @@ export class AppExecutor {
             );
           }
 
+          if (targetBranch && targetBranch !== existing.gitBranch) {
+            this.store.updateAppGitBranch(slug, targetBranch);
+          }
           this.onAppStarted?.(slug);
           const updated = this.store.updateAppStatus(slug, "running")!;
           const succeededDeployment = this.store.updateDeployment(deployment.id, {
@@ -1433,7 +1481,62 @@ export class AppExecutor {
           const errMessage = redactSecrets(
             err instanceof Error ? err.message : String(err),
           );
-          this.store.updateAppStatus(slug, "error");
+          let restoredPriorWorkload = false;
+          if (options?.restoreOnFailure) {
+            try {
+              if (rewroteBlueprint) {
+                const priorEnv = this.store.getAppEnvMapForRuntime(slug);
+                const priorUserEnv = { ...priorEnv };
+                delete priorUserEnv.APP_SLUG;
+                delete priorUserEnv.APP_PORT;
+                const priorBlueprint = generateApartmentBlueprint({
+                  slug,
+                  sourceType: existing.sourceType,
+                  image:
+                    existing.sourceType === "image" ? existing.image : null,
+                  gitRepoUrl: existing.gitRepoUrl,
+                  gitBranch: existing.gitBranch,
+                  dockerfilePath: existing.dockerfilePath,
+                  internalPort: existing.internalPort,
+                  probeHttp: existing.probeHttp,
+                  probePath: existing.probePath,
+                  cpuLimit: existing.cpuLimit,
+                  memoryLimitMb: existing.memoryLimitMb,
+                  companions: existing.companions,
+                  envVars: priorUserEnv,
+                  companionSecrets: {
+                    ...(priorEnv.POSTGRES_PASSWORD
+                      ? { postgresPassword: priorEnv.POSTGRES_PASSWORD }
+                      : {}),
+                    ...(priorEnv.REDIS_PASSWORD
+                      ? { redisPassword: priorEnv.REDIS_PASSWORD }
+                      : {}),
+                  },
+                });
+                writeApartmentBlueprint(this.appsRoot, priorBlueprint);
+              }
+              if (buildSavedPreviousImage && this.bridge.rollbackApp) {
+                await this.bridge.rollbackApp(slug);
+                if (existing.status === "running") {
+                  await this.bridge.lifecycle(slug, "start");
+                }
+                restoredPriorWorkload = true;
+              } else if (!rewroteBlueprint && existing.status === "running") {
+                restoredPriorWorkload = true;
+              }
+              this.store.updateAppBuildMetadata(slug, {
+                lastCommitSha: priorCommitSha,
+                detectedRuntime: existing.detectedRuntime,
+                gitCredentialId: existing.gitCredentialId,
+              });
+            } catch {
+              restoredPriorWorkload = false;
+            }
+          }
+          this.store.updateAppStatus(
+            slug,
+            restoredPriorWorkload ? existing.status : "error",
+          );
           const failedDeployment = this.store.updateDeployment(deployment.id, {
             status: "failed",
             phaseDetail: "Rebuild failed.",
@@ -1508,11 +1611,21 @@ export class AppExecutor {
     slugRaw: string,
     actor: Actor,
     actorTokenId?: string | null,
+    options?: {
+      branchOverride?: string;
+      restoreOnFailure?: boolean;
+    },
   ): Promise<AppRecord> {
     const res = await this.startRebuildApp(slugRaw, actor, {
       actorTokenId: actorTokenId ?? null,
       waitMs: (this.buildTimeoutSeconds + this.readinessTimeoutSeconds + 60) * 1000,
       throwOnImmediateFailure: true,
+      ...(options?.branchOverride !== undefined
+        ? { branchOverride: options.branchOverride }
+        : {}),
+      ...(options?.restoreOnFailure !== undefined
+        ? { restoreOnFailure: options.restoreOnFailure }
+        : {}),
     });
     if (!res.app) {
       throw new RuntimeBridgeError(
@@ -2390,6 +2503,348 @@ export class AppExecutor {
     });
   }
 
+  /**
+   * Creates or refreshes an isolated temporary preview app for a GitHub-backed parent app.
+   * Preview apps get their own isolated network, fresh companion database credentials,
+   * and an automatic expiration timestamp so forgotten previews are cleaned up.
+   */
+  async createPreview(
+    rawInput: CreatePreviewInput,
+    actor: Actor,
+    actorTokenId?: string | null,
+  ): Promise<{ app: AppRecord; deployment: DeploymentRecord }> {
+    const input = CreatePreviewInputSchema.parse(rawInput);
+    const parentSlug = validateAppSlug(input.parentSlug);
+    const parent = this.store.getApp(parentSlug);
+    if (!parent) {
+      throw new RuntimeBridgeError(404, `App "${parentSlug}" not found.`);
+    }
+    if (parent.previewOfSlug) {
+      throw new RuntimeBridgeError(
+        400,
+        `App "${parentSlug}" is already a preview. Create previews from the main app "${parent.previewOfSlug}" instead.`,
+      );
+    }
+    if (parent.sourceType !== "git" || !parent.gitRepoUrl) {
+      throw new RuntimeBridgeError(
+        400,
+        `App "${parentSlug}" is not a Git repository app, so branch previews are not supported.`,
+      );
+    }
+
+    const safeBranch = validateGitBranch(input.branch);
+    const previewSlug = buildPreviewSlug(parent.slug, safeBranch);
+    const ttlHours = clampPreviewTtlHours(input.ttlHours);
+    const expiresAt = computePreviewExpiryIso(ttlHours);
+
+    const existingPreview = this.store.getApp(previewSlug);
+    if (existingPreview) {
+      if (!existingPreview.previewOfSlug) {
+        throw new RuntimeBridgeError(
+          409,
+          `A regular app named "${previewSlug}" already exists. Cannot overwrite a live app with a preview.`,
+        );
+      }
+      if (existingPreview.previewOfSlug !== parent.slug) {
+        throw new RuntimeBridgeError(
+          409,
+          `Preview slug "${previewSlug}" belongs to another app ("${existingPreview.previewOfSlug}").`,
+        );
+      }
+    }
+    if (this.activeSlugs.has(previewSlug)) {
+      throw new RuntimeBridgeError(
+        409,
+        `Another operation is already running for app "${previewSlug}". Please wait a moment and try again.`,
+      );
+    }
+
+    const setup = this.store.getSetupState();
+    let domain: string | null;
+    if (input.domain !== undefined) {
+      domain = input.domain ? validateDomain(input.domain) : null;
+    } else if (existingPreview?.domain) {
+      domain = existingPreview.domain;
+    } else if (setup.appsBaseDomain) {
+      domain = validateDomain(`${previewSlug}.${setup.appsBaseDomain}`);
+    } else {
+      domain = null;
+    }
+
+    const previewName = `${parent.name} (${safeBranch} preview)`.slice(0, 100);
+    const previewMemoryMb = Math.min(parent.memoryLimitMb, 512);
+    const previewFolder = resolveScopedAppDir(this.appsRoot, previewSlug);
+
+    // Ensure the preview row exists with preview metadata before copying encrypted env vars
+    if (!existingPreview) {
+      this.store.upsertApp({
+        slug: previewSlug,
+        name: previewName,
+        sourceType: "git",
+        image: null,
+        gitRepoUrl: parent.gitRepoUrl,
+        gitBranch: safeBranch,
+        dockerfilePath: parent.dockerfilePath,
+        domain,
+        folderPath: previewFolder,
+        internalPort: parent.internalPort,
+        probeHttp: parent.probeHttp,
+        probePath: parent.probePath,
+        status: "provisioning",
+        cpuLimit: parent.cpuLimit,
+        memoryLimitMb: previewMemoryMb,
+        companions: parent.companions,
+        gitCredentialId: parent.gitCredentialId,
+        previewOfSlug: parent.slug,
+        previewBranch: safeBranch,
+        previewExpiresAt: expiresAt,
+      });
+    } else {
+      this.store.updatePreviewMetadata(previewSlug, {
+        previewOfSlug: parent.slug,
+        previewBranch: safeBranch,
+        previewExpiresAt: expiresAt,
+      });
+    }
+
+    if (input.copyEnv !== false) {
+      const companionKeys = getCompanionCredentialKeys(parent.companions);
+      this.store.copyAppEnvVars(parent.slug, previewSlug, companionKeys);
+    }
+
+    const envVars: Record<string, string> = {};
+    const envSecretFlags: Record<string, boolean> = {};
+    if (input.env && input.env.length > 0) {
+      for (const item of input.env) {
+        const key = validateEnvKey(item.key);
+        envVars[key] = item.value;
+        if (typeof item.isSecret === "boolean") {
+          envSecretFlags[key] = item.isSecret;
+        }
+      }
+    }
+
+    const deployed = await this.deployApp(
+      {
+        slug: previewSlug,
+        name: previewName,
+        sourceType: "git",
+        gitRepoUrl: parent.gitRepoUrl,
+        gitBranch: safeBranch,
+        dockerfilePath: parent.dockerfilePath,
+        domain,
+        internalPort: parent.internalPort,
+        probeHttp: parent.probeHttp,
+        probePath: parent.probePath,
+        cpuLimit: parent.cpuLimit,
+        memoryLimitMb: previewMemoryMb,
+        companions: parent.companions,
+        gitCredentialId: parent.gitCredentialId,
+        envVars,
+        ...(Object.keys(envSecretFlags).length > 0 ? { envSecretFlags } : {}),
+      },
+      actor,
+      actorTokenId,
+    );
+
+    const updatedApp =
+      this.store.updatePreviewMetadata(previewSlug, {
+        previewOfSlug: parent.slug,
+        previewBranch: safeBranch,
+        previewExpiresAt: expiresAt,
+      }) ?? deployed.app;
+
+    this.store.recordAudit({
+      actor,
+      actorTokenId: actorTokenId ?? null,
+      action: "create_preview",
+      targetSlug: previewSlug,
+      summary: `Created preview "${previewSlug}" for "${parent.slug}" (branch: ${safeBranch}, expires: ${expiresAt})`,
+      riskLevel: "low",
+    });
+
+    return { app: updatedApp, deployment: deployed.deployment };
+  }
+
+  extendPreview(
+    slugRaw: string,
+    ttlHoursRaw: number,
+    actor: Actor,
+    actorTokenId?: string | null,
+  ): AppRecord {
+    const slug = validateAppSlug(slugRaw);
+    const existing = this.store.getApp(slug);
+    if (!existing) {
+      throw new RuntimeBridgeError(404, `Preview "${slug}" not found.`);
+    }
+    if (!existing.previewOfSlug) {
+      throw new RuntimeBridgeError(
+        400,
+        `App "${slug}" is a regular app, not a temporary preview.`,
+      );
+    }
+    const ttlHours = clampPreviewTtlHours(ttlHoursRaw);
+    const nowMs = Date.now();
+    const currentExpMs = existing.previewExpiresAt
+      ? Date.parse(existing.previewExpiresAt)
+      : NaN;
+    const baseMs =
+      Number.isFinite(currentExpMs) && currentExpMs > nowMs
+        ? currentExpMs
+        : nowMs;
+    const maxAllowedMs = nowMs + 168 * 60 * 60 * 1000;
+    const nextExpMs = Math.min(
+      maxAllowedMs,
+      baseMs + ttlHours * 60 * 60 * 1000,
+    );
+    const nextExpiresAt = new Date(nextExpMs).toISOString();
+
+    const updated = this.store.updatePreviewMetadata(slug, {
+      previewExpiresAt: nextExpiresAt,
+    });
+    if (!updated) {
+      throw new RuntimeBridgeError(404, `Preview "${slug}" not found.`);
+    }
+    this.store.recordAudit({
+      actor,
+      actorTokenId: actorTokenId ?? null,
+      action: "extend_preview",
+      targetSlug: slug,
+      summary: `Extended preview "${slug}" by ${ttlHours}h (expires ${nextExpiresAt})`,
+      riskLevel: "low",
+    });
+    return updated;
+  }
+
+  async deletePreview(
+    slugRaw: string,
+    actor: Actor,
+    actorTokenId?: string | null,
+  ): Promise<{ ok: true; slug: string; parentSlug: string }> {
+    const slug = validateAppSlug(slugRaw);
+    const existing = this.store.getApp(slug);
+    if (!existing) {
+      throw new RuntimeBridgeError(404, `Preview "${slug}" not found.`);
+    }
+    if (!existing.previewOfSlug) {
+      throw new RuntimeBridgeError(
+        400,
+        `App "${slug}" is not a preview app. Use delete_app to remove a live app.`,
+      );
+    }
+    const parentSlug = existing.previewOfSlug;
+    await this.deleteApp(slug, true, actor, actorTokenId);
+    return { ok: true, slug, parentSlug };
+  }
+
+  async promotePreview(
+    slugRaw: string,
+    options: { deletePreviewAfter?: boolean } | undefined,
+    actor: Actor,
+    actorTokenId?: string | null,
+  ): Promise<{
+    ok: true;
+    parentApp: AppRecord;
+    branch: string;
+    deletedPreview: boolean;
+  }> {
+    const slug = validateAppSlug(slugRaw);
+    const preview = this.store.getApp(slug);
+    if (!preview) {
+      throw new RuntimeBridgeError(404, `Preview "${slug}" not found.`);
+    }
+    if (!preview.previewOfSlug || !preview.previewBranch) {
+      throw new RuntimeBridgeError(
+        400,
+        `App "${slug}" is not a branch preview.`,
+      );
+    }
+    const parent = this.store.getApp(preview.previewOfSlug);
+    if (!parent) {
+      throw new RuntimeBridgeError(
+        404,
+        `Parent app "${preview.previewOfSlug}" no longer exists.`,
+      );
+    }
+    if (
+      parent.sourceType !== "git" ||
+      !parent.gitRepoUrl ||
+      parent.gitRepoUrl !== preview.gitRepoUrl ||
+      Date.parse(preview.createdAt) < Date.parse(parent.createdAt)
+    ) {
+      throw new RuntimeBridgeError(
+        409,
+        `Preview "${slug}" does not belong to the current "${parent.slug}" app.`,
+      );
+    }
+
+    const branch = preview.gitBranch || preview.previewBranch;
+    const rebuiltParent = await this.rebuildApp(
+      parent.slug,
+      actor,
+      actorTokenId,
+      { branchOverride: branch, restoreOnFailure: true },
+    );
+
+    let deletedPreview = false;
+    if (options?.deletePreviewAfter) {
+      await this.deleteApp(slug, true, actor, actorTokenId);
+      deletedPreview = true;
+    }
+
+    this.store.recordAudit({
+      actor,
+      actorTokenId: actorTokenId ?? null,
+      action: "promote_preview",
+      targetSlug: parent.slug,
+      summary: `Promoted preview "${slug}" (branch ${branch}) to live app "${parent.slug}"${deletedPreview ? " and removed preview" : ""}`,
+      riskLevel: "medium",
+    });
+
+    return {
+      ok: true,
+      parentApp: rebuiltParent,
+      branch,
+      deletedPreview,
+    };
+  }
+
+  async cleanupExpiredPreviews(nowIso = new Date().toISOString()): Promise<{
+    deletedSlugs: string[];
+    failedSlugs: string[];
+  }> {
+    const parsedCutoff = Date.parse(nowIso);
+    const cutoffMs = Number.isFinite(parsedCutoff) ? parsedCutoff : Date.now();
+    const expired = this.store.listExpiredPreviews(nowIso);
+    const deletedSlugs: string[] = [];
+    const failedSlugs: string[] = [];
+    for (const preview of expired) {
+      try {
+        const latest = this.store.getApp(preview.slug);
+        if (
+          !latest ||
+          !latest.previewOfSlug ||
+          !latest.previewExpiresAt ||
+          Date.parse(latest.previewExpiresAt) > Math.max(cutoffMs, Date.now())
+        ) {
+          continue;
+        }
+        await this.deleteApp(preview.slug, true, "system", null);
+        this.store.recordAudit({
+          actor: "system",
+          action: "preview.expired_deleted",
+          targetSlug: preview.slug,
+          summary: `Automatically deleted expired preview "${preview.slug}" of "${preview.previewOfSlug}"`,
+          riskLevel: "low",
+        });
+        deletedSlugs.push(preview.slug);
+      } catch {
+        failedSlugs.push(preview.slug);
+      }
+    }
+    return { deletedSlugs, failedSlugs };
+  }
+
   async execInApp(
     rawInput: ExecInAppInput,
     actor: Actor,
@@ -2688,6 +3143,46 @@ export class AppExecutor {
           summary = `Deleted "${slug}"`;
           break;
         }
+        case "create_preview": {
+          const res = await this.createPreview(
+            execPayload as CreatePreviewInput,
+            "agent",
+            tokenId,
+          );
+          deployment = res.deployment;
+          data = res.app;
+          summary = `Created preview "${res.app.slug}" for "${res.app.previewOfSlug}" (${res.app.previewBranch})${res.app.domain ? ` at https://${res.app.domain}` : ""}`;
+          break;
+        }
+        case "extend_preview": {
+          const slug = String(execPayload.slug ?? claimed.targetSlug ?? "");
+          const ttlHours =
+            typeof execPayload.ttlHours === "number" ? execPayload.ttlHours : 24;
+          const app = this.extendPreview(slug, ttlHours, "agent", tokenId);
+          data = app;
+          summary = `Extended preview "${app.slug}" expiry to ${app.previewExpiresAt}`;
+          break;
+        }
+        case "delete_preview": {
+          const slug = String(execPayload.slug ?? claimed.targetSlug ?? "");
+          const res = await this.deletePreview(slug, "agent", tokenId);
+          data = res;
+          summary = `Deleted preview "${slug}"`;
+          break;
+        }
+        case "promote_preview": {
+          const slug = String(execPayload.slug ?? claimed.targetSlug ?? "");
+          const deletePreviewAfter = execPayload.deletePreviewAfter === true;
+          const res = await this.promotePreview(
+            slug,
+            { deletePreviewAfter },
+            "agent",
+            tokenId,
+          );
+          data = res;
+          summary = `Promoted preview "${slug}" (${res.branch}) to "${res.parentApp.slug}"`;
+          break;
+        }
         case "exec_in_app": {
           const res = await this.execInApp(
             execPayload as ExecInAppInput,
@@ -2796,6 +3291,48 @@ export class AppExecutor {
       );
       this.store.completeApprovalExecution(approvalId, "failed", msg);
       return { ok: false, summary: msg };
+    }
+  }
+}
+
+export class PreviewExpirySweeper {
+  private readonly executor: AppExecutor;
+  private readonly intervalMs: number;
+  private timer: NodeJS.Timeout | null = null;
+  private running = false;
+
+  constructor(executor: AppExecutor, intervalMs = 5 * 60 * 1000) {
+    this.executor = executor;
+    this.intervalMs = Math.max(intervalMs, 5_000);
+  }
+
+  start(): void {
+    if (this.timer) return;
+    this.timer = setInterval(() => {
+      void this.sweepOnce();
+    }, this.intervalMs);
+    this.timer.unref?.();
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  async sweepOnce(): Promise<{
+    deletedSlugs: string[];
+    failedSlugs: string[];
+  }> {
+    if (this.running) {
+      return { deletedSlugs: [], failedSlugs: [] };
+    }
+    this.running = true;
+    try {
+      return await this.executor.cleanupExpiredPreviews();
+    } finally {
+      this.running = false;
     }
   }
 }

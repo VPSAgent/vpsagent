@@ -26,9 +26,15 @@ import {
   TelemetryRangeSchema,
   analyzePerformanceInsights,
   buildHostAdminDisabledError,
+  buildOtpAuthUri,
+  formatTotpSecretForDisplay,
+  generateRecoveryCodes,
+  generateTotpSecret,
+  hashRecoveryCode,
   isBuildTimePublicEnvKey,
   isHostAdminEnabled,
   redactSecrets,
+  renderQrSvg,
   scrubAppDeploymentRecord,
   scrubAppInspectResult,
   scrubAppLogLines,
@@ -37,6 +43,7 @@ import {
   validateAppSlug,
   validateDomain,
   validateTailscaleAuthKey,
+  verifyTotpCode,
 } from "@vpsagent/shared";
 import {
   SessionManager,
@@ -48,8 +55,12 @@ import {
 } from "./auth.js";
 import {
   AppExecutor,
+  CreatePreviewInputSchema,
   DeployAppInputSchema,
+  ExtendPreviewInputSchema,
   InspectGitInputSchema,
+  PreviewExpirySweeper,
+  PromotePreviewInputSchema,
   UpdateAppEnvInputSchema,
   UpdateAppSettingsInputSchema,
 } from "./executor.js";
@@ -95,6 +106,7 @@ export interface VpsAgentAppOptions {
   notifier?: NotificationService | undefined;
   healthAlerter?: AppHealthAlerter | undefined;
   telemetryCollector?: TelemetryCollector | undefined;
+  previewSweeper?: PreviewExpirySweeper | undefined;
   executor?: AppExecutor | undefined;
   /** Optional shared instances when running both primary and local-setup listeners in one process. */
   shared?: {
@@ -115,6 +127,25 @@ const ClaimInputSchema = z.object({
 
 const LoginInputSchema = z.object({
   passphrase: z.string().min(1).max(256),
+});
+
+const VerifyTwoFactorLoginInputSchema = z.object({
+  challengeToken: z.string().min(1).max(1024),
+  code: z.string().trim().min(1).max(64),
+});
+
+const ConfirmTwoFactorSetupInputSchema = z.object({
+  code: z.string().trim().min(1).max(32),
+});
+
+const DisableTwoFactorInputSchema = z.object({
+  currentPassword: z.string().min(1).max(256),
+  code: z.string().trim().min(1).max(64),
+});
+
+const RegenerateRecoveryCodesInputSchema = z.object({
+  currentPassword: z.string().min(1).max(256),
+  code: z.string().trim().min(1).max(32),
 });
 
 const SetupDomainInputSchema = z.object({
@@ -636,6 +667,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   notifier: NotificationService;
   healthAlerter: AppHealthAlerter;
   telemetryCollector: TelemetryCollector;
+  previewSweeper: PreviewExpirySweeper;
   generatedClaimToken: string | null;
 } {
   const { store, bridge } = options;
@@ -903,6 +935,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       authenticated,
       setup,
       publicIp: options.publicIp ?? null,
+      ...(authenticated ? { twoFactor: store.getTwoFactorStatus() } : {}),
     });
   });
 
@@ -1017,6 +1050,15 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           401,
         );
       }
+      if (store.getTwoFactorStatus().enabled) {
+        const challengeToken =
+          sessions.createTwoFactorChallengeToken(sessionVersionBefore);
+        return c.json({
+          ok: true,
+          requiresTwoFactor: true,
+          challengeToken,
+        });
+      }
       sessions.clearLoginFailures(clientKey);
       const token = sessions.createSessionToken(sessionVersionBefore);
       c.header(
@@ -1024,6 +1066,104 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         sessions.buildSetSessionCookie(token, transport.isHttps),
       );
       return c.json({ ok: true, setup: store.getSetupState() });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    } finally {
+      sessions.releaseLoginSlot(clientKey);
+    }
+  });
+
+  app.post("/api/auth/login/verify-2fa", async (c) => {
+    let transport: { isHttps: boolean; isLocalLoopback: boolean };
+    try {
+      transport = assertSecureTransport(c, transportOptions);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : "HTTPS required." },
+        403,
+      );
+    }
+
+    if (!store.getSetupState().claimed) {
+      return c.json(
+        { error: "Complete first-time setup before logging in." },
+        409,
+      );
+    }
+    const clientKey =
+      c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || "local";
+    if (!sessions.tryAcquireLoginSlot(clientKey)) {
+      return c.json(
+        { error: "Too many failed login attempts. Please wait 5 minutes." },
+        429,
+      );
+    }
+    try {
+      const body = VerifyTwoFactorLoginInputSchema.parse(await c.req.json());
+      const challenge = sessions.verifyTwoFactorChallengeToken(
+        body.challengeToken,
+      );
+      if (!challenge.valid) {
+        sessions.recordLoginFailure(clientKey);
+        return c.json(
+          {
+            error:
+              "Your two-factor verification session expired. Please enter your password again.",
+          },
+          401,
+        );
+      }
+      if (!store.getTwoFactorStatus().enabled) {
+        return c.json(
+          {
+            error:
+              "Two-factor authentication is no longer enabled. Please sign in again.",
+          },
+          409,
+        );
+      }
+
+      const check = store.verifyTwoFactorCode(body.code, {
+        allowRecoveryCode: true,
+      });
+      if (!check.valid) {
+        sessions.recordLoginFailure(clientKey);
+        store.recordAudit({
+          actor: "user",
+          action: "auth.2fa_failed",
+          summary: "Failed two-factor authentication login attempt",
+          riskLevel: "medium",
+        });
+        return c.json(
+          {
+            error:
+              "Invalid 6-digit code or recovery code. Check your authenticator app and try again.",
+          },
+          401,
+        );
+      }
+
+      sessions.clearLoginFailures(clientKey);
+      const token = sessions.createSessionToken(challenge.sessionVersion);
+      c.header(
+        "Set-Cookie",
+        sessions.buildSetSessionCookie(token, transport.isHttps),
+      );
+      if (check.usedRecoveryCode) {
+        store.recordAudit({
+          actor: "user",
+          action: "auth.2fa_recovery_used",
+          summary: `Signed in using a one-time recovery code (${check.recoveryCodesRemaining} remaining)`,
+          riskLevel: "high",
+        });
+      }
+      return c.json({
+        ok: true,
+        setup: store.getSetupState(),
+        usedRecoveryCode: check.usedRecoveryCode,
+        recoveryCodesRemaining: check.recoveryCodesRemaining,
+      });
     } catch (err) {
       const { status, error } = handleError(err);
       return c.json({ error }, status);
@@ -1296,6 +1436,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
 
   app.use("/api/auth/change-password", requireOwner);
   app.use("/api/auth/logout-all", requireOwner);
+  app.use("/api/auth/2fa/*", requireOwner);
   app.use("/api/setup/domain", requireOwner);
   app.use("/api/setup/apps-base-domain", requireOwner);
   app.use("/api/setup/tls-recheck", requireOwner);
@@ -1409,6 +1550,234 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         riskLevel: "high",
       });
       return c.json({ ok: true, signedOutCurrent: !keepCurrent });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.get("/api/auth/2fa/status", (c) => {
+    return c.json({ status: store.getTwoFactorStatus() });
+  });
+
+  app.post("/api/auth/2fa/setup/start", async (c) => {
+    try {
+      assertSecureTransport(c, transportOptions);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : "HTTPS required." },
+        403,
+      );
+    }
+    const csrfBlocked = assertSameOriginPost(c);
+    if (csrfBlocked) {
+      return csrfBlocked;
+    }
+    try {
+      if (store.getTwoFactorStatus().enabled) {
+        return c.json(
+          { error: "Two-factor authentication is already enabled." },
+          409,
+        );
+      }
+      const secret = generateTotpSecret(20);
+      store.beginTwoFactorSetup(secret);
+      const setup = store.getSetupState();
+      const accountName =
+        setup.domain || setup.tailscaleDomain || "owner";
+      const otpauthUri = buildOtpAuthUri({
+        secret,
+        issuer: "VPSAgent",
+        accountName,
+      });
+      const qrSvg = renderQrSvg(otpauthUri);
+      return c.json({
+        secret,
+        formattedSecret: formatTotpSecretForDisplay(secret),
+        otpauthUri,
+        qrSvg,
+      });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.post("/api/auth/2fa/setup/confirm", async (c) => {
+    let transport: { isHttps: boolean; isLocalLoopback: boolean };
+    try {
+      transport = assertSecureTransport(c, transportOptions);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : "HTTPS required." },
+        403,
+      );
+    }
+    const csrfBlocked = assertSameOriginPost(c);
+    if (csrfBlocked) {
+      return csrfBlocked;
+    }
+    try {
+      if (store.getTwoFactorStatus().enabled) {
+        return c.json(
+          { error: "Two-factor authentication is already enabled." },
+          409,
+        );
+      }
+      const body = ConfirmTwoFactorSetupInputSchema.parse(await c.req.json());
+      const pendingSecret = store.getPendingTwoFactorSecret();
+      if (!pendingSecret) {
+        return c.json(
+          {
+            error:
+              "Setup session expired or not started. Click Enable 2FA to generate a fresh QR code.",
+          },
+          409,
+        );
+      }
+      const check = verifyTotpCode(pendingSecret, body.code);
+      if (!check.valid || check.matchedStep === null) {
+        return c.json(
+          {
+            error:
+              "That 6-digit code did not match. Check your authenticator app and try again.",
+          },
+          400,
+        );
+      }
+      const recoveryCodes = generateRecoveryCodes(8);
+      const recoveryHashes = recoveryCodes.map((code) =>
+        hashRecoveryCode(code),
+      );
+      const status = store.enableTwoFactor(
+        pendingSecret,
+        recoveryHashes,
+        check.matchedStep,
+      );
+      store.bumpSessionVersion();
+      const freshToken = sessions.createSessionToken();
+      c.header(
+        "Set-Cookie",
+        sessions.buildSetSessionCookie(freshToken, transport.isHttps),
+      );
+      store.recordAudit({
+        actor: "user",
+        action: "auth.2fa_enabled",
+        summary: "Enabled two-factor authentication (TOTP) with 8 recovery codes",
+        riskLevel: "high",
+      });
+      return c.json({ ok: true, recoveryCodes, status });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.post("/api/auth/2fa/disable", async (c) => {
+    let transport: { isHttps: boolean; isLocalLoopback: boolean };
+    try {
+      transport = assertSecureTransport(c, transportOptions);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : "HTTPS required." },
+        403,
+      );
+    }
+    const csrfBlocked = assertSameOriginPost(c);
+    if (csrfBlocked) {
+      return csrfBlocked;
+    }
+    try {
+      if (!store.getTwoFactorStatus().enabled) {
+        return c.json(
+          { error: "Two-factor authentication is not enabled." },
+          409,
+        );
+      }
+      const body = DisableTwoFactorInputSchema.parse(await c.req.json());
+      if (!(await store.verifyAdminPassphraseAsync(body.currentPassword))) {
+        return c.json({ error: "Current password is incorrect." }, 401);
+      }
+      const check = store.verifyTwoFactorCode(body.code, {
+        allowRecoveryCode: true,
+      });
+      if (!check.valid) {
+        return c.json(
+          {
+            error:
+              "Invalid 6-digit code or recovery code. Check your authenticator app and try again.",
+          },
+          401,
+        );
+      }
+      store.disableTwoFactor();
+      store.bumpSessionVersion();
+      const freshToken = sessions.createSessionToken();
+      c.header(
+        "Set-Cookie",
+        sessions.buildSetSessionCookie(freshToken, transport.isHttps),
+      );
+      store.recordAudit({
+        actor: "user",
+        action: "auth.2fa_disabled",
+        summary: "Disabled two-factor authentication and signed out older sessions",
+        riskLevel: "high",
+      });
+      return c.json({ ok: true, status: store.getTwoFactorStatus() });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.post("/api/auth/2fa/recovery-codes/regenerate", async (c) => {
+    try {
+      assertSecureTransport(c, transportOptions);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : "HTTPS required." },
+        403,
+      );
+    }
+    const csrfBlocked = assertSameOriginPost(c);
+    if (csrfBlocked) {
+      return csrfBlocked;
+    }
+    try {
+      if (!store.getTwoFactorStatus().enabled) {
+        return c.json(
+          { error: "Two-factor authentication is not enabled." },
+          409,
+        );
+      }
+      const body = RegenerateRecoveryCodesInputSchema.parse(await c.req.json());
+      if (!(await store.verifyAdminPassphraseAsync(body.currentPassword))) {
+        return c.json({ error: "Current password is incorrect." }, 401);
+      }
+      const check = store.verifyTwoFactorCode(body.code, {
+        allowRecoveryCode: false,
+      });
+      if (!check.valid) {
+        return c.json(
+          {
+            error:
+              "Invalid 6-digit authenticator code. Enter the current code from your authenticator app.",
+          },
+          401,
+        );
+      }
+      const recoveryCodes = generateRecoveryCodes(8);
+      const recoveryHashes = recoveryCodes.map((code) =>
+        hashRecoveryCode(code),
+      );
+      const status = store.replaceTwoFactorRecoveryCodes(recoveryHashes);
+      store.recordAudit({
+        actor: "user",
+        action: "auth.2fa_recovery_regenerated",
+        summary: "Generated 8 new two-factor recovery codes (older codes invalidated)",
+        riskLevel: "high",
+      });
+      return c.json({ ok: true, recoveryCodes, status });
     } catch (err) {
       const { status, error } = handleError(err);
       return c.json({ error }, status);
@@ -2269,6 +2638,90 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     }
     store.clearAppEnvRequest(slug);
     return c.json({ ok: true, envRequest: null });
+  });
+
+  // Temporary Preview Links
+  app.get("/api/apps/:slug/previews", (c) => {
+    try {
+      const slug = validateAppSlug(c.req.param("slug"));
+      if (!store.getApp(slug)) {
+        return c.json({ error: "App not found." }, 404);
+      }
+      return c.json({ previews: store.listPreviewsForApp(slug) });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.post("/api/apps/:slug/previews", async (c) => {
+    try {
+      const parentSlug = validateAppSlug(c.req.param("slug"));
+      const raw = (await c.req.json()) as Record<string, unknown>;
+      const input = CreatePreviewInputSchema.parse({
+        ...raw,
+        parentSlug,
+      });
+      const res = await executor.createPreview(input, "user");
+      const secrets = store.getAppSecretValuesForScrubbing(res.app.slug);
+      return c.json(
+        {
+          ok: true,
+          app: res.app,
+          deployment: scrubAppDeploymentRecord(res.deployment, secrets),
+        },
+        201,
+      );
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.post("/api/apps/:slug/preview/extend", async (c) => {
+    try {
+      const slug = validateAppSlug(c.req.param("slug"));
+      const raw = (await c.req.json().catch(() => ({}))) as Record<
+        string,
+        unknown
+      >;
+      const input = ExtendPreviewInputSchema.parse({
+        slug,
+        ttlHours: raw.ttlHours ?? 24,
+      });
+      const appRecord = executor.extendPreview(
+        input.slug,
+        input.ttlHours,
+        "user",
+      );
+      return c.json({ ok: true, app: appRecord });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.post("/api/apps/:slug/preview/promote", async (c) => {
+    try {
+      const slug = validateAppSlug(c.req.param("slug"));
+      const raw = (await c.req.json().catch(() => ({}))) as Record<
+        string,
+        unknown
+      >;
+      const input = PromotePreviewInputSchema.parse({
+        slug,
+        deletePreviewAfter: raw.deletePreviewAfter === true,
+      });
+      const res = await executor.promotePreview(
+        input.slug,
+        { deletePreviewAfter: input.deletePreviewAfter },
+        "user",
+      );
+      return c.json(res);
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
   });
 
   // Tab 3 — Approvals & History
@@ -3234,6 +3687,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     });
   }
 
+  const previewSweeper =
+    options.previewSweeper ?? new PreviewExpirySweeper(executor);
+
   return {
     app,
     sessions,
@@ -3243,6 +3699,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     notifier,
     healthAlerter,
     telemetryCollector,
+    previewSweeper,
     generatedClaimToken,
   };
 }

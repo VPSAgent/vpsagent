@@ -56,11 +56,25 @@ export interface TailscaleStatusResponse {
   setup: SetupState;
 }
 
+export interface TwoFactorStatus {
+  enabled: boolean;
+  enabledAt: string | null;
+  recoveryCodesRemaining: number;
+}
+
+export interface TwoFactorSetupStartResponse {
+  secret: string;
+  formattedSecret: string;
+  otpauthUri: string;
+  qrSvg: string;
+}
+
 export interface SessionInfo {
   claimed: boolean;
   authenticated: boolean;
   setup: SetupState;
   publicIp: string | null;
+  twoFactor?: TwoFactorStatus;
 }
 
 export interface CompanionService {
@@ -120,6 +134,9 @@ export interface AppRecord {
   previousCommitSha?: string | null;
   previousImage?: string | null;
   rollbackAvailable?: boolean;
+  previewOfSlug?: string | null;
+  previewBranch?: string | null;
+  previewExpiresAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -733,9 +750,52 @@ export const api = {
       body: JSON.stringify(body ?? { mode: "login" }),
     }),
   login: (passphrase: string) =>
-    apiFetch<{ ok: true; setup: SetupState }>("/api/auth/login", {
+    apiFetch<
+      | { ok: true; requiresTwoFactor?: false; setup: SetupState }
+      | { ok: true; requiresTwoFactor: true; challengeToken: string }
+    >("/api/auth/login", {
       method: "POST",
       body: JSON.stringify({ passphrase }),
+    }),
+  verifyTwoFactorLogin: (challengeToken: string, code: string) =>
+    apiFetch<{
+      ok: true;
+      setup: SetupState;
+      usedRecoveryCode: boolean;
+      recoveryCodesRemaining: number;
+    }>("/api/auth/login/verify-2fa", {
+      method: "POST",
+      body: JSON.stringify({ challengeToken, code }),
+    }),
+  getTwoFactorStatus: () =>
+    apiFetch<{ status: TwoFactorStatus }>("/api/auth/2fa/status"),
+  startTwoFactorSetup: () =>
+    apiFetch<TwoFactorSetupStartResponse>("/api/auth/2fa/setup/start", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  confirmTwoFactorSetup: (code: string) =>
+    apiFetch<{
+      ok: true;
+      recoveryCodes: string[];
+      status: TwoFactorStatus;
+    }>("/api/auth/2fa/setup/confirm", {
+      method: "POST",
+      body: JSON.stringify({ code }),
+    }),
+  disableTwoFactor: (currentPassword: string, code: string) =>
+    apiFetch<{ ok: true; status: TwoFactorStatus }>("/api/auth/2fa/disable", {
+      method: "POST",
+      body: JSON.stringify({ currentPassword, code }),
+    }),
+  regenerateTwoFactorRecoveryCodes: (currentPassword: string, code: string) =>
+    apiFetch<{
+      ok: true;
+      recoveryCodes: string[];
+      status: TwoFactorStatus;
+    }>("/api/auth/2fa/recovery-codes/regenerate", {
+      method: "POST",
+      body: JSON.stringify({ currentPassword, code }),
     }),
   logout: () => apiFetch<{ ok: true }>("/api/auth/logout", { method: "POST" }),
   changePassword: (currentPassword: string, newPassword: string) =>
@@ -764,6 +824,44 @@ export const api = {
       `/api/performance?range=${encodeURIComponent(range)}`,
     ),
   listApps: () => apiFetch<{ apps: AppRecord[] }>("/api/apps"),
+  listAppPreviews: (slug: string) =>
+    apiFetch<{ previews: AppRecord[] }>(
+      `/api/apps/${encodeURIComponent(slug)}/previews`,
+    ),
+  createAppPreview: (
+    parentSlug: string,
+    body: {
+      branch: string;
+      ttlHours?: number;
+      domain?: string | null;
+      copyEnv?: boolean;
+    },
+  ) =>
+    apiFetch<{ ok: true; app: AppRecord; deployment: DeploymentRecord }>(
+      `/api/apps/${encodeURIComponent(parentSlug)}/previews`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    ),
+  extendPreview: (slug: string, ttlHours = 24) =>
+    apiFetch<{ ok: true; app: AppRecord }>(
+      `/api/apps/${encodeURIComponent(slug)}/preview/extend`,
+      {
+        method: "POST",
+        body: JSON.stringify({ ttlHours }),
+      },
+    ),
+  promotePreview: (slug: string, deletePreviewAfter = false) =>
+    apiFetch<{
+      ok: true;
+      parentApp: AppRecord;
+      branch: string;
+      deletedPreview: boolean;
+    }>(`/api/apps/${encodeURIComponent(slug)}/preview/promote`, {
+      method: "POST",
+      body: JSON.stringify({ deletePreviewAfter }),
+    }),
   inspectGitRepo: (
     gitRepoUrl: string,
     gitBranch?: string | null,
