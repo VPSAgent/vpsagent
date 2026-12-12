@@ -868,8 +868,8 @@ describe("RegistryStore (SQLite WAL)", () => {
         action: "deploy_app",
         actor: "user",
         sourceType: "image",
-        status: "succeeded",
       });
+      store.updateDeployment(docsDep.id, { status: "succeeded" });
 
       // Busy app gets an active deployment plus 55 completed deployments
       const activeWebDep = store.createDeployment({
@@ -877,15 +877,14 @@ describe("RegistryStore (SQLite WAL)", () => {
         action: "deploy_app",
         actor: "user",
         sourceType: "image",
-        status: "building",
       });
+      store.updateDeployment(activeWebDep.id, { status: "building" });
       for (let i = 0; i < 55; i += 1) {
         const dep = store.createDeployment({
           slug: "web",
           action: "deploy_app",
           actor: "user",
           sourceType: "image",
-          status: "queued",
         });
         store.updateDeployment(dep.id, { status: "succeeded" });
       }
@@ -904,6 +903,44 @@ describe("RegistryStore (SQLite WAL)", () => {
       const webDeps = store.listDeployments({ slug: "web", limit: 100 });
       expect(webDeps.filter((d) => d.status === "succeeded")).toHaveLength(50);
       expect(webDeps.some((d) => d.id === activeWebDep.id)).toBe(true);
+
+      // Creating and deleting many unique preview apps bounds orphaned completed deployments
+      // while preserving recent failed first-deployment logs and registered apps' history
+      const previewDepIds: string[] = [];
+      for (let i = 0; i < 60; i += 1) {
+        const slug = `preview-${i}`;
+        makeApp(slug, `Preview ${i}`);
+        const dep = store.createDeployment({
+          slug,
+          action: "deploy_app",
+          actor: "user",
+          sourceType: "image",
+        });
+        store.updateDeployment(dep.id, { status: "succeeded" });
+        previewDepIds.push(dep.id);
+        store.deleteApp(slug);
+      }
+      const failedFirstDep = store.createDeployment({
+        slug: "never-registered-app",
+        action: "deploy_app",
+        actor: "user",
+        sourceType: "git",
+      });
+      store.updateDeployment(failedFirstDep.id, {
+        status: "failed",
+        buildLogs: ["error: missing Dockerfile"],
+      });
+      // Oldest deleted-app deployments were pruned; newest failed first-deploy and docs remain intact
+      expect(store.getDeployment(previewDepIds[0]!)).toBeNull();
+      expect(store.getDeployment(failedFirstDep.id)?.buildLogs).toEqual([
+        "error: missing Dockerfile",
+      ]);
+      expect(store.getDeployment(docsDep.id)).not.toBeNull();
+      const remainingOrphans = previewDepIds.filter(
+        (id) => store.getDeployment(id) !== null,
+      );
+      // 49 newest preview deployments + 1 failedFirstDep = 50 total orphaned completed rows
+      expect(remainingOrphans).toHaveLength(49);
 
       // Unicode case-insensitive audit search matches accented app names across all filter branches
       store.recordAudit({

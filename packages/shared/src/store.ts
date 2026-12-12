@@ -1156,8 +1156,12 @@ export class RegistryStore {
   }
 
   deleteApp(slug: string): boolean {
-    const res = this.db.prepare("DELETE FROM apps WHERE slug = ?").run(slug);
-    return Number(res.changes) > 0;
+    const res = this.stmt("DELETE FROM apps WHERE slug = ?").run(slug);
+    const deleted = Number(res.changes) > 0;
+    if (deleted) {
+      this.pruneOrphanedCompletedDeployments();
+    }
+    return deleted;
   }
 
   private mapAppRow(row: AppRow): AppRecord {
@@ -1288,6 +1292,22 @@ export class RegistryStore {
            LIMIT ?
          )`,
     ).run(slug, slug, keep);
+    this.pruneOrphanedCompletedDeployments();
+  }
+
+  private pruneOrphanedCompletedDeployments(keep = 50): void {
+    this.stmt(
+      `DELETE FROM deployments
+       WHERE status IN ('succeeded', 'failed')
+         AND NOT EXISTS (SELECT 1 FROM apps WHERE apps.slug = deployments.slug)
+         AND id NOT IN (
+           SELECT id FROM deployments
+           WHERE status IN ('succeeded', 'failed')
+             AND NOT EXISTS (SELECT 1 FROM apps WHERE apps.slug = deployments.slug)
+           ORDER BY created_at DESC, rowid DESC
+           LIMIT ?
+         )`,
+    ).run(keep);
   }
 
   updateDeployment(
