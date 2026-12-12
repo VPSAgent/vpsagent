@@ -38,12 +38,15 @@ import {
 } from "./auth.js";
 import {
   type AppExecutor,
+  CreatePreviewInputSchema,
   DeleteHostFileInputSchema,
   DeployAppInputSchema,
+  ExtendPreviewInputSchema,
   InspectGitInputSchema,
   DockerCleanupInputSchema,
   ExecInAppInputSchema,
   ManageHostServiceInputSchema,
+  PromotePreviewInputSchema,
   RunHostCommandInputSchema,
   UpdateAppEnvInputSchema,
   UpdateAppSettingsInputSchema,
@@ -767,6 +770,114 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: { slug: { type: "string" } },
+      required: ["slug"],
+    },
+  },
+  {
+    name: "list_previews",
+    description:
+      "List active temporary branch preview apps (optionally filtered to one parent app slug), including their live preview URLs and expiration timestamps.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        parentSlug: {
+          type: "string",
+          description: "Optional parent app slug to filter previews",
+        },
+      },
+    },
+  },
+  {
+    name: "create_preview",
+    description:
+      "Launch or refresh an isolated temporary preview copy of an existing GitHub app from a branch, with its own temporary HTTPS link, isolated companion database, and auto-expiry timer (default 24h).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        parentSlug: {
+          type: "string",
+          description: "Slug of the existing GitHub-backed app to preview",
+        },
+        branch: {
+          type: "string",
+          description: "Git branch name to build for the preview",
+        },
+        ttlHours: {
+          type: "number",
+          default: 24,
+          description: "Hours before the preview auto-deletes (1 to 168, default 24)",
+        },
+        domain: {
+          type: "string",
+          description:
+            "Optional custom preview domain (otherwise auto-generated under Apps Base Domain if configured)",
+        },
+        copyEnv: {
+          type: "boolean",
+          default: true,
+          description:
+            "Copy non-database environment variables from the parent app (default true)",
+        },
+        env: {
+          type: "array",
+          description: "Optional preview-only environment variable overrides",
+          items: {
+            type: "object",
+            properties: {
+              key: { type: "string" },
+              value: { type: "string" },
+              isSecret: { type: "boolean" },
+            },
+            required: ["key", "value"],
+          },
+        },
+      },
+      required: ["parentSlug", "branch"],
+    },
+  },
+  {
+    name: "extend_preview",
+    description:
+      "Extend a temporary preview app's expiration timer (up to 7 days from now).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        slug: { type: "string", description: "Preview app slug" },
+        ttlHours: {
+          type: "number",
+          default: 24,
+          description: "Additional hours to keep the preview alive (1 to 168)",
+        },
+      },
+      required: ["slug"],
+    },
+  },
+  {
+    name: "delete_preview",
+    description:
+      "Delete a temporary preview app immediately (cannot delete non-preview live apps).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        slug: { type: "string", description: "Preview app slug to remove" },
+      },
+      required: ["slug"],
+    },
+  },
+  {
+    name: "promote_preview",
+    description:
+      "Promote a preview's Git branch to its parent live app and rebuild the parent app.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        slug: { type: "string", description: "Preview app slug to promote" },
+        deletePreviewAfter: {
+          type: "boolean",
+          default: false,
+          description: "Optionally remove the preview after promoting to live",
+        },
+      },
       required: ["slug"],
     },
   },
@@ -2859,6 +2970,121 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
             payload: { slug },
             riskLevel: "low",
             run: () => executor.lifecycleApp(slug, "start", "agent", token.id),
+          });
+          break;
+        }
+
+        case "list_previews": {
+          const parentSlugRaw =
+            typeof args.parentSlug === "string" && args.parentSlug.trim()
+              ? validateAppSlug(args.parentSlug.trim())
+              : null;
+          if (parentSlugRaw) {
+            const denied = checkSlugAccess(
+              token,
+              parentSlugRaw,
+              "list_previews",
+            );
+            if (denied) {
+              callResult = denied;
+              break;
+            }
+            const previews = store.listPreviewsForApp(parentSlugRaw);
+            callResult = toolOk({ previews });
+          } else {
+            const previews = store
+              .listApps()
+              .filter(
+                (a) =>
+                  a.previewOfSlug !== null &&
+                  isSlugAllowedForToken(token, a.previewOfSlug),
+              );
+            callResult = toolOk({ previews });
+          }
+          break;
+        }
+
+        case "create_preview": {
+          const parsed = CreatePreviewInputSchema.parse(args);
+          const parentSlug = validateAppSlug(parsed.parentSlug);
+          callResult = await handleMutation(token, {
+            action: "create_preview",
+            targetSlug: parentSlug,
+            summary: `Create preview of "${parentSlug}" from branch "${parsed.branch}"`,
+            payload: parsed as unknown as Record<string, unknown>,
+            riskLevel: "low",
+            run: async () => {
+              const res = await executor.createPreview(
+                parsed,
+                "agent",
+                token.id,
+              );
+              const secrets = store.getAppSecretValuesForScrubbing(
+                res.app.slug,
+              );
+              return {
+                app: res.app,
+                previewUrl: res.app.domain ? `https://${res.app.domain}` : null,
+                deployment: scrubAppDeploymentRecord(res.deployment, secrets),
+              };
+            },
+          });
+          break;
+        }
+
+        case "extend_preview": {
+          const parsed = ExtendPreviewInputSchema.parse(args);
+          const slug = validateAppSlug(parsed.slug);
+          const preview = store.getApp(slug);
+          const scopeSlug = preview?.previewOfSlug ?? slug;
+          callResult = await handleMutation(token, {
+            action: "extend_preview",
+            targetSlug: scopeSlug,
+            summary: `Extend preview "${slug}" by ${parsed.ttlHours}h`,
+            payload: { slug, ttlHours: parsed.ttlHours },
+            riskLevel: "low",
+            run: async () =>
+              executor.extendPreview(slug, parsed.ttlHours, "agent", token.id),
+          });
+          break;
+        }
+
+        case "delete_preview": {
+          const slug = validateAppSlug(String(args.slug ?? ""));
+          const preview = store.getApp(slug);
+          const scopeSlug = preview?.previewOfSlug ?? slug;
+          callResult = await handleMutation(token, {
+            action: "delete_preview",
+            targetSlug: scopeSlug,
+            summary: `Delete preview "${slug}"`,
+            payload: { slug },
+            riskLevel: "low",
+            run: () => executor.deletePreview(slug, "agent", token.id),
+          });
+          break;
+        }
+
+        case "promote_preview": {
+          const parsed = PromotePreviewInputSchema.parse(args);
+          const slug = validateAppSlug(parsed.slug);
+          const preview = store.getApp(slug);
+          const scopeSlug = preview?.previewOfSlug ?? slug;
+          callResult = await handleMutation(token, {
+            action: "promote_preview",
+            targetSlug: scopeSlug,
+            summary: `Promote preview "${slug}" to live app "${scopeSlug}"`,
+            payload: {
+              slug,
+              deletePreviewAfter: parsed.deletePreviewAfter,
+            },
+            riskLevel: "medium",
+            run: () =>
+              executor.promotePreview(
+                slug,
+                { deletePreviewAfter: parsed.deletePreviewAfter },
+                "agent",
+                token.id,
+              ),
           });
           break;
         }

@@ -93,6 +93,7 @@ function startServerFromEnv(): void {
     notifier,
     healthAlerter,
     telemetryCollector,
+    previewSweeper,
     generatedClaimToken,
   } = createVpsAgentApp({
     store,
@@ -112,6 +113,9 @@ function startServerFromEnv(): void {
   }
   if (process.env.VPSAGENT_TELEMETRY_POLL_MS !== "0") {
     telemetryCollector.start();
+  }
+  if (process.env.VPSAGENT_PREVIEW_SWEEP_MS !== "0") {
+    previewSweeper.start();
   }
 
   if (generatedClaimToken) {
@@ -142,6 +146,7 @@ function startServerFromEnv(): void {
       notifier,
       healthAlerter,
       telemetryCollector,
+      previewSweeper,
       shared: { sessions, executor, mcpSessions, assetCache },
     });
     serve({ fetch: localApp.fetch, port: localSetupPort }, (info) => {

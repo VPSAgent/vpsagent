@@ -23,6 +23,7 @@ import {
   validateEnvKey,
   validateGitAccessToken,
 } from "./safety.js";
+import { verifyRecoveryCode, verifyTotpCode } from "./totp.js";
 import {
   type Actor,
   type AppEnvEntry,
@@ -83,6 +84,9 @@ interface AppRow {
   previous_commit_sha: string | null;
   previous_image: string | null;
   rollback_available: number;
+  preview_of_slug: string | null;
+  preview_branch: string | null;
+  preview_expires_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -405,6 +409,9 @@ export class RegistryStore {
         previous_commit_sha TEXT,
         previous_image TEXT,
         rollback_available INTEGER NOT NULL DEFAULT 0,
+        preview_of_slug TEXT,
+        preview_branch TEXT,
+        preview_expires_at TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -586,6 +593,9 @@ export class RegistryStore {
     this.ensureColumn("apps", "previous_commit_sha", "TEXT");
     this.ensureColumn("apps", "previous_image", "TEXT");
     this.ensureColumn("apps", "rollback_available", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("apps", "preview_of_slug", "TEXT");
+    this.ensureColumn("apps", "preview_branch", "TEXT");
+    this.ensureColumn("apps", "preview_expires_at", "TEXT");
     this.ensureColumn("approval_requests", "token_id", "TEXT");
     this.ensureColumn("audit_events", "actor_token_id", "TEXT");
     this.ensureColumn(
@@ -931,6 +941,9 @@ export class RegistryStore {
       | "previousCommitSha"
       | "previousImage"
       | "rollbackAvailable"
+      | "previewOfSlug"
+      | "previewBranch"
+      | "previewExpiresAt"
     > & {
       probeHttp?: boolean;
       probePath?: string;
@@ -943,6 +956,9 @@ export class RegistryStore {
       previousCommitSha?: string | null;
       previousImage?: string | null;
       rollbackAvailable?: boolean;
+      previewOfSlug?: string | null;
+      previewBranch?: string | null;
+      previewExpiresAt?: string | null;
       createdAt?: string;
       updatedAt?: string;
     },
@@ -989,6 +1005,18 @@ export class RegistryStore {
           : (existing?.previousImage ?? null),
       rollbackAvailable:
         input.rollbackAvailable ?? existing?.rollbackAvailable ?? false,
+      previewOfSlug:
+        input.previewOfSlug !== undefined
+          ? input.previewOfSlug
+          : (existing?.previewOfSlug ?? null),
+      previewBranch:
+        input.previewBranch !== undefined
+          ? input.previewBranch
+          : (existing?.previewBranch ?? null),
+      previewExpiresAt:
+        input.previewExpiresAt !== undefined
+          ? input.previewExpiresAt
+          : (existing?.previewExpiresAt ?? null),
       createdAt: existing?.createdAt ?? input.createdAt ?? now,
       updatedAt: input.updatedAt ?? now,
     });
@@ -1001,8 +1029,9 @@ export class RegistryStore {
           memory_limit_mb, companions_json, last_commit_sha, detected_runtime,
           env_example_keys_json, git_credential_id, webhook_enabled,
           webhook_last_triggered_at, previous_commit_sha, previous_image,
-          rollback_available, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          rollback_available, preview_of_slug, preview_branch, preview_expires_at,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(slug) DO UPDATE SET
           name = excluded.name,
           source_type = excluded.source_type,
@@ -1028,6 +1057,9 @@ export class RegistryStore {
           previous_commit_sha = excluded.previous_commit_sha,
           previous_image = excluded.previous_image,
           rollback_available = excluded.rollback_available,
+          preview_of_slug = excluded.preview_of_slug,
+          preview_branch = excluded.preview_branch,
+          preview_expires_at = excluded.preview_expires_at,
           updated_at = excluded.updated_at`,
       )
       .run(
@@ -1056,6 +1088,9 @@ export class RegistryStore {
         record.previousCommitSha,
         record.previousImage,
         record.rollbackAvailable ? 1 : 0,
+        record.previewOfSlug,
+        record.previewBranch,
+        record.previewExpiresAt,
         record.createdAt,
         record.updatedAt,
       );
@@ -1163,6 +1198,92 @@ export class RegistryStore {
     return deleted;
   }
 
+  listPreviewsForApp(parentSlug: string): AppRecord[] {
+    const safeParent = validateAppSlug(parentSlug);
+    const rows = this.stmt(
+      "SELECT * FROM apps WHERE preview_of_slug = ? ORDER BY created_at DESC",
+    ).all(safeParent) as unknown as AppRow[];
+    return rows.map((row) => this.mapAppRow(row));
+  }
+
+  listExpiredPreviews(nowIso = new Date().toISOString()): AppRecord[] {
+    const rows = this.stmt(
+      `SELECT * FROM apps
+       WHERE preview_of_slug IS NOT NULL
+         AND preview_expires_at IS NOT NULL
+         AND preview_expires_at <= ?
+       ORDER BY preview_expires_at ASC`,
+    ).all(nowIso) as unknown as AppRow[];
+    return rows.map((row) => this.mapAppRow(row));
+  }
+
+  updatePreviewMetadata(
+    slug: string,
+    patch: {
+      previewOfSlug?: string | null;
+      previewBranch?: string | null;
+      previewExpiresAt?: string | null;
+    },
+  ): AppRecord | null {
+    const existing = this.getApp(slug);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    const nextParent =
+      patch.previewOfSlug !== undefined
+        ? patch.previewOfSlug
+        : existing.previewOfSlug;
+    const nextBranch =
+      patch.previewBranch !== undefined
+        ? patch.previewBranch
+        : existing.previewBranch;
+    const nextExpires =
+      patch.previewExpiresAt !== undefined
+        ? patch.previewExpiresAt
+        : existing.previewExpiresAt;
+    this.stmt(
+      `UPDATE apps
+       SET preview_of_slug = ?, preview_branch = ?, preview_expires_at = ?, updated_at = ?
+       WHERE slug = ?`,
+    ).run(nextParent, nextBranch, nextExpires, now, slug);
+    return this.getApp(slug);
+  }
+
+  copyAppEnvVars(
+    sourceSlug: string,
+    targetSlug: string,
+    skipKeys?: ReadonlySet<string>,
+  ): number {
+    const safeSource = validateAppSlug(sourceSlug);
+    const safeTarget = validateAppSlug(targetSlug);
+    const rows = this.db
+      .prepare(
+        "SELECT key, value_enc, is_secret FROM app_env_vars WHERE app_slug = ? ORDER BY key ASC",
+      )
+      .all(safeSource) as unknown as Array<{
+      key: string;
+      value_enc: string;
+      is_secret: number;
+    }>;
+    const now = new Date().toISOString();
+    let copied = 0;
+    const upsertStmt = this.db.prepare(
+      `INSERT INTO app_env_vars (app_slug, key, value_enc, is_secret, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(app_slug, key) DO UPDATE SET
+         value_enc = excluded.value_enc,
+         is_secret = excluded.is_secret,
+         updated_at = excluded.updated_at`,
+    );
+    for (const row of rows) {
+      if (skipKeys?.has(row.key)) {
+        continue;
+      }
+      upsertStmt.run(safeTarget, row.key, row.value_enc, row.is_secret, now);
+      copied++;
+    }
+    return copied;
+  }
+
   private mapAppRow(row: AppRow): AppRecord {
     const companions = row.companions_json
       ? (JSON.parse(row.companions_json) as CompanionService[])
@@ -1196,6 +1317,9 @@ export class RegistryStore {
       previousCommitSha: row.previous_commit_sha ?? null,
       previousImage: row.previous_image ?? null,
       rollbackAvailable: (row.rollback_available ?? 0) !== 0,
+      previewOfSlug: row.preview_of_slug ?? null,
+      previewBranch: row.preview_branch ?? null,
+      previewExpiresAt: row.preview_expires_at ?? null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -2842,6 +2966,185 @@ export class RegistryStore {
       throw err;
     }
     return nextVersion;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Two-Factor Authentication (TOTP + One-Time Recovery Codes)
+  // ---------------------------------------------------------------------------
+
+  private readRawTwoFactorRecord(): {
+    enabled: boolean;
+    secretEnc: string | null;
+    recoveryCodeHashes: string[];
+    lastUsedStep: number | null;
+    enabledAt: string | null;
+    pendingSecretEnc: string | null;
+    pendingCreatedAt: string | null;
+  } {
+    const raw = this.getSetting<{
+      enabled?: unknown;
+      secretEnc?: unknown;
+      recoveryCodeHashes?: unknown;
+      lastUsedStep?: unknown;
+      enabledAt?: unknown;
+      pendingSecretEnc?: unknown;
+      pendingCreatedAt?: unknown;
+    }>("owner_totp_v1");
+    return {
+      enabled: raw?.enabled === true && typeof raw.secretEnc === "string" && raw.secretEnc.length > 0,
+      secretEnc: typeof raw?.secretEnc === "string" ? raw.secretEnc : null,
+      recoveryCodeHashes: Array.isArray(raw?.recoveryCodeHashes)
+        ? raw.recoveryCodeHashes.filter((v): v is string => typeof v === "string")
+        : [],
+      lastUsedStep:
+        typeof raw?.lastUsedStep === "number" && Number.isInteger(raw.lastUsedStep)
+          ? raw.lastUsedStep
+          : null,
+      enabledAt: typeof raw?.enabledAt === "string" ? raw.enabledAt : null,
+      pendingSecretEnc:
+        typeof raw?.pendingSecretEnc === "string" ? raw.pendingSecretEnc : null,
+      pendingCreatedAt:
+        typeof raw?.pendingCreatedAt === "string" ? raw.pendingCreatedAt : null,
+    };
+  }
+
+  getTwoFactorStatus(): {
+    enabled: boolean;
+    enabledAt: string | null;
+    recoveryCodesRemaining: number;
+  } {
+    const rec = this.readRawTwoFactorRecord();
+    return {
+      enabled: rec.enabled,
+      enabledAt: rec.enabled ? rec.enabledAt : null,
+      recoveryCodesRemaining: rec.enabled ? rec.recoveryCodeHashes.length : 0,
+    };
+  }
+
+  beginTwoFactorSetup(secretBase32: string): void {
+    const rec = this.readRawTwoFactorRecord();
+    if (rec.enabled) {
+      throw new Error("Two-factor authentication is already enabled.");
+    }
+    this.setSetting("owner_totp_v1", {
+      enabled: false,
+      secretEnc: null,
+      recoveryCodeHashes: [],
+      lastUsedStep: null,
+      enabledAt: null,
+      pendingSecretEnc: encryptValue(secretBase32, this.encryptionKey),
+      pendingCreatedAt: new Date().toISOString(),
+    });
+  }
+
+  getPendingTwoFactorSecret(maxAgeMs = 30 * 60 * 1000): string | null {
+    const rec = this.readRawTwoFactorRecord();
+    if (rec.enabled || !rec.pendingSecretEnc || !rec.pendingCreatedAt) {
+      return null;
+    }
+    const createdMs = Date.parse(rec.pendingCreatedAt);
+    if (!Number.isFinite(createdMs) || Date.now() - createdMs > maxAgeMs) {
+      return null;
+    }
+    return decryptValue(rec.pendingSecretEnc, this.encryptionKey);
+  }
+
+  enableTwoFactor(
+    secretBase32: string,
+    recoveryCodeHashes: string[],
+    initialStep: number,
+  ): { enabled: boolean; enabledAt: string | null; recoveryCodesRemaining: number } {
+    const now = new Date().toISOString();
+    this.setSetting("owner_totp_v1", {
+      enabled: true,
+      secretEnc: encryptValue(secretBase32, this.encryptionKey),
+      recoveryCodeHashes,
+      lastUsedStep: initialStep,
+      enabledAt: now,
+      pendingSecretEnc: null,
+      pendingCreatedAt: null,
+    });
+    return {
+      enabled: true,
+      enabledAt: now,
+      recoveryCodesRemaining: recoveryCodeHashes.length,
+    };
+  }
+
+  verifyTwoFactorCode(
+    rawCode: string,
+    options?: { allowRecoveryCode?: boolean; timestampMs?: number },
+  ): {
+    valid: boolean;
+    usedRecoveryCode: boolean;
+    recoveryCodesRemaining: number;
+  } {
+    const rec = this.readRawTwoFactorRecord();
+    if (!rec.enabled || !rec.secretEnc) {
+      return { valid: false, usedRecoveryCode: false, recoveryCodesRemaining: 0 };
+    }
+    const secret = decryptValue(rec.secretEnc, this.encryptionKey);
+    const totpCheck = verifyTotpCode(secret, rawCode, {
+      timestampMs: options?.timestampMs,
+      lastUsedStep: rec.lastUsedStep,
+    });
+    if (totpCheck.valid && totpCheck.matchedStep !== null) {
+      this.setSetting("owner_totp_v1", {
+        ...rec,
+        lastUsedStep: totpCheck.matchedStep,
+      });
+      return {
+        valid: true,
+        usedRecoveryCode: false,
+        recoveryCodesRemaining: rec.recoveryCodeHashes.length,
+      };
+    }
+
+    if (options?.allowRecoveryCode !== false) {
+      const matchedIdx = verifyRecoveryCode(rawCode, rec.recoveryCodeHashes);
+      if (matchedIdx !== -1) {
+        const remaining = rec.recoveryCodeHashes.filter((_, idx) => idx !== matchedIdx);
+        this.setSetting("owner_totp_v1", {
+          ...rec,
+          recoveryCodeHashes: remaining,
+        });
+        return {
+          valid: true,
+          usedRecoveryCode: true,
+          recoveryCodesRemaining: remaining.length,
+        };
+      }
+    }
+
+    return {
+      valid: false,
+      usedRecoveryCode: false,
+      recoveryCodesRemaining: rec.recoveryCodeHashes.length,
+    };
+  }
+
+  replaceTwoFactorRecoveryCodes(recoveryCodeHashes: string[]): {
+    enabled: boolean;
+    enabledAt: string | null;
+    recoveryCodesRemaining: number;
+  } {
+    const rec = this.readRawTwoFactorRecord();
+    if (!rec.enabled || !rec.secretEnc) {
+      throw new Error("Two-factor authentication is not enabled.");
+    }
+    this.setSetting("owner_totp_v1", {
+      ...rec,
+      recoveryCodeHashes,
+    });
+    return {
+      enabled: true,
+      enabledAt: rec.enabledAt,
+      recoveryCodesRemaining: recoveryCodeHashes.length,
+    };
+  }
+
+  disableTwoFactor(): void {
+    this.db.prepare("DELETE FROM system_settings WHERE key = 'owner_totp_v1'").run();
   }
 
   // ---------------------------------------------------------------------------

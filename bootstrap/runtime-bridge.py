@@ -11220,6 +11220,57 @@ def reset_admin_password_in_db(db_path: str, new_password: str) -> dict[str, Any
         conn.close()
 
 
+def disable_2fa_in_db(db_path: str) -> dict[str, Any]:
+    resolved = os.path.abspath(db_path)
+    if not os.path.lexists(resolved) or os.path.islink(resolved) or not os.path.isfile(resolved):
+        raise ValueError(f"Registry database not found at {resolved}.")
+
+    conn = sqlite3.connect(resolved, timeout=5.0)
+    try:
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        cur = conn.execute(
+            "DELETE FROM system_settings WHERE key = 'owner_totp_v1'"
+        )
+        was_enabled = cur.rowcount > 0
+
+        ver_row = conn.execute(
+            "SELECT value_json FROM system_settings WHERE key = 'session_version'"
+        ).fetchone()
+        cur_ver = 1
+        if ver_row and ver_row[0]:
+            try:
+                parsed_ver = json.loads(ver_row[0]).get("version")
+                if isinstance(parsed_ver, int) and parsed_ver >= 1:
+                    cur_ver = parsed_ver
+            except (json.JSONDecodeError, AttributeError):
+                cur_ver = 1
+        next_ver = max(1, cur_ver) + 1
+        conn.execute(
+            """
+            INSERT INTO system_settings (key, value_json, updated_at)
+            VALUES ('session_version', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+            """,
+            (json.dumps({"version": next_ver}), now),
+        )
+        conn.execute(
+            """
+            INSERT INTO audit_events (id, actor, actor_token_id, action, target_slug, summary, risk_level, created_at)
+            VALUES (?, 'system', NULL, 'auth.2fa_disabled_cli', NULL, ?, 'high', ?)
+            """,
+            (
+                f"aud_{os.urandom(8).hex()}",
+                "Disabled two-factor authentication via server CLI and signed out all existing sessions",
+                now,
+            ),
+        )
+        conn.commit()
+        return {"ok": True, "wasEnabled": was_enabled, "sessionVersion": next_ver}
+    finally:
+        conn.close()
+
+
 def set_host_admin_in_env(env_path: str, enabled: bool) -> dict[str, Any]:
     """
     CLI-only helper (never exposed over HTTP/Unix socket) that updates
@@ -11351,6 +11402,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Reset the owner dashboard password in SQLite and sign out all existing sessions.",
     )
     parser.add_argument(
+        "--disable-2fa",
+        action="store_true",
+        help="Disable two-factor authentication (2FA) in SQLite and sign out all existing sessions.",
+    )
+    parser.add_argument(
         "--db-path",
         default="",
         help="Path to registry.db for --reset-password (defaults to <vpsagent-root>/data/registry.db).",
@@ -11463,6 +11519,31 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         sys.stdout.write(
             f"Dashboard password updated and all existing sessions signed out (session v{res['sessionVersion']}).\n"
+        )
+        return 0
+
+    if args.disable_2fa:
+        root_dir = (
+            args.vpsagent_root
+            or os.environ.get("VPSAGENT_ROOT", "").strip()
+            or (
+                os.path.dirname(os.path.abspath(args.apps_root))
+                if os.path.basename(os.path.abspath(args.apps_root)) == "apps"
+                else "/var/lib/vpsagent"
+            )
+        )
+        db_path = (
+            args.db_path.strip()
+            or os.environ.get("VPSAGENT_DB_PATH", "").strip()
+            or os.path.join(root_dir, "data", "registry.db")
+        )
+        try:
+            res = disable_2fa_in_db(db_path)
+        except (ValueError, sqlite3.Error) as exc:
+            sys.stderr.write(f"Failed to disable 2FA: {exc}\n")
+            return 1
+        sys.stdout.write(
+            f"Two-factor authentication disabled and all existing sessions signed out (session v{res['sessionVersion']}).\n"
         )
         return 0
 
