@@ -527,6 +527,45 @@ start_core_stack() {
   DOCKER_BUILDKIT=1 COMPOSE_DOCKER_CLI_BUILD=1 VPSAGENT_REPO_DIR="${REPO_ROOT}" docker compose --project-directory "${VPSAGENT_ROOT}" \
     -f "${VPSAGENT_ROOT}/docker-compose.yml" \
     --env-file "${VPSAGENT_ROOT}/.env" up -d --build
+  reconnect_caddy_app_networks
+}
+
+# Re-running the installer can recreate the Caddy container, which drops the per-app
+# networks the Runtime Bridge attached at runtime. Re-attach every routed app's network.
+reconnect_caddy_app_networks() {
+  local env_file="${VPSAGENT_ROOT}/.env"
+  local apps_dir="${VPSAGENT_ROOT}/caddy/apps.d"
+  local caddy_container="vpsagent-caddy"
+  local value=""
+  if [[ -f "${env_file}" ]]; then
+    value="$(awk -F= '/^VPSAGENT_CADDY_APPS_DIR=/{print $2; exit}' "${env_file}" || true)"
+    if [[ -n "${value}" ]]; then apps_dir="${value}"; fi
+    value="$(awk -F= '/^VPSAGENT_CADDY_CONTAINER=/{print $2; exit}' "${env_file}" || true)"
+    if [[ -n "${value}" ]]; then caddy_container="${value}"; fi
+  fi
+  if [[ ! -d "${apps_dir}" ]]; then
+    return 0
+  fi
+  local route slug network out lowered
+  for route in "${apps_dir}"/*.caddy; do
+    if [[ ! -f "${route}" || -L "${route}" ]]; then continue; fi
+    slug="$(basename "${route}" .caddy)"
+    if [[ ! "${slug}" =~ ^[a-z0-9][a-z0-9-]{0,46}[a-z0-9]$ ]]; then continue; fi
+    if ! grep -qF "reverse_proxy vpsagent-app-${slug}:" "${route}"; then continue; fi
+    network="vpsagent-${slug}_app_net"
+    if out="$(docker network connect "${network}" "${caddy_container}" 2>&1)"; then
+      log "Re-attached Caddy to app network ${network}."
+      continue
+    fi
+    lowered="${out,,}"
+    if [[ "${lowered}" == *"already exists"* || "${lowered}" == *"already connected"* ]]; then
+      continue
+    elif [[ "${lowered}" == *"no such network"* || "${lowered}" == *"network ${network} not found"* ]]; then
+      log "Skipped app network ${network} (app is not running)."
+    else
+      log "Warning: could not re-attach Caddy to ${network}: ${out}"
+    fi
+  done
 }
 
 detect_tailscale_info() {
