@@ -33,7 +33,6 @@ SWAP_SYSCTL_PATH="${VPSAGENT_SWAP_SYSCTL_PATH:-/etc/sysctl.d/99-vpsagent-swap.co
 TAILSCALE_BACKEND_STATE=""
 TAILSCALE_IP=""
 TAILSCALE_DNS_NAME=""
-TAILSCALE_HTTPS_CERTS="false"
 TAILSCALE_SERVE_URL=""
 TAILSCALE_SERVE_CONFLICT=""
 
@@ -534,7 +533,6 @@ detect_tailscale_info() {
   TAILSCALE_BACKEND_STATE=""
   TAILSCALE_IP=""
   TAILSCALE_DNS_NAME=""
-  TAILSCALE_HTTPS_CERTS="false"
   TAILSCALE_SERVE_URL=""
   TAILSCALE_SERVE_CONFLICT=""
   TAILSCALE_FUNNEL_ACTIVE="false"
@@ -773,7 +771,7 @@ PY
       IFS= read -r TAILSCALE_BACKEND_STATE || true
       IFS= read -r TAILSCALE_IP || true
       IFS= read -r TAILSCALE_DNS_NAME || true
-      IFS= read -r TAILSCALE_HTTPS_CERTS || true
+      IFS= read -r _ || true
       IFS= read -r TAILSCALE_SERVE_URL || true
       IFS= read -r TAILSCALE_SERVE_CONFLICT || true
       IFS= read -r TAILSCALE_FUNNEL_ACTIVE || true

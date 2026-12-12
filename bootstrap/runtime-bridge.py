@@ -5467,20 +5467,25 @@ class RuntimeService:
                     return None
 
                 if previous_mode in ("clear", "save"):
+                    # Keep long-running git clones on the caller thread so
+                    # overlapping rebuilds cannot starve self._io_pool workers
+                    # needed by inspect_workload / readiness checks.
                     prev_fut = self._io_pool.submit(_prepare_previous_image)
-                    clone_fut = self._io_pool.submit(
-                        self._clone_repo,
-                        repo_url,
-                        repo_host,
-                        repo_port,
-                        validated_ips,
-                        branch,
-                        clone_dir,
-                        clone_timeout,
-                        git_token=git_token,
-                    )
+                    try:
+                        commit_sha, resolved_branch = self._clone_repo(
+                            repo_url,
+                            repo_host,
+                            repo_port,
+                            validated_ips,
+                            branch,
+                            clone_dir,
+                            clone_timeout,
+                            git_token=git_token,
+                        )
+                    except Exception:
+                        prev_fut.cancel()
+                        raise
                     prev_image_id = prev_fut.result()
-                    commit_sha, resolved_branch = clone_fut.result()
                 else:
                     prev_image_id = None
                     commit_sha, resolved_branch = self._clone_repo(
@@ -5581,26 +5586,52 @@ class RuntimeService:
                 ):
                     dockerignore_path = os.path.join(real_clone_dir, ".dockerignore")
                     if not os.path.lexists(dockerignore_path):
+                        # Only exclude dist/ when the project actually runs a
+                        # build step; Node apps with checked-in compiled dist/
+                        # and no build script need dist/ inside the image.
+                        has_build_step = inspected["detectedRuntime"] in (
+                            "nextjs",
+                            "vite-static",
+                        )
+                        if inspected["detectedRuntime"] == "node":
+                            pkg_path = os.path.join(real_clone_dir, "package.json")
+                            if os.path.isfile(pkg_path) and not os.path.islink(pkg_path):
+                                try:
+                                    with open(pkg_path, "r", encoding="utf-8") as pfh:
+                                        pkg_json = json.load(pfh)
+                                    scripts = (
+                                        pkg_json.get("scripts")
+                                        if isinstance(pkg_json, dict)
+                                        else None
+                                    )
+                                    has_build_step = bool(
+                                        isinstance(scripts, dict)
+                                        and isinstance(scripts.get("build"), str)
+                                        and scripts["build"].strip()
+                                    )
+                                except (OSError, ValueError):
+                                    has_build_step = False
+                        ignore_entries = [
+                            ".git",
+                            "node_modules",
+                            "**/node_modules",
+                        ]
+                        if has_build_step:
+                            ignore_entries.extend(["dist", "**/dist"])
+                        ignore_entries.extend(
+                            [
+                                ".next",
+                                ".venv",
+                                "__pycache__",
+                                "**/__pycache__",
+                                ".env",
+                                ".env.*",
+                                "**/.env*",
+                                "",
+                            ]
+                        )
                         with open(dockerignore_path, "w", encoding="utf-8") as difh:
-                            difh.write(
-                                "\n".join(
-                                    [
-                                        ".git",
-                                        "node_modules",
-                                        "**/node_modules",
-                                        "dist",
-                                        "**/dist",
-                                        ".next",
-                                        ".venv",
-                                        "__pycache__",
-                                        "**/__pycache__",
-                                        ".env",
-                                        ".env.*",
-                                        "**/.env*",
-                                        "",
-                                    ]
-                                )
-                            )
+                            difh.write("\n".join(ignore_entries))
                         os.chmod(dockerignore_path, 0o600)
 
                 iid_path = os.path.join(build_dir, "image.iid")
@@ -7326,12 +7357,12 @@ class RuntimeService:
         any_unhealthy = False
         last_inspect_at = 0.0
 
-        def _run_inspect(budget_s: float) -> None:
+        def _run_inspect(budget_s: float, *, with_probe: bool = True) -> None:
             nonlocal last_status, last_probe, cached_ip, any_starting, any_unhealthy, last_inspect_at
             inspected = self.inspect_workload(
                 {
                     "slug": slug,
-                    "probeHttp": probe_http,
+                    "probeHttp": probe_http if with_probe else False,
                     "internalPort": internal_port,
                     "probePath": probe_path,
                 },
@@ -7341,7 +7372,8 @@ class RuntimeService:
             )
             last_inspect_at = time.monotonic()
             last_status = str(inspected["status"])
-            last_probe = inspected.get("httpProbe")
+            if with_probe:
+                last_probe = inspected.get("httpProbe")
             containers = inspected.get("containers") or []
             any_unhealthy = any(
                 c.get("healthStatus") == "unhealthy" for c in containers
@@ -7417,7 +7449,26 @@ class RuntimeService:
                             raise BridgeRequestError(
                                 504, "Readiness timeout budget exhausted."
                             )
-                        _run_inspect(rem_mid)
+                        # Confirm container/companion health without running a
+                        # duplicate HTTP probe that could time out near the
+                        # deadline; only re-probe if the primary IP changed.
+                        probed_ip = cached_ip
+                        _run_inspect(rem_mid, with_probe=False)
+                        if cached_ip and cached_ip != probed_ip:
+                            rem_reprobe = deadline - time.monotonic()
+                            if rem_reprobe <= 0:
+                                raise BridgeRequestError(
+                                    504, "Readiness timeout budget exhausted."
+                                )
+                            last_probe = _probe_container_http(
+                                cached_ip,
+                                internal_port,
+                                probe_path,
+                                timeout_s=min(
+                                    DEFAULT_PROBE_TIMEOUT_S,
+                                    max(0.05, rem_reprobe),
+                                ),
+                            )
                     elif conn_err and rem_mid > 0.05:
                         _run_inspect(rem_mid)
                 else:

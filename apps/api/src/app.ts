@@ -2064,13 +2064,18 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           streamed,
           reqSignal,
         );
-        store.recordAudit({
-          actor: "user",
-          action: "app.backup_downloaded",
-          targetSlug: slug,
-          summary: `Downloaded backup archive for "${slug}" (${streamed.filename}, excludes secrets)`,
-          riskLevel: "medium",
-        });
+        try {
+          store.recordAudit({
+            actor: "user",
+            action: "app.backup_downloaded",
+            targetSlug: slug,
+            summary: `Downloaded backup archive for "${slug}" (${streamed.filename}, excludes secrets)`,
+            riskLevel: "medium",
+          });
+        } catch (auditErr) {
+          await response.body?.cancel(auditErr).catch(() => {});
+          throw auditErr;
+        }
         return response;
       }
       const bak = await bridge.downloadAppBackup!(slug);
@@ -2931,12 +2936,17 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           streamed,
           reqSignal,
         );
-        store.recordAudit({
-          actor: "user",
-          action: "system.backup_downloaded",
-          summary: `Downloaded server backup (${streamed.filename}, includeAppData=${String(includeAppData)}, excludes secrets)`,
-          riskLevel: "high",
-        });
+        try {
+          store.recordAudit({
+            actor: "user",
+            action: "system.backup_downloaded",
+            summary: `Downloaded server backup (${streamed.filename}, includeAppData=${String(includeAppData)}, excludes secrets)`,
+            riskLevel: "high",
+          });
+        } catch (auditErr) {
+          await response.body?.cancel(auditErr).catch(() => {});
+          throw auditErr;
+        }
         return response;
       }
       const bak = await bridge.downloadCoreBackup!({ includeAppData });
