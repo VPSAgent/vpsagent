@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   hashMcpToken,
   isSlugAllowedForToken,
@@ -988,6 +988,8 @@ describe("RegistryStore (SQLite WAL)", () => {
         action: "setup.claimed",
         summary: "Very first audit record stays preserved",
       });
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date());
       for (let i = 0; i < 120; i += 1) {
         store.recordAudit({
           actor: "user",
@@ -1005,7 +1007,9 @@ describe("RegistryStore (SQLite WAL)", () => {
       const newest = store.listAuditEvents({ limit: 5 });
       expect(newest[0]?.summary).toBe("Event 119");
       expect(newest[1]?.summary).toBe("Event 118");
+      expect(new Set(newest.map((event) => event.createdAt)).size).toBe(1);
     } finally {
+      vi.useRealTimers();
       store.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
