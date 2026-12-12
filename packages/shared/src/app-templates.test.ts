@@ -165,6 +165,12 @@ describe("t3-code template definition", () => {
       },
     });
     expect(T3_CODE_PAIR_COMMAND).toBe("t3 pair --base-dir /home/dev/.t3");
+    const steps = T3_CODE_TEMPLATE.nextSteps.join("\n");
+    // T3 Connect sign-in comes before pairing, and pairing never goes through exec_in_app.
+    expect(steps.indexOf("t3 connect --for")).toBeGreaterThan(-1);
+    expect(steps.indexOf("t3 connect --for")).toBeLessThan(steps.indexOf("Pairing"));
+    expect(steps).toContain("pairingDashboardUrl");
+    expect(steps).not.toContain(`exec_in_app with command "${T3_CODE_PAIR_COMMAND}"`);
   });
 
   it("leaves non-template input untouched", () => {
@@ -209,7 +215,16 @@ describe("t3-code template definition", () => {
     expect(dockerfile).toContain("node_${NODE_MAJOR}.x");
     expect(dockerfile).toMatch(/ARG NODE_MAJOR=24/);
     expect(dockerfile).toContain("astral-sh/uv");
-    expect(dockerfile).toContain('npm install -g pnpm "t3@${T3_VERSION}"');
+    // Rebuilds must not reuse a stale T3 install: the channel's release record is fetched
+    // with ADD (content-checked by Docker), the exact version installed and recorded.
+    expect(dockerfile).toContain(
+      "ADD https://registry.npmjs.org/t3/${T3_VERSION} /tmp/t3-release.json",
+    );
+    expect(dockerfile).toContain('npm install -g pnpm "t3@${T3_RESOLVED}"');
+    expect(dockerfile).toContain("> /etc/vpsagent-t3-version");
+    expect(dockerfile.indexOf("ADD https://registry.npmjs.org")).toBeLessThan(
+      dockerfile.indexOf('npm install -g pnpm "t3@${T3_RESOLVED}"'),
+    );
     expect(dockerfile).toContain("T3CODE_SERVER_BROWSER_SANDBOX=0");
     expect(dockerfile).toContain("--uid 1000 --gid 1000");
     expect(dockerfile).toMatch(/^USER 1000:1000$/m);

@@ -71,11 +71,23 @@ A template is a ready-made recipe for `deploy_app`. VPSAgent builds it with the 
 deploy_app({ "template": "t3-code", "slug": "t3" })
 ```
 
-After the deployment succeeds:
+> **Before your first T3 deploy:** update VPSAgent and make sure the updated Runtime Bridge is the one running (the one-click update restarts it; on a manual install run `sudo systemctl restart vpsagent-runtime`). An older bridge rejects the `shm_size` setting that this template and `shmSizeMb` use. If you ever roll the bridge back, first clear `shmSizeMb` on affected apps.
 
-1. Call `exec_in_app` with `t3 pair --base-dir /home/dev/.t3` and give the owner the pairing link it prints (valid 5 minutes; add `--ttl 30m` for longer). No domain is needed: T3 Code opens its own outbound tunnel and linked environments are switched on at first boot.
-2. For keys such as `GH_TOKEN`, call `request_app_env` and share the dashboard link. Never ask for secrets in chat.
-3. To update T3 Code, call `rebuild_app`.
+After the deployment succeeds (the result's `afterDeploySteps` repeats this):
+
+1. **Turn on T3 Connect.** The server has no public address, so T3 Connect is how the owner reaches it. Ask the owner for the email of their T3 account (an email is not a secret), then call `exec_in_app` with `t3 connect --for <email> --json --base-dir /home/dev/.t3`. The owner approves the new machine from a T3 Code app where they are already signed in. Check progress with `t3 connect request status --base-dir /home/dev/.t3`, then confirm with `t3 connect status --base-dir /home/dev/.t3`. If it says T3 Connect starts on the next start, call `restart_app` once and check again. (`t3 serve` has no flag for this; T3 Connect is switched on by `t3 connect`.)
+2. **Pairing links (optional, for devices not signed in to that T3 account).** A pairing link contains a one-time credential, so it is never returned over MCP (VPSAgent redacts it from `exec_in_app` output anyway). Send the owner the `pairingDashboardUrl` from the deploy result (`/#apps/<slug>/pairing`). There they click **Create pairing link**; the link is shown only to them, is not stored, and expires after 5–60 minutes.
+3. For keys such as `GH_TOKEN`, call `request_app_env` and share the dashboard link. Never ask for secrets in chat.
+4. To update T3 Code, call `rebuild_app`. Each build checks the npm channel, so a new release is always installed, and the finished deployment's message reports the installed T3 Code CLI version.
+
+Good to know:
+
+- **Saved settings win on redeploy.** Re-running the template keeps the app's saved `pidsLimit` / `shmSizeMb` (including a reset to `null`) unless you pass new values.
+- **Private means private.** Deploying the template onto a short ID that still has a public address is refused until you remove the address with `set_app_domain` (`domain: null`) or pass that domain on purpose.
+- **Fixed recipe.** On a T3 app, `update_app_settings` refuses to change the port or Dockerfile. Redeploying the short ID as an ordinary app removes its T3 label.
+- **Failed changes roll back.** If a deploy that changes the user or kept folders fails, the previous settings and compose file are put back.
+- **Backups.** The app backup includes the kept home folder (`data/`, which can contain sign-ins: keep the archive private) but **not** `/workspace`. Keep projects in Git or copy them separately.
+- **Browser sandbox.** The template turns off Chrome's own sandbox (`T3CODE_SERVER_BROWSER_SANDBOX=0`) because Locked Apartment containers drop the kernel capabilities it needs. The container itself is the security boundary.
 
 You may still set `name`, `gitBranch`, `cpuLimit`, `memoryLimitMb`, `pidsLimit`, `shmSizeMb`, `domain`/`noDomain` and `envVars`. The repository, Dockerfile, port, user and kept folders are fixed by the template.
 

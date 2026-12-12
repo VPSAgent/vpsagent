@@ -345,6 +345,89 @@ networks:
             with self.assertRaises(rb.BridgeRequestError, msg=bad_value):
                 rb.validate_and_render_compose(text, "shm-app", app_dir, {}, None)
 
+    def test_volume_prep_skips_companion_storage_and_never_follows_symlinks(self) -> None:
+        """App-user ownership prep must not re-own Postgres data or anything via a symlink."""
+        app_dir = os.path.join(self.apps_root, "own-app")
+        pg_dir = os.path.join(app_dir, "data", "postgres")
+        os.makedirs(pg_dir, exist_ok=True)
+        Path(os.path.join(pg_dir, "PG_VERSION")).write_text("16", encoding="utf-8")
+        Path(os.path.join(app_dir, "data", "app-file.txt")).write_text("x", encoding="utf-8")
+        outside = os.path.join(self.tmp, "outside-secret.txt")
+        Path(outside).write_text("host", encoding="utf-8")
+        has_symlink = True
+        try:
+            os.symlink(outside, os.path.join(app_dir, "data", "escape-link"))
+        except (OSError, NotImplementedError):
+            has_symlink = False
+        compose = """services:
+  app:
+    image: "vpsagent-app-own-app:latest"
+    user: "1000:1000"
+    volumes:
+      - ./data:/home/dev:rw
+    cpus: "1"
+    mem_limit: "512m"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - app_net
+  postgres:
+    image: "postgres:16-alpine"
+    user: "70:70"
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data:rw
+    cpus: "0.5"
+    mem_limit: "256m"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - app_net
+networks:
+  app_net:
+    driver: bridge
+"""
+        from unittest import mock
+
+        calls: list[tuple[object, int, int, dict[str, object]]] = []
+
+        def fake_chown(target: object, uid: int, gid: int, **kwargs: object) -> None:
+            calls.append((target, uid, gid, kwargs))
+
+        with mock.patch.object(rb.os, "geteuid", return_value=0, create=True), mock.patch.object(
+            rb.os, "chown", side_effect=fake_chown, create=True
+        ):
+            rb.validate_and_render_compose(
+                compose, "own-app", app_dir, {}, None, prepare_volumes=True
+            )
+
+        # On Linux, directories are changed through file descriptors (ints) and entries by
+        # name; elsewhere by path. Either way names identify what was touched.
+        app_user_targets = [str(t) for t, uid, _gid, _kw in calls if uid == 1000]
+        pg_user_targets = [str(t) for t, uid, _gid, _kw in calls if uid == 70]
+        # The app user's pass never touches Postgres files or the symlink's target.
+        self.assertFalse(any("PG_VERSION" in t for t in app_user_targets), app_user_targets)
+        self.assertFalse(any("postgres" in t for t in app_user_targets), app_user_targets)
+        self.assertFalse(any("outside-secret" in t for t in app_user_targets))
+        self.assertTrue(any("app-file.txt" in t for t in app_user_targets), app_user_targets)
+        # Postgres storage is still prepared for its own user.
+        self.assertTrue(any("PG_VERSION" in t for t in pg_user_targets), pg_user_targets)
+        # Every by-name ownership change refuses to follow symlinks.
+        for target, _uid, _gid, kw in calls:
+            if isinstance(target, str):
+                self.assertIs(kw.get("follow_symlinks"), False, target)
+        if has_symlink:
+            self.assertTrue(
+                all(
+                    kw.get("follow_symlinks") is False
+                    for t, _u, _g, kw in calls
+                    if isinstance(t, str) and t.endswith("escape-link")
+                )
+            )
+
     def test_compose_validator_accepts_t3_template_blueprint(self) -> None:
         """The compose file VPSAgent writes for the built-in t3-code template passes the bridge."""
         app_dir = os.path.join(self.apps_root, "t3")
@@ -5025,6 +5108,26 @@ sys.exit(0)
         st_removed = json.loads(Path(self.state_file).read_text(encoding="utf-8"))
         self.assertNotIn("vpsagent-app-demo-rb:latest", st_removed["images"])
         self.assertNotIn("vpsagent-app-demo-rb:previous", st_removed["images"])
+
+    def test_app_backup_marks_kept_workspace_as_excluded(self) -> None:
+        self._write_minimal_app("ws-app")
+        ws_dir = os.path.join(self.apps_root, "ws-app", "workspace")
+        os.makedirs(ws_dir, exist_ok=True)
+        Path(os.path.join(ws_dir, "project.txt")).write_text("code", encoding="utf-8")
+        tar_path, _ = self.svc.create_app_backup({"slug": "ws-app"})
+        try:
+            with tarfile.open(tar_path, "r:gz") as tf:
+                names = tf.getnames()
+                manifest_name = next(n for n in names if n.endswith("/manifest.json"))
+                manifest = json.loads(tf.extractfile(manifest_name).read().decode("utf-8"))
+                restore_name = next(n for n in names if n.endswith("/RESTORE.txt"))
+                restore_txt = tf.extractfile(restore_name).read().decode("utf-8")
+            self.assertTrue(manifest["workspaceExcluded"])
+            self.assertFalse(any("/workspace/" in n for n in names))
+            self.assertIn("NOT included: the kept workspace/ folder", restore_txt)
+        finally:
+            if os.path.exists(tar_path):
+                os.unlink(tar_path)
 
     def test_backups_exclude_env_secrets_and_symlinks_and_include_dumps(self) -> None:
         self._write_minimal_app("pg-app", with_postgres=True)

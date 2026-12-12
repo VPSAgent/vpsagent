@@ -118,7 +118,7 @@ After the 2-step setup in the dashboard, create a **Visitor Pass** (`vpsmcp_...`
 
 ### One-call T3 Code server
 
-Ask your agent to run `deploy_app({ "template": "t3-code", "slug": "t3" })`. VPSAgent builds a full [T3 Code](https://github.com/pingdotgg/t3code) server (Node 24, pnpm, Python + uv, gh, build tools, headless Chrome) as a private, non-root app with kept `/home/dev` and `/workspace` folders. The agent then runs `t3 pair --base-dir /home/dev/.t3` through `exec_in_app` to give you a pairing link. See **[Built-in templates](docs/05-mcp-reference.md#built-in-templates)**.
+Ask your agent to run `deploy_app({ "template": "t3-code", "slug": "t3" })`. VPSAgent builds a full [T3 Code](https://github.com/pingdotgg/t3code) server (Node 24, pnpm, Python + uv, gh, build tools, headless Chrome) as a private, non-root app with kept `/home/dev` and `/workspace` folders. The agent then turns on T3 Connect (you approve it from your signed-in T3 app). For other devices, you create a one-time pairing link yourself in the dashboard's **Pairing** tab. Update VPSAgent (including the Runtime Bridge) before your first T3 deploy. See **[Built-in templates](docs/05-mcp-reference.md#built-in-templates)**.
 
 ---
 

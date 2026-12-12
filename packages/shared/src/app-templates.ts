@@ -33,7 +33,15 @@ export const VPSAGENT_TEMPLATE_REPO_URL = "https://github.com/VPSAgent/vpsagent.
 export const VPSAGENT_TEMPLATE_REPO_BRANCH = "main";
 
 export const T3_CODE_HOME_DIR = "/home/dev";
-export const T3_CODE_PAIR_COMMAND = `t3 pair --base-dir ${T3_CODE_HOME_DIR}/.t3`;
+export const T3_CODE_BASE_DIR = `${T3_CODE_HOME_DIR}/.t3`;
+/** Fixed command the owner-only dashboard runs to mint a pairing link (never via MCP). */
+export const T3_CODE_PAIR_COMMAND = `t3 pair --base-dir ${T3_CODE_BASE_DIR}`;
+/** Asks the owner's already signed-in T3 device to approve this server for T3 Connect. */
+export const T3_CODE_CONNECT_REQUEST_COMMAND = `t3 connect --for <owner-t3-account-email> --json --base-dir ${T3_CODE_BASE_DIR}`;
+export const T3_CODE_CONNECT_REQUEST_STATUS_COMMAND = `t3 connect request status --base-dir ${T3_CODE_BASE_DIR}`;
+export const T3_CODE_CONNECT_STATUS_COMMAND = `t3 connect status --base-dir ${T3_CODE_BASE_DIR}`;
+/** File the template image writes at build time with the installed T3 Code CLI version. */
+export const T3_CODE_VERSION_FILE = "/etc/vpsagent-t3-version";
 
 export const T3_CODE_TEMPLATE: AppTemplateDefinition = {
   id: "t3-code",
@@ -59,10 +67,14 @@ export const T3_CODE_TEMPLATE: AppTemplateDefinition = {
   },
   buildTimeoutSeconds: 600,
   nextSteps: [
-    `Pair the owner's T3 Code app: call exec_in_app with command "${T3_CODE_PAIR_COMMAND}" and share the pairing link/code it prints (it expires in 5 minutes; add --ttl 30m for longer).`,
-    "Remote access needs no domain: T3 Code opens its own outbound tunnel, and linked environments are switched on at first boot.",
-    "For keys such as GH_TOKEN or provider API keys, call request_app_env and share the returned dashboard link. Never ask for secrets in chat.",
-    "Files in /home/dev (settings, downloaded tools, sign-ins) and /workspace (your projects) are kept across restarts and rebuilds.",
+    "1. Turn on T3 Connect (the server has no public address, so this is how the owner reaches it). Ask the owner for the email of their T3 account (an email is not a secret), then call exec_in_app with " +
+      `"${T3_CODE_CONNECT_REQUEST_COMMAND}". ` +
+      "Tell the owner to approve the new machine from a T3 Code app where they are already signed in. Check progress with " +
+      `"${T3_CODE_CONNECT_REQUEST_STATUS_COMMAND}", then confirm with "${T3_CODE_CONNECT_STATUS_COMMAND}". ` +
+      "If status says T3 Connect starts on next start, call restart_app once and check again.",
+    "2. Pairing (optional, for devices not signed in to that T3 account): pairing links contain a one-time credential, so never mint them with exec_in_app (VPSAgent redacts them anyway). Send the owner the pairingDashboardUrl from this response; they click \"Create pairing link\" there.",
+    "3. For keys such as GH_TOKEN or provider API keys, call request_app_env and share the returned dashboard link. Never ask for secrets in chat.",
+    "4. Files in /home/dev (settings, downloaded tools, sign-ins) and /workspace (projects) are kept across restarts and rebuilds. To update T3 Code, call rebuild_app; the finished deployment reports the installed T3 version.",
   ],
 };
 
@@ -162,7 +174,7 @@ export function applyAppTemplate(raw: unknown): unknown {
     runAsUser: template.runtimeOptions.runAsUser,
     dataMountTarget: template.runtimeOptions.dataMountTarget,
     mountWorkspace: template.runtimeOptions.mountWorkspace,
-    pidsLimit: input.pidsLimit ?? template.runtimeOptions.pidsLimit,
-    shmSizeMb: input.shmSizeMb ?? template.runtimeOptions.shmSizeMb,
+    // pidsLimit / shmSizeMb are left as given: the executor applies the template's
+    // defaults only when neither this request nor the app's saved settings set them.
   };
 }

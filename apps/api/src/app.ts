@@ -2318,6 +2318,26 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     }
   });
 
+  // Owner-only (requireOwner on /api/apps/*): mints a one-time T3 Code pairing link.
+  // Never exposed over MCP; the credential is shown once in the dashboard and not stored.
+  app.post("/api/apps/:slug/t3-pairing-link", async (c) => {
+    c.header("Cache-Control", "no-store");
+    try {
+      const raw = (await c.req.json().catch(() => ({}))) as { ttlMinutes?: unknown };
+      const ttlMinutes =
+        typeof raw.ttlMinutes === "number" && Number.isFinite(raw.ttlMinutes)
+          ? raw.ttlMinutes
+          : undefined;
+      const res = await executor.createT3PairingLink(c.req.param("slug"), {
+        ...(ttlMinutes !== undefined ? { ttlMinutes } : {}),
+      });
+      return c.json(res);
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
   app.post("/api/apps/:slug/rollback", async (c) => {
     try {
       const res = await executor.rollbackApp(c.req.param("slug"), "user");

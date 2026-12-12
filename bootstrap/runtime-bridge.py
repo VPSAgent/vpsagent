@@ -2317,8 +2317,58 @@ def _validate_no_symlink_volume_source(app_dir: str, rel_path: str, slug: str) -
     return current
 
 
+def _chown_tree_no_follow(
+    root: str, uid: int, gid: int, exclude_paths: frozenset[str] = frozenset()
+) -> None:
+    """
+    Recursively chowns `root` without ever following a symlink. On Linux this walks with
+    directory file descriptors (os.fwalk) so a running workload swapping a folder for a
+    symlink mid-walk cannot redirect the ownership change outside the app's storage.
+    Directories listed in `exclude_paths` (other services' storage, e.g. a Postgres
+    companion's data/postgres) are skipped entirely; their own service prepares them.
+    """
+    norm_excludes = {os.path.normpath(p) for p in exclude_paths}
+    if hasattr(os, "fwalk"):
+        for dirpath, dirnames, filenames, dirfd in os.fwalk(root, follow_symlinks=False):
+            if os.path.normpath(dirpath) in norm_excludes:
+                dirnames[:] = []
+                continue
+            dirnames[:] = [
+                d for d in dirnames
+                if os.path.normpath(os.path.join(dirpath, d)) not in norm_excludes
+            ]
+            os.chown(dirfd, uid, gid)
+            for name in filenames:
+                try:
+                    os.chown(name, uid, gid, dir_fd=dirfd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+        return
+    # Fallback (non-Linux dev hosts): path-based walk that still never follows links.
+    for root_dir, dirs, files in os.walk(root):
+        if os.path.normpath(root_dir) in norm_excludes:
+            dirs[:] = []
+            continue
+        dirs[:] = [
+            d for d in dirs
+            if os.path.normpath(os.path.join(root_dir, d)) not in norm_excludes
+            and not os.path.islink(os.path.join(root_dir, d))
+        ]
+        if os.path.islink(root_dir):
+            continue
+        os.chown(root_dir, uid, gid, follow_symlinks=False)
+        for f in files:
+            p = os.path.join(root_dir, f)
+            if not os.path.islink(p):
+                os.chown(p, uid, gid, follow_symlinks=False)
+
+
 def _prepare_service_volume_dir(
-    app_dir: str, rel_path: str, user_spec: str | None, slug: str
+    app_dir: str,
+    rel_path: str,
+    user_spec: str | None,
+    slug: str,
+    exclude_rel_paths: frozenset[str] = frozenset(),
 ) -> str:
     """
     Validates a relative volume mount source has no symlinks and prepares private
@@ -2349,19 +2399,12 @@ def _prepare_service_volume_dir(
             except OSError:
                 pass
             if hasattr(os, "geteuid") and os.geteuid() == 0:
-                os.chown(abs_src, uid, gid)
-                for root_dir, dirs, files in os.walk(abs_src):
-                    if os.path.islink(root_dir):
-                        continue
-                    os.chown(root_dir, uid, gid)
-                    for d in dirs:
-                        p = os.path.join(root_dir, d)
-                        if not os.path.islink(p):
-                            os.chown(p, uid, gid)
-                    for f in files:
-                        p = os.path.join(root_dir, f)
-                        if not os.path.islink(p):
-                            os.chown(p, uid, gid)
+                real_app_dir = os.path.realpath(app_dir)
+                exclude_abs = frozenset(
+                    os.path.join(real_app_dir, *[q for q in ex.split("/") if q and q != "."])
+                    for ex in exclude_rel_paths
+                )
+                _chown_tree_no_follow(abs_src, uid, gid, exclude_abs)
     return abs_src
 
 
@@ -2421,6 +2464,18 @@ def validate_and_render_compose(
 
     service_names = set(str(k) for k in services.keys())
     vars_ctx = {"APP_SLUG": slug, **env_map}
+
+    # Volume sources per service ("data/postgres", ...), so preparing one service's
+    # storage never re-owns another service's nested storage (e.g. app ./data vs.
+    # Postgres ./data/postgres).
+    volume_sources_by_service: dict[str, list[str]] = {}
+    for _svc_name, _svc_cfg in services.items():
+        _srcs: list[str] = []
+        if isinstance(_svc_cfg, dict) and isinstance(_svc_cfg.get("volumes"), list):
+            for _vol in _svc_cfg["volumes"]:
+                if isinstance(_vol, str) and _vol.startswith("./") and ":" in _vol:
+                    _srcs.append(os.path.normpath(_vol.split(":", 1)[0][2:]).replace("\\", "/"))
+        volume_sources_by_service[str(_svc_name)] = _srcs
     rendered_services: dict[str, Any] = {}
 
     for svc_name, svc_cfg in services.items():
@@ -2691,8 +2746,16 @@ def validate_and_render_compose(
                     )
                 rel_src, rest = vol.split(":", 1)
                 if prepare_volumes:
+                    own_rel = os.path.normpath(rel_src[2:]).replace("\\", "/")
+                    nested_other = frozenset(
+                        other
+                        for other_svc, other_srcs in volume_sources_by_service.items()
+                        if other_svc != svc_key
+                        for other in other_srcs
+                        if other != own_rel and other.startswith(own_rel + "/")
+                    )
                     abs_src = _prepare_service_volume_dir(
-                        app_dir, rel_src[2:], out_svc.get("user"), slug
+                        app_dir, rel_src[2:], out_svc.get("user"), slug, nested_other
                     )
                 else:
                     abs_src = _validate_no_symlink_volume_source(
@@ -6553,11 +6616,17 @@ class RuntimeService:
             remaining_budget=remaining_budget,
             skip_rel_prefixes=skip_prefixes,
         )
+        workspace_dir = os.path.join(app_dir, "workspace")
         return {
             "slug": slug,
             "composeIncluded": copied_compose,
             "postgresDump": pg_status,
             "dataFilesCopied": data_files,
+            # The kept ./workspace folder (e.g. T3 Code projects) is deliberately NOT
+            # archived: it is usually large (dependencies, build output) and would blow the
+            # 100 MB download cap. Projects should live in Git; this flag says so explicitly.
+            "workspaceExcluded": os.path.isdir(workspace_dir)
+            and not os.path.islink(workspace_dir),
         }
 
     def _package_staging_dir_to_tar_gz(
@@ -6623,8 +6692,11 @@ class RuntimeService:
                     "Keep a separate copy of your app secrets or re-enter them in the dashboard.\n\n"
                     "Contents:\n"
                     "- docker-compose.yml & probe.json: container blueprint & health check settings\n"
-                    "- data/: persistent files stored in /app/data\n"
+                    "- data/: the app's kept data folder (/app/data, or the home folder for apps such as T3 Code)\n"
                     "- postgres.sql (if Postgres was running): clean database dump\n\n"
+                    "NOT included: the kept workspace/ folder (projects mounted at /workspace).\n"
+                    "Push those projects to Git or copy them separately before moving or deleting the app.\n"
+                    "A home folder can hold app sign-ins and tool settings: keep this archive private.\n\n"
                     "To restore a Postgres dump into a running Postgres companion:\n"
                     f"  docker compose -p vpsagent-{slug} exec -T postgres sh -c 'psql -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\"' < postgres.sql\n"
                 )

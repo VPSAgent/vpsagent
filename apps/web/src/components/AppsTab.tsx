@@ -43,6 +43,7 @@ import { formatFullTime, formatRelativeTime } from "../format";
 import { AppStatus } from "./AppCard";
 import { AppIcon } from "./AppIcon";
 import { AppPreviewsPanel } from "./AppPreviewsPanel";
+import { T3PairingPanel } from "./T3PairingPanel";
 import { PageHeader, buttonPrimary, buttonSecondary } from "./PageHeader";
 
 // Lazy-split so the ~788-line env editor stays out of the initial AppsTab
@@ -128,6 +129,7 @@ function pickUnusedSlug(
 type DrawerSection =
   | "deployments"
   | "previews"
+  | "pairing"
   | "logs"
   | "domain"
   | "env"
@@ -2137,6 +2139,9 @@ export function AppsTab({
                       ...(app.sourceType === "git" && !app.previewOfSlug
                         ? ([["previews", "Previews"]] as const)
                         : []),
+                      ...(app.runtimeOptions?.template === "t3-code"
+                        ? ([["pairing", "Pairing"]] as const)
+                        : []),
                       ["logs", "Logs"],
                       ["domain", "Address"],
                       ["env", "Variables"],
@@ -2184,6 +2189,14 @@ export function AppsTab({
                           setError(null);
                           setNotice(msg);
                         }}
+                        onError={(err) => {
+                          setNotice(null);
+                          setError(err);
+                        }}
+                      />
+                    ) : section === "pairing" ? (
+                      <T3PairingPanel
+                        app={app}
                         onError={(err) => {
                           setNotice(null);
                           setError(err);

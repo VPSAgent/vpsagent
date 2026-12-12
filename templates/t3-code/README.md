@@ -16,19 +16,29 @@ VPSAgent builds this folder's `Dockerfile` with its normal Git build pipeline (i
 | User | non-root `dev` (uid/gid 1000) |
 | Kept folders | `/home/dev` (settings, sign-ins, tools T3 downloads) and `/workspace` (your projects) survive restarts and rebuilds |
 | Limits | 2 CPUs, 4 GB RAM, 2048 processes, 512 MB shared memory (for headless Chrome) |
-| Network | private by default (no domain, no public port). T3 Code opens its own outbound tunnel; linked environments are switched on at first boot |
+| Network | private by default (no domain, no public port). You reach it through T3 Connect (step 1 below). Linked environments are switched on at first boot |
 | Safety | no root capabilities, no Docker socket, isolated network |
+
+## Before the first deploy
+
+Update VPSAgent first and make sure the new Runtime Bridge is running. Older bridges reject the shared-memory setting this template uses.
 
 ## After it is running
 
-1. **Pair your T3 Code app.** An agent calls `exec_in_app` with:
+1. **Turn on T3 Connect.** This is how you reach the server, because it has no public address. Your agent asks for your T3 account email, then runs this through `exec_in_app`:
 
    ```sh
-   t3 pair --base-dir /home/dev/.t3
+   t3 connect --for you@example.com --json --base-dir /home/dev/.t3
    ```
 
-   and shares the pairing link it prints (valid for 5 minutes; add `--ttl 30m` for longer).
-2. **Add keys safely.** For `GH_TOKEN` or provider API keys, the agent calls `request_app_env` and shares the dashboard link. Never paste secrets into chat.
-3. **Update T3 Code.** Run `rebuild_app` to install the newest T3 Code CLI.
+   You approve the new machine from a T3 Code app where you're already signed in. The agent checks with `t3 connect request status --base-dir /home/dev/.t3` and `t3 connect status --base-dir /home/dev/.t3`, and restarts the app once if T3 says Connect starts on the next start.
+2. **Pairing link (optional).** For a device that isn't signed in to your T3 account, open the app in the VPSAgent dashboard, go to the **Pairing** tab, and click **Create pairing link**. Only you see the link. It isn't saved, it expires after 5 to 60 minutes, and it's never sent to AI agents.
+3. **Add keys safely.** For `GH_TOKEN` or provider API keys, the agent calls `request_app_env` and shares the dashboard link. Never paste secrets into chat.
+4. **Update T3 Code.** Run `rebuild_app`. Each build checks npm for the newest release on the channel, and the finished deployment shows the installed version.
+
+## Good to know
+
+- Backups include the home folder (it can contain sign-ins, so keep the archive private) but **not** `/workspace`. Keep your projects in Git.
+- Chrome's own sandbox is turned off because Locked Apartment containers drop the permissions it needs. The container is the security boundary.
 
 You can still change `name`, `gitBranch`, `cpuLimit`, `memoryLimitMb`, `pidsLimit`, `shmSizeMb`, `domain`/`noDomain` and `envVars` when deploying. The rest (repo, Dockerfile, port, user, kept folders) is fixed by the template.

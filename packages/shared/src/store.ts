@@ -1171,6 +1171,22 @@ export class RegistryStore {
     return this.getApp(slug);
   }
 
+  /** Replaces an app's runtime options (used to roll back a failed settings change). */
+  updateAppRuntimeOptions(
+    slug: string,
+    options: AppRuntimeOptions,
+  ): AppRecord | null {
+    const safe = AppRuntimeOptionsSchema.parse(options);
+    const now = new Date().toISOString();
+    const res = this.stmt(
+      "UPDATE apps SET runtime_options_json = ?, updated_at = ? WHERE slug = ?",
+    ).run(JSON.stringify(safe), now, slug);
+    if (res.changes === 0) {
+      return null;
+    }
+    return this.getApp(slug);
+  }
+
   updateAppDomain(slug: string, domain: string | null): AppRecord | null {
     const safeDomain = domain ? validateDomain(domain) : null;
     const now = new Date().toISOString();

@@ -115,6 +115,7 @@ function TabFallback() {
 
 type AppDrawerSection =
   | "deployments"
+  | "pairing"
   | "logs"
   | "domain"
   | "env"
@@ -137,7 +138,7 @@ interface AppDeepLink {
 
 function parseAppDeepLink(hash: string): AppDeepLink | null {
   const match = hash.match(
-    /^#?\/?apps\/([a-z0-9][a-z0-9-]{0,46}[a-z0-9])\/(deployments|logs|domain|env|security|settings)$/i,
+    /^#?\/?apps\/([a-z0-9][a-z0-9-]{0,46}[a-z0-9])\/(deployments|pairing|logs|domain|env|security|settings)$/i,
   );
   if (!match) return null;
   return {

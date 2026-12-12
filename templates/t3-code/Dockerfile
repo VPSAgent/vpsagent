@@ -49,8 +49,19 @@ RUN install -d -m 0755 /etc/apt/keyrings \
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 
 # pnpm and the T3 Code CLI, installed system-wide (outside the kept home folder).
-RUN npm install -g pnpm "t3@${T3_VERSION}" \
- && npm cache clean --force
+# ADD fetches the channel's current release record from the npm registry on every
+# build. Docker compares its content, so when the channel moves (e.g. a new nightly),
+# this and the install step below miss the build cache and rebuild_app really updates
+# T3. The exact installed version is written to /etc/vpsagent-t3-version.
+ADD https://registry.npmjs.org/t3/${T3_VERSION} /tmp/t3-release.json
+RUN T3_RESOLVED="$(node -e 'process.stdout.write(String(require("/tmp/t3-release.json").version || ""))')" \
+ && test -n "$T3_RESOLVED" \
+ && npm install -g pnpm "t3@${T3_RESOLVED}" \
+ && npm cache clean --force \
+ && printf '%s\n' "$T3_RESOLVED" > /etc/vpsagent-t3-version \
+ && chmod 0644 /etc/vpsagent-t3-version \
+ && rm -f /tmp/t3-release.json \
+ && echo "[vpsagent] Installed T3 Code CLI version: $T3_RESOLVED"
 
 # Ubuntu 24.04 ships a default "ubuntu" user on uid 1000; replace it with "dev".
 RUN (userdel -r ubuntu 2>/dev/null || true) \
