@@ -10806,7 +10806,93 @@ class RuntimeService:
                     )
                 except (BridgeRequestError, OSError, subprocess.SubprocessError):
                     pass
+        # `compose up` may recreate the Caddy container, which silently drops every
+        # per-app network attached at runtime by route_caddy. Re-attach them so routed
+        # apps keep working instead of returning 502 after an update or rollback.
+        try:
+            self._reconnect_caddy_app_networks()
+        except Exception as exc:
+            self._append_update_log(
+                f"Warning: could not re-attach Caddy to app networks: {redact_secrets(str(exc))}"
+            )
         return proc
+
+    def _caddy_routed_app_slugs(self) -> list[str]:
+        try:
+            real_caddy_dir = ensure_real_directory(self.caddy_apps_dir, "caddyAppsDir")
+            entries = sorted(os.listdir(real_caddy_dir))
+        except (BridgeRequestError, OSError):
+            return []
+        slugs: list[str] = []
+        for entry in entries:
+            if not entry.endswith(".caddy"):
+                continue
+            slug = entry[:-6]
+            if not SLUG_PATTERN.match(slug) or slug in RESERVED_SLUGS:
+                continue
+            try:
+                route_text = _read_regular_file_nofollow(
+                    os.path.join(real_caddy_dir, entry),
+                    MAX_BODY_BYTES,
+                    f'Caddy route for "{slug}"',
+                )
+            except BridgeRequestError:
+                continue
+            if f"reverse_proxy vpsagent-app-{slug}:" in route_text:
+                slugs.append(slug)
+        return slugs
+
+    def _reconnect_caddy_app_networks(self) -> dict[str, list[str]]:
+        result: dict[str, list[str]] = {
+            "connected": [],
+            "alreadyConnected": [],
+            "skipped": [],
+            "failed": [],
+        }
+        slugs = self._caddy_routed_app_slugs()
+        if not slugs:
+            return result
+        with self._caddy_lock:
+            for slug in slugs:
+                network_name = f"vpsagent-{slug}_app_net"
+                try:
+                    proc = self._run_docker(
+                        ["network", "connect", network_name, self.caddy_container],
+                        timeout=15,
+                        check=False,
+                    )
+                except (BridgeRequestError, OSError, subprocess.SubprocessError) as exc:
+                    result["failed"].append(slug)
+                    self._append_update_log(
+                        f"Warning: could not re-attach Caddy to {network_name}: {redact_secrets(str(exc))}"
+                    )
+                    continue
+                if proc.returncode == 0:
+                    result["connected"].append(slug)
+                    continue
+                err_text = (proc.stderr or proc.stdout or "").strip()
+                lowered = err_text.lower()
+                if "already exists" in lowered or "already connected" in lowered:
+                    result["alreadyConnected"].append(slug)
+                elif (
+                    "no such network" in lowered
+                    or f"network {network_name} not found" in lowered
+                ):
+                    result["skipped"].append(slug)
+                    self._append_update_log(
+                        f'Skipped Caddy network for app "{slug}": {network_name} does not exist (app is not running).'
+                    )
+                else:
+                    result["failed"].append(slug)
+                    self._append_update_log(
+                        f"Warning: could not re-attach Caddy to {network_name}: {redact_secrets(err_text or 'unknown error')}"
+                    )
+        attached = len(result["connected"]) + len(result["alreadyConnected"])
+        self._append_update_log(
+            f"Caddy app networks: {attached} of {len(slugs)} routed app(s) attached"
+            f" ({len(result['connected'])} re-attached, {len(result['skipped'])} skipped, {len(result['failed'])} failed)."
+        )
+        return result
 
     def _install_bridge_script_if_changed(
         self, source_dir: str

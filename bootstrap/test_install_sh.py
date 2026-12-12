@@ -1220,5 +1220,78 @@ cleanup_apt_cache
         )
 
 
+class TestInstallScriptCaddyNetworkReconnect(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="vpsagent-install-caddy-net-")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_start_core_stack_reattaches_routed_app_networks_after_compose_up(self) -> None:
+        root = Path(self.tmp) / "root"
+        apps_dir = Path(self.tmp) / "custom-apps.d"
+        apps_dir.mkdir(parents=True)
+        root.mkdir()
+        (root / ".env").write_text(
+            f"VPSAGENT_CADDY_APPS_DIR={apps_dir.as_posix()}\nVPSAGENT_CADDY_CONTAINER=my-caddy\n",
+            encoding="utf-8",
+        )
+        for slug in ("shop", "blog", "paused-app", "flaky"):
+            (apps_dir / f"{slug}.caddy").write_text(
+                f"# Managed by VPSAgent Runtime Bridge for app: {slug}\n"
+                f"{slug}.example.com {{\n\treverse_proxy vpsagent-app-{slug}:8080\n}}\n",
+                encoding="utf-8",
+            )
+        (apps_dir / "00-default.caddy").write_text(
+            "# Managed by VPSAgent Host Runtime Bridge.\n", encoding="utf-8"
+        )
+
+        bin_dir = Path(self.tmp) / "bin"
+        bin_dir.mkdir()
+        docker_log = Path(self.tmp) / "docker.log"
+        (bin_dir / "docker").write_text(
+            f"""#!/usr/bin/env bash
+echo "$*" >> "{docker_log.as_posix()}"
+if [[ "$1" == "network" && "$2" == "connect" ]]; then
+  case "$3" in
+    vpsagent-blog_app_net) echo "Error response from daemon: endpoint with name $4 already exists in network $3" >&2; exit 1 ;;
+    vpsagent-paused-app_app_net) echo "Error response from daemon: network $3 not found" >&2; exit 1 ;;
+    vpsagent-flaky_app_net) echo "Error response from daemon: daemon busy" >&2; exit 1 ;;
+  esac
+fi
+exit 0
+""",
+            encoding="utf-8",
+        )
+        os.chmod(bin_dir / "docker", 0o755)
+
+        script = f"""
+set -euo pipefail
+export PATH="{bin_dir.as_posix()}:$PATH"
+export VPSAGENT_ROOT="{root.as_posix()}"
+export VPSAGENT_INSTALL_LIBRARY_ONLY=true
+source "{INSTALL_SH.as_posix()}"
+start_core_stack
+"""
+        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+
+        calls = docker_log.read_text(encoding="utf-8").splitlines()
+        compose_idx = next(i for i, c in enumerate(calls) if c.startswith("compose ") and c.endswith("up -d --build"))
+        connect_calls = [c for c in calls if c.startswith("network connect")]
+        self.assertEqual(
+            connect_calls,
+            [
+                f"network connect vpsagent-{slug}_app_net my-caddy"
+                for slug in ("blog", "flaky", "paused-app", "shop")
+            ],
+        )
+        self.assertTrue(all(calls.index(c) > compose_idx for c in connect_calls))
+        self.assertIn("Re-attached Caddy to app network vpsagent-shop_app_net.", proc.stdout)
+        self.assertIn("Skipped app network vpsagent-paused-app_app_net (app is not running).", proc.stdout)
+        self.assertIn("Warning: could not re-attach Caddy to vpsagent-flaky_app_net", proc.stdout)
+        self.assertNotIn("vpsagent-blog_app_net", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
