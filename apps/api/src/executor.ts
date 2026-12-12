@@ -34,7 +34,6 @@ import {
   isGithubHttpsRepoUrl,
   normalizeAppRuntimeOptions,
   parseGithubRepoOwnerAndName,
-  T3_CODE_PAIR_COMMAND,
   T3_CODE_VERSION_FILE,
   redactSecrets,
   resolveScopedAppDir,
@@ -202,25 +201,24 @@ export type DeployAppInput = Omit<
  * home folder or drops a non-root user.
  */
 /**
- * Pulls the pairing URL and token out of `t3 pair` output
- * ("Pairing URL: <origin>/pair#token=..." and "Token: ...").
+ * True when an app's recipe (source, repo, Dockerfile, port) is still exactly the template's,
+ * so it may keep carrying that template's label.
  */
-export function parseT3PairOutput(output: string): {
-  pairingUrl: string | null;
-  token: string | null;
-} {
-  // eslint-disable-next-line no-control-regex
-  const clean = output.replace(/\u001b\[[0-9;]*[A-Za-z]/g, "");
-  const urlMatch =
-    /Pairing URL:\s*(https?:\/\/\S+)/i.exec(clean) ??
-    /(https?:\/\/\S*\/pair#token=\S+)/i.exec(clean);
-  const tokenMatch =
-    /^\s*Token:\s*(\S+)\s*$/im.exec(clean) ??
-    /#token=([^\s&]+)/.exec(clean);
-  return {
-    pairingUrl: urlMatch?.[1] ?? null,
-    token: tokenMatch?.[1] ?? null,
-  };
+export function recipeMatchesTemplate(
+  template: AppRuntimeOptions["template"],
+  recipe: Pick<
+    AppRecord,
+    "sourceType" | "gitRepoUrl" | "dockerfilePath" | "internalPort"
+  >,
+): boolean {
+  if (!template) return false;
+  const t = getAppTemplate(template);
+  return (
+    recipe.sourceType === "git" &&
+    recipe.gitRepoUrl === t.gitRepoUrl &&
+    recipe.dockerfilePath === t.dockerfilePath &&
+    recipe.internalPort === t.internalPort
+  );
 }
 
 export function resolveDeployRuntimeOptions(
@@ -462,7 +460,17 @@ export class AppExecutor {
     previous: AppRuntimeOptions,
   ): void {
     try {
-      const current = this.store.updateAppRuntimeOptions(slug, previous);
+      const app = this.store.getApp(slug);
+      if (!app) return;
+      // Only the runtime fields are rolled back; the recipe saved by the failed deploy
+      // stays. Keep the template label only if that recipe is still the template's.
+      const restoredOptions: AppRuntimeOptions = {
+        ...previous,
+        template: recipeMatchesTemplate(previous.template, app)
+          ? previous.template
+          : null,
+      };
+      const current = this.store.updateAppRuntimeOptions(slug, restoredOptions);
       if (!current) return;
       const env = this.store.getAppEnvMapForRuntime(slug);
       const userEnv = { ...env };
@@ -482,7 +490,7 @@ export class AppExecutor {
         memoryLimitMb: current.memoryLimitMb,
         companions: current.companions,
         envVars: userEnv,
-        ...blueprintRuntimeFields(previous),
+        ...blueprintRuntimeFields(restoredOptions),
         companionSecrets: {
           ...(env.POSTGRES_PASSWORD
             ? { postgresPassword: env.POSTGRES_PASSWORD }
@@ -2910,6 +2918,11 @@ export class AppExecutor {
 
     const deployed = await this.deployApp(
       {
+        // Previews of a template app stay template apps (label, build window, pairing).
+        ...(parent.runtimeOptions.template &&
+        recipeMatchesTemplate(parent.runtimeOptions.template, parent)
+          ? { template: parent.runtimeOptions.template }
+          : {}),
         slug: previewSlug,
         name: previewName,
         sourceType: "git",
@@ -3169,7 +3182,12 @@ export class AppExecutor {
   async createT3PairingLink(
     slugRaw: string,
     options?: { ttlMinutes?: number },
-  ): Promise<{ pairingUrl: string | null; token: string | null; expiresInMinutes: number }> {
+  ): Promise<{
+    pairingUrl: string;
+    token: string;
+    expiresAt: string;
+    expiresInMinutes: number;
+  }> {
     const slug = validateAppSlug(slugRaw);
     const app = this.store.getApp(slug);
     if (!app) {
@@ -3187,27 +3205,18 @@ export class AppExecutor {
         `App "${slug}" must be running to create a pairing link (it is ${app.status}).`,
       );
     }
-    const ttlMinutes = Math.min(Math.max(Math.trunc(options?.ttlMinutes ?? 15), 1), 60);
-    const raw = await this.bridge.execInApp({
-      slug,
-      command: `${T3_CODE_PAIR_COMMAND} --ttl ${ttlMinutes}m --label "VPSAgent dashboard"`,
-      timeoutSeconds: 60,
-    });
-    const parsed = parseT3PairOutput(`${raw.stdout}\n${raw.stderr}`);
-    if (raw.exitCode !== 0 || (!parsed.pairingUrl && !parsed.token)) {
-      const appSecrets = this.store.getAppSecretValuesForScrubbing(slug);
-      const scrubbed = scrubAppCommandResult(raw, appSecrets);
-      const detail = redactSecrets(`${scrubbed.stderr}\n${scrubbed.stdout}`)
-        .trim()
-        .split("\n")
-        .slice(-3)
-        .join(" ")
-        .slice(0, 300);
+    if (!this.bridge.createT3PairingLink) {
       throw new RuntimeBridgeError(
-        502,
-        `T3 Code did not return a pairing link (exit ${raw.exitCode})${detail ? `: ${detail}` : "."}`,
+        501,
+        "The host Runtime Bridge is too old to create T3 pairing links. Update VPSAgent and restart vpsagent-runtime.",
       );
     }
+    const ttlMinutes = Math.min(
+      Math.max(Math.trunc(options?.ttlMinutes ?? 15), 1),
+      60,
+    );
+    // Dedicated fixed-argv bridge operation: generic exec output stays redacted.
+    const link = await this.bridge.createT3PairingLink(slug, ttlMinutes);
     this.store.recordAudit({
       actor: "user",
       actorTokenId: null,
@@ -3216,7 +3225,7 @@ export class AppExecutor {
       summary: `Created a ${ttlMinutes}-minute T3 Code pairing link for "${slug}" (shown once in the dashboard)`,
       riskLevel: "medium",
     });
-    return { ...parsed, expiresInMinutes: ttlMinutes };
+    return { ...link, expiresInMinutes: ttlMinutes };
   }
 
   async runHostCommand(

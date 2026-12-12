@@ -31,7 +31,7 @@ from concurrent.futures import (
     wait as wait_futures,
 )
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import errno
 import getpass
 import hashlib
@@ -2315,6 +2315,39 @@ def _validate_no_symlink_volume_source(app_dir: str, rel_path: str, slug: str) -
             f'Security boundary violation: volume mount path "{rel_path}" for "{slug}" escapes workspace.',
         )
     return current
+
+
+T3_PAIR_BASE_DIR = "/home/dev/.t3"
+T3_PAIR_MAX_TTL_MINUTES = 60
+T3_PAIR_TIMEOUT_S = 60
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_T3_PAIR_URL_RE = re.compile(r"Pairing URL:\s*(https?://\S+)", re.IGNORECASE)
+_T3_PAIR_FRAGMENT_URL_RE = re.compile(r"(https?://\S*/pair#token=\S+)", re.IGNORECASE)
+_T3_PAIR_TOKEN_LINE_RE = re.compile(r"^\s*Token:\s*(\S+)\s*$", re.IGNORECASE | re.MULTILINE)
+_T3_PAIR_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~+/=-]{8,512}$")
+_T3_PAIR_SAFE_URL_RE = re.compile(r"^https?://[A-Za-z0-9.\-:\[\]]+(/[A-Za-z0-9._~%/-]*)?#token=[A-Za-z0-9._~+/=-]{8,512}$")
+
+
+def parse_t3_pair_output(output: str) -> dict[str, str] | None:
+    """
+    Extracts `{pairingUrl, token}` from `t3 pair` output. Returns None unless both look
+    like a real credential: redaction placeholders such as "[REDACTED]" are rejected.
+    """
+    clean = _ANSI_ESCAPE_RE.sub("", output or "")
+    if "[REDACTED" in clean:
+        return None
+    url_m = _T3_PAIR_URL_RE.search(clean) or _T3_PAIR_FRAGMENT_URL_RE.search(clean)
+    if not url_m:
+        return None
+    url = url_m.group(1).strip()
+    if not _T3_PAIR_SAFE_URL_RE.match(url):
+        return None
+    fragment_token = url.split("#token=", 1)[1]
+    tok_m = _T3_PAIR_TOKEN_LINE_RE.search(clean)
+    token = tok_m.group(1) if tok_m else fragment_token
+    if not _T3_PAIR_SAFE_TOKEN_RE.match(token) or token != fragment_token:
+        return None
+    return {"pairingUrl": url, "token": token}
 
 
 def _chown_tree_no_follow(
@@ -7976,8 +8009,13 @@ class RuntimeService:
         timeout: float,
         cwd: str | None = None,
         max_bytes: int = MAX_COMMAND_OUTPUT_BYTES,
+        redact: bool = True,
     ) -> tuple[int, str, str, bool]:
-        """Run a subprocess in its own process group, streaming output with a hard memory cap."""
+        """
+        Run a subprocess in its own process group, streaming output with a hard memory cap.
+        Output is redacted unless `redact=False`, which only fixed-argv operations that parse
+        the output themselves and never return it raw (e.g. `t3_pair`) may use.
+        """
         buf_cap = max_bytes + 4096
         try:
             proc = subprocess.Popen(
@@ -8051,6 +8089,16 @@ class RuntimeService:
         t_err.join(timeout=2)
         raw_out = b"".join(out_chunks).decode("utf-8", errors="replace")
         raw_err = b"".join(err_chunks).decode("utf-8", errors="replace")
+        if not redact:
+            return (
+                int(proc.returncode or 0),
+                raw_out[:max_bytes],
+                raw_err[:max_bytes],
+                len(raw_out) > max_bytes
+                or len(raw_err) > max_bytes
+                or trunc_flags[0]
+                or trunc_flags[1],
+            )
         stdout, out_trunc = self._truncate_redacted_output(raw_out, max_bytes=max_bytes)
         stderr, err_trunc = self._truncate_redacted_output(raw_err, max_bytes=max_bytes)
         return (
@@ -8132,6 +8180,72 @@ class RuntimeService:
                     "durationMs": elapsed_ms,
                     "truncated": truncated,
                 }
+
+    def t3_pair(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """
+        Owner-only T3 Code pairing: runs the FIXED argv
+        `t3 pair --base-dir /home/dev/.t3 --ttl <N>m --label "VPSAgent dashboard"` in the
+        app container (no shell, no caller-supplied command) and returns only the parsed
+        pairing URL, code and expiry. Raw output is never returned or logged, and generic
+        exec redaction is unchanged. The Control API only calls this for t3-code apps from
+        the owner's dashboard session (never from MCP).
+        """
+        slug = validate_slug(payload.get("slug"))
+        raw_ttl = payload.get("ttlMinutes", 15)
+        if (
+            isinstance(raw_ttl, bool)
+            or not isinstance(raw_ttl, int)
+            or raw_ttl < 1
+            or raw_ttl > T3_PAIR_MAX_TTL_MINUTES
+        ):
+            raise BridgeRequestError(
+                400,
+                f"Field 'ttlMinutes' must be an integer between 1 and {T3_PAIR_MAX_TTL_MINUTES}.",
+            )
+        with self._lock_for(slug):
+            app_dir = resolve_scoped_app_dir(self.apps_root, slug)
+            with self._validated_compose_context(app_dir, slug) as (
+                compose_path,
+                project_dir,
+            ):
+                base = self._compose_cmd_base(slug, project_dir, compose_path)
+                rc, stdout, stderr, _truncated = self._run_cmd_bounded(
+                    [
+                        self.docker_bin,
+                        *base,
+                        "exec",
+                        "-T",
+                        "app",
+                        "t3",
+                        "pair",
+                        "--base-dir",
+                        T3_PAIR_BASE_DIR,
+                        "--ttl",
+                        f"{raw_ttl}m",
+                        "--label",
+                        "VPSAgent dashboard",
+                    ],
+                    label="T3 pairing",
+                    timeout=T3_PAIR_TIMEOUT_S,
+                    max_bytes=65536,
+                    redact=False,
+                )
+        parsed = parse_t3_pair_output(f"{stdout}\n{stderr}")
+        if rc != 0 or parsed is None:
+            raise BridgeRequestError(
+                502,
+                f'T3 Code in "{slug}" did not return a pairing link (exit {rc}). Is the app running the t3-code template?',
+            )
+        expires_at = (
+            (datetime.now(timezone.utc) + timedelta(minutes=raw_ttl))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        return {
+            "pairingUrl": parsed["pairingUrl"],
+            "token": parsed["token"],
+            "expiresAt": expires_at,
+        }
 
     def _require_host_admin(self, action_label: str) -> None:
         if not self.enable_host_admin:
@@ -12250,6 +12364,8 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, service.check_readiness(payload))
                 elif self.path == "/v1/apps/exec":
                     self._send_json(200, service.exec_in_app(payload))
+                elif self.path == "/v1/apps/t3-pair":
+                    self._send_json(200, service.t3_pair(payload))
                 elif self.path == "/v1/host/exec":
                     self._send_json(200, service.host_exec(payload))
                 elif self.path == "/v1/host/files/list":

@@ -6,6 +6,8 @@ import { buttonPrimary, buttonSecondary } from "./PageHeader";
 interface T3PairingPanelProps {
   app: AppRecord;
   onError?: (err: string) => void;
+  /** Clears an error shown by a previous failed attempt. */
+  onClearError?: () => void;
 }
 
 /**
@@ -13,12 +15,13 @@ interface T3PairingPanelProps {
  * The link holds a one-time credential, so it lives only in this component's memory:
  * it is never saved, logged, or sent to AI agents.
  */
-export function T3PairingPanel({ app, onError }: T3PairingPanelProps) {
+export function T3PairingPanel({ app, onError, onClearError }: T3PairingPanelProps) {
   const [ttlMinutes, setTtlMinutes] = useState(15);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{
-    pairingUrl: string | null;
-    token: string | null;
+    pairingUrl: string;
+    token: string;
+    expiresAt: string;
     expiresInMinutes: number;
   } | null>(null);
   const [copied, setCopied] = useState<"url" | "token" | null>(null);
@@ -26,8 +29,10 @@ export function T3PairingPanel({ app, onError }: T3PairingPanelProps) {
   const handleCreate = async () => {
     setBusy(true);
     setCopied(null);
+    onClearError?.();
     try {
       setResult(await api.createT3PairingLink(app.slug, ttlMinutes));
+      onClearError?.();
     } catch (err) {
       setResult(null);
       onError?.(err instanceof Error ? err.message : "Could not create a pairing link.");
@@ -66,7 +71,10 @@ export function T3PairingPanel({ app, onError }: T3PairingPanelProps) {
             <select
               id="t3-pair-ttl"
               value={ttlMinutes}
-              onChange={(e) => setTtlMinutes(Number(e.target.value))}
+              onChange={(e) => {
+                setTtlMinutes(Number(e.target.value));
+                onClearError?.();
+              }}
               className="field-input rounded-lg px-3 py-2 text-sm"
             >
               <option value={5}>5 minutes</option>
@@ -93,7 +101,8 @@ export function T3PairingPanel({ app, onError }: T3PairingPanelProps) {
           <div className="rounded-lg border border-line-strong bg-surface-2 p-4 space-y-3">
             <p className="text-xs text-muted">
               Open this link on the device you want to connect, or paste the code into T3 Code.
-              It expires in {result.expiresInMinutes} minutes.
+              It expires in {result.expiresInMinutes} minutes (at{" "}
+              {new Date(result.expiresAt).toLocaleTimeString()}).
             </p>
             {result.pairingUrl && (
               <div className="flex flex-wrap items-center gap-2">

@@ -2201,6 +2201,7 @@ export function AppsTab({
                           setNotice(null);
                           setError(err);
                         }}
+                        onClearError={() => setError(null)}
                       />
                     ) : section === "deployments" ? (
                       <div className="space-y-5">

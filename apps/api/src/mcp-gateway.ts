@@ -3655,8 +3655,28 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
               ? `Approval ${approval.id} finished with status "${approval.status}": ${approval.resultSummary ?? approval.decisionNote ?? approval.summary}`
               : `Approval ${approval.id} is still "${approval.status}" after waiting ${timeoutSeconds}s. Ask the server owner to approve it in the dashboard and call wait_for_approval again.`,
           });
+          // Approved template deploys get the same credential-free follow-up data as
+          // direct deploys (setup still waits for the deployment to succeed).
+          const approvedTemplateApp =
+            approval.action === "deploy_app" &&
+            approval.status === "executed" &&
+            approval.targetSlug
+              ? store.getApp(approval.targetSlug)
+              : null;
+          const approvedTemplate = approvedTemplateApp?.runtimeOptions.template ?? null;
+          const outcome =
+            approvedTemplate && approvedTemplateApp
+              ? {
+                  ...(safeOutcome as Record<string, unknown>),
+                  afterDeploySteps: getAppTemplate(approvedTemplate).nextSteps,
+                  pairingDashboardUrl: buildPairingUrl(store, approvedTemplateApp.slug),
+                  deploymentsUrl: buildDeploymentsUrl(store, approvedTemplateApp.slug),
+                  nextStep:
+                    "Wait until the latest deployment for this app (list_deployments / get_deployment) has status 'succeeded', then follow afterDeploySteps.",
+                }
+              : safeOutcome;
           callResult = {
-            content: [{ type: "text", text: JSON.stringify(safeOutcome) }],
+            content: [{ type: "text", text: JSON.stringify(outcome) }],
             isError: approval.status === "failed",
           };
           break;

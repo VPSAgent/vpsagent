@@ -854,8 +854,9 @@ export const api = {
     ),
   createT3PairingLink: (slug: string, ttlMinutes = 15) =>
     apiFetch<{
-      pairingUrl: string | null;
-      token: string | null;
+      pairingUrl: string;
+      token: string;
+      expiresAt: string;
       expiresInMinutes: number;
     }>(`/api/apps/${encodeURIComponent(slug)}/t3-pairing-link`, {
       method: "POST",

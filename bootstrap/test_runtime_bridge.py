@@ -7413,5 +7413,131 @@ class TestCaddyAppNetworkReconnect(unittest.TestCase):
         )
 
 
+
+class TestT3PairingBridgeOperation(unittest.TestCase):
+    """The dedicated owner-only `t3_pair` op must return a usable (unredacted) link,
+    while generic exec output stays redacted."""
+
+    GOOD_OUTPUT = (
+        "\x1b[1mPairing URL:\x1b[0m https://t3.example.net/pair#token=pairtok_ABC123xyz\n"
+        "Token: pairtok_ABC123xyz\n"
+    )
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="vpsagent-t3pair-")
+        self.apps_root = os.path.join(self.tmp, "apps")
+        os.makedirs(os.path.join(self.apps_root, "t3"), exist_ok=True)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _service(self, output: str, rc: int = 0):
+        from contextlib import contextmanager
+        from unittest import mock
+
+        svc = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=os.path.join(self.tmp, "caddy"),
+            caddy_container="vpsagent-caddy",
+            docker_bin="docker",
+            git_bin="git",
+            runtime_token="secret-token-for-unit-test-1234",
+        )
+        calls: list[dict] = []
+
+        @contextmanager
+        def fake_ctx(app_dir, slug, **_kw):
+            yield ("/run/validated/docker-compose.yml", "/run/validated")
+
+        def fake_run(cmd, **kwargs):
+            calls.append({"cmd": list(cmd), **kwargs})
+            redact = kwargs.get("redact", True)
+            text = rb.redact_secrets(output) if redact and hasattr(rb, "redact_secrets") else output
+            return rc, text, "", False
+
+        mock.patch.object(svc, "_validated_compose_context", fake_ctx).start()
+        mock.patch.object(svc, "_run_cmd_bounded", side_effect=fake_run).start()
+        self.addCleanup(mock.patch.stopall)
+        return svc, calls
+
+    def test_parser_accepts_real_output_and_rejects_redacted_or_mismatched(self) -> None:
+        self.assertEqual(
+            rb.parse_t3_pair_output(self.GOOD_OUTPUT),
+            {
+                "pairingUrl": "https://t3.example.net/pair#token=pairtok_ABC123xyz",
+                "token": "pairtok_ABC123xyz",
+            },
+        )
+        for bad in (
+            "Pairing URL: https://t3.example.net/pair#token=[REDACTED]\nToken: [REDACTED]\n",
+            "Pairing URL: https://t3.example.net/pair#token=pairtok_ABC123xyz\nToken: [REDACTED]\n",
+            "Pairing URL: https://t3.example.net/pair#token=pairtok_ABC123xyz\nToken: othertoken99\n",
+            "Pairing URL: javascript:alert(1)#token=pairtok_ABC123xyz\n",
+            "nothing useful",
+            "",
+        ):
+            self.assertIsNone(rb.parse_t3_pair_output(bad), bad)
+
+    def test_t3_pair_runs_fixed_argv_without_redaction_and_returns_structured_link(self) -> None:
+        svc, calls = self._service(self.GOOD_OUTPUT)
+        res = svc.t3_pair({"slug": "t3", "ttlMinutes": 30})
+        self.assertEqual(set(res), {"pairingUrl", "token", "expiresAt"})
+        self.assertEqual(res["pairingUrl"], "https://t3.example.net/pair#token=pairtok_ABC123xyz")
+        self.assertEqual(res["token"], "pairtok_ABC123xyz")
+        self.assertTrue(res["expiresAt"].endswith("Z"))
+        self.assertEqual(len(calls), 1)
+        cmd = calls[0]["cmd"]
+        self.assertFalse(calls[0]["redact"])
+        # Fixed argv, no shell, nothing caller-supplied except the validated TTL.
+        self.assertEqual(
+            cmd[-11:],
+            ["exec", "-T", "app", "t3", "pair", "--base-dir", "/home/dev/.t3",
+             "--ttl", "30m", "--label", "VPSAgent dashboard"],
+        )
+        self.assertNotIn("sh", cmd)
+        self.assertNotIn("-c", cmd)
+
+    def test_t3_pair_validates_input_and_fails_on_unusable_output(self) -> None:
+        svc, calls = self._service(self.GOOD_OUTPUT)
+        for bad in ({"slug": "t3", "ttlMinutes": 0}, {"slug": "t3", "ttlMinutes": 61},
+                    {"slug": "t3", "ttlMinutes": "30; rm -rf /"}, {"slug": "t3", "ttlMinutes": True},
+                    {"slug": "../etc", "ttlMinutes": 5}):
+            with self.assertRaises(rb.BridgeRequestError):
+                svc.t3_pair(bad)
+        self.assertEqual(calls, [])
+
+        svc_bad, _ = self._service("Pairing URL: https://x.example/pair#token=[REDACTED]\nToken: [REDACTED]\n")
+        with self.assertRaises(rb.BridgeRequestError) as ctx:
+            svc_bad.t3_pair({"slug": "t3", "ttlMinutes": 5})
+        self.assertEqual(ctx.exception.status_code, 502)
+        self.assertNotIn("REDACTED", str(ctx.exception))
+
+        svc_fail, _ = self._service(self.GOOD_OUTPUT, rc=1)
+        with self.assertRaises(rb.BridgeRequestError):
+            svc_fail.t3_pair({"slug": "t3", "ttlMinutes": 5})
+
+    def test_generic_exec_in_app_still_redacts(self) -> None:
+        svc, calls = self._service(self.GOOD_OUTPUT)
+        svc.exec_in_app({"slug": "t3", "command": "t3 pair --base-dir /home/dev/.t3"})
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("redact", calls[0])  # default: redacted
+        self.assertIn("sh", calls[0]["cmd"])
+
+    def test_run_cmd_bounded_redacts_unless_explicitly_disabled(self) -> None:
+        svc = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=os.path.join(self.tmp, "caddy"),
+            caddy_container="vpsagent-caddy",
+            docker_bin="docker",
+            git_bin="git",
+            runtime_token="secret-token-for-unit-test-1234",
+        )
+        cmd = [sys.executable, "-c", "print('Pairing URL: https://h.example/pair#token=pairtok_ABC123xyz')"]
+        _rc, redacted, _err, _t = svc._run_cmd_bounded(cmd, label="t", timeout=20)
+        self.assertNotIn("pairtok_ABC123xyz", redacted)
+        _rc, raw, _err, _t = svc._run_cmd_bounded(cmd, label="t", timeout=20, redact=False)
+        self.assertIn("#token=pairtok_ABC123xyz", raw)
+
+
 if __name__ == "__main__":
     unittest.main()

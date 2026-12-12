@@ -7,22 +7,32 @@ import {
   type RuntimeBridge,
   type RuntimeBuildGitInput,
   T3_CODE_TEMPLATE,
+  validateT3PairingLink,
 } from "@vpsagent/shared";
-import {
-  AppExecutor,
-  DeployAppInputSchema,
-  parseT3PairOutput,
-} from "./executor.js";
+import { AppExecutor, DeployAppInputSchema } from "./executor.js";
 import { MCP_SERVER_INSTRUCTIONS } from "./mcp-gateway.js";
 
 function createFakeBridge(options?: {
-  pairOutput?: string;
   version?: string;
   failBuild?: boolean;
+  noPairingOp?: boolean;
 }) {
   const buildCalls: RuntimeBuildGitInput[] = [];
   const execCommands: string[] = [];
+  const pairCalls: Array<{ slug: string; ttlMinutes: number }> = [];
+  const pairingOp = {
+    // The dedicated, owner-only bridge operation (POST /v1/apps/t3-pair).
+    async createT3PairingLink(slug: string, ttlMinutes: number) {
+      pairCalls.push({ slug, ttlMinutes });
+      return {
+        pairingUrl: "https://t3.example.net/pair#token=pairtok_ABC123xyz",
+        token: "pairtok_ABC123xyz",
+        expiresAt: "2026-12-12T12:30:00Z",
+      };
+    },
+  };
   const bridge = {
+    ...(options?.noPairingOp ? {} : pairingOp),
     async execInApp(input: { command: string }) {
       execCommands.push(input.command);
       if (input.command.startsWith("cat /etc/vpsagent-t3-version")) {
@@ -35,11 +45,11 @@ function createFakeBridge(options?: {
         };
       }
       if (input.command.startsWith("t3 pair")) {
+        // What generic exec really returns: both bridge layers redact tokens.
         return {
           exitCode: 0,
           stdout:
-            options?.pairOutput ??
-            "Pairing URL: https://t3.example.net/pair#token=pairtok_ABC123xyz\nToken: pairtok_ABC123xyz\n",
+            "Pairing URL: https://t3.example.net/pair#token=[REDACTED]\nToken: [REDACTED]\n",
           stderr: "",
           durationMs: 1,
           truncated: false,
@@ -100,7 +110,7 @@ function createFakeBridge(options?: {
       return Object.fromEntries(slugs.map((s) => [s, "running" as const]));
     },
   } as unknown as RuntimeBridge;
-  return { bridge, buildCalls, execCommands };
+  return { bridge, buildCalls, execCommands, pairCalls };
 }
 
 function makeExecutor(
@@ -446,12 +456,12 @@ describe("built-in t3-code template", () => {
     }
   });
 
-  it("creates pairing links only for running T3 apps and never logs the credential", async () => {
+  it("creates pairing links only for running T3 apps through the dedicated bridge op", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-t3-"));
     const store = new RegistryStore(":memory:", {
       encryptionSecret: "t3-template-test-secret-32-bytes",
     });
-    const { bridge, execCommands } = createFakeBridge();
+    const { bridge, execCommands, pairCalls } = createFakeBridge();
     const executor = makeExecutor(tmp, store, bridge);
     try {
       await executor.deployApp({ template: "t3-code", slug: "t3" }, "agent");
@@ -459,17 +469,20 @@ describe("built-in t3-code template", () => {
       expect(link).toEqual({
         pairingUrl: "https://t3.example.net/pair#token=pairtok_ABC123xyz",
         token: "pairtok_ABC123xyz",
+        expiresAt: "2026-12-12T12:30:00Z",
         expiresInMinutes: 30,
       });
-      expect(execCommands).toContain(
-        't3 pair --base-dir /home/dev/.t3 --ttl 30m --label "VPSAgent dashboard"',
-      );
+      expect(pairCalls).toEqual([{ slug: "t3", ttlMinutes: 30 }]);
+      // Generic exec (which redacts tokens) is never used for pairing.
+      expect(execCommands.some((c) => c.includes("t3 pair"))).toBe(false);
+      expect(JSON.stringify(link)).not.toContain("REDACTED");
       const audit = JSON.stringify(store.listAuditEvents({ limit: 50 }));
       expect(audit).toContain("t3_pairing_link");
       expect(audit).not.toContain("pairtok_ABC123xyz");
 
       // TTL is clamped to 1..60 minutes.
       expect((await executor.createT3PairingLink("t3", { ttlMinutes: 999 })).expiresInMinutes).toBe(60);
+      expect(pairCalls.at(-1)?.ttlMinutes).toBe(60);
 
       await executor.deployApp(
         {
@@ -493,19 +506,115 @@ describe("built-in t3-code template", () => {
     }
   });
 
-  it("parses t3 pair output with or without colors", () => {
-    expect(
-      parseT3PairOutput(
-        "\u001b[1mPairing URL:\u001b[0m https://x.example/pair#token=abc\nToken: abc\n",
-      ),
-    ).toEqual({ pairingUrl: "https://x.example/pair#token=abc", token: "abc" });
-    expect(parseT3PairOutput("open http://10.0.0.2:3773/pair#token=zz9 now")).toEqual({
-      pairingUrl: "http://10.0.0.2:3773/pair#token=zz9",
-      token: "zz9",
+  it("refuses to pair through an old bridge instead of returning a redacted link", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-t3-"));
+    const store = new RegistryStore(":memory:", {
+      encryptionSecret: "t3-template-test-secret-32-bytes",
     });
-    expect(parseT3PairOutput("nothing useful")).toEqual({
-      pairingUrl: null,
-      token: null,
+    const { bridge, execCommands } = createFakeBridge({ noPairingOp: true });
+    const executor = makeExecutor(tmp, store, bridge);
+    try {
+      await executor.deployApp({ template: "t3-code", slug: "t3" }, "agent");
+      await expect(executor.createT3PairingLink("t3")).rejects.toThrow(
+        /Runtime Bridge is too old/,
+      );
+      expect(execCommands.some((c) => c.includes("t3 pair"))).toBe(false);
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects redacted or mismatched pairing links from the bridge", () => {
+    const good = {
+      pairingUrl: "http://10.0.0.2:3773/pair#token=pairtok_ABC123xyz",
+      token: "pairtok_ABC123xyz",
+      expiresAt: "2026-12-12T12:30:00Z",
+    };
+    expect(validateT3PairingLink(good)).toEqual(good);
+    for (const bad of [
+      { ...good, pairingUrl: "https://x.example/pair#token=[REDACTED]", token: "[REDACTED]" },
+      { ...good, pairingUrl: "https://x.example/pair#token=[REDACTED]" },
+      { ...good, token: "[REDACTED]" },
+      { ...good, token: "othertoken123" },
+      { ...good, pairingUrl: "javascript:alert(1)#token=pairtok_ABC123xyz" },
+      { ...good, token: "has space token" },
+      { pairingUrl: good.pairingUrl },
+    ]) {
+      expect(() => validateT3PairingLink(bad)).toThrow();
+    }
+  });
+
+  it("keeps the t3-code label on previews of a T3 app", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-t3-"));
+    const store = new RegistryStore(":memory:", {
+      encryptionSecret: "t3-template-test-secret-32-bytes",
     });
+    const { bridge, buildCalls } = createFakeBridge();
+    const executor = makeExecutor(tmp, store, bridge);
+    try {
+      await executor.deployApp({ template: "t3-code", slug: "t3" }, "agent");
+      const preview = await executor.createPreview(
+        { parentSlug: "t3", branch: "feat/try-this" },
+        "agent",
+      );
+      expect(preview.app.previewOfSlug).toBe("t3");
+      expect(preview.app.runtimeOptions.template).toBe("t3-code");
+      expect(preview.app.runtimeOptions.dataMountTarget).toBe("/home/dev");
+      expect(buildCalls.at(-1)?.timeoutSeconds).toBe(600);
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("does not put the t3-code label back on a different recipe after a failed redeploy", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-t3-"));
+    const store = new RegistryStore(":memory:", {
+      encryptionSecret: "t3-template-test-secret-32-bytes",
+    });
+    const ok = createFakeBridge();
+    try {
+      await makeExecutor(tmp, store, ok.bridge).deployApp(
+        { template: "t3-code", slug: "t3" },
+        "agent",
+      );
+      const failing = createFakeBridge({ failBuild: true });
+      await expect(
+        makeExecutor(tmp, store, failing.bridge).deployApp(
+          {
+            slug: "t3",
+            name: "Other app",
+            sourceType: "git",
+            gitRepoUrl: "https://github.com/acme/other.git",
+            internalPort: 3000,
+            runAsUser: "1000:1000",
+            dataMountTarget: "/home/dev",
+          },
+          "user",
+        ),
+      ).rejects.toThrow(/simulated build failure/);
+      const after = store.getApp("t3");
+      expect(after?.gitRepoUrl).toBe("https://github.com/acme/other.git");
+      expect(after?.runtimeOptions.template).toBeNull();
+      expect(after?.runtimeOptions.runAsUser).toBe("1000:1000");
+      expect(after?.runtimeOptions.dataMountTarget).toBe("/home/dev");
+
+      // A failed redeploy of the same template recipe keeps the label.
+      await makeExecutor(tmp, store, ok.bridge).deployApp(
+        { template: "t3-code", slug: "t3" },
+        "agent",
+      );
+      await expect(
+        makeExecutor(tmp, store, failing.bridge).deployApp(
+          { template: "t3-code", slug: "t3", pidsLimit: 1024 },
+          "agent",
+        ),
+      ).rejects.toThrow(/simulated build failure/);
+      expect(store.getApp("t3")?.runtimeOptions.template).toBe("t3-code");
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
