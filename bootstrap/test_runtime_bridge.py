@@ -2484,6 +2484,20 @@ sys.exit(0)
             rb.is_release_newer("2.1.0", "v2.1.0", current_release_tag="v2.1.0")
         )
 
+        # Numbering restarted at 0.0.1: retired 2.0.0-alpha.N builds rank lower
+        self.assertEqual(rb.compare_versions("2.0.0-alpha.5", "v0.0.1"), -1)
+        self.assertEqual(rb.compare_versions("v0.0.1", "2.0.0-alpha.5"), 1)
+        self.assertEqual(rb.compare_versions("0.0.1", "v0.0.2"), -1)
+        self.assertTrue(rb.is_release_newer("2.0.0-alpha.5", "v0.0.1"))
+        self.assertTrue(
+            rb.is_release_newer(
+                "2.0.0-alpha.5", "v0.0.1", current_release_tag="v2.0.0-alpha.5"
+            )
+        )
+        self.assertFalse(rb.is_release_older("2.0.0-alpha.5", "v0.0.1"))
+        self.assertTrue(rb.is_release_older("0.0.1", "v2.0.0-alpha.5"))
+        self.assertFalse(rb.is_release_newer("0.0.1", "v2.0.0-alpha.5"))
+
         # Checksum parsing across GNU, BSD, and bare hash modes
         digest = "a" * 64
         self.assertEqual(
