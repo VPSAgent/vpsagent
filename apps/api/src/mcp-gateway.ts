@@ -386,7 +386,7 @@ const TOOL_ANNOTATIONS: Record<string, McpToolAnnotations> = {
     title: "Extend Preview Expiry",
     readOnlyHint: false,
     destructiveHint: false,
-    idempotentHint: true,
+    idempotentHint: false,
     openWorldHint: false,
   },
   delete_preview: {
@@ -399,7 +399,7 @@ const TOOL_ANNOTATIONS: Record<string, McpToolAnnotations> = {
   promote_preview: {
     title: "Promote Preview to Production",
     readOnlyHint: false,
-    destructiveHint: false,
+    destructiveHint: true,
     idempotentHint: false,
     openWorldHint: true,
   },
