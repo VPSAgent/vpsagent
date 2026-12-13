@@ -120,6 +120,9 @@ function createTestHarness() {
       hostOpsCalled += 1;
       return { ok: true, path: "/tmp/x", deletedType: "file" };
     },
+    async getVpsBootId() {
+      return `00000000-0000-4000-8000-${String(hostOpsCalled + 1).padStart(12, "0")}`;
+    },
     async restartVps() {
       hostOpsCalled += 1;
       return { scheduled: true, delaySeconds: 10 };
@@ -248,10 +251,13 @@ describe("Fix 2: read-only & app-locked scope boundaries", () => {
       expect((await h.executor.executeApprovedRequest(approvalId)).ok).toBe(true);
       await expect(h.executor.executeApprovedRequest(approvalId)).rejects.toThrow();
       expect(h.getHostOpsCalled()).toBe(1);
+      // Confirm recovery of the first restart before scheduling a second one.
+      await h.executor.restartRecovery.check();
       expect((await call("host-admin", true)).text).toContain("scheduled");
       expect(h.getHostOpsCalled()).toBe(2);
       expect(h.store.listAuditEvents().some(event => event.action === "restart_vps")).toBe(true);
     } finally {
+      h.executor.restartRecovery.stop();
       h.store.close();
       fs.rmSync(h.tmp, { recursive: true, force: true });
     }

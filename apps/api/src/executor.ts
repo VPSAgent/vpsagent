@@ -49,6 +49,8 @@ import {
 } from "@vpsagent/shared";
 import { listGithubReposForToken } from "./github.js";
 import type { NotificationService } from "./notifications.js";
+import { restartUnhealthyApp } from "./self-healing.js";
+import { RestartRecovery } from "./restart-recovery.js";
 
 const BASE_COMPANION_CREDENTIAL_KEYS = [
   "DATABASE_URL",
@@ -417,6 +419,7 @@ function raceWithGrace<T>(
 }
 
 export class AppExecutor {
+  readonly restartRecovery: RestartRecovery;
   private readonly store: RegistryStore;
   private readonly bridge: RuntimeBridge;
   private readonly appsRoot: string;
@@ -434,6 +437,7 @@ export class AppExecutor {
   private readonly pendingWebhookRebuilds = new Set<string>();
 
   constructor(options: AppExecutorOptions) {
+    this.restartRecovery = new RestartRecovery(options.store, options.bridge);
     this.store = options.store;
     this.bridge = options.bridge;
     this.appsRoot = options.appsRoot;
@@ -2734,6 +2738,13 @@ export class AppExecutor {
     });
   }
 
+  async healApp(slug: string): Promise<void> {
+    if (this.activeSlugs.has(slug)) return;
+    await this.withSlugLock(slug, () =>
+      restartUnhealthyApp(slug, this.store, this.bridge, this.notifier),
+    );
+  }
+
   async lifecycleApp(
     slugRaw: string,
     action: "start" | "stop" | "restart",
@@ -3309,10 +3320,7 @@ export class AppExecutor {
 
   async restartVps(rawInput: unknown, actor: Actor, actorTokenId?: string | null) {
     RestartVpsInputSchema.parse(rawInput);
-    if (!this.bridge.restartVps) {
-      throw new Error("Update the Runtime Bridge before restarting the VPS.");
-    }
-    const result = await this.bridge.restartVps();
+    const result = await this.restartRecovery.schedule();
     const summary = `VPS restart scheduled in ${result.delaySeconds} seconds. All apps, the dashboard and MCP will go offline temporarily.`;
     this.store.recordAudit({
       actor,

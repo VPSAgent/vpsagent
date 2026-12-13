@@ -6,6 +6,7 @@ export * from "./preview.js";
 export * from "./qr.js";
 export * from "./runtime-bridge.js";
 export * from "./safety.js";
+export * from "./self-healing.js";
 export * from "./store.js";
 export * from "./totp.js";
 export * from "./types.js";

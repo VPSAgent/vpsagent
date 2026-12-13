@@ -108,6 +108,7 @@ function startServerFromEnv(): void {
     isLocalListener: false,
   });
 
+  executor.restartRecovery.resume();
   if (process.env.VPSAGENT_ALERT_POLL_MS !== "0") {
     healthAlerter.start();
   }

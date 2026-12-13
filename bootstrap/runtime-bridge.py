@@ -259,7 +259,7 @@ BLOCKED_METADATA_HOSTS = frozenset(
     }
 )
 
-ALLOWED_LIFECYCLE_ACTIONS = frozenset({"start", "stop", "restart", "status"})
+ALLOWED_LIFECYCLE_ACTIONS = frozenset({"start", "stop", "restart", "restart_unhealthy", "status"})
 ALLOWED_TOP_LEVEL_COMPOSE_KEYS = frozenset({"services", "networks"})
 ALLOWED_SERVICE_KEYS = frozenset(
     {
@@ -5232,7 +5232,7 @@ class RuntimeService:
         action = payload.get("action")
         if not isinstance(action, str) or action not in ALLOWED_LIFECYCLE_ACTIONS:
             raise BridgeRequestError(
-                400, "Field 'action' must be one of: start, stop, restart, status."
+                400, "Field 'action' must be one of: start, stop, restart, restart_unhealthy, status."
             )
 
         with self._lock_for(slug):
@@ -5255,6 +5255,22 @@ class RuntimeService:
                 elif action == "restart":
                     self._clear_host_health(slug)
                     self._run_docker([*base, "restart"], timeout=90)
+                elif action == "restart_unhealthy":
+                    live = self.inspect_workload({"slug": slug}, _skip_caddy=True)
+                    primary = next((container for container in live["containers"]
+                                    if container["name"] == f"vpsagent-app-{slug}"), None)
+                    http = live.get("hostHttpHealth") or {}
+                    if (
+                        live["status"] != "error"
+                        or not primary
+                        or not primary["running"]
+                        or primary["state"] != "running"
+                        or primary["healthStatus"] == "starting"
+                        or (primary["healthStatus"] != "unhealthy" and http.get("status") != "unhealthy")
+                    ):
+                        raise BridgeRequestError(409, "App no longer needs a health restart.")
+                    self._clear_host_health(slug)
+                    self._run_docker([*base, "restart", "--no-deps", "app"], timeout=90)
 
                 status = self._compose_status(slug, project_dir, compose_path)
                 if action == "status":
@@ -12305,6 +12321,16 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                         "appsRoot": os.path.realpath(service.apps_root),
                     },
                 )
+                return
+            if self.path == "/v1/host/boot-id":
+                if not self._require_auth():
+                    return
+                try:
+                    with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as boot_file:
+                        boot_id = boot_file.read(64).strip()
+                    self._send_json(200, {"bootId": boot_id})
+                except OSError:
+                    self._send_json(503, {"error": "Cannot identify the current host boot."})
                 return
             if self.path == "/v1/host/stats":
                 if not self._require_auth():

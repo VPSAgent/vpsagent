@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { SelfHealingStore } from "./self-healing.js";
 import {
   type McpTokenRecord,
   type McpTokenScope,
@@ -350,6 +351,7 @@ function maskEnvValue(plaintext: string, isSecret: boolean): string {
  * Uses Node.js built-in `node:sqlite` with WAL mode and foreign keys enabled.
  */
 export class RegistryStore {
+  readonly selfHealing: SelfHealingStore;
   private readonly db: DatabaseSync;
   private readonly encryptionKey: Buffer | null;
   private readonly stmts = new Map<string, StatementSync>();
@@ -392,6 +394,7 @@ export class RegistryStore {
     this.db.exec("PRAGMA cache_size = -8000;");
     this.db.exec("PRAGMA mmap_size = 67108864;");
     this.migrate();
+    this.selfHealing = new SelfHealingStore(this.db);
   }
 
   private stmt(sql: string): StatementSync {
