@@ -130,7 +130,7 @@ Ask your agent to run `deploy_app({ "template": "t3-code", "slug": "t3" })`. VPS
 | **[2. Architecture & Security Model](docs/02-architecture-and-security.md)** | Zero-Root Safety Wall, Locked Apartment rules, 5 AI Visitor Pass scopes, AES-256-GCM secret encryption, and log redaction. |
 | **[3. Dashboard User Guide](docs/03-dashboard-guide.md)** | Walkthrough of the sidebar dashboard: Overview, Apps, Approvals, and Settings (AI access, alerts, backups, updates). |
 | **[4. Connecting Your AI Agent](docs/04-connecting-ai-agents.md)** | Creating Visitor Passes, copy-paste configs for Claude Code, Cursor, and Codex, and the AI deploy workflow. |
-| **[5. MCP Tools & Resources Reference](docs/05-mcp-reference.md)** | All **32 MCP tools** and **3 MCP resources** with parameters, defaults, and permission rules. |
+| **[5. MCP Tools & Resources Reference](docs/05-mcp-reference.md)** | MCP tools and **3 MCP resources** with parameters, defaults, and permission rules. |
 | **[6. Operations, Upgrades & API](docs/06-api-and-operations.md)** | One-click SHA-256 updates, backups, Tailscale troubleshooting, `.env` variables, and REST API endpoints. |
 
 ---

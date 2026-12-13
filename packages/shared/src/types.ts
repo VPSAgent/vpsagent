@@ -249,6 +249,7 @@ export const ApprovalActionTypeSchema = z.enum([
   "delete_file",
   "manage_service",
   "docker_cleanup",
+  "restart_vps",
 ]);
 export type ApprovalActionType = z.infer<typeof ApprovalActionTypeSchema>;
 

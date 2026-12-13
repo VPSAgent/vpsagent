@@ -8629,6 +8629,18 @@ class RuntimeService:
             "output": output,
         }
 
+    def restart_vps(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_host_admin("restart_vps")
+        if payload.keys() != {"confirm"} or payload["confirm"] is not True:
+            raise BridgeRequestError(400, "Confirm the VPS restart first.")
+        self._run_cmd(
+            ["systemd-run", "--unit=vpsagent-restart-vps", "--on-active=10s",
+             "--timer-property=AccuracySec=1s", self.systemctl_bin, "reboot"],
+            label="Schedule VPS restart",
+            timeout=5,
+        )
+        return {"scheduled": True, "delaySeconds": 10}
+
     def docker_cleanup(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._require_host_admin("docker_cleanup")
         prune_images = payload.get("pruneImages", True) is not False
@@ -12401,6 +12413,8 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, service.list_services(payload))
                 elif self.path == "/v1/host/services/manage":
                     self._send_json(200, service.manage_service(payload))
+                elif self.path == "/v1/host/restart":
+                    self._send_json(200, service.restart_vps(payload))
                 elif self.path == "/v1/host/docker/cleanup":
                     self._send_json(200, service.docker_cleanup(payload))
                 elif self.path == "/v1/host/tailscale/serve":
@@ -12752,7 +12766,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--enable-host-admin",
         action=argparse.BooleanOptionalAction,
         default=parse_bool_env(os.environ.get("VPSAGENT_ENABLE_HOST_ADMIN")),
-        help="Allow host-level administration endpoints (run_host_command, write_file, delete_file, manage_service mutations, docker_cleanup). Off by default.",
+        help="Allow host-level administration endpoints (run_host_command, write_file, delete_file, manage_service mutations, docker_cleanup, restart_vps). Off by default.",
     )
     parser.add_argument(
         "--status-deadline",

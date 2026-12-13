@@ -301,7 +301,7 @@ async function mcpPost(
 }
 
 describe("Host administration off by default (real Python Runtime Bridge + API + MCP)", () => {
-  it("keeps host admin OFF by default, refuses all 5 host-admin actions at both helper and gateway, blocks creating Full admin passes, keeps existing Full admin passes working for apps, and keeps read-only host tools working", async () => {
+  it("keeps host admin OFF by default, refuses host-admin actions, blocks creating Full admin passes, keeps existing Full admin passes working for apps, and keeps read-only host tools working", async () => {
     const h = await createHarness(false);
     try {
       // 1. Real helper /health reports hostAdminEnabled: false
@@ -408,7 +408,6 @@ describe("Host administration off by default (real Python Runtime Bridge + API +
       expect(infoPayload.visitorPass.canRunHostAdminActions).toBe(false);
       expect(infoPayload.visitorPass.hostAdminRequiresApproval).toBe(false);
 
-      // 6. Both ask-first and pre-existing host-admin get clear errors for all 5 host-admin tools and ZERO approvals are queued
       const hostToolCalls: Array<[string, Record<string, unknown>]> = [
         ["run_host_command", { command: "echo nope" }],
         [
@@ -421,6 +420,7 @@ describe("Host administration off by default (real Python Runtime Bridge + API +
         ["delete_file", { path: blogFile }],
         ["manage_service", { service: "nginx", action: "restart" }],
         ["docker_cleanup", { pruneImages: true }],
+        ["restart_vps", { confirm: true }],
       ];
       for (const rawTok of [askFirst.rawToken, existingHostAdmin.rawToken]) {
         for (const [tool, args] of hostToolCalls) {
@@ -492,6 +492,31 @@ describe("Host administration off by default (real Python Runtime Bridge + API +
       await h.close();
     }
   }, 30_000);
+
+  it("requires an owner session, matching origin and confirmation for dashboard restarts", async () => {
+    const h = await createHarness(true);
+    try {
+      let requests = 0;
+      h.bridge.restartVps = async () => {
+        requests++;
+        return { scheduled: true, delaySeconds: 10 };
+      };
+      const restart = (confirm: boolean, cookie = h.cookie, origin = "https://vps.example.com") =>
+        h.app.request("https://vps.example.com/api/system/restart", {
+          method: "POST",
+          headers: { cookie, origin, host: "vps.example.com", "x-forwarded-proto": "https", "content-type": "application/json" },
+          body: JSON.stringify({ confirm }),
+        });
+      expect((await restart(true, "")).status).toBe(401);
+      expect((await restart(true, h.cookie, "https://other.example.com")).status).toBe(403);
+      expect((await restart(false)).status).toBe(400);
+      expect(requests).toBe(0);
+      expect((await restart(true)).status).toBe(202);
+      expect(requests).toBe(1);
+    } finally {
+      await h.close();
+    }
+  });
 
   it("allows creating Full admin passes and running host-admin actions when --enable-host-admin is enabled on the bridge", async () => {
     const h = await createHarness(true);

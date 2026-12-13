@@ -1230,6 +1230,11 @@ export const api = {
   getSnippets: () => apiFetch<McpSnippets>("/api/mcp/snippets"),
   testMcpConnection: () =>
     apiFetch<McpConnectionTestResult>("/api/mcp/test", { method: "POST" }),
+  restartVps: () =>
+    apiFetch<{ scheduled: true; delaySeconds: number }>("/api/system/restart", {
+      method: "POST",
+      body: JSON.stringify({ confirm: true }),
+    }),
   getSystemUpdateStatus: () =>
     apiFetch<{ status: SystemUpdateStatus }>("/api/system/update/status"),
   checkSystemUpdate: () =>

@@ -762,6 +762,7 @@ export interface RuntimeBridge {
   manageHostService(
     input: RuntimeManageServiceInput,
   ): Promise<RuntimeManageServiceResult>;
+  restartVps?(): Promise<{ scheduled: true; delaySeconds: number }>;
   dockerCleanup(
     input?: RuntimeDockerCleanupInput,
   ): Promise<RuntimeDockerCleanupResult>;
@@ -1544,6 +1545,19 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       ...parsed,
       output: redactSecrets(parsed.output),
     };
+  }
+
+  async restartVps() {
+    const raw = await this.requestJson(
+      "POST",
+      "/v1/host/restart",
+      { confirm: true },
+      this.defaultTimeoutMs,
+    );
+    return z.object({
+      scheduled: z.literal(true),
+      delaySeconds: z.number().int().positive(),
+    }).parse(raw);
   }
 
   async dockerCleanup(

@@ -1,6 +1,6 @@
 # Complete MCP Tools & Resources Reference
 
-VPSAgent exposes **32 MCP tools** and **3 MCP resources** over Streamable HTTP at `POST /mcp`. Every tool respects your Visitor Pass scope (`read-only`, `approval-required`, `safe-auto-deploy`, `auto-approve`, `host-admin`) and optional `allowedSlugs` restriction.
+VPSAgent exposes MCP tools and **3 MCP resources** over Streamable HTTP at `POST /mcp`. Every tool respects your Visitor Pass scope (`read-only`, `approval-required`, `safe-auto-deploy`, `auto-approve`, `host-admin`) and optional `allowedSlugs` restriction.
 
 ---
 
@@ -37,7 +37,7 @@ All 16 tools below are available to **every** Visitor Pass scope, including `rea
 | `read_file` | Read a text file inside allowed directories on the VPS host (`.env`, private keys, and DB files are blocked; embedded secrets are redacted; same app-lock and scope directory rules as `list_files`, enforced with `realpath` symlink checks). | `path: string` *(required)*, `startLine?: integer` (default `1`), `endLine?: integer`, `maxBytes?: integer` (`256..131072`, default `65536`) |
 | `list_services` | List systemd background services on the VPS host (blocked for app-locked passes). | `filter?: string`, `state?: "all" \| "running" \| "failed"` (default `"all"`), `limit?: integer` (`1..300`, default `100`) |
 
-*(Note: There are 16 read-only tools above; 16 mutating tools follow below — 32 tools total.)*
+
 
 ---
 
@@ -93,9 +93,9 @@ You may still set `name`, `gitBranch`, `cpuLimit`, `memoryLimitMb`, `pidsLimit`,
 
 ---
 
-## 4. Host Administration Tools (5 Tools)
+## 4. Host Administration Tools (6 Tools)
 
-These tools operate directly on the VPS host. **Host administration is OFF by default** in the host Runtime Bridge (`VPSAGENT_ENABLE_HOST_ADMIN=false`), so all five mutating host actions below — including `docker_cleanup` and any `manage_service` action other than `"status"` — are **refused with a clear error** (never queued for approval) until the owner turns host administration on from the server itself over SSH (`sudo python3 /var/lib/vpsagent/runtime-bridge.py --set-host-admin on && sudo systemctl restart vpsagent-runtime`, or `install.sh --enable-host-admin`). Read-only host inspection (`list_files`, `read_file`, `list_services`, and `manage_service` with `action: "status"`) keeps working when host administration is off.
+These tools operate directly on the VPS host. **Host administration is OFF by default** in the host Runtime Bridge (`VPSAGENT_ENABLE_HOST_ADMIN=false`), so all six mutating host actions below — including `docker_cleanup` and any `manage_service` action other than `"status"` — are **refused with a clear error** (never queued for approval) until the owner turns host administration on from the server itself over SSH (`sudo python3 /var/lib/vpsagent/runtime-bridge.py --set-host-admin on && sudo systemctl restart vpsagent-runtime`, or `install.sh --enable-host-admin`). Read-only host inspection (`list_files`, `read_file`, `list_services`, and `manage_service` with `action: "status"`) keeps working when host administration is off.
 
 When host administration is **enabled** on the server, these tools are still **always blocked for app-locked passes** (`allowedSlugs` non-empty) regardless of scope, blocked for `read-only`, **require human approval** for `approval-required`, `safe-auto-deploy`, and `auto-approve`, and run immediately **only** with an unlocked `host-admin` Visitor Pass.
 
@@ -105,4 +105,5 @@ When host administration is **enabled** on the server, these tools are still **a
 | `write_file` | Create, overwrite, or append to a text file on the host (blocked while host admin is off; up to 256 KB; secret files blocked). | `path: string` *(required)*, `content: string` *(required)*, `append?: boolean` (default `false`), `createDirs?: boolean` (default `false`) |
 | `delete_file` | Delete a file or directory on the host (blocked while host admin is off; critical system directories and secret files protected). | `path: string` *(required)*, `recursive?: boolean` (default `false`) |
 | `manage_service` | Control a systemd service on the host (`action: "status"` stays available while host admin is off; all other actions require host admin to be enabled; `stop`/`disable` on critical services like `ssh`, `docker`, `tailscaled`, `ufw`, and `vpsagent-runtime` are always blocked). | `service: string` *(required)*, `action: "start" \| "stop" \| "restart" \| "reload" \| "enable" \| "disable" \| "status"` *(required)* |
+| `restart_vps` | Schedule a full VPS reboot in 10 seconds. All apps, the dashboard and MCP disconnect temporarily. Confirm with the owner first. A scheduled response does not mean the VPS is back online. Do not retry on disconnect. The dashboard equivalent is **Settings → General → Restart VPS**. | `confirm: true` *(required)* |
 | `docker_cleanup` | Prune stopped containers and unused Docker images, build cache, or volumes (blocked while host admin is off). | `pruneImages?: boolean` (default `true`), `pruneBuildCache?: boolean` (default `true`), `pruneVolumes?: boolean` (default `false`) |

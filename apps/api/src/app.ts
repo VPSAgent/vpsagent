@@ -3303,6 +3303,24 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     }
   });
 
+  app.post("/api/system/restart", async (c) => {
+    const csrfBlocked = assertSameOriginPost(c);
+    if (csrfBlocked) return csrfBlocked;
+    try {
+      if (!(await isHostAdminEnabled(bridge))) {
+        return c.json({ error: buildHostAdminDisabledError("restart_vps") }, 403);
+      }
+      const body = await c.req.json().catch(() => null);
+      return c.json(await executor.restartVps(body, "user"), 202);
+    } catch (err) {
+      if (err instanceof RuntimeBridgeError && err.statusCode === 404) {
+        return c.json({ error: "Update the Runtime Bridge before restarting the VPS." }, 501);
+      }
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
   app.post("/api/system/update/apply", async (c) => {
     const csrfBlocked = assertSameOriginPost(c);
     if (csrfBlocked) {

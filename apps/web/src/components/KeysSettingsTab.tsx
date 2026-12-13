@@ -236,6 +236,23 @@ export function KeysSettingsTab({
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [restartState, setRestartState] = useState<"idle" | "sending" | "scheduled">("idle");
+
+  async function handleRestartVps() {
+    if (!hostAdminEnabled || restartState !== "idle") return;
+    if (!window.confirm(
+      `Restart ${hostname || "the entire VPS"} in 10 seconds? All apps, the dashboard and MCP will disconnect. Running jobs may be interrupted.`,
+    )) return;
+    setError(null);
+    setRestartState("sending");
+    try {
+      await api.restartVps();
+      setRestartState("scheduled");
+    } catch (err) {
+      setRestartState("idle");
+      setError(err instanceof Error ? err.message : "Could not confirm the restart. Check server status before trying again.");
+    }
+  }
   const [notice, setNotice] = useState<string | null>(null);
   const [updateStatus, setUpdateStatus] = useState<SystemUpdateStatus | null>(
     initialUpdateStatus,
@@ -1090,6 +1107,33 @@ export function KeysSettingsTab({
               </fieldset>
             </section>
           )}
+          {effectivePane === "general" && (
+            <section className="surface-panel flex flex-wrap items-center justify-between gap-4 p-5 sm:p-6">
+              <div className="min-w-0 flex-auto sm:basis-72">
+                <h2 className="text-[17px] font-semibold tracking-[-0.025em] text-fg">
+                  Restart server
+                </h2>
+                <p className="mt-1 text-[13px] text-muted" role="status">
+                  {restartState === "scheduled"
+                    ? "Restart scheduled. Wait for the server to come back online, then refresh this page."
+                    : "The entire VPS will restart. All apps, the dashboard and MCP will be offline temporarily."}
+                </p>
+                {!hostAdminEnabled && (
+                  <p className="mt-2 text-[13px] text-muted">
+                    Host administration is off. See Settings → AI access for setup instructions.
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                className="btn-press rounded-lg border border-bad-line px-3.5 py-2 text-sm font-medium text-bad enabled:cursor-pointer enabled:hover:bg-bad-soft disabled:opacity-50"
+                disabled={!hostAdminEnabled || restartState !== "idle"}
+                onClick={() => void handleRestartVps()}
+              >
+                {restartState === "sending" ? "Scheduling…" : restartState === "scheduled" ? "Restart scheduled" : "Restart VPS"}
+              </button>
+            </section>
+          )}
           {effectivePane === "access" && (
             <>
             {/* MCP Gateway Hero Card */}
@@ -1571,7 +1615,7 @@ export function KeysSettingsTab({
                         Full admin (root)
                       </strong>{" "}
                       keys and server-wide host actions (shell commands, writing
-                      or deleting host files, changing system services, and
+                      or deleting host files, restarting the VPS, changing system services, and
                       Docker clean-up) are blocked. To turn host administration
                       on, connect to your server over SSH and run:
                     </p>
