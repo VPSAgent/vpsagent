@@ -24,12 +24,14 @@ import type { TabId } from "../App";
 import {
   ApiHttpError,
   api,
+  isMcpTokenActive,
   type AppRecord,
   type GitCredentialRecord,
   type McpConnectionTestResult,
   type McpSnippets,
   type McpTokenRecord,
   type McpTokenScope,
+  type McpTokenTtlHours,
   type NotificationChannel,
   type NotificationSettings,
   type RestartStatus,
@@ -50,6 +52,7 @@ interface KeysSettingsTabProps {
   hostname?: string;
   pendingApprovals?: number;
   tokens: McpTokenRecord[];
+  serverTimeOffsetMs?: number;
   hostAdminEnabled?: boolean;
   apps: AppRecord[];
   gitCredentials: GitCredentialRecord[];
@@ -189,6 +192,7 @@ export function KeysSettingsTab({
   mode = "settings",
   hostname,
   tokens,
+  serverTimeOffsetMs = 0,
   hostAdminEnabled = false,
   apps,
   gitCredentials,
@@ -207,6 +211,7 @@ export function KeysSettingsTab({
 }: KeysSettingsTabProps) {
   const [name, setName] = useState("");
   const [scope, setScope] = useState<McpTokenScope>("safe-auto-deploy");
+  const [ttlHours, setTtlHours] = useState<McpTokenTtlHours>(null);
 
   useEffect(() => {
     if (!hostAdminEnabled && scope === "host-admin") {
@@ -218,6 +223,7 @@ export function KeysSettingsTab({
   const [customSlugsText, setCustomSlugsText] = useState("");
   const [newCreatedToken, setNewCreatedToken] = useState<{
     id: string;
+    expiresAt: string | null;
     rawToken: string;
   } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -777,8 +783,8 @@ export function KeysSettingsTab({
         );
         return;
       }
-      const res = await api.createToken(name.trim(), scope, allowedSlugs);
-      setNewCreatedToken({ id: res.token.id, rawToken: res.rawToken });
+      const res = await api.createToken(name.trim(), scope, allowedSlugs, ttlHours);
+      setNewCreatedToken({ id: res.token.id, expiresAt: res.token.expiresAt, rawToken: res.rawToken });
       setName("");
       setRestrictApps(false);
       setSelectedSlugs([]);
@@ -801,6 +807,9 @@ export function KeysSettingsTab({
       setNotice("Access key revoked.");
       await onRefresh();
     } catch (err) {
+      if (err instanceof ApiHttpError && err.status === 404) {
+        await onRefresh();
+      }
       setError(err instanceof Error ? err.message : "Could not revoke pass.");
     }
   };
@@ -1081,7 +1090,9 @@ export function KeysSettingsTab({
     }
   };
 
-  const newRawToken = newCreatedToken?.rawToken ?? null;
+  const newRawToken = newCreatedToken?.expiresAt && Date.parse(newCreatedToken.expiresAt) <= Date.now()
+    ? null
+    : newCreatedToken?.rawToken ?? null;
   const selectedSnippetEndpoint =
     endpointSource === "tailscale" && snippets?.tailscale?.httpsReady
       ? snippets.tailscale
@@ -1300,10 +1311,26 @@ export function KeysSettingsTab({
                       )
                     : null;
                 const steps = [
-                  { label: "Restart requested", done: true, active: false },
-                  { label: "Server went offline", done: wentOffline, active: isActive && !wentOffline },
-                  { label: "Server is back online", done: bootConfirmed, active: isActive && wentOffline && !bootConfirmed },
-                  { label: "VPSAgent reconnected", done: bootConfirmed, active: false },
+                  {
+                    label: "Restart requested",
+                    done: true,
+                    active: false,
+                  },
+                  {
+                    label: "Server went offline",
+                    done: wentOffline,
+                    active: isActive && !wentOffline,
+                  },
+                  {
+                    label: "Server is back online",
+                    done: bootConfirmed,
+                    active: isActive && wentOffline && !bootConfirmed,
+                  },
+                  {
+                    label: "VPSAgent reconnected",
+                    done: bootConfirmed,
+                    active: false,
+                  },
                   {
                     label:
                       totalApps === 0
@@ -1735,14 +1762,14 @@ export function KeysSettingsTab({
 
               {tokens.length === 0 ? (
                 <p className="p-6 text-sm text-muted">
-                  No access keys yet. Create one above to connect your AI
+                  No access keys yet. Create one below to connect your AI
                   coding assistant.
                 </p>
               ) : (
                 <div className="divide-y divide-line">
                   {tokens.map((tok) => {
                     const info = SCOPE_LABELS[tok.scope];
-                    const isRevoked = Boolean(tok.revokedAt);
+                    const active = isMcpTokenActive(tok, serverTimeOffsetMs);
                     return (
                       <div
                         key={tok.id}
@@ -1751,8 +1778,8 @@ export function KeysSettingsTab({
                         <div className="space-y-1 min-w-0">
                           <div className="flex flex-wrap items-center gap-2.5">
                             <span
-                              className={`text-sm font-medium ${
-                                isRevoked
+                              className={`text-sm font-medium break-all ${
+                                !active
                                   ? "line-through text-subtle"
                                   : "text-fg"
                               }`}
@@ -1770,15 +1797,15 @@ export function KeysSettingsTab({
                                 {tok.allowedSlugs.join(", ")}
                               </span>
                             )}
-                            {!isRevoked &&
+                            {active &&
                               tok.scope === "host-admin" &&
                               !hostAdminEnabled && (
                                 <span className="text-xs text-warn">
                                   App actions only (host admin is off)
                                 </span>
                               )}
-                            {isRevoked && (
-                              <span className="text-xs text-bad">Turned off</span>
+                            {!active && (
+                              <span className="text-xs text-bad">{tok.revokedAt ? "Turned off" : "Expired"}</span>
                             )}
                           </div>
                           <p className="text-xs font-mono text-subtle tabular-nums">
@@ -1787,8 +1814,15 @@ export function KeysSettingsTab({
                               ? `Last used ${new Date(tok.lastUsedAt).toLocaleString()}`
                               : "Never used yet"}
                           </p>
+                          {!tok.revokedAt && (
+                            <p className="text-xs text-muted tabular-nums">
+                              {tok.expiresAt
+                                ? `${active ? "Expires" : "Expired"} ${new Date(tok.expiresAt).toLocaleString()}`
+                                : "Never expires"}
+                            </p>
+                          )}
                         </div>
-                        {!isRevoked && (
+                        {active && (
                           <button
                             type="button"
                             onClick={() => handleRevoke(tok.id)}
@@ -1825,7 +1859,24 @@ export function KeysSettingsTab({
                       className="field-input w-full rounded-lg px-3.5 py-2 text-sm"
                     />
                   </div>
-                  <div>
+                  <label className="block">
+                    <span className="block text-xs font-medium text-muted mb-1.5">
+                      Expires after
+                    </span>
+                    <select
+                      value={ttlHours ?? ""}
+                      onChange={(event) => setTtlHours(
+                        event.target.value ? Number(event.target.value) as McpTokenTtlHours : null,
+                      )}
+                      className="field-input w-full rounded-lg px-3.5 py-2 text-sm"
+                    >
+                      <option value="">Never</option>
+                      <option value="1">1 hour</option>
+                      <option value="24">1 day</option>
+                      <option value="168">1 week</option>
+                    </select>
+                  </label>
+                  <div className="md:col-span-2 min-w-0">
                     <label className="block text-xs font-medium text-muted mb-1.5">
                       Permission level
                     </label>
@@ -1954,6 +2005,11 @@ export function KeysSettingsTab({
                 <div className="rounded-xl border border-line bg-surface-2 p-4 space-y-2">
                   <p className="text-xs font-medium text-ok">
                     Copy this key now. For your safety it will never be shown again:
+                  </p>
+                  <p className="text-xs text-muted">
+                    {newCreatedToken?.expiresAt
+                      ? `Expires ${new Date(newCreatedToken.expiresAt).toLocaleString()}. Pending requests will be cancelled then.`
+                      : "This key stays active until you turn it off."}
                   </p>
                   <div className="flex items-center gap-2">
                     <code className="surface-well flex-1 overflow-x-auto rounded-lg px-3 py-2 text-xs font-mono text-fg">

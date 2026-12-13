@@ -2904,7 +2904,11 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   // Tab 4 — AI Keys & Settings (creating raw keys requires HTTPS or genuine local loopback)
   app.get("/api/mcp/tokens", async (c) => {
     const hostAdminEnabled = await isHostAdminEnabled(bridge);
-    return c.json({ tokens: store.listMcpTokens(), hostAdminEnabled });
+    return c.json({
+      tokens: store.listMcpTokens(),
+      hostAdminEnabled,
+      serverNow: new Date().toISOString(),
+    });
   });
 
   app.post("/api/mcp/tokens", async (c) => {
@@ -2931,7 +2935,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         actor: "user",
         actorTokenId: record.id,
         action: "mcp.token_created",
-        summary: `Created ${record.scope} AI pass "${record.name}" (${record.tokenPrefix}...)`,
+        summary: `Created ${record.scope} AI pass "${record.name}" (${record.tokenPrefix}...)${record.expiresAt ? `, expires ${record.expiresAt}` : ""}`,
         riskLevel:
           record.scope === "host-admin" || record.scope === "auto-approve"
             ? "high"
@@ -2948,7 +2952,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     const id = c.req.param("id");
     const revoked = store.revokeMcpToken(id);
     if (!revoked) {
-      return c.json({ error: "Token not found or already revoked." }, 404);
+      return c.json({ error: "Token not found, expired or already revoked." }, 404);
     }
     store.recordAudit({
       actor: "user",

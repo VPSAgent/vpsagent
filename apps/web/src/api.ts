@@ -1,3 +1,11 @@
+import {
+  computeServerTimeOffsetMs,
+  isMcpTokenActive,
+  msUntilNextTokenExpiry,
+} from "./token-expiry";
+
+export { computeServerTimeOffsetMs, isMcpTokenActive, msUntilNextTokenExpiry };
+
 export interface SetupState {
   claimed: boolean;
   domain: string | null;
@@ -445,6 +453,8 @@ export interface AuditEvent {
   createdAt: string;
 }
 
+export type McpTokenTtlHours = 1 | 24 | 168 | null;
+
 export interface McpTokenRecord {
   id: string;
   name: string;
@@ -452,6 +462,7 @@ export interface McpTokenRecord {
   allowedSlugs: string[];
   tokenPrefix: string;
   createdAt: string;
+  expiresAt: string | null;
   lastUsedAt: string | null;
   revokedAt: string | null;
 }
@@ -1256,17 +1267,20 @@ export const api = {
     ),
 
   listTokens: () =>
-    apiFetch<{ tokens: McpTokenRecord[]; hostAdminEnabled?: boolean }>(
-      "/api/mcp/tokens",
-    ),
+    apiFetch<{
+      tokens: McpTokenRecord[];
+      hostAdminEnabled?: boolean;
+      serverNow?: string;
+    }>("/api/mcp/tokens"),
   createToken: (
     name: string,
     scope: McpTokenScope,
     allowedSlugs: string[] = [],
+    ttlHours: McpTokenTtlHours = null,
   ) =>
     apiFetch<{ token: McpTokenRecord; rawToken: string }>("/api/mcp/tokens", {
       method: "POST",
-      body: JSON.stringify({ name, scope, allowedSlugs }),
+      body: JSON.stringify({ name, scope, allowedSlugs, ttlHours }),
     }),
   revokeToken: (id: string) =>
     apiFetch<{ ok: true }>(`/api/mcp/tokens/${encodeURIComponent(id)}`, {

@@ -4,6 +4,7 @@ import path from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { SelfHealingStore } from "./self-healing.js";
 import {
+  type CreateMcpTokenInput,
   type McpTokenRecord,
   type McpTokenScope,
   McpTokenRecordSchema,
@@ -158,6 +159,7 @@ interface ApprovalRow {
   payload_json: string;
   requested_by: string;
   token_id: string | null;
+  token_expires_at?: string | null;
   token_scope: McpTokenScope;
   status: ApprovalStatus;
   risk_level: RiskLevel;
@@ -189,6 +191,7 @@ interface McpTokenRow {
   token_hash: string;
   token_prefix: string;
   created_at: string;
+  expires_at: string | null;
   last_used_at: string | null;
   revoked_at: string | null;
 }
@@ -202,9 +205,11 @@ export interface RegistryStoreOptions {
 
 /** Thrown when someone tries to decide an approval that already auto-expired. */
 export class ApprovalExpiredError extends Error {
-  constructor(readonly approvalId: string) {
+  constructor(readonly approvalId: string, passExpired = false) {
     super(
-      `Approval "${approvalId}" expired before a decision was made. Ask the agent to request it again.`,
+      passExpired
+        ? `Approval "${approvalId}" was cancelled because its AI pass expired.`
+        : `Approval "${approvalId}" expired before a decision was made. Ask the agent to request it again.`,
     );
     this.name = "ApprovalExpiredError";
   }
@@ -275,6 +280,10 @@ export const APPROVAL_EXPIRED_NOTE =
   "Expired automatically: no decision was made in time. Ask the agent to request it again.";
 export const APPROVAL_TOKEN_REVOKED_NOTE =
   "Cancelled: AI pass was revoked.";
+const APPROVAL_TOKEN_EXPIRED_NOTE = "Cancelled: AI pass expired.";
+const APPROVAL_SELECT = `SELECT a.*, t.expires_at AS token_expires_at
+  FROM approval_requests a LEFT JOIN mcp_tokens t ON t.id = a.token_id`;
+const ACTIVE_TOKEN_SQL = "revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)";
 
 const DEFAULT_SETUP_STATE: SetupState = {
   claimed: false,
@@ -546,6 +555,7 @@ export class RegistryStore {
         token_hash TEXT NOT NULL UNIQUE,
         token_prefix TEXT NOT NULL,
         created_at TEXT NOT NULL,
+        expires_at TEXT,
         last_used_at TEXT,
         revoked_at TEXT
       );
@@ -631,6 +641,7 @@ export class RegistryStore {
       "TEXT NOT NULL DEFAULT '[]'",
     );
     this.migrateScopeCheckConstraints();
+    this.ensureColumn("mcp_tokens", "expires_at", "TEXT");
     this.ensureColumn(
       "approval_requests",
       "execution_payload_sha256",
@@ -2086,7 +2097,7 @@ export class RegistryStore {
   peekApprovalExecutionPayload(
     id: string,
   ): { payload: Record<string, unknown>; sha256: string } | null {
-    this.expireStaleApprovalsThrottled();
+    this.expireStaleApprovals();
     const meta = this.stmt(
       "SELECT status, execution_payload_sha256 FROM approval_requests WHERE id = ?",
     ).get(id) as
@@ -2147,7 +2158,7 @@ export class RegistryStore {
   }
 
   /**
-   * ~1s monotonic throttle for read-only expiry checks (list/count/peek paths).
+   * ~1s monotonic throttle for read-only expiry checks (list/count paths).
    * `decideApproval` / `consumeApprovalExecutionPayload` (via `getApproval`)
    * and direct `expireStaleApprovals` calls always run the full unthrottled
    * check so the 24h TTL is strictly enforced on every decision.
@@ -2164,13 +2175,15 @@ export class RegistryStore {
   /** Rejects pending approvals older than the TTL so stale requests can never be approved and run. */
   expireStaleApprovals(now: Date = new Date()): number {
     const cutoff = new Date(now.getTime() - this.approvalTtlMs).toISOString();
+    const decidedAt = now.toISOString();
     const stale = this.stmt(
-      "SELECT id FROM approval_requests WHERE status = 'pending' AND created_at <= ?",
-    ).all(cutoff) as Array<{ id: string }>;
+      `SELECT a.id, t.expires_at FROM approval_requests a
+       LEFT JOIN mcp_tokens t ON t.id = a.token_id
+       WHERE a.status = 'pending' AND (a.created_at <= ? OR t.expires_at <= ?)`,
+    ).all(cutoff, decidedAt) as Array<{ id: string; expires_at: string | null }>;
     if (stale.length === 0) {
       return 0;
     }
-    const decidedAt = now.toISOString();
     const expire = this.stmt(
       `UPDATE approval_requests
        SET status = 'rejected', decided_by = 'system', decision_note = ?, decided_at = ?
@@ -2179,8 +2192,11 @@ export class RegistryStore {
     const dropPayload = this.stmt(
       "DELETE FROM approval_execution_payloads WHERE approval_id = ?",
     );
-    for (const { id } of stale) {
-      expire.run(APPROVAL_EXPIRED_NOTE, decidedAt, id);
+    for (const { id, expires_at } of stale) {
+      const note = expires_at && expires_at <= decidedAt
+        ? APPROVAL_TOKEN_EXPIRED_NOTE
+        : APPROVAL_EXPIRED_NOTE;
+      if (!expire.run(note, decidedAt, id).changes) continue;
       dropPayload.run(id);
       if (this.approvalListeners.has(id)) {
         const row = this.stmt(
@@ -2202,7 +2218,7 @@ export class RegistryStore {
 
   getApproval(id: string): ApprovalRequest | null {
     this.expireStaleApprovals();
-    const row = this.stmt("SELECT * FROM approval_requests WHERE id = ?").get(
+    const row = this.stmt(`${APPROVAL_SELECT} WHERE a.id = ?`).get(
       id,
     ) as ApprovalRow | undefined;
     return row ? this.mapApprovalRow(row) : null;
@@ -2216,10 +2232,10 @@ export class RegistryStore {
     this.expireStaleApprovalsThrottled();
     const rows = options?.status
       ? (this.stmt(
-          "SELECT * FROM approval_requests WHERE status = ? ORDER BY created_at DESC LIMIT ?",
+          `${APPROVAL_SELECT} WHERE a.status = ? ORDER BY a.created_at DESC LIMIT ?`,
         ).all(options.status, limit) as unknown as ApprovalRow[])
       : (this.stmt(
-          "SELECT * FROM approval_requests ORDER BY created_at DESC LIMIT ?",
+          `${APPROVAL_SELECT} ORDER BY a.created_at DESC LIMIT ?`,
         ).all(limit) as unknown as ApprovalRow[]);
     return rows.map((row) => this.mapApprovalRow(row));
   }
@@ -2242,9 +2258,10 @@ export class RegistryStore {
     }
     if (
       existing.status === "rejected" &&
-      existing.decisionNote === APPROVAL_EXPIRED_NOTE
+      (existing.decisionNote === APPROVAL_EXPIRED_NOTE ||
+        existing.decisionNote === APPROVAL_TOKEN_EXPIRED_NOTE)
     ) {
-      throw new ApprovalExpiredError(id);
+      throw new ApprovalExpiredError(id, existing.decisionNote === APPROVAL_TOKEN_EXPIRED_NOTE);
     }
     if (
       existing.status === "rejected" &&
@@ -2316,6 +2333,13 @@ export class RegistryStore {
       this.db
         .prepare("DELETE FROM approval_execution_payloads WHERE approval_id = ?")
         .run(id);
+      const token = this.stmt(
+        "SELECT expires_at FROM mcp_tokens WHERE id = ? AND revoked_at IS NULL",
+      ).get(existing.tokenId) as { expires_at: string | null } | undefined;
+      if (token?.expires_at && token.expires_at <= new Date().toISOString()) {
+        this.completeApprovalExecution(id, "failed", APPROVAL_TOKEN_EXPIRED_NOTE);
+        throw new ApprovalExpiredError(id, true);
+      }
       this.completeApprovalExecution(id, "failed", APPROVAL_TOKEN_REVOKED_NOTE);
       throw new ApprovalTokenRevokedError(id);
     }
@@ -2375,7 +2399,10 @@ export class RegistryStore {
       expiresAt:
         row.status === "pending"
           ? new Date(
-              new Date(row.created_at).getTime() + this.approvalTtlMs,
+              Math.min(
+                Date.parse(row.created_at) + this.approvalTtlMs,
+                row.token_expires_at ? Date.parse(row.token_expires_at) : Infinity,
+              ),
             ).toISOString()
           : null,
     };
@@ -2515,22 +2542,22 @@ export class RegistryStore {
   // Scoped MCP Tokens
   // ---------------------------------------------------------------------------
 
-  createMcpToken(input: {
-    name: string;
-    scope: McpTokenScope;
-    allowedSlugs?: string[];
-  }): { record: McpTokenRecord; rawToken: string } {
+  createMcpToken(input: CreateMcpTokenInput): { record: McpTokenRecord; rawToken: string } {
     const id = `mcp_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const { rawToken, tokenHash, tokenPrefix } = generateMcpToken();
-    const now = new Date().toISOString();
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const expiresAt = input.ttlHours == null
+      ? null
+      : new Date(nowMs + input.ttlHours * 3_600_000).toISOString();
     const allowedSlugs = Array.from(
       new Set((input.allowedSlugs ?? []).map((s) => validateAppSlug(s))),
     );
 
     this.db
       .prepare(
-        `INSERT INTO mcp_tokens (id, name, scope, allowed_slugs_json, token_hash, token_prefix, created_at, last_used_at, revoked_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+        `INSERT INTO mcp_tokens (id, name, scope, allowed_slugs_json, token_hash, token_prefix, created_at, expires_at, last_used_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
       )
       .run(
         id,
@@ -2540,6 +2567,7 @@ export class RegistryStore {
         tokenHash,
         tokenPrefix,
         now,
+        expiresAt,
       );
 
     const record = McpTokenRecordSchema.parse({
@@ -2549,6 +2577,7 @@ export class RegistryStore {
       allowedSlugs,
       tokenPrefix,
       createdAt: now,
+      expiresAt,
       lastUsedAt: null,
       revokedAt: null,
     });
@@ -2558,8 +2587,8 @@ export class RegistryStore {
 
   countActiveMcpTokens(): number {
     const row = this.stmt(
-      "SELECT COUNT(*) AS cnt FROM mcp_tokens WHERE revoked_at IS NULL",
-    ).get() as { cnt: number };
+      `SELECT COUNT(*) AS cnt FROM mcp_tokens WHERE ${ACTIVE_TOKEN_SQL}`,
+    ).get(new Date().toISOString()) as { cnt: number };
     return Number(row.cnt);
   }
 
@@ -2576,6 +2605,7 @@ export class RegistryStore {
         : [],
       tokenPrefix: row.token_prefix,
       createdAt: row.created_at,
+      expiresAt: row.expires_at,
       lastUsedAt: row.last_used_at,
       revokedAt: row.revoked_at,
     }));
@@ -2583,17 +2613,18 @@ export class RegistryStore {
 
   verifyMcpToken(rawToken: string): McpTokenRecord | null {
     const hash = hashMcpToken(rawToken);
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
     const row = this.stmt(
-      "SELECT * FROM mcp_tokens WHERE token_hash = ? AND revoked_at IS NULL",
-    ).get(hash) as McpTokenRow | undefined;
+      `SELECT * FROM mcp_tokens WHERE token_hash = ? AND ${ACTIVE_TOKEN_SQL}`,
+    ).get(hash, now) as McpTokenRow | undefined;
     if (!row) {
       return null;
     }
-    const nowMs = Date.now();
     const prevMs = row.last_used_at ? Date.parse(row.last_used_at) : Number.NaN;
     let lastUsedAt = row.last_used_at;
     if (!lastUsedAt || !Number.isFinite(prevMs) || nowMs - prevMs >= 30_000) {
-      lastUsedAt = new Date(nowMs).toISOString();
+      lastUsedAt = now;
       this.stmt("UPDATE mcp_tokens SET last_used_at = ? WHERE id = ?").run(
         lastUsedAt,
         row.id,
@@ -2609,23 +2640,23 @@ export class RegistryStore {
         : [],
       tokenPrefix: row.token_prefix,
       createdAt: row.created_at,
+      expiresAt: row.expires_at,
       lastUsedAt,
       revokedAt: row.revoked_at,
     };
   }
 
   isMcpTokenActive(id: string): boolean {
-    const row = this.stmt(
-      "SELECT revoked_at FROM mcp_tokens WHERE id = ?",
-    ).get(id) as { revoked_at: string | null } | undefined;
-    return Boolean(row && row.revoked_at === null);
+    return Boolean(this.stmt(
+      `SELECT 1 FROM mcp_tokens WHERE id = ? AND ${ACTIVE_TOKEN_SQL}`,
+    ).get(id, new Date().toISOString()));
   }
 
   revokeMcpToken(id: string): boolean {
     const now = new Date().toISOString();
     const res = this.stmt(
-      "UPDATE mcp_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
-    ).run(now, id);
+      `UPDATE mcp_tokens SET revoked_at = ? WHERE id = ? AND ${ACTIVE_TOKEN_SQL}`,
+    ).run(now, id, now);
     if (Number(res.changes) === 0) {
       return false;
     }

@@ -1,6 +1,9 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
+  computeServerTimeOffsetMs,
+  isMcpTokenActive,
+  msUntilNextTokenExpiry,
   type AppRecord,
   type ApprovalRequest,
   type AuditEvent,
@@ -211,6 +214,7 @@ export function App() {
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [tokens, setTokens] = useState<McpTokenRecord[]>([]);
+  const [tokenServerOffsetMs, setTokenServerOffsetMs] = useState(0);
   const [hostAdminEnabled, setHostAdminEnabled] = useState(false);
   const [gitCredentials, setGitCredentials] = useState<GitCredentialRecord[]>([]);
   const [snippets, setSnippets] = useState<McpSnippets | null>(null);
@@ -375,13 +379,17 @@ export function App() {
         api.getSnippets(),
         api.listGitCredentials(),
       ]);
+      const offsetMs = computeServerTimeOffsetMs(toks.serverNow);
+      setTokenServerOffsetMs(offsetMs);
       setSession(sess);
       setOverview((prev) =>
         prev
           ? {
               ...prev,
               setup: sess.setup,
-              activeMcpTokens: toks.tokens.filter((t) => !t.revokedAt).length,
+              activeMcpTokens: toks.tokens.filter((t) =>
+                isMcpTokenActive(t, offsetMs),
+              ).length,
             }
           : prev,
       );
@@ -492,8 +500,20 @@ export function App() {
         : Promise.resolve(null);
       void Promise.all([api.listTokens(), api.getSnippets(), gitCredsPromise])
         .then(([toks, snips, gitCreds]) => {
+          const offsetMs = computeServerTimeOffsetMs(toks.serverNow);
+          setTokenServerOffsetMs(offsetMs);
           setTokens(toks.tokens);
           setHostAdminEnabled(toks.hostAdminEnabled === true);
+          setOverview((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  activeMcpTokens: toks.tokens.filter((t) =>
+                    isMcpTokenActive(t, offsetMs),
+                  ).length,
+                }
+              : prev,
+          );
           setSnippets(snips);
           if (gitCreds) setGitCredentials(gitCreds.credentials);
         })
@@ -753,7 +773,32 @@ export function App() {
   }, [tab, refreshOverview, refreshAuditOnly, refreshApprovals, refreshSettings]);
 
   const pendingCount = overview?.pendingApprovals ?? 0;
-  const activeKeyCount = overview?.activeMcpTokens ?? tokens.filter((t) => !t.revokedAt).length;
+  useEffect(() => {
+    let timer: number | undefined;
+    const scheduleExpiry = () => {
+      const waitMs = msUntilNextTokenExpiry(tokens, tokenServerOffsetMs);
+      if (waitMs === null) return;
+      timer = window.setTimeout(() => {
+        setOverview((prev) =>
+          prev
+            ? {
+                ...prev,
+                activeMcpTokens: tokens.filter((t) =>
+                  isMcpTokenActive(t, tokenServerOffsetMs),
+                ).length,
+              }
+            : prev,
+        );
+        scheduleExpiry();
+      }, waitMs);
+    };
+    scheduleExpiry();
+    return () => window.clearTimeout(timer);
+  }, [tokens, tokenServerOffsetMs]);
+
+  const activeKeyCount =
+    overview?.activeMcpTokens ??
+    tokens.filter((t) => isMcpTokenActive(t, tokenServerOffsetMs)).length;
   const hasReadyUpdate = Boolean(
     systemUpdate?.updateAvailable && systemUpdate.canUpdate,
   );
@@ -1147,6 +1192,7 @@ export function App() {
                     hostname={hostname}
                     pendingApprovals={pendingCount}
                     tokens={tokens}
+                    serverTimeOffsetMs={tokenServerOffsetMs}
                     hostAdminEnabled={hostAdminEnabled}
                     apps={apps}
                     gitCredentials={gitCredentials}
