@@ -2904,7 +2904,11 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   // Tab 4 — AI Keys & Settings (creating raw keys requires HTTPS or genuine local loopback)
   app.get("/api/mcp/tokens", async (c) => {
     const hostAdminEnabled = await isHostAdminEnabled(bridge);
-    return c.json({ tokens: store.listMcpTokens(), hostAdminEnabled });
+    return c.json({
+      tokens: store.listMcpTokens(),
+      hostAdminEnabled,
+      serverNow: new Date().toISOString(),
+    });
   });
 
   app.post("/api/mcp/tokens", async (c) => {

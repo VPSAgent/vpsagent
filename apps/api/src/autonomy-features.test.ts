@@ -418,4 +418,91 @@ describe("Autonomy & reliability features (1, 5, 6)", () => {
       h.cleanup();
     }
   });
+
+  it("returns the accepted deployment receipt when a temporary pass expires during deploy_app's grace window", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-06-01T12:00:00.000Z"));
+    const h = createHarness();
+    try {
+      const { rawToken } = h.store.createMcpToken({
+        name: "Short Deploy Pass",
+        scope: "auto-approve",
+        ttlHours: 1,
+      });
+      // Advance to 1 second before pass expiry
+      vi.setSystemTime(new Date("2026-06-01T12:59:59.000Z"));
+
+      // Mock startDeployApp to simulate work crossing the expiry timestamp during grace period
+      vi.spyOn(h.executor, "startDeployApp").mockImplementationOnce(async () => {
+        vi.advanceTimersByTime(5_000); // Now 13:00:04 (past expiry!)
+        return {
+          deployment: {
+            id: "dep_grace_123",
+            slug: "blog",
+            action: "deploy_app",
+            actor: "agent",
+            sourceType: "image",
+            status: "building",
+            phaseDetail: "Building image",
+            buildLogs: [],
+            error: null,
+            createdAt: "2026-06-01T12:59:59.000Z",
+            finishedAt: null,
+          },
+          completed: false,
+        } as Awaited<ReturnType<typeof h.executor.startDeployApp>>;
+      });
+
+      const deployRes = await h.app.request("https://vps.example.com/mcp", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${rawToken}`,
+          "content-type": "application/json",
+          host: "vps.example.com",
+          "x-forwarded-proto": "https",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: {
+            name: "deploy_app",
+            arguments: {
+              slug: "blog",
+              name: "Blog",
+              sourceType: "image",
+              image: "nginx:alpine",
+            },
+          },
+        }),
+      });
+      // Must NOT discard the already-started deployment with HTTP 401
+      expect(deployRes.status).toBe(200);
+      const deployJson = (await deployRes.json()) as {
+        result: { isError?: boolean; content: [{ text: string }] };
+      };
+      expect(deployJson.result.isError).not.toBe(true);
+      expect(deployJson.result.content[0].text).toContain("dep_grace_123");
+
+      // Next request with the same expired pass IS rejected with HTTP 401
+      const nextRes = await h.app.request("https://vps.example.com/mcp", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${rawToken}`,
+          "content-type": "application/json",
+          host: "vps.example.com",
+          "x-forwarded-proto": "https",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: { name: "list_apps", arguments: {} },
+        }),
+      });
+      expect(nextRes.status).toBe(401);
+    } finally {
+      h.cleanup();
+    }
+  });
 });

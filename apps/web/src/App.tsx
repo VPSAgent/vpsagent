@@ -1,7 +1,9 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
+  computeServerTimeOffsetMs,
   isMcpTokenActive,
+  msUntilNextTokenExpiry,
   type AppRecord,
   type ApprovalRequest,
   type AuditEvent,
@@ -212,6 +214,7 @@ export function App() {
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [tokens, setTokens] = useState<McpTokenRecord[]>([]);
+  const [tokenServerOffsetMs, setTokenServerOffsetMs] = useState(0);
   const [hostAdminEnabled, setHostAdminEnabled] = useState(false);
   const [gitCredentials, setGitCredentials] = useState<GitCredentialRecord[]>([]);
   const [snippets, setSnippets] = useState<McpSnippets | null>(null);
@@ -376,13 +379,17 @@ export function App() {
         api.getSnippets(),
         api.listGitCredentials(),
       ]);
+      const offsetMs = computeServerTimeOffsetMs(toks.serverNow);
+      setTokenServerOffsetMs(offsetMs);
       setSession(sess);
       setOverview((prev) =>
         prev
           ? {
               ...prev,
               setup: sess.setup,
-              activeMcpTokens: toks.tokens.filter(isMcpTokenActive).length,
+              activeMcpTokens: toks.tokens.filter((t) =>
+                isMcpTokenActive(t, offsetMs),
+              ).length,
             }
           : prev,
       );
@@ -757,24 +764,29 @@ export function App() {
   useEffect(() => {
     let timer: number | undefined;
     const scheduleExpiry = () => {
-      const active = tokens.filter(isMcpTokenActive);
-      const next = active.reduce((earliest, token) =>
-        token.expiresAt ? Math.min(earliest, Date.parse(token.expiresAt)) : earliest,
-      Infinity);
-      if (!Number.isFinite(next)) return;
+      const waitMs = msUntilNextTokenExpiry(tokens, tokenServerOffsetMs);
+      if (waitMs === null) return;
       timer = window.setTimeout(() => {
-        setOverview((prev) => prev && {
-          ...prev,
-          activeMcpTokens: tokens.filter(isMcpTokenActive).length,
-        });
+        setOverview((prev) =>
+          prev
+            ? {
+                ...prev,
+                activeMcpTokens: tokens.filter((t) =>
+                  isMcpTokenActive(t, tokenServerOffsetMs),
+                ).length,
+              }
+            : prev,
+        );
         scheduleExpiry();
-      }, Math.max(0, next - Date.now()));
+      }, waitMs);
     };
     scheduleExpiry();
     return () => window.clearTimeout(timer);
-  }, [tokens]);
+  }, [tokens, tokenServerOffsetMs]);
 
-  const activeKeyCount = overview?.activeMcpTokens ?? tokens.filter(isMcpTokenActive).length;
+  const activeKeyCount =
+    overview?.activeMcpTokens ??
+    tokens.filter((t) => isMcpTokenActive(t, tokenServerOffsetMs)).length;
   const hasReadyUpdate = Boolean(
     systemUpdate?.updateAvailable && systemUpdate.canUpdate,
   );
@@ -1168,6 +1180,7 @@ export function App() {
                     hostname={hostname}
                     pendingApprovals={pendingCount}
                     tokens={tokens}
+                    serverTimeOffsetMs={tokenServerOffsetMs}
                     hostAdminEnabled={hostAdminEnabled}
                     apps={apps}
                     gitCredentials={gitCredentials}

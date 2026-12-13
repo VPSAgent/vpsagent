@@ -3798,7 +3798,8 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
           );
       }
 
-      if (Date.now() >= expiresAtMs) return expiredResponse();
+      const isReadOnlyTool = Boolean(TOOL_ANNOTATIONS[toolName]?.readOnlyHint);
+      if (isReadOnlyTool && Date.now() >= expiresAtMs) return expiredResponse();
       return c.json(jsonRpcResult(id, callResult));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

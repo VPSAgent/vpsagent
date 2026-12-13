@@ -167,7 +167,19 @@ export async function diagnoseApp(store: RegistryStore, bridge: RuntimeBridge, s
       suggestion: "Retry when container statistics are available.",
     });
   }
-  const cpuLimit = Number(app.cpuLimit);
+  const inspectedMain = inspect?.containers.find(
+    (container) =>
+      (main?.id && container.id === main.id) ||
+      container.name === `vpsagent-app-${slug}`,
+  );
+  const liveNanoCpus = inspectedMain?.security?.nanoCpus;
+  const hasLiveSecurity = Boolean(inspectedMain?.security);
+  const cpuLimit =
+    typeof liveNanoCpus === "number" && liveNanoCpus > 0
+      ? liveNanoCpus / 1e9
+      : hasLiveSecurity
+        ? 0
+        : Number(app.cpuLimit);
   if (main && cpuLimit > 0 && main.cpuPercent >= 85 * cpuLimit) {
     findings.push({
       code: "app-cpu-high", severity: "warn",

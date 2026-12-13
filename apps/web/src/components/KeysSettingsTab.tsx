@@ -52,6 +52,7 @@ interface KeysSettingsTabProps {
   hostname?: string;
   pendingApprovals?: number;
   tokens: McpTokenRecord[];
+  serverTimeOffsetMs?: number;
   hostAdminEnabled?: boolean;
   apps: AppRecord[];
   gitCredentials: GitCredentialRecord[];
@@ -191,6 +192,7 @@ export function KeysSettingsTab({
   mode = "settings",
   hostname,
   tokens,
+  serverTimeOffsetMs = 0,
   hostAdminEnabled = false,
   apps,
   gitCredentials,
@@ -805,6 +807,9 @@ export function KeysSettingsTab({
       setNotice("Access key revoked.");
       await onRefresh();
     } catch (err) {
+      if (err instanceof ApiHttpError && err.status === 404) {
+        await onRefresh();
+      }
       setError(err instanceof Error ? err.message : "Could not revoke pass.");
     }
   };
@@ -1764,7 +1769,7 @@ export function KeysSettingsTab({
                 <div className="divide-y divide-line">
                   {tokens.map((tok) => {
                     const info = SCOPE_LABELS[tok.scope];
-                    const active = isMcpTokenActive(tok);
+                    const active = isMcpTokenActive(tok, serverTimeOffsetMs);
                     return (
                       <div
                         key={tok.id}

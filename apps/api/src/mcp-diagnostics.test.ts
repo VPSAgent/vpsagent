@@ -164,4 +164,31 @@ describe("diagnose", () => {
     expect(bridge.inspectWorkload).not.toHaveBeenCalled();
     expect(bridge.getHostPerformance).not.toHaveBeenCalled();
   });
+
+  it("measures CPU against the running container's live nanoCpus quota instead of a failed redeploy's saved cpuLimit", async () => {
+    const { call, inspection, container, failDeployment } = harness(["blog"]);
+    // Saved app.cpuLimit is 0.5, simulating a failed redeploy that lowered the saved limit,
+    // while the running container's actual live Docker quota is 1.0 CPU (1e9 nanoCpus).
+    (inspection.containers[0] as Record<string, unknown>).id = "cid-blog";
+    (inspection.containers[0] as Record<string, unknown>).name = "vpsagent-app-blog";
+    (inspection.containers[0] as Record<string, unknown>).security = { nanoCpus: 1_000_000_000 };
+    (container as Record<string, unknown>).id = "cid-blog";
+    container.cpuPercent = 50; // 50% of 1 CPU (not saturated), even though it would be 100% of saved 0.5
+    failDeployment("blog");
+
+    const okResult = await call({ slug: "blog" });
+    expect(okResult.findings.map((f: { code: string }) => f.code)).toEqual(["deployment-failed"]);
+
+    // Saturation against the actual live 1-CPU quota IS reported
+    container.cpuPercent = 92;
+    const highResult = await call({ slug: "blog" });
+    expect(highResult.findings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "app-cpu-high",
+          reason: expect.stringContaining("92%"),
+        }),
+      ]),
+    );
+  });
 });

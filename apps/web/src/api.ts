@@ -1,3 +1,11 @@
+import {
+  computeServerTimeOffsetMs,
+  isMcpTokenActive,
+  msUntilNextTokenExpiry,
+} from "./token-expiry";
+
+export { computeServerTimeOffsetMs, isMcpTokenActive, msUntilNextTokenExpiry };
+
 export interface SetupState {
   claimed: boolean;
   domain: string | null;
@@ -457,10 +465,6 @@ export interface McpTokenRecord {
   expiresAt: string | null;
   lastUsedAt: string | null;
   revokedAt: string | null;
-}
-
-export function isMcpTokenActive(token: McpTokenRecord): boolean {
-  return !token.revokedAt && (!token.expiresAt || Date.parse(token.expiresAt) > Date.now());
 }
 
 export interface McpSnippetVariant {
@@ -1263,9 +1267,11 @@ export const api = {
     ),
 
   listTokens: () =>
-    apiFetch<{ tokens: McpTokenRecord[]; hostAdminEnabled?: boolean }>(
-      "/api/mcp/tokens",
-    ),
+    apiFetch<{
+      tokens: McpTokenRecord[];
+      hostAdminEnabled?: boolean;
+      serverNow?: string;
+    }>("/api/mcp/tokens"),
   createToken: (
     name: string,
     scope: McpTokenScope,
