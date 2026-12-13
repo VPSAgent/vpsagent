@@ -1151,6 +1151,25 @@ prepare_state_and_secrets
         self.assertEqual(p5.returncode, 0, msg=p5.stderr)
         self.assertEqual(self._read_env()["VPSAGENT_ENABLE_HOST_ADMIN"], "false")
 
+    def test_rerun_preserves_live_00_default_app_route(self) -> None:
+        route = self.vpsagent_root / "caddy" / "apps.d" / "00-default.caddy"
+        p1 = self._run_prepare([])
+        self.assertEqual(p1.returncode, 0, msg=p1.stderr)
+        self.assertTrue(route.is_file())
+
+        live = "default.example.com {\n\treverse_proxy vpsagent-app-00-default:8080\n}\n"
+        route.write_text(live, encoding="utf-8")
+
+        # A plain rerun (the upgrade path) must keep the app's live route.
+        p2 = self._run_prepare([])
+        self.assertEqual(p2.returncode, 0, msg=p2.stderr)
+        self.assertEqual(route.read_text(encoding="utf-8"), live)
+
+        # --force still resets it to the shipped placeholder.
+        p3 = self._run_prepare(["--force"])
+        self.assertEqual(p3.returncode, 0, msg=p3.stderr)
+        self.assertNotIn("reverse_proxy", route.read_text(encoding="utf-8"))
+
     def test_upgrade_from_legacy_env_without_key_defaults_off_and_rejects_conflicting_flags(
         self,
     ) -> None:
