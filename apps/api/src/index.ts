@@ -94,6 +94,7 @@ function startServerFromEnv(): void {
     healthAlerter,
     telemetryCollector,
     previewSweeper,
+    backupScheduler,
     generatedClaimToken,
   } = createVpsAgentApp({
     store,
@@ -117,6 +118,9 @@ function startServerFromEnv(): void {
   }
   if (process.env.VPSAGENT_PREVIEW_SWEEP_MS !== "0") {
     previewSweeper.start();
+  }
+  if (process.env.VPSAGENT_BACKUP_SCHEDULER !== "0") {
+    backupScheduler.start();
   }
 
   if (generatedClaimToken) {
@@ -148,6 +152,7 @@ function startServerFromEnv(): void {
       healthAlerter,
       telemetryCollector,
       previewSweeper,
+      backupScheduler,
       shared: { sessions, executor, mcpSessions, assetCache },
     });
     serve({ fetch: localApp.fetch, port: localSetupPort }, (info) => {

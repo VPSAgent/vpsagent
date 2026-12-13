@@ -2,6 +2,17 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import {
+  type BackupRunRecord,
+  BackupRunRecordSchema,
+  type BackupRunStatus,
+  type BackupRunTrigger,
+  type BackupStorageSettings,
+  BackupStorageSettingsSchema,
+  type RecoveryPointRecord,
+  RecoveryPointRecordSchema,
+  type UpdateBackupStorageInput,
+} from "./backups.js";
 import { SelfHealingStore } from "./self-healing.js";
 import {
   type CreateMcpTokenInput,
@@ -568,6 +579,35 @@ export class RegistryStore {
         value_json TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS recovery_points (
+        id TEXT PRIMARY KEY,
+        slug TEXT NOT NULL REFERENCES apps(slug) ON DELETE CASCADE,
+        object_key TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        plaintext_sha256 TEXT NOT NULL,
+        includes_postgres INTEGER NOT NULL DEFAULT 0,
+        trigger TEXT NOT NULL CHECK (trigger IN ('scheduled', 'manual')),
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_recovery_points_slug_created
+        ON recovery_points (slug, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS backup_runs (
+        id TEXT PRIMARY KEY,
+        trigger TEXT NOT NULL CHECK (trigger IN ('scheduled', 'manual')),
+        status TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'partial', 'failed')),
+        started_at TEXT NOT NULL,
+        finished_at TEXT,
+        apps_attempted INTEGER NOT NULL DEFAULT 0,
+        apps_succeeded INTEGER NOT NULL DEFAULT 0,
+        apps_failed INTEGER NOT NULL DEFAULT 0,
+        summary TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_backup_runs_started
+        ON backup_runs (started_at DESC);
 
       CREATE TABLE IF NOT EXISTS git_credentials (
         id TEXT PRIMARY KEY,
@@ -3751,5 +3791,362 @@ export class RegistryStore {
       this.telemetryWriteVersion += 1;
     }
     return pruned;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Scheduled Backups & Recovery Points (encrypted off-server S3 storage)
+  // ---------------------------------------------------------------------------
+
+  private readStoredBackupStorage(): {
+    enabled: boolean;
+    endpoint: string;
+    region: string;
+    bucket: string;
+    prefix: string;
+    accessKeyId: string;
+    secretAccessKeyEnc: string | null;
+    encryptionKeyEnc: string | null;
+    scheduleHourUtc: number;
+    retentionCount: number;
+    lastRunAt: string | null;
+    lastRunStatus: "succeeded" | "partial" | "failed" | null;
+    lastRunSummary: string | null;
+    lastScheduledDateUtc: string | null;
+  } {
+    const raw = this.getSetting<Record<string, unknown>>("backup_storage_v1");
+    const lastStatus =
+      raw?.lastRunStatus === "succeeded" ||
+      raw?.lastRunStatus === "partial" ||
+      raw?.lastRunStatus === "failed"
+        ? raw.lastRunStatus
+        : null;
+    const rawHour =
+      typeof raw?.scheduleHourUtc === "number" &&
+      Number.isInteger(raw.scheduleHourUtc) &&
+      raw.scheduleHourUtc >= 0 &&
+      raw.scheduleHourUtc <= 23
+        ? raw.scheduleHourUtc
+        : 3;
+    const rawRetention =
+      typeof raw?.retentionCount === "number" &&
+      Number.isInteger(raw.retentionCount) &&
+      raw.retentionCount >= 1 &&
+      raw.retentionCount <= 30
+        ? raw.retentionCount
+        : 7;
+    return {
+      enabled: Boolean(raw?.enabled),
+      endpoint: typeof raw?.endpoint === "string" ? raw.endpoint : "",
+      region: typeof raw?.region === "string" && raw.region ? raw.region : "auto",
+      bucket: typeof raw?.bucket === "string" ? raw.bucket : "",
+      prefix: typeof raw?.prefix === "string" ? raw.prefix : "vpsagent",
+      accessKeyId: typeof raw?.accessKeyId === "string" ? raw.accessKeyId : "",
+      secretAccessKeyEnc:
+        typeof raw?.secretAccessKeyEnc === "string" ? raw.secretAccessKeyEnc : null,
+      encryptionKeyEnc:
+        typeof raw?.encryptionKeyEnc === "string" ? raw.encryptionKeyEnc : null,
+      scheduleHourUtc: rawHour,
+      retentionCount: rawRetention,
+      lastRunAt: typeof raw?.lastRunAt === "string" ? raw.lastRunAt : null,
+      lastRunStatus: lastStatus,
+      lastRunSummary:
+        typeof raw?.lastRunSummary === "string" ? raw.lastRunSummary : null,
+      lastScheduledDateUtc:
+        typeof raw?.lastScheduledDateUtc === "string"
+          ? raw.lastScheduledDateUtc
+          : null,
+    };
+  }
+
+  getBackupStorageSettings(): BackupStorageSettings {
+    const stored = this.readStoredBackupStorage();
+    return BackupStorageSettingsSchema.parse({
+      enabled: stored.enabled,
+      endpoint: stored.endpoint,
+      region: stored.region,
+      bucket: stored.bucket,
+      prefix: stored.prefix,
+      accessKeyId: stored.accessKeyId,
+      hasSecretAccessKey: Boolean(stored.secretAccessKeyEnc),
+      hasEncryptionKey: Boolean(stored.encryptionKeyEnc),
+      scheduleHourUtc: stored.scheduleHourUtc,
+      retentionCount: stored.retentionCount,
+      lastRunAt: stored.lastRunAt,
+      lastRunStatus: stored.lastRunStatus,
+      lastRunSummary: stored.lastRunSummary,
+      lastScheduledDateUtc: stored.lastScheduledDateUtc,
+    });
+  }
+
+  getBackupStorageSecrets(): {
+    settings: BackupStorageSettings;
+    secretAccessKey: string | null;
+    encryptionKey: Buffer | null;
+  } {
+    const stored = this.readStoredBackupStorage();
+    const secretAccessKey = stored.secretAccessKeyEnc
+      ? decryptValue(stored.secretAccessKeyEnc, this.encryptionKey)
+      : null;
+    const encryptionKey = stored.encryptionKeyEnc
+      ? Buffer.from(
+          decryptValue(stored.encryptionKeyEnc, this.encryptionKey),
+          "base64",
+        )
+      : null;
+    return {
+      settings: this.getBackupStorageSettings(),
+      secretAccessKey,
+      encryptionKey:
+        encryptionKey && encryptionKey.length === 32 ? encryptionKey : null,
+    };
+  }
+
+  updateBackupStorageSettings(
+    input: UpdateBackupStorageInput,
+  ): BackupStorageSettings {
+    const current = this.readStoredBackupStorage();
+    const nextEndpoint =
+      input.endpoint !== undefined ? input.endpoint.trim().replace(/\/+$/, "") : current.endpoint;
+    const nextRegion =
+      input.region !== undefined ? input.region.trim() || "auto" : current.region;
+    const nextBucket =
+      input.bucket !== undefined ? input.bucket.trim() : current.bucket;
+    const nextPrefix =
+      input.prefix !== undefined
+        ? input.prefix.trim().replace(/^\/+|\/+$/g, "")
+        : current.prefix;
+    const nextAccessKeyId =
+      input.accessKeyId !== undefined
+        ? input.accessKeyId.trim()
+        : current.accessKeyId;
+
+    let nextSecretAccessKeyEnc = current.secretAccessKeyEnc;
+    if (input.secretAccessKey !== undefined) {
+      const cleaned = input.secretAccessKey?.trim() ?? "";
+      nextSecretAccessKeyEnc = cleaned
+        ? encryptValue(cleaned, this.encryptionKey)
+        : null;
+    }
+
+    let nextEncryptionKeyEnc = current.encryptionKeyEnc;
+    if (input.encryptionPassphrase !== undefined) {
+      const derived = crypto.scryptSync(
+        input.encryptionPassphrase,
+        "vpsagent-backup-key-v1",
+        32,
+      );
+      nextEncryptionKeyEnc = encryptValue(
+        derived.toString("base64"),
+        this.encryptionKey,
+      );
+    } else if (
+      !nextEncryptionKeyEnc &&
+      nextEndpoint &&
+      nextBucket &&
+      nextAccessKeyId &&
+      nextSecretAccessKeyEnc
+    ) {
+      const randomKey = crypto.randomBytes(32);
+      nextEncryptionKeyEnc = encryptValue(
+        randomKey.toString("base64"),
+        this.encryptionKey,
+      );
+    }
+
+    const configured = Boolean(
+      nextEndpoint && nextBucket && nextAccessKeyId && nextSecretAccessKeyEnc,
+    );
+    const nextEnabled =
+      input.enabled !== undefined
+        ? Boolean(input.enabled && configured)
+        : Boolean(current.enabled && configured);
+
+    this.setSetting("backup_storage_v1", {
+      enabled: nextEnabled,
+      endpoint: nextEndpoint,
+      region: nextRegion,
+      bucket: nextBucket,
+      prefix: nextPrefix,
+      accessKeyId: nextAccessKeyId,
+      secretAccessKeyEnc: nextSecretAccessKeyEnc,
+      encryptionKeyEnc: nextEncryptionKeyEnc,
+      scheduleHourUtc: input.scheduleHourUtc ?? current.scheduleHourUtc,
+      retentionCount: input.retentionCount ?? current.retentionCount,
+      lastRunAt: current.lastRunAt,
+      lastRunStatus: current.lastRunStatus,
+      lastRunSummary: current.lastRunSummary,
+      lastScheduledDateUtc: current.lastScheduledDateUtc,
+    });
+    return this.getBackupStorageSettings();
+  }
+
+  recordBackupRunStatus(update: {
+    lastRunAt: string;
+    lastRunStatus: "succeeded" | "partial" | "failed";
+    lastRunSummary: string;
+    lastScheduledDateUtc?: string | null;
+  }): void {
+    const current = this.readStoredBackupStorage();
+    this.setSetting("backup_storage_v1", {
+      ...current,
+      lastRunAt: update.lastRunAt,
+      lastRunStatus: update.lastRunStatus,
+      lastRunSummary: redactSecrets(update.lastRunSummary).slice(0, 300),
+      lastScheduledDateUtc:
+        update.lastScheduledDateUtc !== undefined
+          ? update.lastScheduledDateUtc
+          : current.lastScheduledDateUtc,
+    });
+  }
+
+  private mapBackupRunRow(row: Record<string, unknown>): BackupRunRecord {
+    return BackupRunRecordSchema.parse({
+      id: String(row.id),
+      trigger: row.trigger,
+      status: row.status,
+      startedAt: String(row.started_at),
+      finishedAt: row.finished_at ? String(row.finished_at) : null,
+      appsAttempted: Number(row.apps_attempted),
+      appsSucceeded: Number(row.apps_succeeded),
+      appsFailed: Number(row.apps_failed),
+      summary: row.summary ? String(row.summary) : null,
+    });
+  }
+
+  private mapRecoveryPointRow(row: Record<string, unknown>): RecoveryPointRecord {
+    return RecoveryPointRecordSchema.parse({
+      id: String(row.id),
+      slug: String(row.slug),
+      objectKey: String(row.object_key),
+      sizeBytes: Number(row.size_bytes),
+      plaintextSha256: String(row.plaintext_sha256),
+      includesPostgres: Number(row.includes_postgres) === 1,
+      trigger: row.trigger,
+      createdAt: String(row.created_at),
+    });
+  }
+
+  createBackupRun(trigger: BackupRunTrigger): BackupRunRecord {
+    const id = `bakrun_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const now = new Date().toISOString();
+    this.stmt(
+      `INSERT INTO backup_runs (id, trigger, status, started_at, finished_at, apps_attempted, apps_succeeded, apps_failed, summary)
+       VALUES (?, ?, 'running', ?, NULL, 0, 0, 0, NULL)`,
+    ).run(id, trigger, now);
+    return BackupRunRecordSchema.parse({
+      id,
+      trigger,
+      status: "running",
+      startedAt: now,
+      finishedAt: null,
+      appsAttempted: 0,
+      appsSucceeded: 0,
+      appsFailed: 0,
+      summary: null,
+    });
+  }
+
+  finishBackupRun(
+    id: string,
+    patch: {
+      status: Exclude<BackupRunStatus, "running">;
+      appsAttempted: number;
+      appsSucceeded: number;
+      appsFailed: number;
+      summary: string;
+    },
+  ): BackupRunRecord | null {
+    const now = new Date().toISOString();
+    const safeSummary = redactSecrets(patch.summary).slice(0, 400);
+    this.stmt(
+      `UPDATE backup_runs
+       SET status = ?, finished_at = ?, apps_attempted = ?, apps_succeeded = ?, apps_failed = ?, summary = ?
+       WHERE id = ?`,
+    ).run(
+      patch.status,
+      now,
+      patch.appsAttempted,
+      patch.appsSucceeded,
+      patch.appsFailed,
+      safeSummary,
+      id,
+    );
+    const row = this.stmt("SELECT * FROM backup_runs WHERE id = ?").get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapBackupRunRow(row) : null;
+  }
+
+  listBackupRuns(limit = 15): BackupRunRecord[] {
+    const safeLimit = Math.max(1, Math.min(50, Math.trunc(limit)));
+    const rows = this.stmt(
+      "SELECT * FROM backup_runs ORDER BY started_at DESC LIMIT ?",
+    ).all(safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapBackupRunRow(row));
+  }
+
+  createRecoveryPoint(input: {
+    id?: string;
+    slug: string;
+    objectKey: string;
+    sizeBytes: number;
+    plaintextSha256: string;
+    includesPostgres: boolean;
+    trigger: BackupRunTrigger;
+  }): RecoveryPointRecord {
+    const id =
+      input.id ?? `rp_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const safeSlug = validateAppSlug(input.slug);
+    const now = new Date().toISOString();
+    this.stmt(
+      `INSERT INTO recovery_points (id, slug, object_key, size_bytes, plaintext_sha256, includes_postgres, trigger, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      safeSlug,
+      input.objectKey,
+      input.sizeBytes,
+      input.plaintextSha256,
+      input.includesPostgres ? 1 : 0,
+      input.trigger,
+      now,
+    );
+    return RecoveryPointRecordSchema.parse({
+      id,
+      slug: safeSlug,
+      objectKey: input.objectKey,
+      sizeBytes: input.sizeBytes,
+      plaintextSha256: input.plaintextSha256,
+      includesPostgres: input.includesPostgres,
+      trigger: input.trigger,
+      createdAt: now,
+    });
+  }
+
+  listRecoveryPoints(options?: {
+    slug?: string;
+    limit?: number;
+  }): RecoveryPointRecord[] {
+    const safeLimit = Math.max(1, Math.min(100, Math.trunc(options?.limit ?? 30)));
+    const rows = options?.slug
+      ? (this.stmt(
+          "SELECT * FROM recovery_points WHERE slug = ? ORDER BY created_at DESC LIMIT ?",
+        ).all(validateAppSlug(options.slug), safeLimit) as Array<Record<string, unknown>>)
+      : (this.stmt(
+          "SELECT * FROM recovery_points ORDER BY created_at DESC LIMIT ?",
+        ).all(safeLimit) as Array<Record<string, unknown>>);
+    return rows.map((row) => this.mapRecoveryPointRow(row));
+  }
+
+  getRecoveryPoint(id: string): RecoveryPointRecord | null {
+    const row = this.stmt("SELECT * FROM recovery_points WHERE id = ?").get(
+      id,
+    ) as Record<string, unknown> | undefined;
+    return row ? this.mapRecoveryPointRow(row) : null;
+  }
+
+  deleteRecoveryPoint(id: string): boolean {
+    const res = this.stmt("DELETE FROM recovery_points WHERE id = ?").run(id);
+    return Number(res.changes ?? 0) > 0;
   }
 }

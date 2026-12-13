@@ -149,6 +149,7 @@ function createHarness() {
     cleanup: () => {
       built.executor.restartRecovery.stop();
       built.healthAlerter.stop();
+      built.backupScheduler.stop();
       store.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     },

@@ -52,6 +52,9 @@ import { PageHeader, buttonPrimary, buttonSecondary } from "./PageHeader";
 const AppEnvPanel = lazy(() =>
   import("./AppEnvPanel").then((m) => ({ default: m.AppEnvPanel })),
 );
+const AppRecoveryPanel = lazy(() =>
+  import("./AppRecoveryPanel").then((m) => ({ default: m.AppRecoveryPanel })),
+);
 
 function healthToneClass(tone: HealthBadge["tone"]): string {
   if (tone === "healthy") return "text-ok";
@@ -3036,6 +3039,22 @@ export function AppsTab({
                             )}
                           </section>
                         )}
+
+                        <Suspense
+                          fallback={
+                            <div className="surface-panel rounded-xl p-5 text-xs text-muted">
+                              Loading recovery points...
+                            </div>
+                          }
+                        >
+                          <AppRecoveryPanel
+                            slug={app.slug}
+                            appStatus={app.status}
+                            onError={setError}
+                            onNotice={setNotice}
+                            onRestored={onRefresh}
+                          />
+                        </Suspense>
 
                         <section className="surface-panel rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
                           <div>

@@ -33,7 +33,14 @@ export interface NotificationServiceOptions {
 }
 
 export interface NotificationMessageEvent {
-  kind: "test" | "approval" | "app_down" | "app_recovered" | "self_healing" | "deploy_failed";
+  kind:
+    | "test"
+    | "approval"
+    | "app_down"
+    | "app_recovered"
+    | "self_healing"
+    | "deploy_failed"
+    | "backup_failed";
   title: string;
   body: string;
   slug?: string | null | undefined;
@@ -248,6 +255,13 @@ export class NotificationService {
       }
       if (event.kind === "deploy_failed" && !cfg.notifyOnDeployFailure) {
         return { ok: false, error: "Deploy failure alerts are disabled." };
+      }
+      if (
+        event.kind === "backup_failed" &&
+        !cfg.notifyOnAppDown &&
+        !cfg.notifyOnDeployFailure
+      ) {
+        return { ok: false, error: "Backup failure alerts are disabled." };
       }
     }
 

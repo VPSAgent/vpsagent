@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.server
 import importlib.util
 import json
@@ -19,6 +20,7 @@ import time
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 BRIDGE_PATH = Path(__file__).resolve().parent / "runtime-bridge.py"
 SPEC = importlib.util.spec_from_file_location("runtime_bridge", BRIDGE_PATH)
@@ -7662,6 +7664,200 @@ class TestVersionResetUpdateOffers(unittest.TestCase):
         res = self._status("0.0.1", releases, latest=None)
         self.assertEqual(res["latestReleaseTag"], "v0.0.2-alpha.1")
         self.assertTrue(res["updateAvailable"])
+
+
+class RecoveryAndSelfHealingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.mkdtemp(prefix="vpsagent-recovery-test-")
+        self.apps_root = os.path.join(self.tmp_dir, "apps")
+        self.caddy_apps_dir = os.path.join(self.tmp_dir, "caddy", "apps.d")
+        self.caddy_core_dir = os.path.join(self.tmp_dir, "caddy", "core.d")
+        self.vpsagent_root = os.path.join(self.tmp_dir, "vpsagent-root")
+        os.makedirs(self.apps_root, exist_ok=True)
+        os.makedirs(self.caddy_apps_dir, exist_ok=True)
+        os.makedirs(self.caddy_core_dir, exist_ok=True)
+        os.makedirs(self.vpsagent_root, exist_ok=True)
+        self.svc = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=self.caddy_apps_dir,
+            caddy_core_dir=self.caddy_core_dir,
+            caddy_container="vpsagent-caddy",
+            docker_bin="/bin/true",
+            git_bin="/bin/true",
+            vpsagent_root=self.vpsagent_root,
+            runtime_token="recovery-test-token",
+            enable_host_admin=False,
+        )
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def _write_app(self, slug: str, data_content: str = "v1") -> str:
+        app_dir = os.path.join(self.apps_root, slug)
+        os.makedirs(os.path.join(app_dir, "data"), exist_ok=True)
+        Path(os.path.join(app_dir, "docker-compose.yml")).write_text(
+            "\n".join(
+                [
+                    "services:",
+                    "  app:",
+                    f'    image: "vpsagent-app-{slug}:latest"',
+                    f'    container_name: "vpsagent-app-{slug}"',
+                    "    restart: unless-stopped",
+                    "    volumes:",
+                    "      - ./data:/app/data:rw",
+                    '    cpus: "0.5"',
+                    '    mem_limit: "256m"',
+                    "    cap_drop:",
+                    "      - ALL",
+                    "    security_opt:",
+                    "      - no-new-privileges:true",
+                    "    networks:",
+                    "      - app_net",
+                    "networks:",
+                    "  app_net:",
+                    "    driver: bridge",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        Path(os.path.join(app_dir, "data", "hello.txt")).write_text(
+            data_content, encoding="utf-8"
+        )
+        Path(os.path.join(app_dir, "data", ".env")).write_text(
+            "SECRET=must-not-be-archived\n", encoding="utf-8"
+        )
+        return app_dir
+
+    def test_recovery_point_roundtrip_and_checksum_and_rollback(self) -> None:
+        app_dir = self._write_app("blog", "original-v1")
+        tar_path, filename = self.svc.create_recovery_point({"slug": "blog"})
+        self.assertEqual(filename, "blog.tar.gz")
+        try:
+            with tarfile.open(tar_path, "r:gz") as tf:
+                names = set(tf.getnames())
+            self.assertIn("manifest.json", names)
+            self.assertIn("data/hello.txt", names)
+            self.assertNotIn("data/.env", names)
+
+            raw_bytes = Path(tar_path).read_bytes()
+            sha = hashlib.sha256(raw_bytes).hexdigest()
+
+            # Mutate app data to v2, then restore v1
+            Path(os.path.join(app_dir, "data", "hello.txt")).write_text(
+                "mutated-v2", encoding="utf-8"
+            )
+            transfer = "a" * 32
+            transfer_path = os.path.join(self.apps_root, f".restore-{transfer}")
+            Path(transfer_path).write_bytes(raw_bytes)
+
+            # Wrong checksum must fail with 400 before touching live data
+            with self.assertRaises(rb.BridgeRequestError) as bad_ctx:
+                self.svc.restore_recovery_point(
+                    {"slug": "blog", "transfer": transfer, "sha256": "0" * 64}
+                )
+            self.assertEqual(bad_ctx.exception.status_code, 400)
+            self.assertEqual(
+                Path(os.path.join(app_dir, "data", "hello.txt")).read_text(encoding="utf-8"),
+                "mutated-v2",
+            )
+
+            # Successful restore swaps back original-v1
+            with mock.patch.object(self.svc, "_run_docker"), mock.patch.object(
+                self.svc, "_compose_status", return_value="running"
+            ):
+                res = self.svc.restore_recovery_point(
+                    {"slug": "blog", "transfer": transfer, "sha256": sha}
+                )
+            self.assertEqual(res, {"restored": True})
+            self.assertEqual(
+                Path(os.path.join(app_dir, "data", "hello.txt")).read_text(encoding="utf-8"),
+                "original-v1",
+            )
+
+            # Failed startup automatically rolls back data/ to the previous version,
+            # even if cleanup `docker compose stop` times out/raises during rollback!
+            Path(os.path.join(app_dir, "data", "hello.txt")).write_text(
+                "keep-me-on-rollback", encoding="utf-8"
+            )
+            stop_count = [0]
+
+            def flaky_docker(args: list[str], **_kwargs: Any) -> Any:
+                if args and args[-1] == "stop":
+                    stop_count[0] += 1
+                    if stop_count[0] == 2:
+                        raise subprocess.TimeoutExpired(args, 90)
+                return subprocess.CompletedProcess(args, 0, "", "")
+
+            with mock.patch.object(
+                self.svc, "_run_docker", side_effect=flaky_docker
+            ), mock.patch.object(
+                self.svc, "_compose_status", side_effect=["running", "error"]
+            ):
+                with self.assertRaises(rb.BridgeRequestError) as fail_ctx:
+                    self.svc.restore_recovery_point(
+                        {"slug": "blog", "transfer": transfer, "sha256": sha}
+                    )
+            self.assertEqual(fail_ctx.exception.status_code, 502)
+            self.assertEqual(
+                Path(os.path.join(app_dir, "data", "hello.txt")).read_text(encoding="utf-8"),
+                "keep-me-on-rollback",
+            )
+        finally:
+            if os.path.exists(tar_path):
+                os.unlink(tar_path)
+
+    def test_restart_unhealthy_rejects_healthy_and_restarts_unhealthy(self) -> None:
+        self._write_app("shop")
+        healthy_inspect = {
+            "slug": "shop",
+            "status": "running",
+            "containers": [
+                {
+                    "name": "vpsagent-app-shop",
+                    "running": True,
+                    "state": "running",
+                    "healthStatus": "healthy",
+                }
+            ],
+            "hostHttpHealth": {"status": "healthy"},
+        }
+        with mock.patch.object(self.svc, "inspect_workload", return_value=healthy_inspect):
+            with self.assertRaises(rb.BridgeRequestError) as ctx:
+                self.svc.lifecycle({"slug": "shop", "action": "restart_unhealthy"})
+        self.assertEqual(ctx.exception.status_code, 409)
+
+        unhealthy_inspect = {
+            "slug": "shop",
+            "status": "error",
+            "containers": [
+                {
+                    "name": "vpsagent-app-shop",
+                    "running": True,
+                    "state": "running",
+                    "healthStatus": "unhealthy",
+                }
+            ],
+            "hostHttpHealth": {"status": "unhealthy"},
+        }
+        docker_calls: list[list[str]] = []
+
+        def fake_docker(args: list[str], **_kwargs: Any) -> Any:
+            docker_calls.append(args)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with mock.patch.object(
+            self.svc, "inspect_workload", return_value=unhealthy_inspect
+        ), mock.patch.object(
+            self.svc, "_run_docker", side_effect=fake_docker
+        ), mock.patch.object(
+            self.svc, "_compose_status", return_value="running"
+        ):
+            res = self.svc.lifecycle({"slug": "shop", "action": "restart_unhealthy"})
+        self.assertEqual(res["status"], "running")
+        self.assertTrue(
+            any(args[-3:] == ["restart", "--no-deps", "app"] for args in docker_calls)
+        )
 
 
 if __name__ == "__main__":
