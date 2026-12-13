@@ -246,13 +246,14 @@ export function KeysSettingsTab({
   const [restartPolling, setRestartPolling] = useState(false);
   const restartActiveIdRef = useRef<string | null>(null);
   const restartPrevIdRef = useRef<string | null>(null);
+  const restartAttemptStartedRef = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
     void api
       .getRestartStatus()
       .then((res) => {
-        if (cancelled || !res.status) return;
+        if (cancelled || restartAttemptStartedRef.current || !res.status) return;
         setRestartStatus(res.status);
         if (res.status.finishedAt === null) {
           restartActiveIdRef.current = res.status.id;
@@ -337,6 +338,7 @@ export function KeysSettingsTab({
     )) return;
     setError(null);
     setRestartOfflineSeen(false);
+    restartAttemptStartedRef.current = true;
     restartPrevIdRef.current = restartStatus?.id ?? null;
     restartActiveIdRef.current = null;
     setRestartState("sending");

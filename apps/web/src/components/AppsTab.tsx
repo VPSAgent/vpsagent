@@ -251,9 +251,12 @@ export function AppsTab({
   const [selfHealingBySlug, setSelfHealingBySlug] = useState<
     Record<string, SelfHealingStatus>
   >({});
-  const [selfHealingBusySlug, setSelfHealingBusySlug] = useState<string | null>(
-    null,
-  );
+  const [selfHealingErrorBySlug, setSelfHealingErrorBySlug] = useState<
+    Record<string, string | null>
+  >({});
+  const [selfHealingBusyBySlug, setSelfHealingBusyBySlug] = useState<
+    Record<string, boolean>
+  >({});
   const [needsRebuildBanner, setNeedsRebuildBanner] = useState(false);
   const [webhookBusy, setWebhookBusy] = useState(false);
   const [webhookSecretInfo, setWebhookSecretInfo] = useState<{
@@ -341,6 +344,7 @@ export function AppsTab({
           setMissingEnvKeys(res.missingEnvKeys ?? []);
           setEnvRequest(res.envRequest ?? null);
         } else if (sec === "security") {
+          setSelfHealingErrorBySlug((prev) => ({ ...prev, [targetSlug]: null }));
           const [inspectResult, selfHealingResult] = await Promise.allSettled([
             api.inspectApp(targetSlug, controller.signal),
             api.getAppSelfHealing(targetSlug, controller.signal),
@@ -349,6 +353,13 @@ export function AppsTab({
           if (selfHealingResult.status === "fulfilled") {
             const policy = selfHealingResult.value.selfHealing;
             setSelfHealingBySlug((prev) => ({ ...prev, [targetSlug]: policy }));
+            setSelfHealingErrorBySlug((prev) => ({ ...prev, [targetSlug]: null }));
+          } else {
+            const msg =
+              selfHealingResult.reason instanceof Error
+                ? selfHealingResult.reason.message
+                : "Could not load self-healing settings.";
+            setSelfHealingErrorBySlug((prev) => ({ ...prev, [targetSlug]: msg }));
           }
           if (inspectResult.status === "fulfilled") {
             setInspectData(inspectResult.value.inspect);
@@ -944,7 +955,7 @@ export function AppsTab({
   };
 
   const handleToggleSelfHealing = async (targetSlug: string, enabled: boolean) => {
-    setSelfHealingBusySlug(targetSlug);
+    setSelfHealingBusyBySlug((prev) => ({ ...prev, [targetSlug]: true }));
     setError(null);
     try {
       const res = await api.setAppSelfHealing(targetSlug, enabled);
@@ -952,6 +963,7 @@ export function AppsTab({
         ...prev,
         [targetSlug]: res.selfHealing,
       }));
+      setSelfHealingErrorBySlug((prev) => ({ ...prev, [targetSlug]: null }));
       setNotice(
         enabled
           ? `Self-healing enabled for "${targetSlug}". VPSAgent will restart it automatically if health checks fail.`
@@ -962,7 +974,11 @@ export function AppsTab({
         err instanceof Error ? err.message : "Could not update self-healing.",
       );
     } finally {
-      setSelfHealingBusySlug((curr) => (curr === targetSlug ? null : curr));
+      setSelfHealingBusyBySlug((prev) => {
+        const next = { ...prev };
+        delete next[targetSlug];
+        return next;
+      });
     }
   };
 
@@ -2578,8 +2594,11 @@ export function AppsTab({
                         {(() => {
                           const appSelfHealing =
                             selfHealingBySlug[app.slug] ?? null;
-                          const appSelfHealingBusy =
-                            selfHealingBusySlug === app.slug;
+                          const appSelfHealingError =
+                            selfHealingErrorBySlug[app.slug] ?? null;
+                          const appSelfHealingBusy = Boolean(
+                            selfHealingBusyBySlug[app.slug],
+                          );
                           return (
                         <div className="rounded-xl border border-line bg-canvas p-4 flex flex-wrap items-center justify-between gap-4">
                           <div className="space-y-1 min-w-0 flex-1">
@@ -2591,14 +2610,18 @@ export function AppsTab({
                                 className={`inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-medium ${
                                   appSelfHealing?.enabled
                                     ? "bg-ok-soft text-ok"
-                                    : "bg-surface-2 text-muted"
+                                    : appSelfHealingError && !appSelfHealing
+                                      ? "bg-bad-soft text-bad"
+                                      : "bg-surface-2 text-muted"
                                 }`}
                               >
                                 {appSelfHealing
                                   ? appSelfHealing.enabled
                                     ? "Active"
                                     : "Off"
-                                  : "Loading…"}
+                                  : appSelfHealingError
+                                    ? "Unavailable"
+                                    : "Loading…"}
                               </span>
                             </div>
                             <p className="text-xs text-muted">
@@ -2606,6 +2629,11 @@ export function AppsTab({
                               {appSelfHealing?.maxAttempts ?? 3} tries per hour, with a{" "}
                               {appSelfHealing?.cooldownMinutes ?? 5}-minute pause between restarts, and sends you an alert).
                             </p>
+                            {appSelfHealingError && (
+                              <p className="text-[11px] text-bad">
+                                {appSelfHealingError}
+                              </p>
+                            )}
                             {appSelfHealing && (
                               <p className="text-[11px] text-subtle tabular-nums">
                                 Restarts this hour: {appSelfHealing.attempts} of {appSelfHealing.maxAttempts}
@@ -2618,6 +2646,23 @@ export function AppsTab({
                               </p>
                             )}
                           </div>
+                          {appSelfHealingError && !appSelfHealing ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void openDrawerBySlug(
+                                  app.slug,
+                                  "security",
+                                  app.domain,
+                                  { force: true },
+                                )
+                              }
+                              className={buttonSecondary}
+                            >
+                              <RefreshCw className="h-3.5 w-3.5" />
+                              Retry
+                            </button>
+                          ) : (
                           <button
                             type="button"
                             disabled={appSelfHealingBusy || !appSelfHealing}
@@ -2640,6 +2685,7 @@ export function AppsTab({
                               ? "Turn off"
                               : "Enable self-healing"}
                           </button>
+                          )}
                         </div>
                           );
                         })()}
