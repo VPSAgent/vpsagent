@@ -12,7 +12,7 @@ Every upgrade path preserves your `.env` secrets, SQLite database (`registry.db`
 
 1. Open **Settings → Updates**.
 2. Click **Check for updates**.
-   - If a GitHub Release is published, VPSAgent downloads the release archive and verifies its **SHA-256 checksum** (`SHA256SUMS`) before applying.
+   - If a GitHub Release is published, VPSAgent downloads the release archive. When the release ships a checksum (`SHA256SUMS` or a GitHub asset digest), it verifies the **SHA-256 checksum** before applying. A release without one falls back to GitHub's source tarball, which is applied **without** hash verification, so check the checksum status shown in **Settings → Updates** before relying on it. Official VPSAgent releases always publish `SHA256SUMS`.
    - If no release is published yet, it checks your configured repository branch.
 3. Click **Update** to rebuild `vpsagent-core`, restart `vpsagent-runtime.service`, and reconnect automatically.
 
@@ -24,11 +24,15 @@ VPSAgent restarted its version numbers at **0.0.1** after `2.0.0-alpha.5`. Serve
    ```bash
    curl -fsSL https://raw.githubusercontent.com/VPSAgent/vpsagent/main/bootstrap/install.sh | sudo bash
    ```
+   Before running it, if `/opt/vpsagent` already exists, check that it points at the official repository: `git -C /opt/vpsagent remote get-url origin` should print `https://github.com/VPSAgent/vpsagent.git`. The installer reuses an existing checkout and updates it from that address, so a stale or forked address would install someone else's code. If it doesn't match, move the folder aside (`sudo mv /opt/vpsagent /opt/vpsagent.old`) and let the installer clone a fresh copy.
+
    Run it exactly as shown: **leave out the `--domain` and `--email` flags** you used on the first install. Passing an old domain again would overwrite the dashboard route, and if you've changed the domain since, the dashboard and MCP would stop answering on the current one. Also run it **without `--force`**. `--force` rewrites your config and creates a new encryption key, so saved app Variables would stop working. Without it, the installer keeps your existing `.env`, domain and routes. This works even without a Git checkout at `$HOME/vpsagent`: the installer clones the repository to `/opt/vpsagent` when no checkout exists there. This is **not** the "no release published" Git fallback described above.
+
+   Note that the installer also (re)applies the host firewall (UFW): it allows SSH and web ports 80/443 and turns UFW on. A normal dashboard update doesn't touch the firewall. If you deliberately keep ports 80/443 closed on this server, re-check `sudo ufw status` afterwards and restore your rules.
 2. The installer updates things in a fixed order: it installs the new Runtime Bridge first, restarts `vpsagent-runtime.service`, and then rebuilds `vpsagent-core`. The bridge must be updated before the automatic updater can see 0.0.1 and later releases.
 3. Wait for the installer to **finish without errors**. That is the real completion check, because the version label comes from the downloaded source and can already say 0.0.1 if the run was interrupted before the dashboard was rebuilt. If it stopped early, run the same command again. Then reload the dashboard and check that **Settings → Updates** shows `Installed: v0.0.1` (or run `sudo python3 /var/lib/vpsagent/runtime-bridge.py --check-update`, which should report version `0.0.1` and no older release to install).
 
-After this step the server keeps a copy of the source at `/opt/vpsagent` that follows the `main` branch, just like a fresh one-line install. The dashboard always prefers a newer published release, which comes with a checksum. If there is no newer release, it may offer updates from that branch instead. Those are not checksum-verified, so only apply them if you want to follow `main`.
+After this step the server keeps a copy of the source at `/opt/vpsagent` that follows the `main` branch, just like a fresh one-line install. The dashboard always prefers a newer published release (official releases ship a checksum). If there is no newer release, it may offer updates from that branch instead. Those are not checksum-verified, so only apply them if you want to follow `main`.
 
 Don't use a dashboard **local rebuild** in the middle of this move: rebuilding from the old alpha source copies the old bridge back. If that happens, re-run the installer.
 
