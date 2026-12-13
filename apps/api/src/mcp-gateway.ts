@@ -58,6 +58,7 @@ import {
   UpdateAppSettingsInputSchema,
   WriteHostFileInputSchema,
 } from "./executor.js";
+import { diagnoseApp, diagnoseServer } from "./mcp-diagnostics.js";
 import type { NotificationService } from "./notifications.js";
 import {
   TelemetryCollector,
@@ -108,6 +109,13 @@ interface McpToolDefinition {
 }
 
 const TOOL_ANNOTATIONS: Record<string, McpToolAnnotations> = {
+  diagnose: {
+    title: "Diagnose Server or App",
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
   get_host_health: {
     title: "Get Server Health",
     readOnlyHint: true,
@@ -376,6 +384,18 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
     description:
       "Read VPSAgent server capabilities, live CPU/RAM/disk headroom, configured default apps base domain, dashboard URL, and your current visitor pass permissions and app restrictions.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "diagnose",
+    description:
+      "Check health, resource pressure and recent deployments without making changes. Returns findings with severity, reason and suggested next steps. Omit slug for the server; app-locked passes must specify an allowed app.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        slug: { type: "string", minLength: 2, maxLength: 48 },
+      },
+      additionalProperties: false,
+    },
   },
   {
     name: "get_host_health",
@@ -2042,18 +2062,19 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
     // Re-verify pass status after awaiting the bridge apps-root lookup so a
     // pass revoked mid-request cannot proceed to read or list host files.
     if (!store.isMcpTokenActive(token.id)) {
+      const expired = token.expiresAt && Date.parse(token.expiresAt) <= Date.now();
       store.recordAudit({
         actor: "agent",
         actorTokenId: token.id,
-        action: "mcp.blocked_revoked_token",
+        action: expired ? "mcp.blocked_expired_token" : "mcp.blocked_revoked_token",
         targetSlug: null,
-        summary: `Blocked revoked AI pass "${token.name}" from running ${toolName}`,
+        summary: `Blocked ${expired ? "expired" : "revoked"} AI pass "${token.name}" from running ${toolName}`,
         riskLevel: "high",
       });
       return {
         ok: false,
         error: toolErr(
-          `Permission denied: AI pass "${token.name}" has been revoked.`,
+          `Permission denied: AI pass "${token.name}" has expired or been revoked.`,
         ),
       };
     }
@@ -2174,7 +2195,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
     // so a pass revoked mid-request cannot queue approvals or run mutations.
     if (!store.isMcpTokenActive(token.id)) {
       return toolErr(
-        `Permission denied: AI pass "${token.name}" has been revoked.`,
+        `Permission denied: AI pass "${token.name}" has expired or been revoked.`,
       );
     }
 
@@ -2264,8 +2285,10 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
 
     const token = store.verifyMcpToken(rawToken);
     if (!token) {
-      return c.json({ error: "Invalid or revoked MCP token." }, 401);
+      return c.json({ error: "Invalid, expired or revoked MCP token." }, 401);
     }
+    const expiresAtMs = token.expiresAt ? Date.parse(token.expiresAt) : Infinity;
+    const expiredResponse = () => c.json({ error: "AI pass expired." }, 401);
 
     let body: unknown;
     try {
@@ -2274,6 +2297,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
       return c.json(jsonRpcError(null, -32700, "Invalid JSON payload."), 400);
     }
 
+    if (Date.now() >= expiresAtMs) return expiredResponse();
     const parsed = JsonRpcRequestSchema.safeParse(body);
     if (!parsed.success) {
       return c.json(
@@ -2338,7 +2362,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
       const hostAdminEnabled = await isHostAdminEnabled(bridge);
       if (!store.isMcpTokenActive(token.id)) {
         return c.json(
-          jsonRpcError(id, -32001, "AI pass has been revoked."),
+          jsonRpcError(id, -32001, "AI pass has expired or been revoked."),
           401,
         );
       }
@@ -2409,6 +2433,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
             200,
           );
         }
+        if (Date.now() >= expiresAtMs) return expiredResponse();
         return c.json(
           jsonRpcResult(id, {
             contents: [
@@ -2517,6 +2542,39 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
               running: visibleApps.filter((a) => a.status === "running").length,
             },
           });
+          break;
+        }
+
+        case "diagnose": {
+          const input = z.strictObject({ slug: z.string().optional() })
+            .default({})
+            .safeParse(params.arguments);
+          if (!input.success) {
+            callResult = toolErr("Expected an object with an optional app slug.");
+            break;
+          }
+          let slug: string | undefined;
+          try {
+            if (input.data.slug !== undefined) slug = validateAppSlug(input.data.slug);
+          } catch {
+            callResult = toolErr("Invalid app slug.");
+            break;
+          }
+          const denied = slug
+            ? checkSlugAccess(token, slug, toolName)
+            : checkHostToolAccess(token, toolName);
+          if (denied) {
+            callResult = denied;
+            break;
+          }
+          try {
+            const report = slug
+              ? await diagnoseApp(store, bridge, slug)
+              : await diagnoseServer(store, bridge);
+            callResult = report ? toolOk(report) : toolErr("App not found.");
+          } catch {
+            callResult = toolErr("Could not read diagnostic data. Please retry.");
+          }
           break;
         }
 
@@ -3638,7 +3696,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
             typeof args.timeoutSeconds === "number"
               ? Math.min(Math.max(Math.trunc(args.timeoutSeconds), 1), 60)
               : 30;
-          const deadline = Date.now() + timeoutSeconds * 1000;
+          const deadline = Math.min(Date.now() + timeoutSeconds * 1000, expiresAtMs);
           const initialApproval = store.getApproval(approvalId);
           if (!initialApproval || initialApproval.tokenId !== token.id) {
             callResult = toolErr(`Approval request "${approvalId}" not found.`);
@@ -3740,6 +3798,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
           );
       }
 
+      if (Date.now() >= expiresAtMs) return expiredResponse();
       return c.json(jsonRpcResult(id, callResult));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

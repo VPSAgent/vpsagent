@@ -1,6 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
+  isMcpTokenActive,
   type AppRecord,
   type ApprovalRequest,
   type AuditEvent,
@@ -381,7 +382,7 @@ export function App() {
           ? {
               ...prev,
               setup: sess.setup,
-              activeMcpTokens: toks.tokens.filter((t) => !t.revokedAt).length,
+              activeMcpTokens: toks.tokens.filter(isMcpTokenActive).length,
             }
           : prev,
       );
@@ -753,7 +754,27 @@ export function App() {
   }, [tab, refreshOverview, refreshAuditOnly, refreshApprovals, refreshSettings]);
 
   const pendingCount = overview?.pendingApprovals ?? 0;
-  const activeKeyCount = overview?.activeMcpTokens ?? tokens.filter((t) => !t.revokedAt).length;
+  useEffect(() => {
+    let timer: number | undefined;
+    const scheduleExpiry = () => {
+      const active = tokens.filter(isMcpTokenActive);
+      const next = active.reduce((earliest, token) =>
+        token.expiresAt ? Math.min(earliest, Date.parse(token.expiresAt)) : earliest,
+      Infinity);
+      if (!Number.isFinite(next)) return;
+      timer = window.setTimeout(() => {
+        setOverview((prev) => prev && {
+          ...prev,
+          activeMcpTokens: tokens.filter(isMcpTokenActive).length,
+        });
+        scheduleExpiry();
+      }, Math.max(0, next - Date.now()));
+    };
+    scheduleExpiry();
+    return () => window.clearTimeout(timer);
+  }, [tokens]);
+
+  const activeKeyCount = overview?.activeMcpTokens ?? tokens.filter(isMcpTokenActive).length;
   const hasReadyUpdate = Boolean(
     systemUpdate?.updateAvailable && systemUpdate.canUpdate,
   );

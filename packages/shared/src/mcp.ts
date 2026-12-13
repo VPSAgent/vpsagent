@@ -45,6 +45,7 @@ export const McpTokenRecordSchema = z.object({
   allowedSlugs: z.array(z.string().min(2).max(48)).default([]),
   tokenPrefix: z.string().min(6).max(24),
   createdAt: z.string(),
+  expiresAt: z.string().nullable(),
   lastUsedAt: z.string().nullable(),
   revokedAt: z.string().nullable(),
 });
@@ -53,6 +54,7 @@ export type McpTokenRecord = z.infer<typeof McpTokenRecordSchema>;
 export const CreateMcpTokenInputSchema = z.object({
   name: z.string().trim().min(1).max(80),
   scope: McpTokenScopeSchema,
+  ttlHours: z.literal([1, 24, 168]).nullable().optional(),
   allowedSlugs: z
     .array(z.string().trim().min(2).max(48))
     .max(50)
