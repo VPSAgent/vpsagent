@@ -16,6 +16,16 @@ Every upgrade path preserves your `.env` secrets, SQLite database (`registry.db`
    - If no release is published yet, it checks your configured repository branch.
 3. Click **Update** to rebuild `vpsagent-core`, restart `vpsagent-runtime.service`, and reconnect automatically.
 
+### One-Time Step: Moving From 2.0.0-alpha to 0.0.1
+
+VPSAgent restarted its version numbers at **0.0.1** after `2.0.0-alpha.5`. Servers that still run a `2.0.0-alpha.N` Runtime Bridge rank `v0.0.1` as *older*, so the one-click update and `--check-update` will **not** offer it. Update each such server once by hand. After that, automatic updates resume.
+
+1. Over SSH, re-run the install command you originally used (for example the one-line `curl … install.sh | sudo bash -s -- …` from the README, or `sudo bash "$HOME/vpsagent/bootstrap/install.sh"` after a `git pull --ff-only` on a Git clone). This works even without a Git checkout at `$HOME/vpsagent`: the installer clones the repository to `/opt/vpsagent` when no checkout exists there. This is **not** the "no release published" Git fallback described above.
+2. The installer updates things in a fixed order: it installs the new Runtime Bridge first, restarts `vpsagent-runtime.service`, and then rebuilds `vpsagent-core`. The bridge must be updated before the automatic updater can see 0.0.1 and later releases.
+3. Confirm the result with `sudo python3 /var/lib/vpsagent/runtime-bridge.py --check-update`. It should report version `0.0.1` and no older release to install.
+
+Don't use a dashboard **local rebuild** in the middle of this move: rebuilding from the old alpha source copies the old bridge back. If that happens, re-run the installer.
+
 ### Check from Server Shell
 
 ```bash
