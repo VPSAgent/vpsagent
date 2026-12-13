@@ -346,6 +346,8 @@ export type ManageHostServiceInput = z.input<
   typeof ManageHostServiceInputSchema
 >;
 
+export const RestartVpsInputSchema = z.object({ confirm: z.literal(true) }).strict();
+
 export const DockerCleanupInputSchema = z.object({
   pruneImages: z.boolean().default(true),
   pruneBuildCache: z.boolean().default(true),
@@ -3305,6 +3307,24 @@ export class AppExecutor {
     return result;
   }
 
+  async restartVps(rawInput: unknown, actor: Actor, actorTokenId?: string | null) {
+    RestartVpsInputSchema.parse(rawInput);
+    if (!this.bridge.restartVps) {
+      throw new Error("Update the Runtime Bridge before restarting the VPS.");
+    }
+    const result = await this.bridge.restartVps();
+    const summary = `VPS restart scheduled in ${result.delaySeconds} seconds. All apps, the dashboard and MCP will go offline temporarily.`;
+    this.store.recordAudit({
+      actor,
+      actorTokenId: actorTokenId ?? null,
+      action: "restart_vps",
+      targetSlug: null,
+      summary,
+      riskLevel: "high",
+    });
+    return { ...result, summary };
+  }
+
   async dockerCleanup(
     rawInput: DockerCleanupInput,
     actor: Actor,
@@ -3607,6 +3627,12 @@ export class AppExecutor {
             );
           }
           summary = `Ran ${res.action} on ${res.service} (state: ${res.activeState})`;
+          break;
+        }
+        case "restart_vps": {
+          const result = await this.restartVps(execPayload, "agent", tokenId);
+          data = result;
+          summary = result.summary;
           break;
         }
         case "docker_cleanup": {

@@ -634,9 +634,19 @@ async function performFetch<T>(
       typeof (data as { error: unknown }).error === "string"
         ? (data as { error: string }).error
         : `Request failed (${res.status}).`;
-    throw new Error(msg);
+    throw new ApiHttpError(msg, res.status);
   }
   return data as T;
+}
+
+export class ApiHttpError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiHttpError";
+    this.status = status;
+  }
 }
 
 async function apiFetch<T>(
@@ -1230,6 +1240,11 @@ export const api = {
   getSnippets: () => apiFetch<McpSnippets>("/api/mcp/snippets"),
   testMcpConnection: () =>
     apiFetch<McpConnectionTestResult>("/api/mcp/test", { method: "POST" }),
+  restartVps: () =>
+    apiFetch<{ scheduled: true; delaySeconds: number }>("/api/system/restart", {
+      method: "POST",
+      body: JSON.stringify({ confirm: true }),
+    }),
   getSystemUpdateStatus: () =>
     apiFetch<{ status: SystemUpdateStatus }>("/api/system/update/status"),
   checkSystemUpdate: () =>

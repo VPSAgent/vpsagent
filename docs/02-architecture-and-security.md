@@ -102,9 +102,9 @@ Every app deployed through VPSAgent (whether from a Docker image or a GitHub rep
 
 Every AI key you create is a **Visitor Pass** with one of five permission levels, plus an optional list of **allowed app slugs** (`allowedSlugs`) so you can restrict an AI to specific apps only.
 
-**Host administration is OFF by default** on the server (`VPSAGENT_ENABLE_HOST_ADMIN=false`). While it is off, all five host-admin actions (`run_host_command`, `write_file`, `delete_file`, non-status `manage_service`, and `docker_cleanup`) are refused by both the gateway and the host Runtime Bridge (never queued for approval), and creating new `host-admin` passes is disabled. Existing `host-admin` passes keep working for isolated app actions. Read-only host tools (`list_files`, `read_file`, `list_services`, and `manage_service` with `action: "status"`) continue working within pass boundaries. See [Operations Guide → Host Administration Switch](06-api-and-operations.md#turning-host-administration-on-or-off) to enable it over SSH.
+**Host administration is OFF by default** on the server (`VPSAGENT_ENABLE_HOST_ADMIN=false`). While it is off, all six host-admin actions (`run_host_command`, `write_file`, `delete_file`, non-status `manage_service`, `docker_cleanup`, and `restart_vps`) are refused by both the gateway and the host Runtime Bridge (never queued for approval), and creating new `host-admin` passes is disabled. Existing `host-admin` passes keep working for isolated app actions. Read-only host tools (`list_files`, `read_file`, `list_services`, and `manage_service` with `action: "status"`) continue working within pass boundaries. See [Operations Guide → Host Administration Switch](06-api-and-operations.md#turning-host-administration-on-or-off) to enable it over SSH.
 
-| Visitor Pass Level | Read / Inspect (Apps Root) | Read Host Folders (`/srv`, `/opt/apps`, `/tmp/vpsagent-work`) | App Deploy / Restart / Env / Domain | Delete App | Host Admin (`run_host_command`, `write_file`, `delete_file`, non-status `manage_service`, `docker_cleanup`) |
+| Visitor Pass Level | Read / Inspect (Apps Root) | Read Host Folders (`/srv`, `/opt/apps`, `/tmp/vpsagent-work`) | App Deploy / Restart / Env / Domain | Delete App | Host Admin (`run_host_command`, `write_file`, `delete_file`, non-status `manage_service`, `docker_cleanup`, `restart_vps`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **`read-only`** | Allowed | Blocked | Blocked | Blocked | Blocked |
 | **`approval-required`** *(Recommended)* | Allowed | Blocked | Queued for 1-click Approval | Queued for 1-click Approval | Blocked while host admin is off; queued for Approval when enabled |
@@ -113,7 +113,7 @@ Every AI key you create is a **Visitor Pass** with one of five permission levels
 | **`host-admin`** *(Only creatable when host admin is enabled)* | Allowed | Allowed | Runs immediately | Runs immediately | Blocked while host admin is off; runs immediately when enabled |
 
 **App-Locked Passes (`allowedSlugs` non-empty):**
-- Denied **all** host-level tools (`run_host_command`, `write_file`, `delete_file`, `manage_service`, `docker_cleanup`, and `list_services`), even if created with `host-admin` scope.
+- Denied **all** host-level tools (`run_host_command`, `write_file`, `delete_file`, `manage_service`, `docker_cleanup`, `restart_vps`, and `list_services`), even if created with `host-admin` scope.
 - `read_file` and `list_files` are restricted strictly to the allowed apps' own directories (enforced with symlink-resolving `realpath` checks in the Host Runtime Bridge).
 - `get_audit_history`, `list_approvals`, `list_apps`, `list_deployments`, `get_host_health`, `get_server_info`, and all three MCP resources (`vpsagent://apps/list`, `vpsagent://audit/recent`, `vpsagent://server/overview`) only return records and counts belonging to the pass's allowed apps (excluding global host events, other apps, and private owner setup details).
 

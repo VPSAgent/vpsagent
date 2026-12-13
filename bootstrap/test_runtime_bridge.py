@@ -5661,7 +5661,23 @@ sys.exit(0)
         aws_out = rb.redact_secrets(samples[4][0])
         self.assertNotIn("ASIAIOSFODNN7EXAMPLE", aws_out)
 
-    def test_host_admin_disabled_by_default_blocks_all_five_actions_and_keeps_readonly_working(
+    def test_restart_vps_requires_confirmation_and_schedules_fixed_reboot(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(self.svc, "_run_cmd") as run:
+            for payload in ({}, {"confirm": 1}, {"confirm": True, "command": "other"}):
+                with self.assertRaises(rb.BridgeRequestError):
+                    self.svc.restart_vps(payload)
+            run.assert_not_called()
+            result = self.svc.restart_vps({"confirm": True})
+            self.assertEqual(result, {"scheduled": True, "delaySeconds": 10})
+            run.assert_called_once_with(
+                ["systemd-run", "--unit=vpsagent-restart-vps", "--on-active=10s",
+                 "--timer-property=AccuracySec=1s", self.svc.systemctl_bin, "reboot"],
+                label="Schedule VPS restart", timeout=5,
+            )
+
+    def test_host_admin_disabled_by_default_blocks_mutations_and_keeps_readonly_working(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory(prefix="vpsagent-host-admin-off-") as tmp:
@@ -5744,6 +5760,7 @@ sys.exit(0)
                     ("/v1/host/services/manage", {"service": "nginx", "action": "enable"}),
                     ("/v1/host/services/manage", {"service": "nginx", "action": "disable"}),
                     ("/v1/host/docker/cleanup", {"pruneImages": True}),
+                    ("/v1/host/restart", {"confirm": True}),
                 ]
                 for route, payload in blocked_calls:
                     status, data = req("POST", route, payload)
