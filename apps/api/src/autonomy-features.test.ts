@@ -5,6 +5,7 @@ import path from "node:path";
 import { RegistryStore, type RuntimeBridge } from "@vpsagent/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createVpsAgentApp } from "./app.js";
+import { MCP_TOOLS } from "./mcp-gateway.js";
 
 function createHarness() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-autonomy-"));
@@ -501,6 +502,78 @@ describe("Autonomy & reliability features (1, 5, 6)", () => {
         }),
       });
       expect(nextRes.status).toBe(401);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("annotates every MCP tool and rejects inspect_git_repo if a temporary pass expires mid-call", async () => {
+    // Every tool in MCP_TOOLS must have explicit annotations so read-only expiry checks stay complete
+    const unannotated = MCP_TOOLS.filter((tool) => !tool.annotations).map(
+      (tool) => tool.name,
+    );
+    expect(unannotated).toEqual([]);
+
+    for (const readOnlyName of [
+      "get_server_info",
+      "inspect_git_repo",
+      "get_deployment",
+      "list_deployments",
+      "list_previews",
+    ]) {
+      const tool = MCP_TOOLS.find((t) => t.name === readOnlyName);
+      expect(tool?.annotations?.readOnlyHint).toBe(true);
+    }
+
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-06-01T12:00:00.000Z"));
+    const h = createHarness();
+    try {
+      const { rawToken } = h.store.createMcpToken({
+        name: "Short Inspect Pass",
+        scope: "read-only",
+        ttlHours: 1,
+      });
+      // Advance to 1 second before pass expiry
+      vi.setSystemTime(new Date("2026-06-01T12:59:59.000Z"));
+
+      vi.spyOn(h.executor, "inspectGitRepo").mockImplementationOnce(async () => {
+        vi.advanceTimersByTime(5_000); // Now 13:00:04 (past expiry)
+        return {
+          repoUrl: "https://github.com/example/demo.git",
+          branch: "main",
+          commitSha: "abc1234",
+          detectedRuntime: "node",
+          hasDockerfile: true,
+          dockerfilePaths: ["Dockerfile"],
+          detectedPort: 3000,
+          envExampleKeys: [],
+          monorepoWorkspaces: [],
+          warnings: [],
+        } as unknown as Awaited<ReturnType<typeof h.executor.inspectGitRepo>>;
+      });
+
+      const inspectRes = await h.app.request("https://vps.example.com/mcp", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${rawToken}`,
+          "content-type": "application/json",
+          host: "vps.example.com",
+          "x-forwarded-proto": "https",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 5,
+          method: "tools/call",
+          params: {
+            name: "inspect_git_repo",
+            arguments: {
+              gitRepoUrl: "https://github.com/example/demo.git",
+            },
+          },
+        }),
+      });
+      expect(inspectRes.status).toBe(401);
     } finally {
       h.cleanup();
     }

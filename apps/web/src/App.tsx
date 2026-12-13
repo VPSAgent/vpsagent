@@ -500,8 +500,20 @@ export function App() {
         : Promise.resolve(null);
       void Promise.all([api.listTokens(), api.getSnippets(), gitCredsPromise])
         .then(([toks, snips, gitCreds]) => {
+          const offsetMs = computeServerTimeOffsetMs(toks.serverNow);
+          setTokenServerOffsetMs(offsetMs);
           setTokens(toks.tokens);
           setHostAdminEnabled(toks.hostAdminEnabled === true);
+          setOverview((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  activeMcpTokens: toks.tokens.filter((t) =>
+                    isMcpTokenActive(t, offsetMs),
+                  ).length,
+                }
+              : prev,
+          );
           setSnippets(snips);
           if (gitCreds) setGitCredentials(gitCreds.credentials);
         })
