@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { RegistryStore, type RuntimeBridge } from "@vpsagent/shared";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createVpsAgentApp } from "./app.js";
 
 function createHarness() {
@@ -142,6 +142,10 @@ function createHarness() {
 }
 
 describe("Smart restart recovery & self-healing apps", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("tracks boot confirmation, app health, and app-locked MCP filtering", async () => {
     const h = createHarness();
     try {
@@ -239,6 +243,87 @@ describe("Smart restart recovery & self-healing apps", () => {
       h.setHealth("error", "unhealthy", false);
       await h.healthAlerter.checkOnce();
       expect(h.lifecycleCalls).toHaveLength(1);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("confirms a changed boot ID even after >10m downtime, keeps unprobed primary apps as running despite healthy companions, and survives transient poll errors", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-06-01T12:00:00.000Z"));
+    const h = createHarness();
+    try {
+      // Configure "blog" with probeHttp=false and an unprobed primary container + healthy Postgres companion
+      h.store.upsertApp({
+        slug: "blog",
+        name: "Blog",
+        sourceType: "image",
+        image: "nginx:alpine",
+        gitRepoUrl: null,
+        gitBranch: null,
+        dockerfilePath: "Dockerfile",
+        domain: null,
+        folderPath: path.join(h.tmp, "blog"),
+        internalPort: 8080,
+        probeHttp: false,
+        probePath: "/health",
+        status: "running",
+        cpuLimit: "0.5",
+        memoryLimitMb: 256,
+        companions: [{ type: "postgres", version: "16" }],
+      });
+      // Inject companion container on inspectWorkload
+      const bridge = (h.executor.restartRecovery as unknown as { bridge: RuntimeBridge }).bridge;
+      const origInspect = bridge.inspectWorkload.bind(bridge);
+      vi.spyOn(bridge, "inspectWorkload").mockImplementation(async (slug, opts) => {
+        const res = await origInspect(slug, opts);
+        if (slug === "blog") {
+          res.containers = [
+            {
+              id: "c-app",
+              name: "vpsagent-app-blog",
+              state: "running",
+              running: true,
+              healthStatus: "none",
+              restartCount: 0,
+              lastHealthOutput: "",
+            },
+            {
+              id: "c-pg",
+              name: "vpsagent-app-blog-postgres",
+              state: "running",
+              running: true,
+              healthStatus: "healthy",
+              restartCount: 0,
+              lastHealthOutput: "",
+            },
+          ] as typeof res.containers;
+        }
+        return res;
+      });
+
+      await h.executor.restartRecovery.schedule();
+      h.executor.restartRecovery.stop();
+
+      // Advance 12 minutes (>10m boot timeout) AND change boot ID
+      vi.advanceTimersByTime(12 * 60_000);
+      h.setBootId("00000000-0000-4000-8000-000000000099");
+
+      // Simulate a transient error on the first poll, then recovery on the second poll
+      const checkSpy = vi.spyOn(h.executor.restartRecovery, "check");
+      checkSpy.mockRejectedValueOnce(new Error("SQLITE_BUSY"));
+      (h.executor.restartRecovery as unknown as { stopped: boolean }).stopped = false;
+      h.executor.restartRecovery.resume(0);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(checkSpy).toHaveBeenCalledTimes(1);
+
+      // Polling must continue after transient error and confirm boot + app checks
+      await vi.advanceTimersByTimeAsync(5_100);
+      const st = h.executor.restartRecovery.status();
+      expect(st?.phase).toBe("recovered");
+      expect(st?.bootConfirmedAt).toBeTruthy();
+      expect(st?.apps.find((a) => a.slug === "blog")?.status).toBe("running");
+      expect(st?.apps.find((a) => a.slug === "shop")?.status).toBe("healthy");
     } finally {
       h.cleanup();
     }

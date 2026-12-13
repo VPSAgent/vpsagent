@@ -245,6 +245,7 @@ export function KeysSettingsTab({
   const [restartOfflineSeen, setRestartOfflineSeen] = useState(false);
   const [restartPolling, setRestartPolling] = useState(false);
   const restartActiveIdRef = useRef<string | null>(null);
+  const restartPrevIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -255,6 +256,7 @@ export function KeysSettingsTab({
         setRestartStatus(res.status);
         if (res.status.finishedAt === null) {
           restartActiveIdRef.current = res.status.id;
+          restartPrevIdRef.current = null;
           setRestartState(res.status.phase === "uncertain" ? "uncertain" : "scheduled");
           setRestartPolling(true);
         }
@@ -269,23 +271,43 @@ export function KeysSettingsTab({
     if (!restartPolling) return;
     let cancelled = false;
     let timer: number | undefined;
+    let uncorrelatedPolls = 0;
     const poll = async () => {
       try {
         const res = await api.getRestartStatus();
         if (cancelled) return;
         const st = res.status;
-        if (st) {
+        const expectedId = restartActiveIdRef.current;
+        const prevId = restartPrevIdRef.current;
+        const matchesAttempt = Boolean(
+          st &&
+            (expectedId
+              ? st.id === expectedId
+              : st.id !== prevId || st.finishedAt === null),
+        );
+        if (st && matchesAttempt) {
+          uncorrelatedPolls = 0;
+          restartActiveIdRef.current = st.id;
           setRestartStatus(st);
           if (st.finishedAt !== null) {
             setRestartPolling(false);
             setRestartState("idle");
+            restartActiveIdRef.current = null;
+            restartPrevIdRef.current = null;
             void onRefresh();
             return;
           }
-          if (st.phase === "uncertain") {
-            setRestartState("uncertain");
-          } else {
-            setRestartState("scheduled");
+          setRestartState(st.phase === "uncertain" ? "uncertain" : "scheduled");
+        } else {
+          uncorrelatedPolls += 1;
+          if (uncorrelatedPolls >= 6) {
+            setRestartPolling(false);
+            setRestartState("idle");
+            restartActiveIdRef.current = null;
+            setError(
+              "Could not confirm a new VPS restart on the server. Check server status before trying again.",
+            );
+            return;
           }
         }
       } catch (err) {
@@ -294,6 +316,7 @@ export function KeysSettingsTab({
           setRestartPolling(false);
           return;
         }
+        uncorrelatedPolls = 0;
         setRestartOfflineSeen(true);
       }
       if (!cancelled) {
@@ -314,10 +337,13 @@ export function KeysSettingsTab({
     )) return;
     setError(null);
     setRestartOfflineSeen(false);
+    restartPrevIdRef.current = restartStatus?.id ?? null;
+    restartActiveIdRef.current = null;
     setRestartState("sending");
     try {
       const res = await api.restartVps();
       restartActiveIdRef.current = res.restartId;
+      restartPrevIdRef.current = null;
       setRestartStatus({
         id: res.restartId,
         requestedAt: new Date().toISOString(),
@@ -330,6 +356,28 @@ export function KeysSettingsTab({
       setRestartPolling(true);
     } catch (err) {
       if (err instanceof ApiHttpError) {
+        if (err.status === 409 || err.status >= 500) {
+          try {
+            const latest = await api.getRestartStatus();
+            if (latest.status && latest.status.finishedAt === null) {
+              restartActiveIdRef.current = latest.status.id;
+              restartPrevIdRef.current = null;
+              setRestartStatus(latest.status);
+              setRestartState(
+                latest.status.phase === "uncertain" ? "uncertain" : "scheduled",
+              );
+              setRestartPolling(true);
+              setError(err.message);
+              return;
+            }
+          } catch {
+            setRestartState("uncertain");
+            setRestartOfflineSeen(true);
+            setRestartPolling(true);
+            setError(err.message);
+            return;
+          }
+        }
         setRestartState("idle");
         setError(err.message);
       } else {

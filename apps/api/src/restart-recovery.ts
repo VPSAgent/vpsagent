@@ -139,8 +139,23 @@ export class RestartRecovery {
           return;
         }
         this.monitoring = false;
-      } catch {
-        this.monitoring = false;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "";
+        const code =
+          typeof err === "object" && err !== null && "code" in err
+            ? String((err as { code?: unknown }).code)
+            : "";
+        if (
+          this.stopped ||
+          code === "ERR_INVALID_STATE" ||
+          /database is not open/i.test(msg)
+        ) {
+          this.monitoring = false;
+          return;
+        }
+        // Keep retrying on transient errors (e.g. SQLITE_BUSY) until recovery finishes or stop() is called.
+        this.timer = setTimeout(poll, 5_000);
+        this.timer.unref();
       }
     };
     if (initialDelayMs > 0) {
@@ -155,15 +170,17 @@ export class RestartRecovery {
     const record = this.read();
     if (!record || record.finishedAt || this.scheduling) return;
     if (!record.bootConfirmedAt) {
-      if (Date.now() - Date.parse(record.requestedAt) >= BOOT_TIMEOUT_MS) {
-        record.finishedAt = new Date().toISOString();
+      const bootId = await this.bridge.getVpsBootId?.().catch(() => null);
+      if (bootId && bootId !== record.previousBootId) {
+        record.bootConfirmedAt = new Date().toISOString();
         this.store.setSetting(SETTING, record);
+      } else {
+        if (Date.now() - Date.parse(record.requestedAt) >= BOOT_TIMEOUT_MS) {
+          record.finishedAt = new Date().toISOString();
+          this.store.setSetting(SETTING, record);
+        }
         return;
       }
-      const bootId = await this.bridge.getVpsBootId?.().catch(() => null);
-      if (!bootId || bootId === record.previousBootId) return;
-      record.bootConfirmedAt = new Date().toISOString();
-      this.store.setSetting(SETTING, record);
     }
     const remaining = record.apps.filter(app => !recovered(app));
     for (let offset = 0; offset < remaining.length; offset += 4) {
@@ -187,7 +204,9 @@ export class RestartRecovery {
         result.containers.some(container => !container.running || container.healthStatus === "unhealthy") ||
         (probeHttp && !result.httpProbe?.ok)) return "unhealthy";
     if (result.containers.some(container => container.healthStatus === "starting")) return "pending";
-    return probeHttp || result.containers.some(container => container.healthStatus === "healthy")
-      ? "healthy" : "running";
+    const primary = result.containers.find(
+      container => container.name === `vpsagent-app-${slug}`,
+    );
+    return probeHttp || primary?.healthStatus === "healthy" ? "healthy" : "running";
   }
 }
