@@ -12,7 +12,7 @@ Every upgrade path preserves your `.env` secrets, SQLite database (`registry.db`
 
 1. Open **Settings → Updates**.
 2. Click **Check for updates**.
-   - If a GitHub Release is published, VPSAgent downloads the release archive. When the release ships a checksum (`SHA256SUMS` or a GitHub asset digest), it verifies the **SHA-256 checksum** before applying. A release without one falls back to GitHub's source tarball, which is applied **without** hash verification, so check the checksum status shown in **Settings → Updates** before relying on it. Official VPSAgent releases always publish `SHA256SUMS`.
+   - If a GitHub Release is published, VPSAgent downloads the release archive. When the release ships a checksum (`SHA256SUMS` or a GitHub asset digest), it verifies the **SHA-256 checksum** before applying. If no checksum is available, whichever archive is used (the uploaded release archive, or GitHub's source tarball when the release has no uploaded archive) is applied **without** hash verification, so check the checksum status shown in **Settings → Updates** first. Official VPSAgent releases always publish `SHA256SUMS`.
    - If no release is published yet, it checks your configured repository branch.
 3. Click **Update** to rebuild `vpsagent-core`, restart `vpsagent-runtime.service`, and reconnect automatically.
 
@@ -24,7 +24,7 @@ VPSAgent restarted its version numbers at **0.0.1** after `2.0.0-alpha.5`. Serve
    ```bash
    curl -fsSL https://raw.githubusercontent.com/VPSAgent/vpsagent/main/bootstrap/install.sh | sudo bash
    ```
-   Before running it, if `/opt/vpsagent` already exists, check that it points at the official repository: `git -C /opt/vpsagent remote get-url origin` should print `https://github.com/VPSAgent/vpsagent.git`. The installer reuses an existing checkout and updates it from that address, so a stale or forked address would install someone else's code. If it doesn't match, move the folder aside (`sudo mv /opt/vpsagent /opt/vpsagent.old`) and let the installer clone a fresh copy.
+   Before running it, if `/opt/vpsagent` already exists, check that it points at the official repository: `sudo git -C /opt/vpsagent remote get-url origin` should print `https://github.com/VPSAgent/vpsagent.git` (`sudo` is needed because the installer created the folder as root; without it Git reports "dubious ownership"). The installer reuses an existing checkout and updates it from that address, so a stale or forked address would install someone else's code. An error from that command is not the same as a different address. Only if the command works and prints an address other than `https://github.com/VPSAgent/vpsagent.git`, move the folder aside (`sudo mv /opt/vpsagent /opt/vpsagent.old`) and let the installer clone a fresh copy.
 
    Run it exactly as shown: **leave out the `--domain` and `--email` flags** you used on the first install. Passing an old domain again would overwrite the dashboard route, and if you've changed the domain since, the dashboard and MCP would stop answering on the current one. Also run it **without `--force`**. `--force` rewrites your config and creates a new encryption key, so saved app Variables would stop working. Without it, the installer keeps your existing `.env`, domain and routes. This works even without a Git checkout at `$HOME/vpsagent`: the installer clones the repository to `/opt/vpsagent` when no checkout exists there. This is **not** the "no release published" Git fallback described above.
 
