@@ -22,6 +22,7 @@ import {
 import { LogoMark } from "../brand/Logo";
 import type { TabId } from "../App";
 import {
+  ApiHttpError,
   api,
   type AppRecord,
   type GitCredentialRecord,
@@ -236,7 +237,9 @@ export function KeysSettingsTab({
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [restartState, setRestartState] = useState<"idle" | "sending" | "scheduled">("idle");
+  const [restartState, setRestartState] = useState<
+    "idle" | "sending" | "scheduled" | "uncertain"
+  >("idle");
 
   async function handleRestartVps() {
     if (!hostAdminEnabled || restartState !== "idle") return;
@@ -249,8 +252,15 @@ export function KeysSettingsTab({
       await api.restartVps();
       setRestartState("scheduled");
     } catch (err) {
-      setRestartState("idle");
-      setError(err instanceof Error ? err.message : "Could not confirm the restart. Check server status before trying again.");
+      if (err instanceof ApiHttpError) {
+        setRestartState("idle");
+        setError(err.message);
+      } else {
+        setRestartState("uncertain");
+        setError(
+          "Could not confirm the restart because the connection was interrupted. Check server status before trying again.",
+        );
+      }
     }
   }
   const [notice, setNotice] = useState<string | null>(null);
@@ -1116,7 +1126,9 @@ export function KeysSettingsTab({
                 <p className="mt-1 text-[13px] text-muted" role="status">
                   {restartState === "scheduled"
                     ? "Restart scheduled. Wait for the server to come back online, then refresh this page."
-                    : "The entire VPS will restart. All apps, the dashboard and MCP will be offline temporarily."}
+                    : restartState === "uncertain"
+                      ? "Could not confirm the restart. Check server status and refresh this page before trying again."
+                      : "The entire VPS will restart. All apps, the dashboard and MCP will be offline temporarily."}
                 </p>
                 {!hostAdminEnabled && (
                   <p className="mt-2 text-[13px] text-muted">
@@ -1130,7 +1142,13 @@ export function KeysSettingsTab({
                 disabled={!hostAdminEnabled || restartState !== "idle"}
                 onClick={() => void handleRestartVps()}
               >
-                {restartState === "sending" ? "Scheduling…" : restartState === "scheduled" ? "Restart scheduled" : "Restart VPS"}
+                {restartState === "sending"
+                  ? "Scheduling…"
+                  : restartState === "scheduled"
+                    ? "Restart scheduled"
+                    : restartState === "uncertain"
+                      ? "Status unknown"
+                      : "Restart VPS"}
               </button>
             </section>
           )}
