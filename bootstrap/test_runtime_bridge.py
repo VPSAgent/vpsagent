@@ -2484,6 +2484,20 @@ sys.exit(0)
             rb.is_release_newer("2.1.0", "v2.1.0", current_release_tag="v2.1.0")
         )
 
+        # Numbering restarted at 0.0.1: retired 2.0.0-alpha.N builds rank lower
+        self.assertEqual(rb.compare_versions("2.0.0-alpha.5", "v0.0.1"), -1)
+        self.assertEqual(rb.compare_versions("v0.0.1", "2.0.0-alpha.5"), 1)
+        self.assertEqual(rb.compare_versions("0.0.1", "v0.0.2"), -1)
+        self.assertTrue(rb.is_release_newer("2.0.0-alpha.5", "v0.0.1"))
+        self.assertTrue(
+            rb.is_release_newer(
+                "2.0.0-alpha.5", "v0.0.1", current_release_tag="v2.0.0-alpha.5"
+            )
+        )
+        self.assertFalse(rb.is_release_older("2.0.0-alpha.5", "v0.0.1"))
+        self.assertTrue(rb.is_release_older("0.0.1", "v2.0.0-alpha.5"))
+        self.assertFalse(rb.is_release_newer("0.0.1", "v2.0.0-alpha.5"))
+
         # Checksum parsing across GNU, BSD, and bare hash modes
         digest = "a" * 64
         self.assertEqual(
@@ -7537,6 +7551,100 @@ class TestT3PairingBridgeOperation(unittest.TestCase):
         self.assertNotIn("pairtok_ABC123xyz", redacted)
         _rc, raw, _err, _t = svc._run_cmd_bounded(cmd, label="t", timeout=20, redact=False)
         self.assertIn("#token=pairtok_ABC123xyz", raw)
+
+
+class TestVersionResetUpdateOffers(unittest.TestCase):
+    """What the update check offers across the 2.0.0-alpha -> 0.0.1 numbering reset."""
+
+    REPO = "VPSAgent/vpsagent"
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="vpsagent-version-reset-")
+        self.root = os.path.join(self.tmp, "root")
+        self.repo_dir = os.path.join(self.tmp, "src")
+        for d in (os.path.join(self.root, "apps"), os.path.join(self.root, "caddy", "apps.d"), self.repo_dir):
+            os.makedirs(d, exist_ok=True)
+        Path(os.path.join(self.root, ".env")).write_text("VPSAGENT_RUNTIME_TOKEN=tok\n", encoding="utf-8")
+        self.svc = rb.RuntimeService(
+            apps_root=os.path.join(self.root, "apps"),
+            caddy_apps_dir=os.path.join(self.root, "caddy", "apps.d"),
+            caddy_container="vpsagent-caddy",
+            vpsagent_root=self.root,
+            repo_dir=self.repo_dir,
+            release_repo=self.REPO,
+            runtime_token="version-reset-test-token-1234",
+        )
+
+    def tearDown(self) -> None:
+        self.svc.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _release(self, tag: str, *, prerelease: bool) -> dict[str, Any]:
+        asset = f"vpsagent-{tag}.tar.gz"
+        return {
+            "tag_name": tag,
+            "name": f"VPSAgent {tag}",
+            "draft": False,
+            "prerelease": prerelease,
+            "html_url": f"https://github.com/{self.REPO}/releases/tag/{tag}",
+            "assets": [
+                {"name": asset, "browser_download_url": f"https://github.com/{self.REPO}/releases/download/{tag}/{asset}"},
+                {"name": "SHA256SUMS", "browser_download_url": f"https://github.com/{self.REPO}/releases/download/{tag}/SHA256SUMS"},
+            ],
+        }
+
+    def _status(
+        self, installed: str, releases: list[dict[str, Any]], *, latest: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        from unittest import mock
+
+        Path(os.path.join(self.repo_dir, "package.json")).write_text(
+            json.dumps({"name": "vpsagent", "version": installed}), encoding="utf-8"
+        )
+
+        def fake_fetch(url: str, **_kwargs: Any) -> tuple[int, dict[str, str], bytes | None, str | None]:
+            if url.endswith("/releases/latest"):
+                if latest is None:
+                    return 404, {}, b'{"message":"Not Found"}', None
+                return 200, {}, json.dumps(latest).encode("utf-8"), None
+            if "/releases?" in url:
+                return 200, {}, json.dumps(releases).encode("utf-8"), None
+            raise AssertionError(f"unexpected fetch {url}")
+
+        with mock.patch.object(self.svc, "_fetch_release_http", side_effect=fake_fetch):
+            return self.svc.core_update_status(check_remote=True)
+
+    def test_alpha_install_is_offered_v0_0_1(self) -> None:
+        rel = self._release("v0.0.1", prerelease=False)
+        res = self._status("2.0.0-alpha.5", [rel, self._release("v2.0.0-alpha.5", prerelease=True)], latest=rel)
+        self.assertEqual(res["latestReleaseTag"], "v0.0.1")
+        self.assertTrue(res["updateAvailable"])
+
+    def test_new_install_is_not_offered_old_alpha(self) -> None:
+        old = self._release("v2.0.0-alpha.5", prerelease=True)
+        res = self._status("0.0.1", [old], latest=None)
+        self.assertEqual(res["latestReleaseTag"], "v2.0.0-alpha.5")
+        self.assertFalse(res["updateAvailable"])
+
+    def test_same_version_is_not_offered(self) -> None:
+        rel = self._release("v0.0.1", prerelease=False)
+        res = self._status("0.0.1", [rel], latest=rel)
+        self.assertFalse(res["updateAvailable"])
+
+    def test_next_release_is_offered(self) -> None:
+        rel = self._release("v0.0.2", prerelease=False)
+        res = self._status("0.0.1", [rel, self._release("v0.0.1", prerelease=False)], latest=rel)
+        self.assertEqual(res["latestReleaseTag"], "v0.0.2")
+        self.assertTrue(res["updateAvailable"])
+
+    def test_prerelease_list_prefers_new_numbering_over_old_alpha(self) -> None:
+        releases = [
+            self._release("v2.0.0-alpha.5", prerelease=True),
+            self._release("v0.0.2-alpha.1", prerelease=True),
+        ]
+        res = self._status("0.0.1", releases, latest=None)
+        self.assertEqual(res["latestReleaseTag"], "v0.0.2-alpha.1")
+        self.assertTrue(res["updateAvailable"])
 
 
 if __name__ == "__main__":

@@ -446,7 +446,11 @@ EOF
 
   cp "${SCRIPT_DIR}/Caddyfile" "${VPSAGENT_ROOT}/Caddyfile"
   cp "${SCRIPT_DIR}/docker-compose.core.yml" "${VPSAGENT_ROOT}/docker-compose.yml"
-  cp "${SCRIPT_DIR}/caddy/apps.d/00-default.caddy" "${VPSAGENT_ROOT}/caddy/apps.d/00-default.caddy"
+  # apps.d/ holds live per-app routes (an app may own 00-default.caddy); only seed
+  # the placeholder on a fresh install or with --force, never on a rerun/upgrade.
+  if [[ ! -f "${VPSAGENT_ROOT}/caddy/apps.d/00-default.caddy" || "${FORCE_OVERWRITE}" == "true" ]]; then
+    cp "${SCRIPT_DIR}/caddy/apps.d/00-default.caddy" "${VPSAGENT_ROOT}/caddy/apps.d/00-default.caddy"
+  fi
   write_core_caddy_route
   install -m 0750 "${SCRIPT_DIR}/runtime-bridge.py" "${VPSAGENT_ROOT}/runtime-bridge.py"
   ACTIVE_SOURCE_ROOT="${VPSAGENT_ROOT}" ACTIVE_SOURCE_REPO="${REPO_ROOT}" python3 - <<'PY'

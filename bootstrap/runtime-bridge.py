@@ -3884,11 +3884,32 @@ def parse_semver(
     return (major, minor, patch, tuple(pre_parts))
 
 
+def is_legacy_version(
+    parsed: tuple[int, int, int, tuple[tuple[int, int | str], ...]],
+) -> bool:
+    """True for the retired 2.0.0-alpha.N numbering.
+
+    VPSAgent restarted its numbering at 0.0.1 after 2.0.0-alpha.5. Those old
+    alpha builds rank below every release in the new numbering so that
+    existing installs still see 0.0.1+ as an update, not a downgrade.
+    """
+    major, minor, patch, pre = parsed
+    return (
+        (major, minor, patch) == (2, 0, 0)
+        and bool(pre)
+        and pre[0] == (1, "alpha")
+    )
+
+
 def compare_versions(a: str | None, b: str | None) -> int | None:
     pa = parse_semver(a)
     pb = parse_semver(b)
     if pa is None or pb is None:
         return None
+    legacy_a = is_legacy_version(pa)
+    legacy_b = is_legacy_version(pb)
+    if legacy_a != legacy_b:
+        return -1 if legacy_a else 1
     core_a = pa[:3]
     core_b = pb[:3]
     if core_a < core_b:

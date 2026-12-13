@@ -1,6 +1,6 @@
 {
   "name": "@vpsagent/api",
-  "version": "2.0.0-alpha.5",
+  "version": "0.0.1",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
