@@ -493,6 +493,28 @@ export interface McpConnectionTestResult {
   message: string;
 }
 
+export interface RestartStatus {
+  id: string;
+  requestedAt: string;
+  bootConfirmedAt: string | null;
+  finishedAt: string | null;
+  phase: "scheduled" | "uncertain" | "checking" | "recovered" | "incomplete" | "unconfirmed";
+  apps: {
+    slug: string;
+    status: "pending" | "stopped" | "unhealthy" | "unknown" | "running" | "healthy";
+  }[];
+}
+
+export interface SelfHealingStatus {
+  enabled: boolean;
+  attempts: number;
+  maxAttempts: number;
+  cooldownMinutes: number;
+  windowMinutes: number;
+  lastAttemptAt: string | null;
+  nextAttemptAt: string | null;
+}
+
 export interface SystemUpdateStatus {
   state: "idle" | "updating" | "succeeded" | "failed";
   phase: string | null;
@@ -1180,6 +1202,19 @@ export const api = {
         method: "DELETE",
       },
     ),
+  getAppSelfHealing: (slug: string, signal?: AbortSignal) =>
+    apiFetch<{ selfHealing: SelfHealingStatus }>(
+      `/api/apps/${encodeURIComponent(slug)}/self-healing`,
+      { signal },
+    ),
+  setAppSelfHealing: (slug: string, enabled: boolean) =>
+    apiFetch<{ selfHealing: SelfHealingStatus }>(
+      `/api/apps/${encodeURIComponent(slug)}/self-healing`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ enabled }),
+      },
+    ),
 
   listApprovals: () =>
     apiFetch<{ approvals: ApprovalRequest[]; pendingApprovals?: number }>(
@@ -1240,10 +1275,16 @@ export const api = {
   getSnippets: () => apiFetch<McpSnippets>("/api/mcp/snippets"),
   testMcpConnection: () =>
     apiFetch<McpConnectionTestResult>("/api/mcp/test", { method: "POST" }),
+  getRestartStatus: () =>
+    apiFetch<{ status: RestartStatus | null }>("/api/system/restart/status", {
+      signal: AbortSignal.timeout(5_000),
+      cache: "no-store",
+    }),
   restartVps: () =>
-    apiFetch<{ scheduled: true; delaySeconds: number }>("/api/system/restart", {
+    apiFetch<{ scheduled: true; delaySeconds: number; restartId: string }>("/api/system/restart", {
       method: "POST",
       body: JSON.stringify({ confirm: true }),
+      signal: AbortSignal.timeout(30_000),
     }),
   getSystemUpdateStatus: () =>
     apiFetch<{ status: SystemUpdateStatus }>("/api/system/update/status"),

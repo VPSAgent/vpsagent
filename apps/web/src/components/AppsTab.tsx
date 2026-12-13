@@ -32,6 +32,7 @@ import {
   type GitInspectResult,
   type GithubRepoSummary,
   type InspectResult,
+  type SelfHealingStatus,
 } from "../api";
 import { parseEnvBlock } from "../env-utils";
 import {
@@ -247,6 +248,8 @@ export function AppsTab({
   const [editPostgres, setEditPostgres] = useState(false);
   const [editRedis, setEditRedis] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
+  const [selfHealing, setSelfHealing] = useState<SelfHealingStatus | null>(null);
+  const [selfHealingBusy, setSelfHealingBusy] = useState(false);
   const [needsRebuildBanner, setNeedsRebuildBanner] = useState(false);
   const [webhookBusy, setWebhookBusy] = useState(false);
   const [webhookSecretInfo, setWebhookSecretInfo] = useState<{
@@ -334,8 +337,12 @@ export function AppsTab({
           setMissingEnvKeys(res.missingEnvKeys ?? []);
           setEnvRequest(res.envRequest ?? null);
         } else if (sec === "security") {
-          const res = await api.inspectApp(targetSlug, controller.signal);
+          const [res, shRes] = await Promise.all([
+            api.inspectApp(targetSlug, controller.signal),
+            api.getAppSelfHealing(targetSlug, controller.signal).catch(() => null),
+          ]);
           setInspectData(res.inspect);
+          setSelfHealing(shRes?.selfHealing ?? null);
           onInspectSync?.(res.inspect);
         }
       } catch (err) {
@@ -922,6 +929,26 @@ export function AppsTab({
     await navigator.clipboard.writeText(value);
     setCopiedWebhookField(label);
     window.setTimeout(() => setCopiedWebhookField(null), 1800);
+  };
+
+  const handleToggleSelfHealing = async (targetSlug: string, enabled: boolean) => {
+    setSelfHealingBusy(true);
+    setError(null);
+    try {
+      const res = await api.setAppSelfHealing(targetSlug, enabled);
+      setSelfHealing(res.selfHealing);
+      setNotice(
+        enabled
+          ? `Self-healing enabled for "${targetSlug}". VPSAgent will restart it automatically if health checks fail.`
+          : `Self-healing turned off for "${targetSlug}".`,
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not update self-healing.",
+      );
+    } finally {
+      setSelfHealingBusy(false);
+    }
   };
 
   const handleDownloadAppBackup = async (targetSlug: string) => {
@@ -2533,6 +2560,62 @@ export function AppsTab({
                             No container inspection data available.
                           </p>
                         )}
+                        <div className="rounded-xl border border-line bg-canvas p-4 flex flex-wrap items-center justify-between gap-4">
+                          <div className="space-y-1 min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h3 className="text-xs font-semibold text-fg">
+                                Automatic self-healing
+                              </h3>
+                              <span
+                                className={`inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                                  selfHealing?.enabled
+                                    ? "bg-ok-soft text-ok"
+                                    : "bg-surface-2 text-muted"
+                                }`}
+                              >
+                                {selfHealing?.enabled ? "Active" : "Off"}
+                              </span>
+                            </div>
+                            <p className="text-xs text-muted">
+                              Automatically restarts this app if its Docker or HTTP health check fails (up to{" "}
+                              {selfHealing?.maxAttempts ?? 3} tries per hour, with a{" "}
+                              {selfHealing?.cooldownMinutes ?? 5}-minute pause between restarts, and sends you an alert).
+                            </p>
+                            {selfHealing && (
+                              <p className="text-[11px] text-subtle tabular-nums">
+                                Restarts this hour: {selfHealing.attempts} of {selfHealing.maxAttempts}
+                                {selfHealing.lastAttemptAt
+                                  ? ` · Last attempt ${formatRelativeTime(selfHealing.lastAttemptAt)}`
+                                  : ""}
+                                {selfHealing.nextAttemptAt
+                                  ? ` · Paused until ${new Date(selfHealing.nextAttemptAt).toLocaleTimeString()}`
+                                  : ""}
+                              </p>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            disabled={selfHealingBusy || !selfHealing}
+                            onClick={() =>
+                              void handleToggleSelfHealing(
+                                app.slug,
+                                !(selfHealing?.enabled ?? false),
+                              )
+                            }
+                            className={
+                              selfHealing?.enabled ? buttonSecondary : buttonPrimary
+                            }
+                          >
+                            {selfHealingBusy ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <RefreshCw className="h-3.5 w-3.5" />
+                            )}
+                            {selfHealing?.enabled
+                              ? "Turn off"
+                              : "Enable self-healing"}
+                          </button>
+                        </div>
                       </div>
                     ) : (
                       <div className="space-y-6">

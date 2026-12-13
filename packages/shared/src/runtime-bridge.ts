@@ -33,6 +33,7 @@ export const RuntimeLifecycleActionSchema = z.enum([
   "start",
   "stop",
   "restart",
+  "restart_unhealthy",
   "status",
 ]);
 export type RuntimeLifecycleAction = z.infer<
@@ -762,6 +763,7 @@ export interface RuntimeBridge {
   manageHostService(
     input: RuntimeManageServiceInput,
   ): Promise<RuntimeManageServiceResult>;
+  getVpsBootId?(): Promise<string>;
   restartVps?(): Promise<{ scheduled: true; delaySeconds: number }>;
   dockerCleanup(
     input?: RuntimeDockerCleanupInput,
@@ -1545,6 +1547,11 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       ...parsed,
       output: redactSecrets(parsed.output),
     };
+  }
+
+  async getVpsBootId(): Promise<string> {
+    const raw = await this.requestJson("GET", "/v1/host/boot-id", undefined, SHORT_TIMEOUT_MS);
+    return z.object({ bootId: z.string().uuid() }).parse(raw).bootId;
   }
 
   async restartVps() {

@@ -33,7 +33,7 @@ export interface NotificationServiceOptions {
 }
 
 export interface NotificationMessageEvent {
-  kind: "test" | "approval" | "app_down" | "app_recovered" | "deploy_failed";
+  kind: "test" | "approval" | "app_down" | "app_recovered" | "self_healing" | "deploy_failed";
   title: string;
   body: string;
   slug?: string | null | undefined;
@@ -241,7 +241,7 @@ export class NotificationService {
         return { ok: false, error: "Approval alerts are disabled." };
       }
       if (
-        (event.kind === "app_down" || event.kind === "app_recovered") &&
+        (event.kind === "app_down" || event.kind === "app_recovered" || event.kind === "self_healing") &&
         !cfg.notifyOnAppDown
       ) {
         return { ok: false, error: "App health alerts are disabled." };
@@ -442,6 +442,7 @@ export interface AppHealthAlerterOptions {
   notifier: NotificationService;
   pollIntervalMs?: number | undefined;
   cooldownMs?: number | undefined;
+  healApp?: (slug: string) => Promise<void>;
   /**
    * Optional status-sync override (e.g. a shared coalescer in app.ts) so the
    * alerter rides the same in-flight host Docker query as dashboard polls
@@ -466,7 +467,7 @@ export class AppHealthAlerter {
   private readonly intentionallyStopped = new Set<string>();
   private readonly lastAlertAtBySlug = new Map<string, number>();
   private readonly syncApps: () => Promise<AppRecord[]>;
-  private seeded = false;
+  private readonly healApp: AppHealthAlerterOptions["healApp"];
   private timer: NodeJS.Timeout | null = null;
   private running = false;
 
@@ -476,6 +477,7 @@ export class AppHealthAlerter {
     this.notifier = options.notifier;
     this.pollIntervalMs = options.pollIntervalMs ?? 30_000;
     this.cooldownMs = options.cooldownMs ?? 5 * 60_000;
+    this.healApp = options.healApp;
     this.syncApps =
       options.syncApps ?? (() => syncAppStatuses(this.store, this.bridge));
   }
@@ -489,7 +491,13 @@ export class AppHealthAlerter {
     this.intentionallyStopped.delete(slug);
   }
 
-  async checkOnce(): Promise<void> {
+  async checkOnce(prefetchedCandidates?: Set<string> | null): Promise<void> {
+    const candidates =
+      prefetchedCandidates !== undefined
+        ? prefetchedCandidates
+        : this.healApp
+          ? this.store.selfHealing.candidates()
+          : null;
     const apps = await this.syncApps();
     const activeSlugs = new Set(apps.map((a) => a.slug));
     for (const known of Array.from(this.lastStatusBySlug.keys())) {
@@ -499,14 +507,6 @@ export class AppHealthAlerter {
         this.intentionallyStopped.delete(known);
         this.lastAlertAtBySlug.delete(known);
       }
-    }
-
-    if (!this.seeded) {
-      for (const app of apps) {
-        this.lastStatusBySlug.set(app.slug, app.status);
-      }
-      this.seeded = true;
-      return;
     }
 
     const now = Date.now();
@@ -537,6 +537,12 @@ export class AppHealthAlerter {
         }
       }
     }
+
+    if (!this.healApp || !candidates?.size) return;
+    for (const app of apps) {
+      if (app.status !== "error" || !candidates.has(app.slug) || this.intentionallyStopped.has(app.slug)) continue;
+      await this.healApp(app.slug).catch(() => {});
+    }
   }
 
   start(): void {
@@ -545,20 +551,15 @@ export class AppHealthAlerter {
     }
     this.timer = setInterval(() => {
       if (this.running) return;
-      // Idle gating: skip the host Docker status sync entirely while app
-      // health alerts are off. Reads raw settings only (no AES decrypt), so a
-      // disabled alerter costs zero Docker calls. Direct checkOnce() callers
-      // (e.g. tests) are unaffected and always run the full sync.
       const settings = this.store.getNotificationSettings();
-      if (
-        settings.channel === "none" ||
-        !settings.enabled ||
-        !settings.notifyOnAppDown
-      ) {
+      const alertsOff =
+        settings.channel === "none" || !settings.enabled || !settings.notifyOnAppDown;
+      const candidates = this.healApp ? this.store.selfHealing.candidates() : null;
+      if (alertsOff && !candidates?.size) {
         return;
       }
       this.running = true;
-      void this.checkOnce()
+      void this.checkOnce(candidates)
         .catch(() => {})
         .finally(() => {
           this.running = false;

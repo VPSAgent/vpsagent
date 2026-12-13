@@ -318,6 +318,13 @@ const TOOL_ANNOTATIONS: Record<string, McpToolAnnotations> = {
     idempotentHint: false,
     openWorldHint: false,
   },
+  get_vps_restart_status: {
+    title: "Check VPS Restart Recovery",
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
   restart_vps: {
     title: "Restart Entire VPS",
     readOnlyHint: false,
@@ -1155,9 +1162,15 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
     },
   },
   {
+    name: "get_vps_restart_status",
+    description:
+      "Check the latest VPS restart, whether a new host boot was confirmed, and recovery of previously running apps visible to this pass. A running app without a health check is not marked healthy. Null means no restart on record. Never retries a restart.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
     name: "restart_vps",
     description:
-      "Restart the entire VPS, not just one app. All apps, the dashboard and MCP will disconnect. Only call after explicit user confirmation. Do not retry on disconnect.",
+      "Restart the entire VPS, not just one app. All apps, the dashboard and MCP will disconnect. Only call after explicit user confirmation. Do not retry on disconnect. Use get_vps_restart_status after reconnecting.",
     inputSchema: {
       type: "object",
       properties: { confirm: { type: "boolean", const: true } },
@@ -3584,6 +3597,12 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
             riskLevel: "high",
             run: () => executor.manageHostService(input, "agent", token.id),
           });
+          break;
+        }
+
+        case "get_vps_restart_status": {
+          z.object({}).strict().parse(args);
+          callResult = toolOk({ status: executor.restartRecovery.status(token) });
           break;
         }
 

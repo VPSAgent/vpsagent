@@ -707,6 +707,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       // Share the coalesced status sync from the API routes so active health
       // checks ride the same in-flight Docker query as dashboard polls.
       syncApps: () => getCoalescedAppStatuses(),
+      healApp: (slug): Promise<void> => executor.healApp(slug),
     });
 
   const telemetryCollector =
@@ -2546,6 +2547,29 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     }
   });
 
+  app.get("/api/apps/:slug/self-healing", (c) => {
+    const slug = c.req.param("slug");
+    if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
+    return c.json({ selfHealing: store.selfHealing.get(slug) });
+  });
+
+  app.put("/api/apps/:slug/self-healing", async (c) => {
+    const input = z.object({ enabled: z.boolean() }).strict().safeParse(await c.req.json().catch(() => null));
+    if (!input.success) return c.json({ error: "Set enabled to true or false." }, 400);
+    const slug = c.req.param("slug");
+    if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
+    const { enabled } = input.data;
+    const selfHealing = store.selfHealing.setEnabled(slug, enabled);
+    store.recordAudit({
+      actor: "user",
+      action: "set_self_healing",
+      targetSlug: slug,
+      summary: `${enabled ? "Enabled" : "Disabled"} self-healing for "${slug}".`,
+      riskLevel: "medium",
+    });
+    return c.json({ selfHealing });
+  });
+
   app.put("/api/apps/:slug/domain", async (c) => {
     try {
       const body = SetAppDomainBodySchema.parse(await c.req.json());
@@ -3301,6 +3325,11 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       const { status, error } = handleError(err);
       return c.json({ error }, status);
     }
+  });
+
+  app.get("/api/system/restart/status", (c) => {
+    c.header("Cache-Control", "no-store");
+    return c.json({ status: executor.restartRecovery.status() });
   });
 
   app.post("/api/system/restart", async (c) => {
