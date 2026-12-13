@@ -6898,12 +6898,19 @@ class RuntimeService:
                                 raise BridgeRequestError(502, "Restored app failed to start.")
                     except Exception:
                         if installed:
-                            self._run_docker([*base, "stop"], timeout=90)
-                            os.rename(data, os.path.join(staging, "failed"))
+                            try:
+                                self._run_docker([*base, "stop"], timeout=90, check=False)
+                            except Exception:
+                                pass
+                            if os.path.exists(data):
+                                os.rename(data, os.path.join(staging, "failed"))
                         if os.path.exists(previous):
                             os.rename(previous, data)
                         if status == "running":
-                            self._run_docker([*base, "up", "-d", "--force-recreate"], timeout=120)
+                            try:
+                                self._run_docker([*base, "up", "-d", "--force-recreate"], timeout=120, check=False)
+                            except Exception:
+                                pass
                         raise
                     shutil.rmtree(previous, ignore_errors=True)
                     return {"restored": True}

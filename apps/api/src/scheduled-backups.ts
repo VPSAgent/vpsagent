@@ -409,9 +409,11 @@ export class BackupScheduler {
     if (!this.bridge.restoreRecoveryPoint) {
       throw new Error("Update the Runtime Bridge before restoring apps from backups.");
     }
-    if (!this.store.getApp(slug)) {
+    const existingApp = this.store.getApp(slug);
+    if (!existingApp) {
       throw new Error(`App "${slug}" not found.`);
     }
+    const wasRunning = existingApp.status === "running";
     const rp = this.store.getRecoveryPoint(recoveryPointId);
     if (!rp || rp.slug !== slug) {
       throw new Error("Recovery point not found for this app.");
@@ -444,11 +446,18 @@ export class BackupScheduler {
         }
 
         this.onIntentionalStop?.(slug);
-        await this.bridge.restoreRecoveryPoint!({
-          slug,
-          transfer,
-          sha256: rp.plaintextSha256,
-        });
+        try {
+          await this.bridge.restoreRecoveryPoint!({
+            slug,
+            transfer,
+            sha256: rp.plaintextSha256,
+          });
+        } catch (err) {
+          if (wasRunning) {
+            this.onAppStarted?.(slug);
+          }
+          throw err;
+        }
         this.store.updateAppStatus(slug, "running");
         this.onAppStarted?.(slug);
         this.store.recordAudit({

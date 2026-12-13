@@ -4,7 +4,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { RegistryStore, type RuntimeBridge } from "@vpsagent/shared";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createVpsAgentApp } from "./app.js";
 import { MCP_TOOLS } from "./mcp-gateway.js";
 import { Readable } from "node:stream";
@@ -358,7 +358,53 @@ describe("Scheduled backups & one-click restore (Features 2 & 3)", () => {
     ).rejects.toThrow(/decrypt/i);
     expect(restoredTransfers).toHaveLength(1);
 
-    // REST settings endpoint blocks non-HTTPS / private endpoints in production
+    // REST settings endpoint enforces HTTPS + same-origin CSRF and blocks private endpoints
+    const badOriginRes = await app.request(
+      "https://vps.example.com/api/system/backups/settings",
+      {
+        method: "PUT",
+        headers: {
+          cookie,
+          "content-type": "application/json",
+          host: "vps.example.com",
+          origin: "https://evil.example.com",
+          "x-forwarded-proto": "https",
+        },
+        body: JSON.stringify({ bucket: "my-bucket" }),
+      },
+    );
+    expect(badOriginRes.status).toBe(403);
+
+    const insecureSettingsRes = await app.request(
+      "http://vps.example.com/api/system/backups/settings",
+      {
+        method: "PUT",
+        headers: {
+          cookie,
+          "content-type": "application/json",
+          host: "vps.example.com",
+          origin: "http://vps.example.com",
+        },
+        body: JSON.stringify({ bucket: "my-bucket" }),
+      },
+    );
+    expect(insecureSettingsRes.status).toBe(403);
+
+    const insecureTestRes = await app.request(
+      "http://vps.example.com/api/system/backups/test",
+      {
+        method: "POST",
+        headers: {
+          cookie,
+          "content-type": "application/json",
+          host: "vps.example.com",
+          origin: "http://vps.example.com",
+        },
+        body: "{}",
+      },
+    );
+    expect(insecureTestRes.status).toBe(403);
+
     const badRes = await app.request(
       "https://vps.example.com/api/system/backups/settings",
       {
@@ -367,12 +413,32 @@ describe("Scheduled backups & one-click restore (Features 2 & 3)", () => {
           cookie,
           "content-type": "application/json",
           host: "vps.example.com",
+          origin: "https://vps.example.com",
           "x-forwarded-proto": "https",
         },
         body: JSON.stringify({ endpoint: "http://127.0.0.1:9000" }),
       },
     );
     expect(badRes.status).toBe(400);
+
+    // Failed restore re-enables crash alerts when the app was running prior to restore
+    const goodRp = await backupScheduler.backupApp("notes", "manual");
+    const clearSpy = vi.spyOn(healthAlerter, "clearIntentionalStop");
+    const restoreBridge = bridge as unknown as {
+      restoreRecoveryPoint: (input: { slug: string; transfer: string; sha256: string }) => Promise<{ restored: true }>;
+    };
+    const origRestore = restoreBridge.restoreRecoveryPoint;
+    restoreBridge.restoreRecoveryPoint = async () => {
+      throw new Error("Simulated restore startup failure");
+    };
+    try {
+      await expect(
+        backupScheduler.restoreRecoveryPoint("notes", goodRp.id),
+      ).rejects.toThrow(/Simulated restore startup failure/);
+      expect(clearSpy).toHaveBeenCalledWith("notes");
+    } finally {
+      restoreBridge.restoreRecoveryPoint = origRestore;
+    }
 
     // Restores are strictly owner-only (never exposed as an MCP tool)
     expect(MCP_TOOLS.some((t) => /restore/i.test(t.name))).toBe(false);

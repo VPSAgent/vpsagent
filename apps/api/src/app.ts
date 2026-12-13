@@ -3525,6 +3525,16 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   });
 
   app.put("/api/system/backups/settings", async (c) => {
+    const csrfBlocked = assertSameOriginPost(c);
+    if (csrfBlocked) return csrfBlocked;
+    try {
+      assertSecureTransport(c, transportOptions);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : "HTTPS required." },
+        403,
+      );
+    }
     try {
       const input = UpdateBackupStorageInputSchema.parse(await c.req.json());
       if (input.endpoint) {
@@ -3554,6 +3564,14 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   app.post("/api/system/backups/test", async (c) => {
     const csrfBlocked = assertSameOriginPost(c);
     if (csrfBlocked) return csrfBlocked;
+    try {
+      assertSecureTransport(c, transportOptions);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : "HTTPS required." },
+        403,
+      );
+    }
     try {
       const rawBody = await c.req.text();
       const override = rawBody.trim()

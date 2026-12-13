@@ -7775,11 +7775,23 @@ class RecoveryAndSelfHealingTests(unittest.TestCase):
                 "original-v1",
             )
 
-            # Failed startup automatically rolls back data/ to the previous version
+            # Failed startup automatically rolls back data/ to the previous version,
+            # even if cleanup `docker compose stop` times out/raises during rollback!
             Path(os.path.join(app_dir, "data", "hello.txt")).write_text(
                 "keep-me-on-rollback", encoding="utf-8"
             )
-            with mock.patch.object(self.svc, "_run_docker"), mock.patch.object(
+            stop_count = [0]
+
+            def flaky_docker(args: list[str], **_kwargs: Any) -> Any:
+                if args and args[-1] == "stop":
+                    stop_count[0] += 1
+                    if stop_count[0] == 2:
+                        raise subprocess.TimeoutExpired(args, 90)
+                return subprocess.CompletedProcess(args, 0, "", "")
+
+            with mock.patch.object(
+                self.svc, "_run_docker", side_effect=flaky_docker
+            ), mock.patch.object(
                 self.svc, "_compose_status", side_effect=["running", "error"]
             ):
                 with self.assertRaises(rb.BridgeRequestError) as fail_ctx:
