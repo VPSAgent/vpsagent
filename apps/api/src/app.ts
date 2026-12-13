@@ -24,6 +24,7 @@ import {
   type RuntimeTailscaleStatus,
   type SetupState,
   TelemetryRangeSchema,
+  UpdateBackupStorageInputSchema,
   analyzePerformanceInsights,
   buildHostAdminDisabledError,
   buildOtpAuthUri,
@@ -42,6 +43,7 @@ import {
   syncAppStatuses,
   validateAppSlug,
   validateDomain,
+  validateHttpBaseUrl,
   validateTailscaleAuthKey,
   verifyTotpCode,
 } from "@vpsagent/shared";
@@ -74,6 +76,8 @@ import {
   enforceMcpBoundary,
 } from "./mcp-gateway.js";
 import { AppHealthAlerter, NotificationService } from "./notifications.js";
+import type { S3CompatibleClient } from "./s3-client.js";
+import { BackupScheduler } from "./scheduled-backups.js";
 import {
   TelemetryCollector,
   getCoalescedHostPerformance,
@@ -107,6 +111,8 @@ export interface VpsAgentAppOptions {
   healthAlerter?: AppHealthAlerter | undefined;
   telemetryCollector?: TelemetryCollector | undefined;
   previewSweeper?: PreviewExpirySweeper | undefined;
+  backupScheduler?: BackupScheduler | undefined;
+  s3Client?: S3CompatibleClient | undefined;
   executor?: AppExecutor | undefined;
   /** Optional shared instances when running both primary and local-setup listeners in one process. */
   shared?: {
@@ -668,6 +674,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   healthAlerter: AppHealthAlerter;
   telemetryCollector: TelemetryCollector;
   previewSweeper: PreviewExpirySweeper;
+  backupScheduler: BackupScheduler;
   generatedClaimToken: string | null;
 } {
   const { store, bridge } = options;
@@ -731,6 +738,20 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       onAppStarted: (slug) => healthAlerter.clearIntentionalStop(slug),
     });
   const webhookHitsBySlug = new Map<string, number[]>();
+
+  const backupScheduler =
+    options.backupScheduler ??
+    new BackupScheduler({
+      store,
+      bridge,
+      executor,
+      appsRoot: options.appsRoot,
+      notifier,
+      s3Client: options.s3Client,
+      lookupFn: options.lookupFn,
+      onIntentionalStop: (slug) => healthAlerter.markIntentionalStop(slug),
+      onAppStarted: (slug) => healthAlerter.clearIntentionalStop(slug),
+    });
 
   const app = new Hono();
 
@@ -3492,6 +3513,146 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     }
   });
 
+  // ---------------------------------------------------------------------------
+  // Scheduled Off-Server Backups & Owner-Only One-Click Restore
+  // ---------------------------------------------------------------------------
+
+  app.get("/api/system/backups/settings", (c) => {
+    return c.json({
+      settings: store.getBackupStorageSettings(),
+      runs: store.listBackupRuns(15),
+    });
+  });
+
+  app.put("/api/system/backups/settings", async (c) => {
+    try {
+      const input = UpdateBackupStorageInputSchema.parse(await c.req.json());
+      if (input.endpoint) {
+        validateHttpBaseUrl(input.endpoint, { allowPrivateNetwork: false });
+        if (!input.endpoint.toLowerCase().startsWith("https://")) {
+          return c.json(
+            { error: "External backup storage endpoint must use https://." },
+            400,
+          );
+        }
+      }
+      const settings = store.updateBackupStorageSettings(input);
+      backupScheduler.reschedule();
+      store.recordAudit({
+        actor: "user",
+        action: "backup.settings_updated",
+        summary: `Updated automatic backup settings (enabled=${String(settings.enabled)}, bucket=${settings.bucket || "unset"}, schedule=${String(settings.scheduleHourUtc).padStart(2, "0")}:00 UTC, keep=${settings.retentionCount})`,
+        riskLevel: "medium",
+      });
+      return c.json({ settings });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.post("/api/system/backups/test", async (c) => {
+    const csrfBlocked = assertSameOriginPost(c);
+    if (csrfBlocked) return csrfBlocked;
+    try {
+      const rawBody = await c.req.text();
+      const override = rawBody.trim()
+        ? UpdateBackupStorageInputSchema.parse(JSON.parse(rawBody))
+        : undefined;
+      await backupScheduler.testConnection(override);
+      return c.json({ ok: true });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.post("/api/system/backups/run", async (c) => {
+    const csrfBlocked = assertSameOriginPost(c);
+    if (csrfBlocked) return csrfBlocked;
+    try {
+      const run = await backupScheduler.runAllAppsBackup("manual");
+      return c.json({
+        run,
+        settings: store.getBackupStorageSettings(),
+        runs: store.listBackupRuns(15),
+      });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.get("/api/system/backups/runs", (c) => {
+    return c.json({ runs: store.listBackupRuns(25) });
+  });
+
+  app.get("/api/apps/:slug/recovery-points", (c) => {
+    const slug = c.req.param("slug");
+    if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
+    const settings = store.getBackupStorageSettings();
+    return c.json({
+      recoveryPoints: store.listRecoveryPoints({ slug, limit: 30 }),
+      storageConfigured: Boolean(
+        settings.endpoint &&
+          settings.bucket &&
+          settings.accessKeyId &&
+          settings.hasSecretAccessKey,
+      ),
+    });
+  });
+
+  app.post("/api/apps/:slug/recovery-points", async (c) => {
+    const csrfBlocked = assertSameOriginPost(c);
+    if (csrfBlocked) return csrfBlocked;
+    const slug = c.req.param("slug");
+    if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
+    try {
+      const recoveryPoint = await backupScheduler.backupApp(slug, "manual");
+      return c.json(
+        {
+          recoveryPoint,
+          recoveryPoints: store.listRecoveryPoints({ slug, limit: 30 }),
+        },
+        201,
+      );
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.post("/api/apps/:slug/recovery-points/:id/restore", async (c) => {
+    const csrfBlocked = assertSameOriginPost(c);
+    if (csrfBlocked) return csrfBlocked;
+    const slug = c.req.param("slug");
+    const id = c.req.param("id");
+    if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
+    try {
+      const result = await backupScheduler.restoreRecoveryPoint(slug, id);
+      return c.json(result);
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.delete("/api/apps/:slug/recovery-points/:id", async (c) => {
+    const slug = c.req.param("slug");
+    const id = c.req.param("id");
+    if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
+    try {
+      await backupScheduler.deleteRecoveryPoint(slug, id);
+      return c.json({
+        ok: true,
+        recoveryPoints: store.listRecoveryPoints({ slug, limit: 30 }),
+      });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
   app.get("/api/notifications", (c) => {
     return c.json({ settings: store.getNotificationSettings() });
   });
@@ -3771,6 +3932,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     healthAlerter,
     telemetryCollector,
     previewSweeper,
+    backupScheduler,
     generatedClaimToken,
   };
 }

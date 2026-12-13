@@ -526,6 +526,59 @@ export interface SelfHealingStatus {
   nextAttemptAt: string | null;
 }
 
+export interface BackupStorageSettings {
+  enabled: boolean;
+  endpoint: string;
+  region: string;
+  bucket: string;
+  prefix: string;
+  accessKeyId: string;
+  hasSecretAccessKey: boolean;
+  hasEncryptionKey: boolean;
+  scheduleHourUtc: number;
+  retentionCount: number;
+  lastRunAt: string | null;
+  lastRunStatus: "succeeded" | "partial" | "failed" | null;
+  lastRunSummary: string | null;
+  lastScheduledDateUtc: string | null;
+}
+
+export interface UpdateBackupStorageInput {
+  enabled?: boolean;
+  endpoint?: string;
+  region?: string;
+  bucket?: string;
+  prefix?: string;
+  accessKeyId?: string;
+  secretAccessKey?: string | null;
+  encryptionPassphrase?: string;
+  scheduleHourUtc?: number;
+  retentionCount?: number;
+}
+
+export interface BackupRunRecord {
+  id: string;
+  trigger: "scheduled" | "manual";
+  status: "running" | "succeeded" | "partial" | "failed";
+  startedAt: string;
+  finishedAt: string | null;
+  appsAttempted: number;
+  appsSucceeded: number;
+  appsFailed: number;
+  summary: string | null;
+}
+
+export interface RecoveryPointRecord {
+  id: string;
+  slug: string;
+  objectKey: string;
+  sizeBytes: number;
+  plaintextSha256: string;
+  includesPostgres: boolean;
+  trigger: "scheduled" | "manual";
+  createdAt: string;
+}
+
 export interface SystemUpdateStatus {
   state: "idle" | "updating" | "succeeded" | "failed";
   phase: string | null;
@@ -1224,6 +1277,60 @@ export const api = {
       {
         method: "PUT",
         body: JSON.stringify({ enabled }),
+      },
+    ),
+  getBackupStorageSettings: () =>
+    apiFetch<{ settings: BackupStorageSettings; runs: BackupRunRecord[] }>(
+      "/api/system/backups/settings",
+    ),
+  updateBackupStorageSettings: (input: UpdateBackupStorageInput) =>
+    apiFetch<{ settings: BackupStorageSettings }>(
+      "/api/system/backups/settings",
+      {
+        method: "PUT",
+        body: JSON.stringify(input),
+      },
+    ),
+  testBackupStorage: (override?: UpdateBackupStorageInput) =>
+    apiFetch<{ ok: true }>("/api/system/backups/test", {
+      method: "POST",
+      body: override ? JSON.stringify(override) : "{}",
+    }),
+  runScheduledBackupsNow: () =>
+    apiFetch<{
+      run: BackupRunRecord;
+      settings: BackupStorageSettings;
+      runs: BackupRunRecord[];
+    }>("/api/system/backups/run", {
+      method: "POST",
+      body: "{}",
+    }),
+  listAppRecoveryPoints: (slug: string, signal?: AbortSignal) =>
+    apiFetch<{
+      recoveryPoints: RecoveryPointRecord[];
+      storageConfigured: boolean;
+    }>(`/api/apps/${encodeURIComponent(slug)}/recovery-points`, { signal }),
+  createAppRecoveryPoint: (slug: string) =>
+    apiFetch<{
+      recoveryPoint: RecoveryPointRecord;
+      recoveryPoints: RecoveryPointRecord[];
+    }>(`/api/apps/${encodeURIComponent(slug)}/recovery-points`, {
+      method: "POST",
+      body: "{}",
+    }),
+  restoreAppRecoveryPoint: (slug: string, id: string) =>
+    apiFetch<{ restored: true; recoveryPoint: RecoveryPointRecord }>(
+      `/api/apps/${encodeURIComponent(slug)}/recovery-points/${encodeURIComponent(id)}/restore`,
+      {
+        method: "POST",
+        body: "{}",
+      },
+    ),
+  deleteAppRecoveryPoint: (slug: string, id: string) =>
+    apiFetch<{ ok: true; recoveryPoints: RecoveryPointRecord[] }>(
+      `/api/apps/${encodeURIComponent(slug)}/recovery-points/${encodeURIComponent(id)}`,
+      {
+        method: "DELETE",
       },
     ),
 

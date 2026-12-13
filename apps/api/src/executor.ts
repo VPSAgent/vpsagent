@@ -2745,6 +2745,10 @@ export class AppExecutor {
     );
   }
 
+  async runExclusiveForApp<T>(slug: string, fn: () => Promise<T>): Promise<T> {
+    return this.withSlugLock(slug, fn);
+  }
+
   async lifecycleApp(
     slugRaw: string,
     action: "start" | "stop" | "restart",

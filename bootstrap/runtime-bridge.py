@@ -6503,26 +6503,32 @@ class RuntimeService:
         return "stopped"
 
     def _collect_app_backup_into(
-        self, slug: str, target_dir: str, remaining_budget: list[int]
+        self, slug: str, target_dir: str, remaining_budget: list[int], *, recovery: bool = False
     ) -> dict[str, Any]:
         app_dir = resolve_scoped_app_dir(self.apps_root, slug, require_exists=True)
         os.makedirs(target_dir, mode=0o750, exist_ok=True)
-        copied_compose = self._copy_regular_file_for_backup(
-            os.path.join(app_dir, "docker-compose.yml"),
-            os.path.join(target_dir, "docker-compose.yml"),
-            remaining_budget,
+        compose_path = os.path.join(app_dir, "docker-compose.yml")
+        has_compose = os.path.isfile(compose_path) and not os.path.islink(compose_path)
+        copied_compose = (
+            has_compose
+            if recovery
+            else self._copy_regular_file_for_backup(
+                compose_path,
+                os.path.join(target_dir, "docker-compose.yml"),
+                remaining_budget,
+            )
         )
-        self._copy_regular_file_for_backup(
-            os.path.join(app_dir, "probe.json"),
-            os.path.join(target_dir, "probe.json"),
-            remaining_budget,
-        )
+        if not recovery:
+            self._copy_regular_file_for_backup(
+                os.path.join(app_dir, "probe.json"),
+                os.path.join(target_dir, "probe.json"),
+                remaining_budget,
+            )
 
         pg_status = "none"
         pg_state = "none"
         has_postgres = False
-        compose_path = os.path.join(app_dir, "docker-compose.yml")
-        if os.path.lexists(compose_path) and not os.path.islink(compose_path):
+        if has_compose:
             try:
                 with self._validated_compose_context(app_dir, slug) as (
                     tmp_compose,
@@ -6541,7 +6547,7 @@ class RuntimeService:
                             slug, project_dir, tmp_compose
                         )
                         if pg_state == "running":
-                            dump_path = os.path.join(target_dir, "postgres.sql")
+                            dump_path = os.path.join(target_dir, "postgres.dump" if recovery else "postgres.sql")
                             base = self._compose_cmd_base(slug, project_dir, tmp_compose)
                             proc: subprocess.Popen[bytes] | None = None
                             timed_out = False
@@ -6559,7 +6565,8 @@ class RuntimeService:
                                         "postgres",
                                         "sh",
                                         "-c",
-                                        'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB"',
+                                        ('pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+                                         if recovery else 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB"'),
                                     ],
                                     shell=False,
                                     env=_sanitized_subprocess_env(),
@@ -6674,11 +6681,19 @@ class RuntimeService:
                         else:
                             pg_status = "skipped_stopped"
             except BridgeRequestError as exc:
-                if exc.status_code in (413, 502):
+                if recovery or exc.status_code in (413, 502):
                     raise
                 pg_state = "unknown"
                 pg_status = "skipped_stopped" if has_postgres else "none"
 
+        if recovery:
+            if not copied_compose or (has_postgres and pg_status != "pg_dump"):
+                raise BridgeRequestError(409, "Recovery points require a valid app and a running attached Postgres.")
+            return {
+                "slug": slug,
+                "services": sorted(services),
+                "format": "vpsagent-recovery-1",
+            }
         skip_prefixes = ("postgres",) if (has_postgres and pg_state != "stopped") else ()
         data_files = self._copy_safe_tree_for_backup(
             os.path.join(app_dir, "data"),
@@ -6727,6 +6742,180 @@ class RuntimeService:
             if os.path.exists(tar_path):
                 os.unlink(tar_path)
             raise
+
+    def _archive_data(self, archive: tarfile.TarFile, data: str, budget: list[int], postgres: bool) -> None:
+        if not os.path.exists(data):
+            return
+
+        def fail(error: OSError) -> None:
+            raise error
+
+        count = 0
+        for root, dirs, files, parent in os.fwalk(data, onerror=fail, follow_symlinks=False):
+            if postgres and root == data and "postgres" in dirs:
+                dirs.remove("postgres")
+            dirs[:] = [name for name in dirs if not self._is_backup_excluded_filename(name)]
+            for name in files:
+                if self._is_backup_excluded_filename(name):
+                    continue
+                if not stat.S_ISREG(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode):
+                    continue
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                with os.fdopen(os.open(name, flags, dir_fd=parent), "rb") as source:
+                    info = os.fstat(source.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise BridgeRequestError(409, "Cannot safely archive linked data files.")
+                    budget[0] -= info.st_size
+                    count += 1
+                    if budget[0] < 0 or count > 20000:
+                        raise BridgeRequestError(413, "App exceeds recovery point limits.")
+                    relative = os.path.relpath(os.path.join(root, name), data)
+                    member = tarfile.TarInfo("data/" + relative)
+                    member.mode = info.st_mode & 0o777
+                    member.size = info.st_size
+                    member.mtime = int(info.st_mtime)
+                    archive.addfile(member, source)
+
+    def create_recovery_point(self, payload: dict[str, Any]) -> tuple[str, str]:
+        slug = validate_slug(payload.get("slug"))
+        budget = [MAX_BACKUP_STAGING_BYTES]
+        with self._lock_for(slug), tempfile.TemporaryDirectory() as staging:
+            app_dir = resolve_scoped_app_dir(self.apps_root, slug, require_exists=True)
+            data = _validate_no_symlink_volume_source(app_dir, "data", slug)
+            manifest = self._collect_app_backup_into(slug, staging, budget, recovery=True)
+            manifest_path = os.path.join(staging, "manifest.json")
+            with open(manifest_path, "w", encoding="utf-8") as output:
+                json.dump(manifest, output)
+            descriptor, path = tempfile.mkstemp(prefix="vpsagent-recovery-")
+            try:
+                with os.fdopen(descriptor, "wb") as output, tarfile.open(fileobj=output, mode="w:gz") as archive:
+                    archive.add(manifest_path, arcname="manifest.json")
+                    postgres = "postgres" in manifest["services"]
+                    if postgres:
+                        archive.add(os.path.join(staging, "postgres.dump"), arcname="postgres.dump")
+                    self._archive_data(archive, data, budget, postgres)
+                if os.path.getsize(path) > MAX_BACKUP_ARCHIVE_BYTES:
+                    raise BridgeRequestError(413, "Recovery point exceeds 100 MB.")
+                return path, f"{slug}.tar.gz"
+            except Exception:
+                os.unlink(path)
+                raise
+
+    def _unpack_recovery(self, source: Any, staging: str, slug: str, services: list[str]) -> None:
+        invalid = BridgeRequestError(400, "Invalid or incompatible recovery point.")
+        remaining = MAX_BACKUP_STAGING_BYTES + 4096
+        seen: set[str] = set()
+        postgres = "postgres" in services
+        os.mkdir(os.path.join(staging, "data"), 0o755)
+        with tarfile.open(fileobj=source, mode="r|gz") as archive:
+            for member in archive:
+                parts = member.name.split("/")
+                remaining -= member.size
+                if (not member.isreg() or member.issparse() or member.size < 0 or remaining < 0
+                        or len(seen) >= 20002 or member.name in seen or len(parts) > 128
+                        or any(part in ("", ".", "..") or self._is_backup_excluded_filename(part) for part in parts)):
+                    raise invalid
+                if member.name == "manifest.json":
+                    if member.size > 4096:
+                        raise invalid
+                elif member.name == "postgres.dump":
+                    if not postgres or not member.size:
+                        raise invalid
+                elif parts[0] != "data" or len(parts) < 2 or (postgres and parts[1] == "postgres"):
+                    raise invalid
+                seen.add(member.name)
+                destination = os.path.join(staging, *parts)
+                os.makedirs(os.path.dirname(destination), exist_ok=True)
+                with archive.extractfile(member) as content, open(destination, "xb") as output:
+                    shutil.copyfileobj(content, output)
+                os.chmod(destination, member.mode & 0o777)
+        if "manifest.json" not in seen or postgres != ("postgres.dump" in seen):
+            raise invalid
+        with open(os.path.join(staging, "manifest.json"), encoding="utf-8") as handle:
+            if json.load(handle) != {"slug": slug, "services": services, "format": "vpsagent-recovery-1"}:
+                raise invalid
+
+    def _restore_postgres(self, base: list[str], dump: str) -> None:
+        self._run_docker([*base, "up", "-d", "--force-recreate", "postgres"], timeout=90)
+        execute = [*base, "exec", "-T", "postgres"]
+        deadline = time.monotonic() + 60
+        while self._run_docker([*execute, "pg_isready", "-h", "127.0.0.1"], timeout=5, check=False).returncode:
+            if time.monotonic() >= deadline:
+                raise BridgeRequestError(502, "Postgres did not become ready.")
+            time.sleep(1)
+        with open(dump, "rb") as source:
+            result = subprocess.run(
+                [self.docker_bin, *execute, "sh", "-c",
+                 'exec pg_restore --single-transaction --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB"'],
+                stdin=source, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env=_sanitized_subprocess_env(), timeout=180, check=False,
+            )
+        if result.returncode:
+            raise BridgeRequestError(502, "Postgres restore failed.")
+
+    def restore_recovery_point(self, payload: dict[str, Any]) -> dict[str, Any]:
+        slug = validate_slug(payload.get("slug"))
+        transfer = payload.get("transfer")
+        if not isinstance(transfer, str) or not re.fullmatch(r"[a-f0-9]{32}", transfer):
+            raise BridgeRequestError(400, "Invalid recovery transfer.")
+        path = os.path.join(self.apps_root, ".restore-" + transfer)
+        with self._lock_for(slug):
+            app_dir = resolve_scoped_app_dir(self.apps_root, slug, require_exists=True)
+            data = _validate_no_symlink_volume_source(app_dir, "data", slug)
+            staging = tempfile.mkdtemp(dir=app_dir, prefix=".recovery-")
+            previous = os.path.join(staging, "previous")
+            try:
+                with self._validated_compose_context(app_dir, slug) as (compose, project):
+                    with open(compose, encoding="utf-8") as handle:
+                        services = sorted(json.load(handle)["services"])
+                    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+                        info = os.fstat(source.fileno())
+                        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BACKUP_ARCHIVE_BYTES:
+                            raise BridgeRequestError(400, "Invalid recovery archive.")
+                        digest = hashlib.sha256()
+                        for chunk in iter(lambda: source.read(65536), b""):
+                            digest.update(chunk)
+                        if digest.hexdigest() != payload.get("sha256"):
+                            raise BridgeRequestError(400, "Recovery checksum mismatch.")
+                        source.seek(0)
+                        self._unpack_recovery(source, staging, slug, services)
+                    base = self._compose_cmd_base(slug, project, compose)
+                    status = self._compose_status(slug, project, compose)
+                    self._run_docker([*base, "stop"], timeout=90)
+                    self._clear_host_health(slug)
+                    installed = False
+                    try:
+                        if os.path.exists(data):
+                            os.rename(data, previous)
+                        os.rename(os.path.join(staging, "data"), data)
+                        installed = True
+                        with self._validated_compose_context(app_dir, slug, prepare_volumes=True) as (prepared, root):
+                            ready = self._compose_cmd_base(slug, root, prepared)
+                            if "postgres" in services:
+                                self._restore_postgres(ready, os.path.join(staging, "postgres.dump"))
+                            self._run_docker([*ready, "up", "-d", "--force-recreate", "--wait", "--wait-timeout", "90"], timeout=150)
+                            if self._compose_status(slug, root, prepared) != "running":
+                                raise BridgeRequestError(502, "Restored app failed to start.")
+                    except Exception:
+                        if installed:
+                            self._run_docker([*base, "stop"], timeout=90)
+                            os.rename(data, os.path.join(staging, "failed"))
+                        if os.path.exists(previous):
+                            os.rename(previous, data)
+                        if status == "running":
+                            self._run_docker([*base, "up", "-d", "--force-recreate"], timeout=120)
+                        raise
+                    shutil.rmtree(previous, ignore_errors=True)
+                    return {"restored": True}
+            except BridgeRequestError as error:
+                if error.status_code < 500:
+                    raise
+                raise BridgeRequestError(502, "Recovery failed. Check the app before retrying.") from error
+            except Exception as error:
+                raise BridgeRequestError(502, "Recovery failed. Check the app before retrying.") from error
+            finally:
+                if not os.path.exists(previous):
+                    shutil.rmtree(staging, ignore_errors=True)
 
     def create_app_backup(self, payload: dict[str, Any]) -> tuple[str, str]:
         slug = validate_slug(payload.get("slug"))
@@ -12401,8 +12590,11 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, service.remove_workload(payload))
                 elif self.path == "/v1/apps/rollback":
                     self._send_json(200, service.rollback_app(payload))
-                elif self.path == "/v1/apps/backup":
-                    tar_path, filename = service.create_app_backup(payload)
+                elif self.path == "/v1/apps/restore":
+                    self._send_json(200, service.restore_recovery_point(payload))
+                elif self.path in ("/v1/apps/backup", "/v1/apps/recovery-point"):
+                    create = service.create_app_backup if self.path == "/v1/apps/backup" else service.create_recovery_point
+                    tar_path, filename = create(payload)
                     try:
                         self._send_file_stream(tar_path, filename)
                     finally:

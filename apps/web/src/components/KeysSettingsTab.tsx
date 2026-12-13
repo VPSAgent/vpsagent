@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import {
   Bell,
   Bot,
@@ -43,6 +43,12 @@ import type { ResourceDisplayMode } from "../resource-display";
 import { describeTailscaleConflict } from "../tailscale-conflict";
 import { buttonPrimary, buttonSecondary } from "./PageHeader";
 import { TwoFactorPanel } from "./TwoFactorPanel";
+
+const ScheduledBackupsPanel = lazy(() =>
+  import("./ScheduledBackupsPanel").then((m) => ({
+    default: m.ScheduledBackupsPanel,
+  })),
+);
 
 const TAILSCALE_INSTALL_CMD =
   "curl -fsSL https://tailscale.com/install.sh | sudo sh && sudo tailscale up";
@@ -2923,7 +2929,18 @@ export function KeysSettingsTab({
             );
           })()}
           {effectivePane === "backups" && (
-            <section className="surface-panel rounded-xl p-6 space-y-5">
+            <div className="space-y-6">
+              <Suspense
+                fallback={
+                  <div className="surface-panel rounded-xl p-6 text-xs text-muted">
+                    Loading backup settings...
+                  </div>
+                }
+              >
+                <ScheduledBackupsPanel onError={setError} onNotice={setNotice} />
+              </Suspense>
+
+              <section className="surface-panel rounded-xl p-6 space-y-5">
               <div>
                 <h2 className="text-sm font-medium text-fg">Server backup</h2>
                 <p className="text-xs text-muted mt-1">
@@ -2968,7 +2985,8 @@ export function KeysSettingsTab({
                     : "Download server backup (.tar.gz)"}
                 </button>
               </div>
-            </section>
+              </section>
+            </div>
           )}
           {effectivePane === "account" && (
             <div className="space-y-6">

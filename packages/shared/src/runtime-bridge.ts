@@ -793,6 +793,18 @@ export interface RuntimeBridge {
       signal?: AbortSignal | undefined;
     },
   ): Promise<RuntimeStreamedBinaryDownloadResult>;
+  downloadRecoveryPointStream?(
+    slug: string,
+    options?: {
+      idleTimeoutMs?: number | undefined;
+      signal?: AbortSignal | undefined;
+    },
+  ): Promise<RuntimeStreamedBinaryDownloadResult>;
+  restoreRecoveryPoint?(input: {
+    slug: string;
+    transfer: string;
+    sha256: string;
+  }): Promise<{ restored: true }>;
   downloadCoreBackupStream?(options?: {
     includeAppData?: boolean | undefined;
     idleTimeoutMs?: number | undefined;
@@ -1796,6 +1808,44 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       options?.idleTimeoutMs,
       options?.signal,
     );
+  }
+
+  async downloadRecoveryPointStream(
+    slug: string,
+    options?: {
+      idleTimeoutMs?: number | undefined;
+      signal?: AbortSignal | undefined;
+    },
+  ): Promise<RuntimeStreamedBinaryDownloadResult> {
+    const safeSlug = validateAppSlug(slug);
+    return this.requestBinaryStream(
+      "POST",
+      "/v1/apps/recovery-point",
+      { slug: safeSlug },
+      180_000,
+      undefined,
+      options?.idleTimeoutMs,
+      options?.signal,
+    );
+  }
+
+  async restoreRecoveryPoint(input: {
+    slug: string;
+    transfer: string;
+    sha256: string;
+  }): Promise<{ restored: true }> {
+    const safeSlug = validateAppSlug(input.slug);
+    const raw = await this.requestJson(
+      "POST",
+      "/v1/apps/restore",
+      {
+        slug: safeSlug,
+        transfer: input.transfer,
+        sha256: input.sha256,
+      },
+      240_000,
+    );
+    return z.object({ restored: z.literal(true) }).parse(raw);
   }
 
   async downloadCoreBackupStream(options?: {

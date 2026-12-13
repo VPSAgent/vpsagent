@@ -1,0 +1,380 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { RegistryStore, type RuntimeBridge } from "@vpsagent/shared";
+import { afterEach, describe, expect, it } from "vitest";
+import { createVpsAgentApp } from "./app.js";
+import { MCP_TOOLS } from "./mcp-gateway.js";
+import { Readable } from "node:stream";
+import {
+  S3CompatibleClient,
+  decryptBackupBlob,
+  decryptStreamToFile,
+  encryptBackupBlob,
+  encryptStreamToFile,
+  signAwsV4Request,
+} from "./s3-client.js";
+
+function createMockS3Server() {
+  const objects = new Map<string, Buffer>();
+  const requests: Array<{ method: string; url: string; auth?: string }> = [];
+  const server = http.createServer((req, res) => {
+    const key = req.url ?? "/";
+    requests.push({
+      method: req.method ?? "GET",
+      url: key,
+      auth: req.headers.authorization,
+    });
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks);
+      if (req.method === "PUT") {
+        objects.set(key, body);
+        res.writeHead(200);
+        res.end();
+      } else if (req.method === "GET") {
+        const hit = objects.get(key);
+        if (!hit) {
+          res.writeHead(404);
+          res.end();
+        } else {
+          res.writeHead(200, { "Content-Length": String(hit.length) });
+          res.end(hit);
+        }
+      } else if (req.method === "DELETE") {
+        objects.delete(key);
+        res.writeHead(204);
+        res.end();
+      } else {
+        res.writeHead(405);
+        res.end();
+      }
+    });
+  });
+
+  return new Promise<{
+    endpoint: string;
+    objects: Map<string, Buffer>;
+    requests: Array<{ method: string; url: string; auth?: string }>;
+    close: () => Promise<void>;
+  }>((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      resolve({
+        endpoint: `http://127.0.0.1:${port}`,
+        objects,
+        requests,
+        close: () => new Promise<void>((r) => server.close(() => r())),
+      });
+    });
+  });
+}
+
+describe("Scheduled backups & one-click restore (Features 2 & 3)", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    while (cleanups.length) {
+      await cleanups.pop()?.();
+    }
+  });
+
+  it("encrypts and decrypts backup blobs with AES-256-GCM and rejects wrong key, tampering, or AAD swap", () => {
+    const key = crypto.randomBytes(32);
+    const plaintext = Buffer.from("super-secret-app-data-and-postgres-dump", "utf8");
+    const encrypted = encryptBackupBlob(plaintext, key, "vpsagent-recovery-v1:blog:rp_1");
+
+    expect(encrypted.includes(plaintext)).toBe(false);
+    expect(
+      decryptBackupBlob(encrypted, key, "vpsagent-recovery-v1:blog:rp_1").equals(plaintext),
+    ).toBe(true);
+
+    // Tampered byte
+    const tampered = Buffer.from(encrypted);
+    tampered[tampered.length - 1] ^= 0xff;
+    expect(() =>
+      decryptBackupBlob(tampered, key, "vpsagent-recovery-v1:blog:rp_1"),
+    ).toThrow(/decrypt/i);
+
+    // Wrong AAD (cross-app substitution)
+    expect(() =>
+      decryptBackupBlob(encrypted, key, "vpsagent-recovery-v1:other:rp_1"),
+    ).toThrow(/decrypt/i);
+
+    // Wrong key
+    expect(() =>
+      decryptBackupBlob(encrypted, crypto.randomBytes(32), "vpsagent-recovery-v1:blog:rp_1"),
+    ).toThrow(/decrypt/i);
+  });
+
+  it("streams multi-chunk encryption and decryption to disk with flat memory and cleans up on tamper", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-stream-enc-"));
+    cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const key = crypto.randomBytes(32);
+    const aad = "vpsagent-recovery-v1:blog:rp_stream";
+    const original = crypto.randomBytes(200_000);
+    const encPath = path.join(tmp, "out.vpb");
+    const decPath = path.join(tmp, "plain.tar.gz");
+
+    // Feed in uneven tiny/medium chunks
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        let offset = 0;
+        const sizes = [3, 17, 1024, 65_537, 133_419];
+        for (const sz of sizes) {
+          if (offset >= original.length) break;
+          controller.enqueue(new Uint8Array(original.subarray(offset, offset + sz)));
+          offset += sz;
+        }
+        controller.close();
+      },
+    });
+
+    const enc = await encryptStreamToFile({
+      source,
+      destPath: encPath,
+      key,
+      aad,
+      maxPlaintextBytes: 1_000_000,
+    });
+    expect(enc.plaintextBytes).toBe(original.length);
+    expect(enc.ciphertextBytes).toBe(original.length + 4 + 12 + 16);
+
+    // Decrypt in 7-byte chunks to stress header + sliding 16-byte auth-tag boundary
+    const encryptedBytes = fs.readFileSync(encPath);
+    const tinyChunks: Buffer[] = [];
+    for (let i = 0; i < encryptedBytes.length; i += 7) {
+      tinyChunks.push(encryptedBytes.subarray(i, i + 7));
+    }
+    const dec = await decryptStreamToFile({
+      source: Readable.from(tinyChunks),
+      destPath: decPath,
+      key,
+      aad,
+    });
+    expect(dec.plaintextSha256).toBe(enc.plaintextSha256);
+    expect(fs.readFileSync(decPath).equals(original)).toBe(true);
+
+    // Tampering with auth tag deletes partial output file and throws
+    const tampered = Buffer.from(encryptedBytes);
+    tampered[tampered.length - 1] ^= 0x01;
+    const badPath = path.join(tmp, "bad.tar.gz");
+    await expect(
+      decryptStreamToFile({
+        source: Readable.from([tampered]),
+        destPath: badPath,
+        key,
+        aad,
+      }),
+    ).rejects.toThrow(/decrypt/i);
+    expect(fs.existsSync(badPath)).toBe(false);
+  });
+
+  it("signs AWS Signature V4 requests deterministically", () => {
+    const headers = signAwsV4Request({
+      method: "PUT",
+      hostHeader: "s3.example.com",
+      canonicalUri: "/my-bucket/vpsagent/test.vpb",
+      region: "auto",
+      accessKeyId: "AKIA_TEST",
+      secretAccessKey: "secret-key",
+      payloadSha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      now: new Date("2026-06-01T03:00:00.000Z"),
+    });
+    expect(headers.Authorization).toMatch(
+      /^AWS4-HMAC-SHA256 Credential=AKIA_TEST\/20260601\/auto\/s3\/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=[a-f0-9]{64}$/,
+    );
+    expect(headers["x-amz-date"]).toBe("20260601T030000Z");
+  });
+
+  it("runs daily scheduled backups, encrypts before upload, prunes retention, and performs owner-only one-click restore", async () => {
+    const s3Server = await createMockS3Server();
+    cleanups.push(() => s3Server.close());
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-backups-"));
+    cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+    const store = new RegistryStore(":memory:", {
+      encryptionSecret: "backup-test-encryption-secret",
+    });
+    store.updateSetupState({ claimed: true });
+    cleanups.push(() => store.close());
+
+    const archiveContent = Buffer.from("FAKE-RECOVERY-TAR-GZ-CONTENT-V1", "utf8");
+    const restoredTransfers: Array<{
+      slug: string;
+      transfer: string;
+      sha256: string;
+      bytesSeen: Buffer;
+    }> = [];
+
+    const bridge = {
+      async downloadRecoveryPointStream(slug: string) {
+        return {
+          filename: `${slug}.tar.gz`,
+          contentType: "application/gzip",
+          stream: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array(archiveContent));
+              controller.close();
+            },
+          }),
+        };
+      },
+      async restoreRecoveryPoint(input: {
+        slug: string;
+        transfer: string;
+        sha256: string;
+      }) {
+        const filePath = path.join(tmp, `.restore-${input.transfer}`);
+        const bytesSeen = fs.readFileSync(filePath);
+        restoredTransfers.push({ ...input, bytesSeen });
+        return { restored: true as const };
+      },
+    } as unknown as RuntimeBridge;
+
+    let currentNow = new Date("2026-06-01T02:30:00.000Z");
+    const s3Client = new S3CompatibleClient({
+      allowPrivateNetworkForTest: true,
+    });
+
+    const { app, sessions, backupScheduler, healthAlerter } = createVpsAgentApp({
+      store,
+      bridge,
+      appsRoot: tmp,
+      sessionSecret: crypto.randomUUID(),
+      s3Client,
+      trustProxy: true,
+      defaultPeerIp: "172.18.0.2",
+    });
+    cleanups.push(() => {
+      backupScheduler.stop();
+      healthAlerter.stop();
+    });
+    // Override scheduler clock cleanly for deterministic daily trigger testing
+    (backupScheduler as unknown as { nowFn: () => Date }).nowFn = () => currentNow;
+
+    store.upsertApp({
+      slug: "notes",
+      name: "Notes",
+      sourceType: "image",
+      image: "nginx:alpine",
+      gitRepoUrl: null,
+      gitBranch: null,
+      dockerfilePath: "Dockerfile",
+      domain: null,
+      folderPath: path.join(tmp, "notes"),
+      internalPort: 8080,
+      probeHttp: true,
+      probePath: "/",
+      status: "running",
+      cpuLimit: "0.5",
+      memoryLimitMb: 256,
+      companions: [{ type: "postgres", version: "16" }],
+    });
+
+    // Save storage config directly (local HTTP endpoint for test)
+    store.updateBackupStorageSettings({
+      enabled: true,
+      endpoint: s3Server.endpoint,
+      region: "auto",
+      bucket: "test-bucket",
+      prefix: "vpsagent",
+      accessKeyId: "AKIA_DEMO",
+      secretAccessKey: "super-secret-s3-key",
+      scheduleHourUtc: 3,
+      retentionCount: 2,
+    });
+
+    // Test connection PUTs and DELETEs probe object
+    await backupScheduler.testConnection();
+    expect(s3Server.requests.some((r) => r.method === "PUT" && r.auth?.startsWith("AWS4-HMAC-SHA256"))).toBe(true);
+    expect(s3Server.requests.some((r) => r.method === "DELETE")).toBe(true);
+
+    // Before 03:00 UTC, tick() does nothing
+    expect(await backupScheduler.tick()).toBeNull();
+
+    // At 03:05 UTC, tick() runs daily backup
+    currentNow = new Date("2026-06-01T03:05:00.000Z");
+    const scheduledRun = await backupScheduler.tick();
+    expect(scheduledRun?.status).toBe("succeeded");
+    expect(scheduledRun?.appsSucceeded).toBe(1);
+
+    // Same day at 04:00 UTC, tick() does NOT double-run
+    currentNow = new Date("2026-06-01T04:00:00.000Z");
+    expect(await backupScheduler.tick()).toBeNull();
+
+    // Verify encrypted object in S3 never contains plaintext
+    expect(s3Server.objects.size).toBe(1);
+    const [storedBlob] = Array.from(s3Server.objects.values());
+    expect(storedBlob!.includes(archiveContent)).toBe(false);
+
+    // Create 2 more manual recovery points -> retentionCount=2 prunes the oldest from S3 & DB!
+    currentNow = new Date("2026-06-01T04:01:00.000Z");
+    await backupScheduler.backupApp("notes", "manual");
+    currentNow = new Date("2026-06-01T04:02:00.000Z");
+    const newest = await backupScheduler.backupApp("notes", "manual");
+
+    const points = store.listRecoveryPoints({ slug: "notes" });
+    expect(points).toHaveLength(2);
+    expect(s3Server.objects.size).toBe(2);
+    expect(points[0]!.includesPostgres).toBe(true);
+
+    // Owner-only REST restore endpoint works and cleans up transfer file
+    const cookie = `vpsagent_session=${sessions.createSessionToken()}`;
+    const restoreRes = await app.request(
+      `https://vps.example.com/api/apps/notes/recovery-points/${newest.id}/restore`,
+      {
+        method: "POST",
+        headers: {
+          cookie,
+          "content-type": "application/json",
+          host: "vps.example.com",
+          origin: "https://vps.example.com",
+          "x-forwarded-proto": "https",
+        },
+        body: "{}",
+      },
+    );
+    expect(restoreRes.status).toBe(200);
+    expect(restoredTransfers).toHaveLength(1);
+    expect(restoredTransfers[0]!.bytesSeen.equals(archiveContent)).toBe(true);
+    // Transfer file MUST be cleaned up after restore
+    const leftovers = fs.readdirSync(tmp).filter((f) => f.startsWith(".restore-"));
+    expect(leftovers).toHaveLength(0);
+
+    // Tampering with S3 object blocks restore BEFORE calling bridge
+    const keyPath = `/test-bucket/${newest.objectKey}`;
+    const rawStored = s3Server.objects.get(keyPath)!;
+    const corrupted = Buffer.from(rawStored);
+    corrupted[corrupted.length - 1] ^= 0xaa;
+    s3Server.objects.set(keyPath, corrupted);
+    await expect(
+      backupScheduler.restoreRecoveryPoint("notes", newest.id),
+    ).rejects.toThrow(/decrypt/i);
+    expect(restoredTransfers).toHaveLength(1);
+
+    // REST settings endpoint blocks non-HTTPS / private endpoints in production
+    const badRes = await app.request(
+      "https://vps.example.com/api/system/backups/settings",
+      {
+        method: "PUT",
+        headers: {
+          cookie,
+          "content-type": "application/json",
+          host: "vps.example.com",
+          "x-forwarded-proto": "https",
+        },
+        body: JSON.stringify({ endpoint: "http://127.0.0.1:9000" }),
+      },
+    );
+    expect(badRes.status).toBe(400);
+
+    // Restores are strictly owner-only (never exposed as an MCP tool)
+    expect(MCP_TOOLS.some((t) => /restore/i.test(t.name))).toBe(false);
+  });
+});

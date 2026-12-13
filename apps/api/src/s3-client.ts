@@ -1,0 +1,608 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import {
+  type HostLookupFn,
+  redactSecrets,
+  resolveAndValidateHttpTarget,
+} from "@vpsagent/shared";
+
+const ENVELOPE_MAGIC = Buffer.from("VPB2", "ascii");
+const IV_BYTES = 12;
+const AUTH_TAG_BYTES = 16;
+const HEADER_BYTES = ENVELOPE_MAGIC.length + IV_BYTES;
+const MAX_DOWNLOAD_BYTES = 110 * 1024 * 1024; // 100 MB archive + framing headroom
+
+export interface S3TargetConfig {
+  endpoint: string;
+  region: string;
+  bucket: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+}
+
+export interface S3TransportOptions {
+  lookupFn?: HostLookupFn | undefined;
+  /** Test-only escape hatch for loopback mock S3 servers. Never true in production. */
+  allowPrivateNetworkForTest?: boolean | undefined;
+  timeoutMs?: number | undefined;
+}
+
+/**
+ * Single-pass AES-256-GCM envelope format (`VPB2`):
+ *   [4B magic "VPB2"][12B random IV][ciphertext...][16B GCM auth tag]
+ * Putting the auth tag at the end allows both encryption and decryption to
+ * stream chunk-by-chunk with constant ~64 KB memory usage.
+ */
+export function encryptBackupBlob(
+  plaintext: Buffer,
+  key: Buffer,
+  aad: string,
+): Buffer {
+  if (key.length !== 32) {
+    throw new Error("Backup encryption key must be 32 bytes.");
+  }
+  const iv = crypto.randomBytes(IV_BYTES);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  cipher.setAAD(Buffer.from(aad, "utf8"));
+  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([ENVELOPE_MAGIC, iv, encrypted, tag]);
+}
+
+export function decryptBackupBlob(
+  blob: Buffer,
+  key: Buffer,
+  aad: string,
+): Buffer {
+  if (key.length !== 32) {
+    throw new Error("Backup encryption key must be 32 bytes.");
+  }
+  if (
+    blob.length < HEADER_BYTES + AUTH_TAG_BYTES ||
+    !blob.subarray(0, ENVELOPE_MAGIC.length).equals(ENVELOPE_MAGIC)
+  ) {
+    throw new Error("Encrypted backup format is invalid or corrupted.");
+  }
+  const iv = blob.subarray(ENVELOPE_MAGIC.length, HEADER_BYTES);
+  const ciphertext = blob.subarray(HEADER_BYTES, blob.length - AUTH_TAG_BYTES);
+  const tag = blob.subarray(blob.length - AUTH_TAG_BYTES);
+  const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+  decipher.setAAD(Buffer.from(aad, "utf8"));
+  decipher.setAuthTag(tag);
+  try {
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  } catch {
+    throw new Error(
+      "Could not decrypt backup. The encryption key may have changed or the file was tampered with.",
+    );
+  }
+}
+
+/**
+ * Streams a plaintext ReadableStream into an encrypted `VPB2` file on disk in
+ * a single pass (~64 KB RAM), returning plaintext size/hash and ciphertext
+ * size/hash (ready for AWS SigV4 streaming upload with zero re-reading).
+ */
+export async function encryptStreamToFile(params: {
+  source: ReadableStream<Uint8Array>;
+  destPath: string;
+  key: Buffer;
+  aad: string;
+  maxPlaintextBytes: number;
+}): Promise<{
+  plaintextBytes: number;
+  plaintextSha256: string;
+  ciphertextBytes: number;
+  ciphertextSha256: string;
+}> {
+  if (params.key.length !== 32) {
+    throw new Error("Backup encryption key must be 32 bytes.");
+  }
+  const iv = crypto.randomBytes(IV_BYTES);
+  const cipher = crypto.createCipheriv("aes-256-gcm", params.key, iv);
+  cipher.setAAD(Buffer.from(params.aad, "utf8"));
+
+  const plainHash = crypto.createHash("sha256");
+  const cipherHash = crypto.createHash("sha256");
+  const out = fs.createWriteStream(params.destPath, { mode: 0o600 });
+
+  let plaintextBytes = 0;
+  let ciphertextBytes = 0;
+
+  const writeChunk = async (buf: Buffer): Promise<void> => {
+    if (buf.length === 0) return;
+    cipherHash.update(buf);
+    ciphertextBytes += buf.length;
+    if (!out.write(buf)) {
+      await new Promise<void>((resolve, reject) => {
+        const onDrain = () => {
+          cleanup();
+          resolve();
+        };
+        const onError = (err: Error) => {
+          cleanup();
+          reject(err);
+        };
+        const cleanup = () => {
+          out.off("drain", onDrain);
+          out.off("error", onError);
+        };
+        out.on("drain", onDrain);
+        out.on("error", onError);
+      });
+    }
+  };
+
+  const reader = params.source.getReader();
+  try {
+    await writeChunk(ENVELOPE_MAGIC);
+    await writeChunk(iv);
+
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      plaintextBytes += value.byteLength;
+      if (plaintextBytes > params.maxPlaintextBytes) {
+        await reader.cancel(new Error("Archive exceeds limit.")).catch(() => {});
+        throw new Error("Recovery point archive exceeds the 100 MB limit.");
+      }
+      const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+      plainHash.update(chunk);
+      await writeChunk(cipher.update(chunk));
+    }
+
+    await writeChunk(cipher.final());
+    await writeChunk(cipher.getAuthTag());
+
+    await new Promise<void>((resolve, reject) => {
+      out.end(() => resolve());
+      out.on("error", reject);
+    });
+
+    return {
+      plaintextBytes,
+      plaintextSha256: plainHash.digest("hex"),
+      ciphertextBytes,
+      ciphertextSha256: cipherHash.digest("hex"),
+    };
+  } catch (err) {
+    out.destroy();
+    fs.rmSync(params.destPath, { force: true });
+    throw err;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+/**
+ * Streams a `VPB2` ciphertext readable directly into a decrypted file on disk
+ * (~64 KB RAM), verifying the AES-256-GCM auth tag and returning the decrypted
+ * plaintext SHA-256. Deletes `destPath` automatically if verification fails.
+ */
+export async function decryptStreamToFile(params: {
+  source: NodeJS.ReadableStream;
+  destPath: string;
+  key: Buffer;
+  aad: string;
+  maxCiphertextBytes?: number;
+}): Promise<{ plaintextSha256: string; plaintextBytes: number }> {
+  if (params.key.length !== 32) {
+    throw new Error("Backup encryption key must be 32 bytes.");
+  }
+  const maxBytes = params.maxCiphertextBytes ?? MAX_DOWNLOAD_BYTES;
+  const plainHash = crypto.createHash("sha256");
+  let plaintextBytes = 0;
+  let totalIn = 0;
+  let headerBuf: Buffer = Buffer.alloc(0);
+  let tailBuf: Buffer = Buffer.alloc(0);
+  let decipher: crypto.DecipherGCM | null = null;
+
+  const decryptTransform = new Transform({
+    transform(chunk: Buffer, _enc, cb) {
+      totalIn += chunk.length;
+      if (totalIn > maxBytes) {
+        cb(new Error("Backup object exceeds the 110 MB safety cap."));
+        return;
+      }
+      let data: Buffer = chunk;
+
+      if (!decipher) {
+        headerBuf = headerBuf.length ? Buffer.concat([headerBuf, data]) : data;
+        if (headerBuf.length < HEADER_BYTES) {
+          cb();
+          return;
+        }
+        if (!headerBuf.subarray(0, ENVELOPE_MAGIC.length).equals(ENVELOPE_MAGIC)) {
+          cb(new Error("Encrypted backup format is invalid or corrupted."));
+          return;
+        }
+        const iv = headerBuf.subarray(ENVELOPE_MAGIC.length, HEADER_BYTES);
+        decipher = crypto.createDecipheriv("aes-256-gcm", params.key, iv);
+        decipher.setAAD(Buffer.from(params.aad, "utf8"));
+        data = headerBuf.subarray(HEADER_BYTES);
+        headerBuf = Buffer.alloc(0);
+      }
+
+      const combined: Buffer = tailBuf.length ? Buffer.concat([tailBuf, data]) : data;
+      if (combined.length <= AUTH_TAG_BYTES) {
+        tailBuf = combined;
+        cb();
+        return;
+      }
+      const bodyPart = combined.subarray(0, combined.length - AUTH_TAG_BYTES);
+      tailBuf = Buffer.from(combined.subarray(combined.length - AUTH_TAG_BYTES));
+
+      const plain = decipher.update(bodyPart);
+      if (plain.length > 0) {
+        plainHash.update(plain);
+        plaintextBytes += plain.length;
+        this.push(plain);
+      }
+      cb();
+    },
+    flush(cb) {
+      if (!decipher || tailBuf.length !== AUTH_TAG_BYTES) {
+        cb(new Error("Encrypted backup format is invalid or corrupted."));
+        return;
+      }
+      try {
+        decipher.setAuthTag(tailBuf);
+        const finalPlain = decipher.final();
+        if (finalPlain.length > 0) {
+          plainHash.update(finalPlain);
+          plaintextBytes += finalPlain.length;
+          this.push(finalPlain);
+        }
+        cb();
+      } catch {
+        cb(
+          new Error(
+            "Could not decrypt backup. The encryption key may have changed or the file was tampered with.",
+          ),
+        );
+      }
+    },
+  });
+
+  const out = fs.createWriteStream(params.destPath, { mode: 0o600 });
+  try {
+    await pipeline(params.source, decryptTransform, out);
+    return { plaintextSha256: plainHash.digest("hex"), plaintextBytes };
+  } catch (err) {
+    fs.rmSync(params.destPath, { force: true });
+    throw err;
+  }
+}
+
+function sha256Hex(data: Buffer | string): string {
+  return crypto.createHash("sha256").update(data).digest("hex");
+}
+
+function hmacSha256(key: Buffer | string, data: string): Buffer {
+  return crypto.createHmac("sha256", key).update(data, "utf8").digest();
+}
+
+function encodeUriPathSegment(segment: string): string {
+  return encodeURIComponent(segment).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+function encodeObjectPath(bucket: string, objectKey: string): string {
+  const cleanKey = objectKey.replace(/^\/+/, "");
+  const keySegments = cleanKey
+    .split("/")
+    .filter((s) => s.length > 0)
+    .map(encodeUriPathSegment);
+  return `/${encodeUriPathSegment(bucket)}/${keySegments.join("/")}`;
+}
+
+export function signAwsV4Request(params: {
+  method: "GET" | "PUT" | "DELETE" | "HEAD";
+  hostHeader: string;
+  canonicalUri: string;
+  region: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  payloadSha256: string;
+  contentType?: string | undefined;
+  now?: Date | undefined;
+}): Record<string, string> {
+  const now = params.now ?? new Date();
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
+  const dateStamp = amzDate.slice(0, 8);
+  const service = "s3";
+
+  const headersToSign: Record<string, string> = {
+    host: params.hostHeader.toLowerCase(),
+    "x-amz-content-sha256": params.payloadSha256,
+    "x-amz-date": amzDate,
+  };
+  if (params.contentType) {
+    headersToSign["content-type"] = params.contentType;
+  }
+
+  const sortedKeys = Object.keys(headersToSign).sort();
+  const canonicalHeaders = sortedKeys
+    .map((k) => `${k}:${headersToSign[k]!.trim()}\n`)
+    .join("");
+  const signedHeaders = sortedKeys.join(";");
+
+  const canonicalRequest = [
+    params.method,
+    params.canonicalUri,
+    "",
+    canonicalHeaders,
+    signedHeaders,
+    params.payloadSha256,
+  ].join("\n");
+
+  const credentialScope = `${dateStamp}/${params.region}/${service}/aws4_request`;
+  const stringToSign = [
+    "AWS4-HMAC-SHA256",
+    amzDate,
+    credentialScope,
+    sha256Hex(canonicalRequest),
+  ].join("\n");
+
+  const kDate = hmacSha256(`AWS4${params.secretAccessKey}`, dateStamp);
+  const kRegion = hmacSha256(kDate, params.region);
+  const kService = hmacSha256(kRegion, service);
+  const kSigning = hmacSha256(kService, "aws4_request");
+  const signature = hmacSha256(kSigning, stringToSign).toString("hex");
+
+  const authorization = `AWS4-HMAC-SHA256 Credential=${params.accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+
+  const outHeaders: Record<string, string> = {
+    Host: params.hostHeader,
+    "x-amz-content-sha256": params.payloadSha256,
+    "x-amz-date": amzDate,
+    Authorization: authorization,
+  };
+  if (params.contentType) {
+    outHeaders["Content-Type"] = params.contentType;
+  }
+  return outHeaders;
+}
+
+export class S3CompatibleClient {
+  private readonly lookupFn?: HostLookupFn | undefined;
+  private readonly allowPrivateNetworkForTest: boolean;
+  private readonly timeoutMs: number;
+
+  constructor(options?: S3TransportOptions) {
+    this.lookupFn = options?.lookupFn;
+    this.allowPrivateNetworkForTest = Boolean(
+      options?.allowPrivateNetworkForTest,
+    );
+    this.timeoutMs = options?.timeoutMs ?? 120_000;
+  }
+
+  private async openSignedRequest(params: {
+    config: S3TargetConfig;
+    method: "GET" | "PUT" | "DELETE" | "HEAD";
+    objectKey: string;
+    payloadSha256: string;
+    contentLength?: number | undefined;
+    contentType?: string | undefined;
+  }): Promise<{ req: http.ClientRequest; response: Promise<http.IncomingMessage> }> {
+    const cleanedEndpoint = params.config.endpoint.trim().replace(/\/+$/, "");
+    let parsedEndpoint: URL;
+    try {
+      parsedEndpoint = new URL(cleanedEndpoint);
+    } catch {
+      throw new Error("Invalid backup storage endpoint URL.");
+    }
+    if (
+      parsedEndpoint.protocol !== "https:" &&
+      !(this.allowPrivateNetworkForTest && parsedEndpoint.protocol === "http:")
+    ) {
+      throw new Error("Backup storage endpoint must use https://.");
+    }
+
+    const resolved = await resolveAndValidateHttpTarget(cleanedEndpoint, {
+      allowPrivateNetwork: this.allowPrivateNetworkForTest,
+      ...(this.lookupFn ? { lookupFn: this.lookupFn } : {}),
+    });
+    const parsed = new URL(resolved.url);
+    const basePath = parsed.pathname.replace(/\/+$/, "");
+    const canonicalUri = `${basePath}${encodeObjectPath(params.config.bucket, params.objectKey)}`;
+    const hostHeader = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
+
+    const headers = signAwsV4Request({
+      method: params.method,
+      hostHeader,
+      canonicalUri,
+      region: params.config.region || "auto",
+      accessKeyId: params.config.accessKeyId,
+      secretAccessKey: params.config.secretAccessKey,
+      payloadSha256: params.payloadSha256,
+      contentType: params.contentType,
+    });
+    if (params.contentLength !== undefined) {
+      headers["Content-Length"] = String(params.contentLength);
+    }
+
+    const rawHost = parsed.hostname.replace(/^\[|\]$/g, "");
+    const isIpLiteral = net.isIP(rawHost) !== 0;
+    const addresses = resolved.addresses;
+    const pinnedLookup = (
+      _hostname: string,
+      opts: unknown,
+      cb: (...args: unknown[]) => void,
+    ) => {
+      const wantAll =
+        typeof opts === "object" &&
+        opts !== null &&
+        (opts as { all?: boolean }).all === true;
+      if (wantAll) {
+        cb(null, addresses);
+      } else {
+        const first = addresses[0]!;
+        cb(null, first.address, first.family);
+      }
+    };
+
+    const transport = parsed.protocol === "http:" ? http : https;
+    const defaultPort = parsed.protocol === "http:" ? 80 : 443;
+
+    let req!: http.ClientRequest;
+    const response = new Promise<http.IncomingMessage>((resolve, reject) => {
+      req = transport.request(
+        {
+          protocol: parsed.protocol,
+          hostname: rawHost,
+          port: parsed.port ? Number.parseInt(parsed.port, 10) : defaultPort,
+          path: canonicalUri,
+          method: params.method,
+          headers,
+          lookup: pinnedLookup as never,
+          ...(parsed.protocol === "https:" && !isIpLiteral
+            ? { servername: rawHost }
+            : {}),
+        },
+        (res) => resolve(res),
+      );
+      req.setTimeout(this.timeoutMs, () => {
+        req.destroy(new Error("Backup storage request timed out."));
+      });
+      req.on("error", (err) => {
+        reject(new Error(redactSecrets(err.message)));
+      });
+    });
+
+    return { req, response };
+  }
+
+  async putObject(
+    config: S3TargetConfig,
+    objectKey: string,
+    body: Buffer,
+    contentType = "application/octet-stream",
+  ): Promise<void> {
+    const { req, response } = await this.openSignedRequest({
+      config,
+      method: "PUT",
+      objectKey,
+      payloadSha256: sha256Hex(body),
+      contentLength: body.length,
+      contentType,
+    });
+    if (body.length > 0) req.write(body);
+    req.end();
+    const res = await response;
+    res.resume();
+    const status = res.statusCode ?? 0;
+    if (status < 200 || status >= 300) {
+      throw new Error(
+        `External storage rejected upload (HTTP ${status}). Check your bucket, region, and access keys.`,
+      );
+    }
+  }
+
+  /** Streams a file from disk directly into S3 with constant ~64 KB RAM. */
+  async putObjectFromFile(
+    config: S3TargetConfig,
+    objectKey: string,
+    filePath: string,
+    contentLength: number,
+    payloadSha256: string,
+    contentType = "application/octet-stream",
+  ): Promise<void> {
+    const { req, response } = await this.openSignedRequest({
+      config,
+      method: "PUT",
+      objectKey,
+      payloadSha256,
+      contentLength,
+      contentType,
+    });
+    const fileStream = fs.createReadStream(filePath);
+    await Promise.all([
+      pipeline(fileStream, req),
+      response.then((res) => {
+        res.resume();
+        const status = res.statusCode ?? 0;
+        if (status < 200 || status >= 300) {
+          throw new Error(
+            `External storage rejected upload (HTTP ${status}). Check your bucket, region, and access keys.`,
+          );
+        }
+      }),
+    ]);
+  }
+
+  /** Streams an S3 object directly through a consumer callback (constant ~64 KB RAM). */
+  async getObjectStream<T>(
+    config: S3TargetConfig,
+    objectKey: string,
+    consume: (stream: http.IncomingMessage) => Promise<T>,
+  ): Promise<T> {
+    const { req, response } = await this.openSignedRequest({
+      config,
+      method: "GET",
+      objectKey,
+      payloadSha256: sha256Hex(""),
+    });
+    req.end();
+    const res = await response;
+    const status = res.statusCode ?? 0;
+    if (status === 404) {
+      res.resume();
+      throw new Error("Backup file was not found in external storage.");
+    }
+    if (status < 200 || status >= 300) {
+      res.resume();
+      throw new Error(
+        `External storage rejected download (HTTP ${status}). Check your bucket and access keys.`,
+      );
+    }
+    try {
+      return await consume(res);
+    } finally {
+      res.destroy();
+    }
+  }
+
+  async deleteObject(config: S3TargetConfig, objectKey: string): Promise<void> {
+    const { req, response } = await this.openSignedRequest({
+      config,
+      method: "DELETE",
+      objectKey,
+      payloadSha256: sha256Hex(""),
+    });
+    req.end();
+    const res = await response;
+    res.resume();
+    const status = res.statusCode ?? 0;
+    if (status !== 404 && (status < 200 || status >= 300)) {
+      throw new Error(`External storage rejected delete (HTTP ${status}).`);
+    }
+  }
+
+  async testConnection(
+    config: S3TargetConfig,
+    prefix: string,
+  ): Promise<void> {
+    const probeKey = [
+      prefix.replace(/^\/+|\/+$/g, ""),
+      `.vpsagent-probe-${crypto.randomUUID()}.tmp`,
+    ]
+      .filter(Boolean)
+      .join("/");
+    await this.putObject(
+      config,
+      probeKey,
+      Buffer.from("vpsagent-backup-probe", "utf8"),
+      "text/plain",
+    );
+    await this.deleteObject(config, probeKey).catch(() => {});
+  }
+}
