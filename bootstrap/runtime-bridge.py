@@ -5891,6 +5891,10 @@ class RuntimeService:
                         git_token=git_token,
                     )
 
+                use_bounded_classic_builder = (
+                    (build_memory_mb is not None or build_cpu_quota_us is not None)
+                    and self._build_resource_limits_supported()
+                )
                 inspected = _inspect_cloned_repo(
                     clone_dir,
                     repo_url,
@@ -5898,7 +5902,9 @@ class RuntimeService:
                     commit_sha,
                     dockerfile_rel,
                     build_arg_keys=list(build_args.keys()),
-                    use_buildkit_cache=self._host_has_buildx(),
+                    use_buildkit_cache=(
+                        self._host_has_buildx() and not use_bounded_classic_builder
+                    ),
                 )
                 real_clone_dir = os.path.realpath(clone_dir)
                 used_auto_dockerfile = False
@@ -6034,10 +6040,6 @@ class RuntimeService:
                     "--label",
                     f"vpsagent.slug={slug}",
                 ]
-                use_bounded_classic_builder = (
-                    (build_memory_mb is not None or build_cpu_quota_us is not None)
-                    and self._build_resource_limits_supported()
-                )
                 if use_bounded_classic_builder:
                     if build_memory_mb is not None:
                         docker_build_cmd.extend(["--memory", f"{build_memory_mb}m"])

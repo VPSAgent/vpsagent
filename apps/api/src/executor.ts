@@ -1536,8 +1536,12 @@ export class AppExecutor {
                       safeDockerfile === "auto",
                     timeoutSeconds: buildTimeoutSeconds,
                     previousMode,
-                    memoryLimitMb: effectiveBuildMemoryMb,
-                    cpuLimit: input.cpuLimit,
+                    ...(admissionHoldId
+                      ? {
+                          memoryLimitMb: effectiveBuildMemoryMb,
+                          cpuLimit: input.cpuLimit,
+                        }
+                      : {}),
                     ...(Object.keys(buildArgs).length > 0 ? { buildArgs } : {}),
                   }),
               );
@@ -2023,8 +2027,12 @@ export class AppExecutor {
                       existing.runtimeOptions,
                     ),
                     previousMode,
-                    memoryLimitMb: effectiveRebuildMemoryMb,
-                    cpuLimit: existing.cpuLimit,
+                    ...(admissionHoldId
+                      ? {
+                          memoryLimitMb: effectiveRebuildMemoryMb,
+                          cpuLimit: existing.cpuLimit,
+                        }
+                      : {}),
                     ...(Object.keys(buildArgs).length > 0 ? { buildArgs } : {}),
                   }),
               );
