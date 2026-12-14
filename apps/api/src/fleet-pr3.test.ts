@@ -22,6 +22,7 @@ import {
   FleetService,
   FleetServiceError,
 } from "./fleet-service.js";
+import { TelemetryCollector } from "./telemetry.js";
 
 function makeValidReport(collectedAtMs: number): FleetMemberReportPayload {
   return {
@@ -908,4 +909,186 @@ describe("PR 3: Fleet identity, pairing, signed closed-enum reports, backup scru
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("starts member reporting automatically after POST /api/fleet/member/confirm without restarting the API", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-pr3-autostart-"));
+    const nowFn = () => Date.now();
+    const hub = await setupAuthedNode({
+      dir: path.join(tmp, "hub"),
+      domain: "hub.example.com",
+      passphrase: "HubOwnerPassword123!",
+      nowFn,
+    });
+    const hubTransport = createInProcessHubTransport(hub.app);
+
+    const memberDataDir = path.join(tmp, "member", "data");
+    fs.mkdirSync(memberDataDir, { recursive: true });
+    const secret = "pr3-autostart-encryption-secret-32-bytes";
+    const memberStore = new RegistryStore(path.join(memberDataDir, "registry.db"), {
+      encryptionSecret: secret,
+    });
+    const memberKeyStore = new FleetKeyFileStore({
+      filePath: path.join(memberDataDir, FLEET_LINK_KEY_FILENAME),
+      encryptionSecret: secret,
+    });
+    const memberBridge = createMinimalBridge();
+    const memberTelemetry = new TelemetryCollector({
+      store: memberStore,
+      bridge: memberBridge,
+    });
+    const t0 = Date.now();
+    for (const offset of [-60_000, -30_000, 0]) {
+      memberTelemetry.recordFromStats(
+        {
+          metrics: {
+            hostname: "auto-member",
+            platform: "linux-x86_64",
+            uptimeSeconds: 3600,
+            cpuCount: 2,
+            loadAverage1m: 0.2,
+            memoryTotalMb: 4096,
+            memoryUsedMb: 1024,
+            memoryAvailableMb: 3072,
+            memoryUsagePercent: 25,
+            cpuUsagePercent: 12,
+            collectedAt: new Date(t0 + offset).toISOString(),
+          },
+          disk: {
+            totalGb: 40,
+            usedGb: 10,
+            freeGb: 30,
+            usedPercent: 25,
+            mount: "/",
+          },
+          filesystems: [
+            {
+              deviceId: "dev:2049",
+              mountPoint: "/",
+              coveredRoles: ["docker", "app_data", "tmp", "backup_staging"],
+              totalMb: 40_000,
+              freeMb: 30_000,
+              totalInodes: 2_000_000,
+              freeInodes: 1_800_000,
+            },
+          ],
+        },
+        { nowMs: t0 + offset, force: true },
+      );
+    }
+    const memberFleet = new FleetService({
+      store: memberStore,
+      keyStore: memberKeyStore,
+      telemetryCollector: memberTelemetry,
+      transport: hubTransport,
+      nowFn,
+    });
+    const { app: memberApp } = createVpsAgentApp({
+      store: memberStore,
+      bridge: memberBridge,
+      appsRoot: path.join(tmp, "member", "apps"),
+      sessionSecret: secret,
+      trustProxy: true,
+      fleetService: memberFleet,
+      telemetryCollector: memberTelemetry,
+    });
+    memberStore.updateSetupState({
+      claimed: true,
+      domain: "auto.example.com",
+      httpsActive: true,
+      tlsStatus: "active",
+    });
+    await memberStore.setAdminPassphrase("MemberOwnerPassword123!");
+    const mLogin = await memberApp.request("https://auto.example.com/api/auth/login", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://auto.example.com",
+        host: "auto.example.com",
+        "x-forwarded-proto": "https",
+      },
+      body: JSON.stringify({ passphrase: "MemberOwnerPassword123!" }),
+    });
+    const mCookie = mLogin.headers.get("set-cookie")!.split(";")[0]!;
+    const mAuthHeaders = {
+      cookie: mCookie,
+      "content-type": "application/json",
+      origin: "https://auto.example.com",
+      host: "auto.example.com",
+      "x-forwarded-proto": "https",
+    };
+
+    try {
+      // Pair through real owner routes
+      hub.fleetService.enableHub("https://hub.example.com");
+      const invRes = await hub.app.request("https://hub.example.com/api/fleet/invites", {
+        method: "POST",
+        headers: hub.authHeaders,
+        body: JSON.stringify({
+          label: "Auto Reporter",
+          dashboardOrigin: "https://auto.example.com",
+          passphrase: "HubOwnerPassword123!",
+        }),
+      });
+      expect(invRes.status).toBe(200);
+      const { inviteId, inviteCode } = (await invRes.json()) as {
+        inviteId: string;
+        inviteCode: string;
+      };
+
+      const pairRes = await memberApp.request("https://auto.example.com/api/fleet/member/pair", {
+        method: "POST",
+        headers: mAuthHeaders,
+        body: JSON.stringify({
+          hubOrigin: "https://hub.example.com",
+          inviteId,
+          inviteCode,
+          passphrase: "MemberOwnerPassword123!",
+        }),
+      });
+      expect(pairRes.status).toBe(200);
+
+      const hubConfirm = await hub.app.request(
+        `https://hub.example.com/api/fleet/invites/${inviteId}/confirm`,
+        {
+          method: "POST",
+          headers: hub.authHeaders,
+          body: JSON.stringify({ passphrase: "HubOwnerPassword123!" }),
+        },
+      );
+      expect(hubConfirm.status).toBe(200);
+      const { member: confirmedMember } = (await hubConfirm.json()) as {
+        member: { serverId: string };
+      };
+
+      // Confirm on member via owner route -> MUST start background reporter automatically!
+      const memberConfirm = await memberApp.request(
+        "https://auto.example.com/api/fleet/member/confirm",
+        {
+          method: "POST",
+          headers: mAuthHeaders,
+          body: JSON.stringify({ passphrase: "MemberOwnerPassword123!" }),
+        },
+      );
+      expect(memberConfirm.status).toBe(200);
+
+      // Wait up to 4.5s for the automatic first check-in report to arrive on the hub
+      // (without calling sendMemberReportNow() or restarting the API!)
+      const deadline = Date.now() + 4_500;
+      let arrived = false;
+      while (Date.now() < deadline) {
+        const m = hub.store.fleet.getMember(confirmedMember.serverId);
+        if (m && m.latestReport !== null && m.lastSeq >= 1) {
+          arrived = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(arrived).toBe(true);
+    } finally {
+      memberFleet.stopMemberReporter();
+      hub.store.close();
+      memberStore.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 15_000);
 });

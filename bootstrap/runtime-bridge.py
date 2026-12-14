@@ -5725,6 +5725,34 @@ class RuntimeService:
                 "Field 'previousMode' must be one of: save, preserve, clear.",
             )
         previous_mode = str(raw_previous_mode)
+        raw_build_mem = payload.get("memoryLimitMb")
+        build_memory_mb: int | None = None
+        if raw_build_mem is not None:
+            if (
+                not isinstance(raw_build_mem, int)
+                or isinstance(raw_build_mem, bool)
+                or raw_build_mem < 64
+                or raw_build_mem > 131072
+            ):
+                raise BridgeRequestError(
+                    400, "Field 'memoryLimitMb' must be an integer between 64 and 131072."
+                )
+            build_memory_mb = raw_build_mem
+        raw_build_cpu = payload.get("cpuLimit")
+        build_cpu_quota_us: int | None = None
+        if raw_build_cpu is not None:
+            if not isinstance(raw_build_cpu, str) or not re.fullmatch(
+                r"\d+(?:\.\d{1,3})?", raw_build_cpu.strip()
+            ):
+                raise BridgeRequestError(
+                    400, "Field 'cpuLimit' must be a positive decimal string."
+                )
+            cpu_val = float(raw_build_cpu.strip())
+            if cpu_val <= 0 or cpu_val > 1024:
+                raise BridgeRequestError(
+                    400, "Field 'cpuLimit' must be between 0.01 and 1024."
+                )
+            build_cpu_quota_us = max(10_000, int(round(cpu_val * 100_000)))
         image_tag = f"vpsagent-app-{slug}:latest"
 
         t0 = time.monotonic()
@@ -5931,6 +5959,17 @@ class RuntimeService:
                     "--label",
                     f"vpsagent.slug={slug}",
                 ]
+                if build_memory_mb is not None:
+                    docker_build_cmd.extend(["--memory", f"{build_memory_mb}m"])
+                if build_cpu_quota_us is not None:
+                    docker_build_cmd.extend(
+                        [
+                            "--cpu-period",
+                            "100000",
+                            "--cpu-quota",
+                            str(build_cpu_quota_us),
+                        ]
+                    )
                 for arg_key in sorted(build_args):
                     docker_build_cmd.extend(
                         ["--build-arg", f"{arg_key}={build_args[arg_key]}"]

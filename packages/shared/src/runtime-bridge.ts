@@ -680,6 +680,8 @@ export interface RuntimeBuildGitInput {
   timeoutSeconds?: number | undefined;
   previousMode?: "save" | "preserve" | "clear" | undefined;
   buildArgs?: Record<string, string> | undefined;
+  memoryLimitMb?: number | undefined;
+  cpuLimit?: string | undefined;
 }
 
 export interface RuntimeInspectGitInput {
@@ -1031,6 +1033,14 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
           ...(input.previousMode ? { previousMode: input.previousMode } : {}),
           ...(safeBuildArgs && Object.keys(safeBuildArgs).length > 0
             ? { buildArgs: safeBuildArgs }
+            : {}),
+          ...(typeof input.memoryLimitMb === "number" &&
+          Number.isFinite(input.memoryLimitMb) &&
+          input.memoryLimitMb >= 64
+            ? { memoryLimitMb: Math.floor(input.memoryLimitMb) }
+            : {}),
+          ...(typeof input.cpuLimit === "string" && input.cpuLimit.trim()
+            ? { cpuLimit: input.cpuLimit.trim() }
             : {}),
         },
         httpTimeoutMs,

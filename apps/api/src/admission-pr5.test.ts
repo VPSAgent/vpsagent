@@ -604,10 +604,27 @@ describe("PR 5: Target-local admission, disk revision retry, heavy-work coordina
         "x-forwarded-proto": "https",
       };
 
-      const toggleOn = await app.request("https://vps.example.com/api/capacity/admission", {
+      // Missing owner password is rejected
+      const toggleNoPass = await app.request("https://vps.example.com/api/capacity/admission", {
         method: "POST",
         headers,
         body: JSON.stringify({ enforced: true }),
+      });
+      expect(toggleNoPass.status).toBe(400);
+
+      // Wrong owner password is rejected with 401
+      const toggleBadPass = await app.request("https://vps.example.com/api/capacity/admission", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ enforced: true, passphrase: "WrongPassword!" }),
+      });
+      expect(toggleBadPass.status).toBe(401);
+
+      // Correct owner password enables admission enforcement
+      const toggleOn = await app.request("https://vps.example.com/api/capacity/admission", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ enforced: true, passphrase: "AdminPassword123!" }),
       });
       expect(toggleOn.status).toBe(200);
       expect(await toggleOn.json()).toEqual({ enforced: true });
@@ -703,6 +720,65 @@ describe("PR 5: Target-local admission, disk revision retry, heavy-work coordina
       expect(store.admission.getHold(rebuildHold.hold!.id)?.status).toBe(
         "uncertain",
       );
+
+      // 4. When a TelemetryCollector is attached, admission requires a real warmed-up
+      // 1-minute CPU average (never trusts a single instant CPU reading).
+      let tNow = Date.parse("2026-12-14T16:00:00.000Z");
+      const warmBridge = createMockBridge({
+        getStats: () =>
+          makeStats({
+            collectedAt: new Date(tNow).toISOString(),
+            memoryTotalMb: 4096,
+            memoryAvailableMb: 3000,
+            cpuCount: 4,
+            cpuUsagePercent: 10,
+          }),
+      }).bridge;
+      const coldCollector = new TelemetryCollector({ store, bridge: warmBridge });
+      const gatedAdmission = new AdmissionController({
+        store,
+        bridge: warmBridge,
+        telemetryCollector: coldCollector,
+        nowFn: () => tNow,
+        processId: "proc-warm",
+      });
+      gatedAdmission.setEnforced(true);
+
+      await expect(
+        gatedAdmission.acquireAdmission({
+          slug: "cold-app",
+          action: "deploy",
+          additionalCpuMcpu: 500,
+          additionalMemoryMb: 256,
+          diskRequirements: [{ role: "docker", peakGrowthMb: 128 }],
+          requiresHeavyWork: false,
+        }),
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        reasonCodes: expect.arrayContaining(["cpu_warmup_incomplete"]),
+      });
+
+      // Feed 60s of samples -> warmup completes -> admission succeeds!
+      coldCollector.recordFromStats(
+        makeStats({ collectedAt: new Date(tNow).toISOString(), cpuUsagePercent: 10 }),
+        { nowMs: tNow, force: true },
+      );
+      tNow += 30_000;
+      coldCollector.recordFromStats(
+        makeStats({ collectedAt: new Date(tNow).toISOString(), cpuUsagePercent: 10 }),
+        { nowMs: tNow, force: true },
+      );
+      tNow += 30_000;
+      const warmed = await gatedAdmission.acquireAdmission({
+        slug: "warm-app",
+        action: "deploy",
+        additionalCpuMcpu: 500,
+        additionalMemoryMb: 256,
+        diskRequirements: [{ role: "docker", peakGrowthMb: 128 }],
+        requiresHeavyWork: false,
+      });
+      expect(warmed.hold).not.toBeNull();
+      gatedAdmission.settleAfterSuccess(warmed.hold!.id);
     } finally {
       store.close();
       fs.rmSync(tmp, { recursive: true, force: true });

@@ -2359,6 +2359,51 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     return c.json(summary);
   });
 
+  const requireStepUpOwnerAuth = async (
+    c: Context,
+    params: {
+      passphrase?: string | undefined;
+      totpCode?: string | undefined;
+    },
+  ): Promise<{ ok: true } | { ok: false; status: ContentfulStatusCode; error: string }> => {
+    if (!params.passphrase || !params.passphrase.trim()) {
+      return {
+        ok: false,
+        status: 401,
+        error: "Confirm your owner password to perform this security action.",
+      };
+    }
+    if (!(await store.verifyAdminPassphraseAsync(params.passphrase))) {
+      return { ok: false, status: 401, error: "Incorrect owner password." };
+    }
+    // Re-verify the owner session after async scrypt work so a session invalidated
+    // (logout / password change / 2FA reset) mid-request cannot consume a TOTP code
+    // or complete a privileged security action.
+    if (!sessions.isAuthenticatedRequest(c)) {
+      return {
+        ok: false,
+        status: 401,
+        error: "Your session expired. Sign in again to continue.",
+      };
+    }
+    if (store.getTwoFactorStatus().enabled) {
+      if (!params.totpCode || !params.totpCode.trim()) {
+        return {
+          ok: false,
+          status: 401,
+          error: "Enter your 2FA code to confirm this security action.",
+        };
+      }
+      const check = store.verifyTwoFactorCode(params.totpCode.trim(), {
+        allowRecoveryCode: true,
+      });
+      if (!check.valid) {
+        return { ok: false, status: 401, error: "Invalid 2FA verification code." };
+      }
+    }
+    return { ok: true };
+  };
+
   // Target-local capacity admission controls & crash reconciliation (PR 5, opt-in)
   app.get("/api/capacity/admission", (c) => {
     return c.json(admissionController.getStatus());
@@ -2367,8 +2412,15 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   app.post("/api/capacity/admission", async (c) => {
     try {
       const body = z
-        .object({ enforced: z.boolean() })
+        .object({
+          enforced: z.boolean(),
+          passphrase: z.string().min(1).max(256),
+          totpCode: z.string().max(32).optional(),
+        })
+        .strict()
         .parse(await c.req.json());
+      const stepUp = await requireStepUpOwnerAuth(c, body);
+      if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
       return c.json(admissionController.setEnforced(body.enforced));
     } catch (err) {
       const { status, error } = handleError(err);
@@ -2402,51 +2454,6 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     }
     const { status, error } = handleError(err);
     return c.json({ error }, status);
-  };
-
-  const requireStepUpOwnerAuth = async (
-    c: Context,
-    params: {
-      passphrase?: string | undefined;
-      totpCode?: string | undefined;
-    },
-  ): Promise<{ ok: true } | { ok: false; status: ContentfulStatusCode; error: string }> => {
-    if (!params.passphrase || !params.passphrase.trim()) {
-      return {
-        ok: false,
-        status: 401,
-        error: "Confirm your owner password to perform this fleet security action.",
-      };
-    }
-    if (!(await store.verifyAdminPassphraseAsync(params.passphrase))) {
-      return { ok: false, status: 401, error: "Incorrect owner password." };
-    }
-    // Re-verify the owner session after async scrypt work so a session invalidated
-    // (logout / password change / 2FA reset) mid-request cannot consume a TOTP code
-    // or complete a privileged fleet action.
-    if (!sessions.isAuthenticatedRequest(c)) {
-      return {
-        ok: false,
-        status: 401,
-        error: "Your session expired. Sign in again to continue.",
-      };
-    }
-    if (store.getTwoFactorStatus().enabled) {
-      if (!params.totpCode || !params.totpCode.trim()) {
-        return {
-          ok: false,
-          status: 401,
-          error: "Enter your 2FA code to confirm this fleet security action.",
-        };
-      }
-      const check = store.verifyTwoFactorCode(params.totpCode.trim(), {
-        allowRecoveryCode: true,
-      });
-      if (!check.valid) {
-        return { ok: false, status: 401, error: "Invalid 2FA verification code." };
-      }
-    }
-    return { ok: true };
   };
 
   // Member -> Hub signed ingress routes (4 KiB pre-auth limit enforced above)

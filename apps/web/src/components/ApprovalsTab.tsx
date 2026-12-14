@@ -156,8 +156,13 @@ export function ApprovalsTab({
     () => new Set(),
   );
   const [pauseBusy, setPauseBusy] = useState(false);
+  const [policyBusy, setPolicyBusy] = useState(false);
   const [revokeBusy, setRevokeBusy] = useState(false);
   const remotePollInFlightRef = useRef(false);
+  const [showRemotePolicy, setShowRemotePolicy] = useState(false);
+  const [policyAllowlistText, setPolicyAllowlistText] = useState("");
+  const [policyPassphrase, setPolicyPassphrase] = useState("");
+  const [policyTotp, setPolicyTotp] = useState("");
   const [showRevokeHub, setShowRevokeHub] = useState(false);
   const [revokePassphrase, setRevokePassphrase] = useState("");
   const [revokeTotp, setRevokeTotp] = useState("");
@@ -258,6 +263,44 @@ export function ApprovalsTab({
     } finally {
       await loadRemoteProposals(true);
       setPauseBusy(false);
+    }
+  };
+
+  const handleSaveRemotePolicy = async (allowRemoteProposals: boolean) => {
+    if (!policyPassphrase) return;
+    setPolicyBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const allowedSlugs = policyAllowlistText
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      const res = await api.updateMemberProposalPolicy({
+        allowRemoteProposals,
+        allowedSlugs,
+        passphrase: policyPassphrase,
+        ...(policyTotp.trim() ? { totpCode: policyTotp.trim() } : {}),
+      });
+      setPolicyPassphrase("");
+      setPolicyTotp("");
+      setShowRemotePolicy(false);
+      setNotice(
+        res.policy.allowRemoteProposals
+          ? res.policy.allowedSlugs.length > 0
+            ? `Remote restart requests enabled for: ${res.policy.allowedSlugs.join(", ")}. Every request still requires your approval here.`
+            : "Remote restart requests enabled. Every request still requires your approval here."
+          : "Remote restart settings saved (currently paused).",
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Could not update remote restart settings.",
+      );
+    } finally {
+      await loadRemoteProposals(true);
+      setPolicyBusy(false);
     }
   };
 
@@ -394,6 +437,23 @@ export function ApprovalsTab({
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                {remoteState.linkStatus === "active" && (
+                  <button
+                    type="button"
+                    disabled={policyBusy}
+                    onClick={() => {
+                      setPolicyAllowlistText(
+                        remoteState.policy.allowedSlugs.join(", "),
+                      );
+                      setShowRemotePolicy((prev) => !prev);
+                    }}
+                    className={buttonSecondary}
+                  >
+                    {remoteState.policy.allowRemoteProposals
+                      ? "Edit allowed apps"
+                      : "Enable remote requests"}
+                  </button>
+                )}
                 {remoteState.policy.allowRemoteProposals && (
                   <button
                     type="button"
@@ -416,6 +476,63 @@ export function ApprovalsTab({
                 )}
               </div>
             </div>
+
+            {showRemotePolicy && remoteState.linkStatus === "active" && (
+              <div className="rounded-[8px] border border-line bg-well p-3.5 space-y-2.5">
+                <p className="text-xs font-semibold text-fg">
+                  Configure remote restart requests (every request still requires your approval here)
+                </p>
+                <label className="block space-y-1 text-xs">
+                  <span className="text-muted">
+                    Allowed app short IDs (comma-separated; leave empty to allow any non-protected app)
+                  </span>
+                  <input
+                    type="text"
+                    value={policyAllowlistText}
+                    onChange={(e) => setPolicyAllowlistText(e.target.value)}
+                    placeholder="shop, api"
+                    className="w-full rounded-[7px] border border-line bg-surface px-3 py-1.5 text-xs font-mono text-fg"
+                  />
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type="password"
+                    value={policyPassphrase}
+                    onChange={(e) => setPolicyPassphrase(e.target.value)}
+                    placeholder="Owner password"
+                    className="w-full rounded-[7px] border border-line bg-surface px-3 py-1.5 text-xs text-fg"
+                  />
+                  <input
+                    type="text"
+                    value={policyTotp}
+                    onChange={(e) => setPolicyTotp(e.target.value)}
+                    placeholder="2FA code (if enabled)"
+                    className="w-full rounded-[7px] border border-line bg-surface px-3 py-1.5 text-xs font-mono text-fg"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!policyPassphrase || policyBusy}
+                    onClick={() => void handleSaveRemotePolicy(true)}
+                    className={buttonPrimary}
+                  >
+                    {policyBusy
+                      ? "Saving…"
+                      : remoteState.policy.allowRemoteProposals
+                        ? "Save allowed apps"
+                        : "Enable remote requests"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowRemotePolicy(false)}
+                    className={buttonSecondary}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
 
             {remoteError && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-bad-line bg-bad-soft px-3 py-2 text-xs text-bad">

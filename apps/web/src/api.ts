@@ -182,6 +182,17 @@ export interface FleetRecommendResponse {
   >;
 }
 
+export interface CapacityAdmissionStatusResponse {
+  enforced: boolean;
+  capacityRevision: number;
+  activeHolds: Array<{
+    id: string;
+    slug: string | null;
+    action: string;
+    status: string;
+  }>;
+}
+
 export interface FleetGrantAppTarget {
   serverId: string;
   slug: string;
@@ -1674,6 +1685,22 @@ export const api = {
         ...(source ? { body: JSON.stringify({ source }) } : {}),
       },
     ),
+
+  // Local capacity admission control (PR 5, opt-in)
+  getAdmissionStatus: (options?: { fresh?: boolean }) =>
+    apiFetch<CapacityAdmissionStatusResponse>("/api/capacity/admission", {
+      cache: "no-store",
+      ...(options?.fresh ? { fresh: true } : {}),
+    }),
+  setAdmissionEnforced: (params: {
+    enforced: boolean;
+    passphrase: string;
+    totpCode?: string;
+  }) =>
+    apiFetch<{ enforced: boolean }>("/api/capacity/admission", {
+      method: "POST",
+      body: JSON.stringify(params),
+    }),
 
   // Multi-VPS Fleet (PR 4: read-only Servers view, pairing, and placement advisor)
   getFleetServers: (options?: { fresh?: boolean }) =>

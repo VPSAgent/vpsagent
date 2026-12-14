@@ -152,7 +152,7 @@ export const FleetMemberReportFilesystemSchema = z
   .object({
     deviceId: z
       .string()
-      .regex(/^[a-zA-Z0-9:._-]{1,64}$/, "Invalid filesystem deviceId."),
+      .regex(/^(?:dev:\d{1,20}|fs-\d{1,6})$/, "Invalid filesystem deviceId."),
     coveredRoles: z.array(DiskPathRoleSchema).min(1).max(4),
     totalMb: z.number().int().positive(),
     freeMb: z.number().int().nonnegative(),

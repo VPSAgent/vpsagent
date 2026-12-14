@@ -1391,6 +1391,8 @@ export class AppExecutor {
                       safeDockerfile === "auto",
                     timeoutSeconds: buildTimeoutSeconds,
                     previousMode,
+                    memoryLimitMb: input.memoryLimitMb,
+                    cpuLimit: input.cpuLimit,
                     ...(Object.keys(buildArgs).length > 0 ? { buildArgs } : {}),
                   }),
               );
@@ -1860,6 +1862,8 @@ export class AppExecutor {
                       existing.runtimeOptions,
                     ),
                     previousMode,
+                    memoryLimitMb: existing.memoryLimitMb,
+                    cpuLimit: existing.cpuLimit,
                     ...(Object.keys(buildArgs).length > 0 ? { buildArgs } : {}),
                   }),
               );

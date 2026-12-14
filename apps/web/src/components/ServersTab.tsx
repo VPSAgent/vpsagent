@@ -4,6 +4,7 @@ import {
   computeServerTimeOffsetMs,
   isMcpTokenActive,
   msUntilNextTokenExpiry,
+  type CapacityAdmissionStatusResponse,
   type FleetGrantView,
   type FleetRecommendRequest,
   type FleetRecommendResponse,
@@ -85,6 +86,13 @@ export function ServersTab({ session }: { session: SessionInfo }) {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [overview, setOverview] = useState<FleetServersOverviewResponse | null>(null);
   const [status, setStatus] = useState<FleetStatusOverviewResponse | null>(null);
+  const [admissionStatus, setAdmissionStatus] =
+    useState<CapacityAdmissionStatusResponse | null>(null);
+  const [admissionPassphrase, setAdmissionPassphrase] = useState("");
+  const [admissionTotp, setAdmissionTotp] = useState("");
+  const [admissionBusy, setAdmissionBusy] = useState(false);
+  const [admissionNotice, setAdmissionNotice] = useState<string | null>(null);
+  const [admissionError, setAdmissionError] = useState<string | null>(null);
 
   // Selected server state (cleared atomically on switch; guards against late responses)
   const [selection, setSelection] = useState<ServerSelectionState>({
@@ -159,6 +167,7 @@ export function ServersTab({ session }: { session: SessionInfo }) {
   const [grantTokenId, setGrantTokenId] = useState("");
   const [grantLabel, setGrantLabel] = useState("Read-only fleet view");
   const [grantServerIds, setGrantServerIds] = useState<string[]>([]);
+  const [grantAllowRestarts, setGrantAllowRestarts] = useState(false);
   const [grantAppServerId, setGrantAppServerId] = useState("");
   const [grantAppSlug, setGrantAppSlug] = useState("");
   const [grantAppTargets, setGrantAppTargets] = useState<
@@ -176,14 +185,24 @@ export function ServersTab({ session }: { session: SessionInfo }) {
     const useFresh = isManual || fresh;
     if (isManual) setRefreshing(true);
     try {
-      const [serversSettled, statusSettled, grantsSettled, tokensSettled] =
-        await Promise.allSettled([
-          api.getFleetServers({ fresh: useFresh }),
-          api.getFleetStatus({ fresh: useFresh }),
-          api.listFleetGrants({ fresh: useFresh }),
-          api.listTokens({ fresh: useFresh }),
-        ]);
+      const [
+        serversSettled,
+        statusSettled,
+        grantsSettled,
+        tokensSettled,
+        admissionSettled,
+      ] = await Promise.allSettled([
+        api.getFleetServers({ fresh: useFresh }),
+        api.getFleetStatus({ fresh: useFresh }),
+        api.listFleetGrants({ fresh: useFresh }),
+        api.listTokens({ fresh: useFresh }),
+        api.getAdmissionStatus({ fresh: useFresh }),
+      ]);
       if (loadSeqRef.current !== seq) return;
+
+      if (admissionSettled.status === "fulfilled") {
+        setAdmissionStatus(admissionSettled.value);
+      }
 
       const coreErrors: string[] = [];
       if (serversSettled.status === "fulfilled") {
@@ -688,16 +707,60 @@ export function ServersTab({ session }: { session: SessionInfo }) {
     setGrantAppSlug("");
   }, [grantAppServerId, grantAppSlug]);
 
+  const handleToggleAdmission = useCallback(async () => {
+    if (!admissionStatus || !admissionPassphrase) return;
+    const nextEnforced = !admissionStatus.enforced;
+    setAdmissionBusy(true);
+    setAdmissionError(null);
+    setAdmissionNotice(null);
+    try {
+      await api.setAdmissionEnforced({
+        enforced: nextEnforced,
+        passphrase: admissionPassphrase,
+        ...(twoFactorEnabled && admissionTotp.trim()
+          ? { totpCode: admissionTotp.trim() }
+          : {}),
+      });
+      setAdmissionPassphrase("");
+      setAdmissionTotp("");
+      setAdmissionNotice(
+        nextEnforced
+          ? "Overload protection is now ON. This server will check free RAM, CPU, and disk before starting new work."
+          : "Overload protection turned OFF. New deploys and backups will not be blocked locally.",
+      );
+      await loadFleet(false, true);
+    } catch (err) {
+      setAdmissionError(
+        err instanceof Error
+          ? err.message
+          : "Could not update overload protection.",
+      );
+    } finally {
+      setAdmissionBusy(false);
+    }
+  }, [
+    admissionStatus,
+    admissionPassphrase,
+    admissionTotp,
+    twoFactorEnabled,
+    loadFleet,
+  ]);
+
   const handleCreateGrant = useCallback(async () => {
     setGrantBusy(true);
     setGrantError(null);
     setGrantNotice(null);
     try {
+      const effectiveAppTargets = grantAllowRestarts ? grantAppTargets : [];
       await api.createFleetGrant({
         tokenId: grantTokenId,
-        label: grantLabel.trim() || "Fleet access grant",
+        label:
+          grantLabel.trim() ||
+          (effectiveAppTargets.length > 0
+            ? "Fleet app restart proposals"
+            : "Read-only fleet view"),
         serverReadIds: grantServerIds,
-        appTargets: grantAppTargets,
+        appTargets: effectiveAppTargets,
         expiresInHours: grantExpiresHours,
         passphrase: grantPassphrase,
         ...(grantTotp.trim() ? { totpCode: grantTotp.trim() } : {}),
@@ -706,6 +769,7 @@ export function ServersTab({ session }: { session: SessionInfo }) {
       setGrantTotp("");
       setGrantServerIds([]);
       setGrantAppTargets([]);
+      setGrantAllowRestarts(false);
       setGrantNotice(
         "Fleet access granted. It takes effect immediately and expires automatically.",
       );
@@ -721,6 +785,7 @@ export function ServersTab({ session }: { session: SessionInfo }) {
     grantTokenId,
     grantLabel,
     grantServerIds,
+    grantAllowRestarts,
     grantAppTargets,
     grantExpiresHours,
     grantPassphrase,
@@ -1226,6 +1291,78 @@ export function ServersTab({ session }: { session: SessionInfo }) {
                   )}
                 </div>
               )}
+
+              {/* Local overload protection (opt-in admission control) */}
+              {admissionStatus && (
+                <div className="surface-panel p-5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-fg">
+                        Local overload protection (admission control)
+                      </h3>
+                      <p className="text-xs text-muted mt-0.5">
+                        When ON, this server reserves room before launching apps, rebuilds, or backups so two heavy jobs cannot overload the VPS at once.
+                      </p>
+                    </div>
+                    <span
+                      className={`rounded-[5px] px-2 py-0.5 text-[11px] font-medium ${badgeClass(
+                        admissionStatus.enforced ? "ok" : "muted",
+                      )}`}
+                    >
+                      {admissionStatus.enforced ? "Enforced (ON)" : "Off (advisory only)"}
+                    </span>
+                  </div>
+
+                  {admissionNotice && (
+                    <p className="rounded-[8px] border border-ok-line bg-ok-soft px-3 py-2 text-xs text-ok">
+                      {admissionNotice}
+                    </p>
+                  )}
+                  {admissionError && (
+                    <p className="rounded-[8px] border border-bad-line bg-bad-soft px-3 py-2 text-xs text-bad">
+                      {admissionError}
+                    </p>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                      type="password"
+                      value={admissionPassphrase}
+                      onChange={(e) => setAdmissionPassphrase(e.target.value)}
+                      placeholder="Owner password to confirm"
+                      className="w-full rounded-[7px] border border-line bg-well px-3 py-2 text-sm text-fg"
+                    />
+                    {twoFactorEnabled && (
+                      <input
+                        type="text"
+                        value={admissionTotp}
+                        onChange={(e) => setAdmissionTotp(e.target.value)}
+                        placeholder="2FA code"
+                        className="w-full rounded-[7px] border border-line bg-well px-3 py-2 text-sm font-mono text-fg"
+                      />
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      disabled={admissionBusy || !admissionPassphrase}
+                      onClick={() => void handleToggleAdmission()}
+                      className={admissionStatus.enforced ? buttonSecondary : buttonPrimary}
+                    >
+                      {admissionBusy
+                        ? "Updating…"
+                        : admissionStatus.enforced
+                          ? "Turn off overload protection"
+                          : "Turn on overload protection"}
+                    </button>
+                    {admissionStatus.activeHolds.length > 0 && (
+                      <span className="text-xs text-muted">
+                        Active reservations: {admissionStatus.activeHolds.length}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
             </>
           )}
         </div>
@@ -1529,7 +1666,7 @@ export function ServersTab({ session }: { session: SessionInfo }) {
 
             {activeTokens.length === 0 ? (
               <p className="text-xs text-muted">
-                No active AI visitor passes yet. Create one in the <strong>AI Access &amp; Settings</strong> tab first, then choose which servers it can view here.
+                No active AI visitor passes yet. Create one in the <strong>Access keys</strong> tab first, then choose which servers it can view here.
               </p>
             ) : (
               <div className="space-y-4">
@@ -1600,75 +1737,102 @@ export function ServersTab({ session }: { session: SessionInfo }) {
                   </div>
                 </div>
 
-                <div className="space-y-2 pt-2 border-t border-line">
-                  <p className="text-xs font-medium text-fg-2">
-                    2. Specific apps only (optional — reveals zero server totals or metrics)
-                  </p>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <select
-                      value={grantAppServerId}
-                      onChange={(e) => setGrantAppServerId(e.target.value)}
-                      className="rounded-[7px] border border-line bg-well px-3 py-2 text-xs text-fg"
-                    >
-                      <option value="">Choose server…</option>
-                      {sortedServers.map((s) => (
-                        <option key={s.serverId} value={s.serverId}>
-                          {s.label}
-                        </option>
-                      ))}
-                    </select>
+                <div className="space-y-2.5 pt-2 border-t border-line">
+                  <label className="inline-flex items-start gap-2 text-xs text-fg-2 cursor-pointer">
                     <input
-                      type="text"
-                      value={grantAppSlug}
-                      onChange={(e) => setGrantAppSlug(e.target.value)}
-                      placeholder="App name (e.g. shop)"
-                      className="rounded-[7px] border border-line bg-well px-3 py-2 text-xs font-mono text-fg"
+                      type="checkbox"
+                      checked={grantAllowRestarts}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setGrantAllowRestarts(checked);
+                        if (!checked) {
+                          setGrantAppTargets([]);
+                          if (grantLabel === "Fleet app restart proposals") {
+                            setGrantLabel("Read-only fleet view");
+                          }
+                        } else if (grantLabel === "Read-only fleet view") {
+                          setGrantLabel("Fleet app restart proposals");
+                        }
+                      }}
+                      className="mt-0.5"
                     />
-                    <button
-                      type="button"
-                      onClick={handleAddAppTarget}
-                      disabled={!grantAppServerId || !grantAppSlug.trim()}
-                      className={buttonSecondary}
-                    >
-                      Add app
-                    </button>
-                  </div>
-                  {grantAppTargets.length > 0 && (
-                    <div className="flex flex-wrap gap-2 pt-1">
-                      {grantAppTargets.map((t) => {
-                        const srv = sortedServers.find(
-                          (s) => s.serverId === t.serverId,
-                        );
-                        return (
-                          <span
-                            key={`${t.serverId}:${t.slug}`}
-                            className="inline-flex items-center gap-1.5 rounded-[6px] border border-line bg-surface-2 px-2.5 py-1 text-xs text-fg"
-                          >
-                            <span>
-                              {srv?.label ?? t.serverId} /{" "}
-                              <strong className="font-mono">{t.slug}</strong>
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setGrantAppTargets((prev) =>
-                                  prev.filter(
-                                    (x) =>
-                                      !(
-                                        x.serverId === t.serverId &&
-                                        x.slug === t.slug
+                    <span>
+                      <strong className="text-fg">
+                        2. Allow proposing app restarts for specific apps
+                      </strong>{" "}
+                      (optional, off by default — reveals zero server totals or metrics, and every restart still requires your local approval on that server)
+                    </span>
+                  </label>
+                  {grantAllowRestarts && (
+                    <>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <select
+                          value={grantAppServerId}
+                          onChange={(e) => setGrantAppServerId(e.target.value)}
+                          className="rounded-[7px] border border-line bg-well px-3 py-2 text-xs text-fg"
+                        >
+                          <option value="">Choose server…</option>
+                          {sortedServers.map((s) => (
+                            <option key={s.serverId} value={s.serverId}>
+                              {s.label}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          value={grantAppSlug}
+                          onChange={(e) => setGrantAppSlug(e.target.value)}
+                          placeholder="App name (e.g. shop)"
+                          className="rounded-[7px] border border-line bg-well px-3 py-2 text-xs font-mono text-fg"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleAddAppTarget}
+                          disabled={!grantAppServerId || !grantAppSlug.trim()}
+                          className={buttonSecondary}
+                        >
+                          Add app
+                        </button>
+                      </div>
+                      {grantAppTargets.length > 0 && (
+                        <div className="flex flex-wrap gap-2 pt-1">
+                          {grantAppTargets.map((t) => {
+                            const srv = sortedServers.find(
+                              (s) => s.serverId === t.serverId,
+                            );
+                            return (
+                              <span
+                                key={`${t.serverId}:${t.slug}`}
+                                className="inline-flex items-center gap-1.5 rounded-[6px] border border-line bg-surface-2 px-2.5 py-1 text-xs text-fg"
+                              >
+                                <span>
+                                  {srv?.label ?? t.serverId} /{" "}
+                                  <strong className="font-mono">{t.slug}</strong>
+                                </span>
+                                <button
+                                  type="button"
+                                  aria-label={`Remove ${t.slug}`}
+                                  onClick={() =>
+                                    setGrantAppTargets((prev) =>
+                                      prev.filter(
+                                        (x) =>
+                                          !(
+                                            x.serverId === t.serverId &&
+                                            x.slug === t.slug
+                                          ),
                                       ),
-                                  ),
-                                )
-                              }
-                              className="text-muted hover:text-bad cursor-pointer"
-                            >
-                              ×
-                            </button>
-                          </span>
-                        );
-                      })}
-                    </div>
+                                    )
+                                  }
+                                  className="text-muted hover:text-bad cursor-pointer"
+                                >
+                                  ×
+                                </button>
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
 
@@ -1696,7 +1860,8 @@ export function ServersTab({ session }: { session: SessionInfo }) {
                     grantBusy ||
                     !grantTokenId ||
                     !grantPassphrase ||
-                    (grantServerIds.length === 0 && grantAppTargets.length === 0)
+                    (grantServerIds.length === 0 &&
+                      (!grantAllowRestarts || grantAppTargets.length === 0))
                   }
                   onClick={() => void handleCreateGrant()}
                   className={buttonPrimary}

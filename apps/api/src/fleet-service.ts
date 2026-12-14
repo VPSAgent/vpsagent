@@ -4068,7 +4068,8 @@ export class FleetService {
       );
     }
 
-    // Recheck local policy (kill switch AND per-app allowlist) and app revision right before atomic claim
+    // Recheck local policy (kill switch AND per-app allowlist), exact pairing identity,
+    // and app revision right before atomic claim.
     const recheckedPolicy = this.getMemberProposalPolicy();
     const recheckedLink = this.store.fleet.getMemberLink();
     const appBeforeClaim = this.store.getApp(proposal.slug);
@@ -4076,12 +4077,16 @@ export class FleetService {
     const appNotAllowed =
       recheckedPolicy.allowedSlugs.length > 0 &&
       !recheckedPolicy.allowedSlugs.includes(proposal.slug);
+    const linkMatchesPairing =
+      recheckedLink !== null &&
+      recheckedLink.status === "active" &&
+      recheckedLink.hubServerId === proposal.hubServerId &&
+      recheckedLink.pairingGeneration === proposal.pairingGeneration;
     if (
       !recheckedPolicy.allowRemoteProposals ||
       protectedTarget ||
       appNotAllowed ||
-      !recheckedLink ||
-      recheckedLink.status !== "active" ||
+      !linkMatchesPairing ||
       !appBeforeClaim ||
       computeAppRevisionFingerprint(appBeforeClaim) !==
         proposal.capturedAppRevision
@@ -4093,7 +4098,7 @@ export class FleetService {
             ? "protected_target"
             : appNotAllowed
               ? "app_not_allowlisted"
-              : !recheckedLink || recheckedLink.status !== "active"
+              : !linkMatchesPairing
                 ? "link_revoked"
                 : "app_revision_changed";
       const updated = this.store.fleet.setMemberProposalOutcome({

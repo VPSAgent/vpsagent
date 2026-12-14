@@ -298,6 +298,20 @@ export class AdmissionController {
       typeof metrics.cpuUsagePercent === "number" &&
       Number.isFinite(metrics.cpuUsagePercent);
 
+    // When a TelemetryCollector is attached (all production servers), feed the fresh
+    // reading into its 1-minute window and require real warmed-up CPU telemetry
+    // instead of trusting a single instant CPU reading.
+    let cpuWarmupComplete = hasMeasuredCpu;
+    let avgUtilization1mPercent: number | null = hasMeasuredCpu
+      ? metrics.cpuUsagePercent!
+      : null;
+    if (this.telemetryCollector) {
+      this.telemetryCollector.recordFromStats(stats, { nowMs });
+      const rawTelemetry = this.telemetryCollector.getRawCapacityTelemetry(nowMs);
+      cpuWarmupComplete = rawTelemetry.cpuWarmupComplete;
+      avgUtilization1mPercent = rawTelemetry.avgCpu1mPercent;
+    }
+
     const filesystemsWithPending = filesystems.map((fs) => {
       const holdDelta = pending.diskByDevice[fs.deviceId];
       return {
@@ -313,7 +327,7 @@ export class AdmissionController {
       arch: normalizeServerArch(metrics.platform),
       sampleAgeSeconds,
       receivedAgeSeconds: 0,
-      cpuWarmupComplete: hasMeasuredCpu,
+      cpuWarmupComplete,
       heavyWorkActive: pending.heavyWorkActive,
       cpu: {
         cores: Math.max(1, Math.floor(metrics.cpuCount)),
@@ -322,9 +336,7 @@ export class AdmissionController {
           committed.cpuMcpu - pending.alreadyCommittedCpuMcpu,
         ),
         pendingMcpu: pending.pendingCpuMcpu,
-        avgUtilization1mPercent: hasMeasuredCpu
-          ? metrics.cpuUsagePercent!
-          : null,
+        avgUtilization1mPercent,
       },
       memory: {
         totalMb: Math.max(1, Math.floor(metrics.memoryTotalMb)),
@@ -826,13 +838,20 @@ export class AdmissionController {
         );
         summary.markedUncertain += 1;
       } else if (liveStatus === "running") {
-        // For rebuilds/updates/restores, a running container under the same slug may be
-        // the PRIOR revision still running — never falsely mark the interrupted rebuild
-        // succeeded without deployment-specific evidence!
+        // For rebuilds/updates/restores AND re-deploys of an existing app, a running
+        // container under the same slug may be the PRIOR revision still running — never
+        // falsely mark an interrupted deploy/rebuild succeeded without proof!
+        const app = this.store.getApp(hold.slug);
+        const hasPriorDeploymentHistory =
+          Boolean(app?.rollbackAvailable) ||
+          this.store
+            .listDeployments({ slug: hold.slug, limit: 5 })
+            .some((d) => d.id !== hold.deploymentId);
         if (
           hold.action === "rebuild" ||
           hold.action === "settings_increase" ||
-          hold.action === "restore"
+          hold.action === "restore" ||
+          hasPriorDeploymentHistory
         ) {
           this.store.admission.markHoldUncertain(
             hold.id,
@@ -842,8 +861,7 @@ export class AdmissionController {
           summary.markedUncertain += 1;
           continue;
         }
-        // Brand-new deploy/preview actually started before crash — reconcile without replaying!
-        const app = this.store.getApp(hold.slug);
+        // Brand-new first deploy actually started before crash — reconcile without replaying!
         if (app && app.status !== "running") {
           this.store.updateAppStatus(hold.slug, "running");
         }
