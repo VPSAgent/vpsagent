@@ -13,6 +13,8 @@ import {
   RecoveryPointRecordSchema,
   type UpdateBackupStorageInput,
 } from "./backups.js";
+import { AdmissionStore } from "./admission-store.js";
+import { FleetStore } from "./fleet-store.js";
 import { SelfHealingStore } from "./self-healing.js";
 import {
   type CreateMcpTokenInput,
@@ -372,6 +374,8 @@ function maskEnvValue(plaintext: string, isSecret: boolean): string {
  */
 export class RegistryStore {
   readonly selfHealing: SelfHealingStore;
+  readonly fleet: FleetStore;
+  readonly admission: AdmissionStore;
   private readonly db: DatabaseSync;
   private readonly encryptionKey: Buffer | null;
   private readonly stmts = new Map<string, StatementSync>();
@@ -415,6 +419,8 @@ export class RegistryStore {
     this.db.exec("PRAGMA mmap_size = 67108864;");
     this.migrate();
     this.selfHealing = new SelfHealingStore(this.db);
+    this.fleet = new FleetStore(this.db);
+    this.admission = new AdmissionStore(this.db);
   }
 
   private stmt(sql: string): StatementSync {
@@ -2700,6 +2706,9 @@ export class RegistryStore {
     if (Number(res.changes) === 0) {
       return false;
     }
+
+    // Revoke any fleet grants bound to this visitor pass immediately.
+    this.fleet.revokeGrantsForToken(id, now);
 
     const pendingRows = this.stmt(
       "SELECT id, action, target_slug FROM approval_requests WHERE token_id = ? AND status = 'pending'",

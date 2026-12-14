@@ -22,6 +22,7 @@ import {
   ChevronRight,
   History,
   KeyRound,
+  Layers,
   LayoutGrid,
   LogOut,
   Menu,
@@ -47,6 +48,7 @@ const loadSetupAndAuth = () => import("./components/SetupAndAuth");
 const loadOverviewTab = () => import("./components/OverviewTab");
 const loadMonitorTab = () => import("./components/MonitorTab");
 const loadAppsTab = () => import("./components/AppsTab");
+const loadServersTab = () => import("./components/ServersTab");
 const loadApprovalsTab = () => import("./components/ApprovalsTab");
 const loadActivityTab = () => import("./components/ActivityTab");
 const loadKeysSettingsTab = () => import("./components/KeysSettingsTab");
@@ -63,6 +65,9 @@ const MonitorTab = lazy(() =>
 const AppsTab = lazy(() =>
   loadAppsTab().then((m) => ({ default: m.AppsTab })),
 );
+const ServersTab = lazy(() =>
+  loadServersTab().then((m) => ({ default: m.ServersTab })),
+);
 const ApprovalsTab = lazy(() =>
   loadApprovalsTab().then((m) => ({ default: m.ApprovalsTab })),
 );
@@ -77,6 +82,7 @@ export type TabId =
   | "overview"
   | "monitor"
   | "apps"
+  | "servers"
   | "approvals"
   | "access"
   | "activity"
@@ -86,6 +92,7 @@ const TAB_PRELOADERS: Record<TabId, () => Promise<unknown>> = {
   overview: loadOverviewTab,
   monitor: loadMonitorTab,
   apps: loadAppsTab,
+  servers: loadServersTab,
   approvals: loadApprovalsTab,
   access: loadKeysSettingsTab,
   activity: loadActivityTab,
@@ -96,6 +103,7 @@ const PAGE_TITLES: Record<TabId, string> = {
   overview: "Overview",
   monitor: "Monitor",
   apps: "Apps",
+  servers: "Servers",
   approvals: "Approvals",
   access: "Access keys",
   activity: "Activity",
@@ -810,6 +818,7 @@ export function App() {
       { id: "overview", label: "Overview", icon: LayoutGrid },
       { id: "monitor", label: "Monitor", icon: Activity },
       { id: "apps", label: "Apps", icon: Boxes },
+      { id: "servers", label: "Servers", icon: Layers },
     ],
     [],
   );
@@ -835,6 +844,7 @@ export function App() {
       { id: "overview", label: "Overview" },
       { id: "monitor", label: "Monitor" },
       { id: "apps", label: "Apps" },
+      { id: "servers", label: "Servers" },
       { id: "approvals", label: "Approvals", count: pendingCount > 0 ? pendingCount : undefined },
       { id: "access", label: "Access keys" },
       { id: "activity", label: "Activity" },
@@ -1168,6 +1178,7 @@ export function App() {
                     onAppUpdated={handleAppUpdated}
                   />
                 )}
+                {tab === "servers" && <ServersTab session={session} />}
                 {tab === "approvals" && (
                   <ApprovalsTab
                     approvals={approvals}

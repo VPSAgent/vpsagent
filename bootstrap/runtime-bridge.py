@@ -154,6 +154,8 @@ SECRET_FILE_BASENAMES = frozenset(
         "id_ecdsa",
         "id_dsa",
         "runtime.token",
+        "fleet-link.key",
+        "fleet-link.key.tmp",
         "registry.db",
         "registry.db-wal",
         "registry.db-shm",
@@ -3752,6 +3754,22 @@ class HostTelemetryCollector:
             if usage.total > 0
             else 0.0
         )
+        disk_payload: dict[str, Any] = {
+            "totalGb": total_gb,
+            "usedGb": used_gb,
+            "freeGb": free_gb,
+            "usedPercent": used_pct,
+            "mount": mount_target,
+        }
+        try:
+            disk_payload["deviceId"] = f"dev:{os.stat(mount_target).st_dev}"
+            if hasattr(os, "statvfs"):
+                stv = os.statvfs(mount_target)
+                if stv.f_files > 0:
+                    disk_payload["totalInodes"] = int(stv.f_files)
+                    disk_payload["freeInodes"] = int(stv.f_favail)
+        except OSError:
+            pass
 
         if self._hostname is None:
             self._hostname = socket.gethostname()
@@ -3783,14 +3801,75 @@ class HostTelemetryCollector:
 
         return {
             "metrics": metrics,
-            "disk": {
-                "totalGb": total_gb,
-                "usedGb": used_gb,
-                "freeGb": free_gb,
-                "usedPercent": used_pct,
-                "mount": mount_target,
-            },
+            "disk": disk_payload,
         }
+
+
+def _resolve_existing_ancestor(target_path: str) -> str:
+    candidate = os.path.abspath(target_path)
+    for _ in range(16):
+        if os.path.exists(candidate):
+            return candidate
+        parent = os.path.dirname(candidate)
+        if parent == candidate:
+            break
+        candidate = parent
+    return "/"
+
+
+def collect_host_filesystems(role_paths: dict[str, str]) -> list[dict[str, Any]]:
+    """Groups affected host paths by underlying filesystem (st_dev) using stdlib statvfs.
+
+    Always reports unprivileged available space (f_bavail) and free inodes (f_favail) so
+    filesystem-reserved blocks are never counted as free room for new apps.
+    """
+    mib = 1024 * 1024
+    by_device: dict[str, dict[str, Any]] = {}
+    ordered_devices: list[str] = []
+
+    for role, raw_path in role_paths.items():
+        try:
+            resolved = _resolve_existing_ancestor(raw_path)
+            st = os.stat(resolved)
+            device_id = f"dev:{st.st_dev}"
+            existing = by_device.get(device_id)
+            if existing is not None:
+                if role not in existing["coveredRoles"]:
+                    existing["coveredRoles"].append(role)
+                continue
+
+            total_inodes: int | None = None
+            free_inodes: int | None = None
+            if hasattr(os, "statvfs"):
+                stv = os.statvfs(resolved)
+                block_size = stv.f_frsize or stv.f_bsize
+                total_bytes = max(0, int(stv.f_blocks) * int(block_size))
+                free_bytes = max(0, int(stv.f_bavail) * int(block_size))
+                used_bytes = max(0, int(stv.f_blocks - stv.f_bfree) * int(block_size))
+                if stv.f_files > 0:
+                    total_inodes = int(stv.f_files)
+                    free_inodes = int(stv.f_favail)
+            else:
+                usage = shutil.disk_usage(resolved)
+                total_bytes = max(0, int(usage.total))
+                free_bytes = max(0, int(usage.free))
+                used_bytes = max(0, int(usage.used))
+
+            entry = {
+                "deviceId": device_id,
+                "coveredRoles": [role],
+                "totalMb": total_bytes // mib,
+                "freeMb": free_bytes // mib,
+                "usedMb": (used_bytes + mib - 1) // mib,
+                "totalInodes": total_inodes,
+                "freeInodes": free_inodes,
+            }
+            by_device[device_id] = entry
+            ordered_devices.append(device_id)
+        except OSError:
+            continue
+
+    return [by_device[dev_id] for dev_id in ordered_devices]
 
 
 _DEFAULT_TELEMETRY_COLLECTOR = HostTelemetryCollector()
@@ -5123,7 +5202,18 @@ class RuntimeService:
         return derive_app_status(parse_compose_ps_output(proc.stdout))
 
     def host_stats(self) -> dict[str, Any]:
-        return self._telemetry_collector.collect("/")
+        stats = self._telemetry_collector.collect("/")
+        tmp_dir = tempfile.gettempdir()
+        docker_root = os.environ.get("VPSAGENT_DOCKER_ROOT", "/var/lib/docker")
+        stats["filesystems"] = collect_host_filesystems(
+            {
+                "docker": docker_root,
+                "app_data": self.apps_root,
+                "tmp": tmp_dir,
+                "backup_staging": tmp_dir,
+            }
+        )
+        return stats
 
     def _list_managed_slugs(self) -> set[str]:
         slugs: set[str] = set()
@@ -5219,6 +5309,7 @@ class RuntimeService:
             result = {
                 "metrics": stats["metrics"],
                 "disk": stats["disk"],
+                "filesystems": stats.get("filesystems", []),
                 "containers": containers,
                 "topProcesses": top_processes,
                 "dockerStatsAvailable": docker_available,
@@ -7003,6 +7094,33 @@ class RuntimeService:
                     src_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
                     dst_conn = sqlite3.connect(dst_db)
                     src_conn.backup(dst_conn)
+                    # Defense in depth: strip fleet pairing invites, member link credentials,
+                    # and active ack tokens from portable backups so restored nodes must re-pair.
+                    existing_tables = {
+                        row[0]
+                        for row in dst_conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type = 'table'"
+                        ).fetchall()
+                    }
+                    if "fleet_invites" in existing_tables:
+                        dst_conn.execute("DELETE FROM fleet_invites")
+                    if "fleet_member_link" in existing_tables:
+                        dst_conn.execute("DELETE FROM fleet_member_link")
+                    if "fleet_grants" in existing_tables:
+                        dst_conn.execute("DELETE FROM fleet_grants")
+                    if "fleet_hub_proposals" in existing_tables:
+                        dst_conn.execute("DELETE FROM fleet_hub_proposals")
+                    if "fleet_member_proposals" in existing_tables:
+                        dst_conn.execute("DELETE FROM fleet_member_proposals")
+                    if "fleet_member_proposal_rate" in existing_tables:
+                        dst_conn.execute("DELETE FROM fleet_member_proposal_rate")
+                    if "fleet_members" in existing_tables:
+                        dst_conn.execute(
+                            "UPDATE fleet_members "
+                            "SET status = 'revoked', expected_ack_hash = '', "
+                            "last_ack_cache_json = NULL, member_public_key = '', "
+                            "previous_public_key = NULL, previous_key_expires_at = NULL"
+                        )
                     dst_conn.commit()
                     registry_included = True
                 finally:

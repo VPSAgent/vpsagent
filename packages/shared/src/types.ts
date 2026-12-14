@@ -378,8 +378,30 @@ export const DiskMetricsSchema = z.object({
   freeGb: z.number().nonnegative(),
   usedPercent: z.number().min(0).max(100),
   mount: z.string(),
+  deviceId: z.string().min(1).max(64).optional(),
+  totalInodes: z.number().int().nonnegative().nullable().optional(),
+  freeInodes: z.number().int().nonnegative().nullable().optional(),
 });
 export type DiskMetrics = z.infer<typeof DiskMetricsSchema>;
+
+export const HostFilesystemRoleSchema = z.enum([
+  "docker",
+  "app_data",
+  "tmp",
+  "backup_staging",
+]);
+export type HostFilesystemRole = z.infer<typeof HostFilesystemRoleSchema>;
+
+export const HostFilesystemMetricsSchema = z.object({
+  deviceId: z.string().min(1).max(64),
+  coveredRoles: z.array(HostFilesystemRoleSchema).min(1),
+  totalMb: z.number().nonnegative(),
+  freeMb: z.number().nonnegative(),
+  usedMb: z.number().nonnegative().optional(),
+  totalInodes: z.number().int().nonnegative().nullable().default(null),
+  freeInodes: z.number().int().nonnegative().nullable().default(null),
+});
+export type HostFilesystemMetrics = z.infer<typeof HostFilesystemMetricsSchema>;
 
 export const ContainerResourceRoleSchema = z.enum([
   "app",

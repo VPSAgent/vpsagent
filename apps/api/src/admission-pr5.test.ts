@@ -1,0 +1,613 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  RegistryStore,
+  type RuntimeBridge,
+  type RuntimeHostStatsResult,
+} from "@vpsagent/shared";
+import { describe, expect, it, vi } from "vitest";
+import {
+  AdmissionController,
+  CapacityAdmissionError,
+} from "./admission-controller.js";
+import { createVpsAgentApp } from "./app.js";
+import { buildLocalCapacitySummary } from "./capacity-summary.js";
+import { AppExecutor } from "./executor.js";
+import { TelemetryCollector } from "./telemetry.js";
+
+function makeStats(overrides?: {
+  memoryTotalMb?: number;
+  memoryAvailableMb?: number;
+  diskTotalMb?: number;
+  diskFreeMb?: number;
+  cpuUsagePercent?: number;
+  collectedAt?: string;
+}): RuntimeHostStatsResult {
+  const totalMb = overrides?.diskTotalMb ?? 20_000; // 15% floor = 3000 MiB
+  const freeMb = overrides?.diskFreeMb ?? 12_000; // room = 9000 MiB
+  return {
+    metrics: {
+      hostname: "target-vps",
+      platform: "linux-x86_64",
+      uptimeSeconds: 3600,
+      cpuCount: 2,
+      loadAverage1m: 0.2,
+      cpuUsagePercent: overrides?.cpuUsagePercent ?? 15,
+      cpuBreakdown: {
+        userPercent: 10,
+        systemPercent: 4,
+        iowaitPercent: 0.5,
+        stealPercent: 0.5,
+        idlePercent: 85,
+      },
+      memoryTotalMb: overrides?.memoryTotalMb ?? 2048, // reserve = 410 MiB
+      memoryUsedMb: 848,
+      memoryAvailableMb: overrides?.memoryAvailableMb ?? 1200, // room = 790 MiB
+      memoryUsagePercent: 41.4,
+      swapTotalMb: 1024,
+      swapUsedMb: 0,
+      swapUsagePercent: 0,
+      collectedAt: overrides?.collectedAt ?? new Date().toISOString(),
+    },
+    disk: {
+      totalGb: Math.round(totalMb / 1024),
+      usedGb: Math.round((totalMb - freeMb) / 1024),
+      freeGb: Math.round(freeMb / 1024),
+      usedPercent: 40,
+      mount: "/",
+    },
+    filesystems: [
+      {
+        deviceId: "dev:2049",
+        coveredRoles: ["docker", "app_data", "tmp", "backup_staging"],
+        totalMb,
+        freeMb,
+        usedMb: totalMb - freeMb,
+        totalInodes: 2_000_000,
+        freeInodes: 1_800_000,
+      },
+    ],
+  };
+}
+
+function createMockBridge(options: {
+  getStats: () => Promise<RuntimeHostStatsResult> | RuntimeHostStatsResult;
+  onStart?: (slug: string) => Promise<void> | void;
+  getStatuses?: (slugs: string[]) => Promise<Record<string, "running" | "stopped" | "error">>;
+}) {
+  const startedSlugs: string[] = [];
+  const bridge: RuntimeBridge = {
+    ping: async () => ({
+      ok: true,
+      version: "0.1.0",
+      hostAppsRoot: "/var/lib/vpsagent/apps",
+      hostAdminEnabled: false,
+    }),
+    getHostStats: async () => options.getStats(),
+    lifecycle: async (slug, action) => {
+      if (action === "start") {
+        await options.onStart?.(slug);
+        startedSlugs.push(slug);
+        return { ok: true, slug, action, status: "running" };
+      }
+      return { ok: true, slug, action, status: "stopped" };
+    },
+    buildGit: async () => {
+      throw new Error("not used");
+    },
+    getLogs: async () => ({ slug: "", lines: [] }),
+    routeCaddy: async () => ({ ok: true, domain: "", routePath: "" }),
+    removeApp: async () => ({ ok: true, slug: "" }),
+    getStatuses: async (slugs) =>
+      options.getStatuses
+        ? options.getStatuses(slugs)
+        : Object.fromEntries(slugs.map((s) => [s, "stopped" as const])),
+    inspectWorkload: async () => {
+      throw new Error("not used");
+    },
+    waitForReadiness: async (slug) => ({
+      ready: true,
+      attempts: 1,
+      status: "running",
+      httpOk: true,
+      httpStatus: 200,
+      reason: `App "${slug}" is ready`,
+    }),
+    execInApp: async () => ({ slug: "", exitCode: 0, output: "", durationMs: 1 }),
+    createAppBackup: async () => ({ filename: "a.tar.gz", contentBase64: "", sizeBytes: 0 }),
+    createCoreBackup: async () => ({ filename: "c.tar.gz", contentBase64: "", sizeBytes: 0 }),
+  };
+  return { bridge, startedSlugs };
+}
+
+describe("PR 5: Target-local admission, disk revision retry, heavy-work coordination, and crash reconciliation", () => {
+  it("races two different slugs for one last RAM slot — only one acquires and starts", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-pr5-race-"));
+    const store = new RegistryStore(path.join(tmp, "registry.db"), {
+      encryptionSecret: "pr5-test-encryption-secret-32-bytes-long",
+    });
+
+    try {
+      // Server has 2048 MiB total, 1200 MiB available -> reserve 410 MiB -> 790 MiB room.
+      // Only ONE 512 MiB app fits (two need 1024 MiB > 790 MiB).
+      const { bridge, startedSlugs } = createMockBridge({
+        getStats: async () => {
+          // Small async jitter so both callers sample stats concurrently!
+          await new Promise((r) => setTimeout(r, 10));
+          return makeStats({ memoryTotalMb: 2048, memoryAvailableMb: 1200 });
+        },
+        onStart: async () => {
+          await new Promise((r) => setTimeout(r, 30));
+        },
+      });
+
+      const admission = new AdmissionController({ store, bridge });
+      // Opt-in OFF by default
+      expect(admission.isEnforced()).toBe(false);
+      admission.setEnforced(true);
+
+      const executor = new AppExecutor({
+        store,
+        bridge,
+        appsRoot: path.join(tmp, "apps"),
+        admissionController: admission,
+      });
+
+      const [resA, resB] = await Promise.allSettled([
+        executor.deployApp(
+          {
+            slug: "app-alpha",
+            name: "Alpha",
+            sourceType: "image",
+            image: "nginx:alpine",
+            cpuLimit: "0.5",
+            memoryLimitMb: 512,
+          },
+          "user",
+        ),
+        executor.deployApp(
+          {
+            slug: "app-beta",
+            name: "Beta",
+            sourceType: "image",
+            image: "nginx:alpine",
+            cpuLimit: "0.5",
+            memoryLimitMb: 512,
+          },
+          "user",
+        ),
+      ]);
+
+      const fulfilled = [resA, resB].filter((r) => r.status === "fulfilled");
+      const rejected = [resA, resB].filter((r) => r.status === "rejected");
+
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect(startedSlugs).toHaveLength(1);
+
+      const err = (rejected[0] as PromiseRejectedResult).reason;
+      expect(err).toBeInstanceOf(CapacityAdmissionError);
+      expect((err as CapacityAdmissionError).statusCode).toBe(409);
+
+      // Winning hold settled cleanly; no active holds left behind
+      expect(store.admission.listActiveHolds()).toHaveLength(0);
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("retries with a fresh sample when a disk hold settles during sampling and prevents double-counting freed/written space", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-pr5-disk-"));
+    const store = new RegistryStore(path.join(tmp, "registry.db"), {
+      encryptionSecret: "pr5-test-encryption-secret-32-bytes-long",
+    });
+
+    try {
+      // Total disk = 20,000 MiB (floor = 3,000 MiB).
+      // Initially freeMb = 6,072 MiB (room = 3,072 MiB).
+      let currentFreeMb = 6_072;
+      const getStatsSpy = vi.fn(() =>
+        makeStats({ diskTotalMb: 20_000, diskFreeMb: currentFreeMb }),
+      );
+      const { bridge } = createMockBridge({ getStats: getStatsSpy });
+
+      const admission = new AdmissionController({ store, bridge });
+      admission.setEnforced(true);
+
+      // Job A acquires a 2,048 MiB disk hold (room left: 1,024 MiB)
+      const jobA = await admission.acquireAdmission({
+        slug: "job-a",
+        action: "deploy",
+        additionalCpuMcpu: 100,
+        additionalMemoryMb: 64,
+        diskRequirements: [{ role: "docker", peakGrowthMb: 2048 }],
+        requiresHeavyWork: false,
+      });
+      expect(jobA.hold).not.toBeNull();
+      admission.dispatchHold(jobA.hold!.id, null);
+
+      // Job B starts sampling BEFORE Job A finishes writing 2,048 MiB to disk.
+      // Mid-sample (attempt 1), Job A finishes writing (currentFreeMb drops to 4,024 MiB)
+      // and settles its hold (bumping capacityRevision).
+      // Job B MUST retry from step 1, re-read fresh stats (4,024 MiB -> 1,024 MiB room),
+      // and REJECT its 2,048 MiB disk request!
+      await expect(
+        admission.acquireAdmission({
+          slug: "job-b",
+          action: "deploy",
+          additionalCpuMcpu: 100,
+          additionalMemoryMb: 64,
+          diskRequirements: [{ role: "docker", peakGrowthMb: 2048 }],
+          requiresHeavyWork: false,
+          onAfterSampleForTest: (attempt) => {
+            if (attempt === 1) {
+              currentFreeMb = 4_024; // Job A wrote 2,048 MiB to disk!
+              admission.settleAfterSuccess(jobA.hold!.id);
+            }
+          },
+        }),
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        code: "capacity_rejected",
+        limitingResource: "disk",
+      });
+      // 1 sample for Job A + 2 samples for Job B (initial + fresh retry after revision change)
+      expect(getStatsSpy).toHaveBeenCalledTimes(3);
+
+      // Converse: Job C holds 2,048 MiB on a fresh disk (room = 3,072 MiB), then releases on failure
+      // during Job D's attempt 1 -> Job D retries fresh on attempt 2 and SUCCEEDS!
+      currentFreeMb = 6_072;
+      const jobC = await admission.acquireAdmission({
+        slug: "job-c",
+        action: "deploy",
+        additionalCpuMcpu: 100,
+        additionalMemoryMb: 64,
+        diskRequirements: [{ role: "docker", peakGrowthMb: 2048 }],
+        requiresHeavyWork: false,
+      });
+      const jobD = await admission.acquireAdmission({
+        slug: "job-d",
+        action: "deploy",
+        additionalCpuMcpu: 100,
+        additionalMemoryMb: 64,
+        diskRequirements: [{ role: "docker", peakGrowthMb: 2048 }],
+        requiresHeavyWork: false,
+        onAfterSampleForTest: async (attempt) => {
+          if (attempt === 1) {
+            await admission.releaseAfterFailure(jobC.hold!.id);
+          }
+        },
+      });
+      expect(jobD.attempts).toBe(2);
+      expect(jobD.hold?.status).toBe("held");
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces 60-second unstarted hold expiry, heavy-work exclusivity, and reflects pending holds in capacity summary", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-pr5-ttl-"));
+    const store = new RegistryStore(path.join(tmp, "registry.db"), {
+      encryptionSecret: "pr5-test-encryption-secret-32-bytes-long",
+    });
+
+    try {
+      let nowMs = Date.parse("2026-12-14T15:00:00.000Z");
+      const { bridge } = createMockBridge({
+        getStats: () => makeStats({ collectedAt: new Date(nowMs).toISOString() }),
+      });
+      const collector = new TelemetryCollector({ store, bridge });
+      for (let i = 0; i < 3; i += 1) {
+        const t = nowMs - 60_000 + i * 30_000;
+        collector.recordFromStats(makeStats({ collectedAt: new Date(t).toISOString() }), {
+          nowMs: t,
+        });
+      }
+
+      const admission = new AdmissionController({
+        store,
+        bridge,
+        telemetryCollector: collector,
+        nowFn: () => nowMs,
+      });
+      admission.setEnforced(true);
+
+      // 1. Acquire heavy-work hold -> capacity summary reflects pending RAM/CPU/disk & heavyWorkActive
+      const held = await admission.acquireAdmission({
+        slug: "git-app",
+        action: "deploy",
+        additionalCpuMcpu: 500,
+        additionalMemoryMb: 256,
+        diskRequirements: [{ role: "docker", peakGrowthMb: 512 }],
+        requiresHeavyWork: true,
+      });
+      const summary = buildLocalCapacitySummary({
+        store,
+        telemetryCollector: collector,
+        nowMs,
+      });
+      expect(summary.snapshot.cpu.pendingMcpu).toBe(500);
+      expect(summary.snapshot.memory.pendingMb).toBe(256);
+      expect(summary.snapshot.heavyWorkActive).toBe(true);
+
+      // Concurrent backup (heavy work) is rejected while git-app heavy-work hold is active
+      await expect(
+        admission.acquireAdmission({
+          slug: "other-app",
+          action: "backup",
+          additionalCpuMcpu: 0,
+          additionalMemoryMb: 0,
+          diskRequirements: [{ role: "backup_staging", peakGrowthMb: 256 }],
+          requiresHeavyWork: true,
+        }),
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        reasonCodes: expect.arrayContaining(["heavy_work_in_progress"]),
+      });
+
+      // 2. Advance past 60s start deadline -> conditional dispatchHold MUST reject!
+      nowMs += 61_000;
+      expect(() => admission.dispatchHold(held.hold!.id, "dep-1")).toThrowError(
+        /expired or was lost before start/i,
+      );
+      expect(store.admission.getHold(held.hold!.id)?.status).toBe("expired");
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("reconciles crashes before and after dispatch cleanly without duplicate starts, and blocks conflicting work on uncertain holds", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-pr5-crash-"));
+    const store = new RegistryStore(path.join(tmp, "registry.db"), {
+      encryptionSecret: "pr5-test-encryption-secret-32-bytes-long",
+    });
+
+    try {
+      let bridgeStatuses: Record<string, "running" | "stopped" | "error"> = {
+        "crashed-running": "running",
+        "crashed-absent": "stopped",
+      };
+      let failStatuses = false;
+
+      const { bridge } = createMockBridge({
+        getStats: () => makeStats(),
+        getStatuses: async (slugs) => {
+          if (failStatuses) throw new Error("bridge offline");
+          return Object.fromEntries(
+            slugs.map((s) => [s, bridgeStatuses[s] ?? "stopped"]),
+          );
+        },
+      });
+
+      // Dead process #1 acquires 3 holds and crashes at different points:
+      const deadProc = new AdmissionController({
+        store,
+        bridge,
+        processId: "proc_dead_001",
+      });
+      deadProc.setEnforced(true);
+
+      // Case A: Crash BEFORE dispatch (unstarted hold)
+      const beforeDispatch = await deadProc.acquireAdmission({
+        slug: "never-started",
+        action: "deploy",
+        additionalCpuMcpu: 250,
+        additionalMemoryMb: 128,
+        diskRequirements: [{ role: "docker", peakGrowthMb: 128 }],
+        requiresHeavyWork: false,
+      });
+
+      // Case B: Crash AFTER dispatch — container actually started and is running
+      store.upsertApp({
+        slug: "crashed-running",
+        name: "Crashed Running",
+        sourceType: "image",
+        image: "nginx:alpine",
+        gitRepoUrl: null,
+        gitBranch: null,
+        dockerfilePath: "Dockerfile",
+        domain: null,
+        folderPath: path.join(tmp, "apps", "crashed-running"),
+        internalPort: 8080,
+        status: "provisioning",
+        cpuLimit: "0.25",
+        memoryLimitMb: 128,
+        companions: [],
+      });
+      const depRunning = store.createDeployment({
+        slug: "crashed-running",
+        action: "deploy_app",
+        actor: "user",
+        sourceType: "image",
+        phaseDetail: "Starting...",
+      });
+      const afterDispatchRunning = await deadProc.acquireAdmission({
+        slug: "crashed-running",
+        action: "deploy",
+        additionalCpuMcpu: 250,
+        additionalMemoryMb: 128,
+        diskRequirements: [{ role: "docker", peakGrowthMb: 128 }],
+        requiresHeavyWork: false,
+      });
+      deadProc.dispatchHold(afterDispatchRunning.hold!.id, depRunning.id);
+
+      // Case C: Crash AFTER dispatch — container never started (absent/stopped)
+      store.upsertApp({
+        slug: "crashed-absent",
+        name: "Crashed Absent",
+        sourceType: "image",
+        image: "nginx:alpine",
+        gitRepoUrl: null,
+        gitBranch: null,
+        dockerfilePath: "Dockerfile",
+        domain: null,
+        folderPath: path.join(tmp, "apps", "crashed-absent"),
+        internalPort: 8080,
+        status: "provisioning",
+        cpuLimit: "0.25",
+        memoryLimitMb: 128,
+        companions: [],
+      });
+      const depAbsent = store.createDeployment({
+        slug: "crashed-absent",
+        action: "deploy_app",
+        actor: "user",
+        sourceType: "image",
+        phaseDetail: "Starting...",
+      });
+      const afterDispatchAbsent = await deadProc.acquireAdmission({
+        slug: "crashed-absent",
+        action: "deploy",
+        additionalCpuMcpu: 250,
+        additionalMemoryMb: 128,
+        diskRequirements: [{ role: "docker", peakGrowthMb: 128 }],
+        requiresHeavyWork: false,
+      });
+      deadProc.dispatchHold(afterDispatchAbsent.hold!.id, depAbsent.id);
+
+      // New process #2 boots and runs startup reconciliation!
+      const liveProc = new AdmissionController({
+        store,
+        bridge,
+        processId: "proc_live_002",
+      });
+      const rec = await liveProc.reconcileOnStartup();
+
+      expect(rec).toEqual({
+        expiredUnstarted: 1,
+        settledDispatched: 1,
+        releasedDispatched: 1,
+        markedUncertain: 0,
+      });
+      expect(store.admission.getHold(beforeDispatch.hold!.id)?.status).toBe("expired");
+      expect(store.admission.getHold(afterDispatchRunning.hold!.id)?.status).toBe(
+        "settled",
+      );
+      expect(store.getApp("crashed-running")?.status).toBe("running");
+      expect(store.getDeployment(depRunning.id)?.status).toBe("succeeded");
+
+      expect(store.admission.getHold(afterDispatchAbsent.hold!.id)?.status).toBe(
+        "released",
+      );
+      expect(store.getApp("crashed-absent")?.status).toBe("error");
+      expect(store.getDeployment(depAbsent.id)?.status).toBe("failed");
+
+      // Case D: Bridge unreachable during startup reconciliation -> hold retained as `uncertain`,
+      // blocking conflicting work AND blocking disabling admission until reconciled!
+      const uncertainHold = await deadProc.acquireAdmission({
+        slug: "stuck-app",
+        action: "deploy",
+        additionalCpuMcpu: 250,
+        additionalMemoryMb: 128,
+        diskRequirements: [{ role: "docker", peakGrowthMb: 128 }],
+        requiresHeavyWork: false,
+      });
+      deadProc.dispatchHold(uncertainHold.hold!.id, null);
+      failStatuses = true;
+      const recUncertain = await liveProc.reconcileOnStartup();
+      expect(recUncertain.markedUncertain).toBe(1);
+      expect(store.admission.getHold(uncertainHold.hold!.id)?.status).toBe("uncertain");
+
+      // Conflicting work for stuck-app is blocked
+      await expect(
+        liveProc.acquireAdmission({
+          slug: "stuck-app",
+          action: "deploy",
+          additionalCpuMcpu: 250,
+          additionalMemoryMb: 128,
+          diskRequirements: [{ role: "docker", peakGrowthMb: 128 }],
+          requiresHeavyWork: false,
+        }),
+      ).rejects.toMatchObject({ statusCode: 409, code: "uncertain_hold_blocking" });
+
+      // Cannot disable admission while uncertain hold remains unresolved (release gate)
+      expect(() => liveProc.setEnforced(false)).toThrowError(
+        /active or uncertain capacity hold/i,
+      );
+
+      // Once bridge recovers, reconcile settles/releases it and disabling admission succeeds!
+      failStatuses = false;
+      await liveProc.reconcileOnStartup();
+      expect(liveProc.setEnforced(false)).toEqual({ enforced: false });
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("exposes owner-only /api/capacity/admission controls", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-pr5-api-"));
+    const store = new RegistryStore(path.join(tmp, "registry.db"), {
+      encryptionSecret: "pr5-api-encryption-secret-32-bytes-long",
+    });
+
+    try {
+      const { bridge } = createMockBridge({ getStats: () => makeStats() });
+      const { app } = createVpsAgentApp({
+        store,
+        bridge,
+        appsRoot: path.join(tmp, "apps"),
+        sessionSecret: "pr5-api-session-secret-32-bytes-long",
+        trustProxy: true,
+      });
+      store.updateSetupState({
+        claimed: true,
+        domain: "vps.example.com",
+        httpsActive: true,
+        tlsStatus: "active",
+      });
+      await store.setAdminPassphrase("AdminPassword123!");
+
+      // Unauthenticated rejected
+      expect(
+        (
+          await app.request("https://vps.example.com/api/capacity/admission", {
+            headers: { host: "vps.example.com", "x-forwarded-proto": "https" },
+          })
+        ).status,
+      ).toBe(401);
+
+      const loginRes = await app.request("https://vps.example.com/api/auth/login", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://vps.example.com",
+          host: "vps.example.com",
+          "x-forwarded-proto": "https",
+        },
+        body: JSON.stringify({ passphrase: "AdminPassword123!" }),
+      });
+      const cookie = loginRes.headers.get("set-cookie")!.split(";")[0]!;
+      const headers = {
+        cookie,
+        "content-type": "application/json",
+        origin: "https://vps.example.com",
+        host: "vps.example.com",
+        "x-forwarded-proto": "https",
+      };
+
+      const toggleOn = await app.request("https://vps.example.com/api/capacity/admission", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ enforced: true }),
+      });
+      expect(toggleOn.status).toBe(200);
+      expect(await toggleOn.json()).toEqual({ enforced: true });
+
+      const statusRes = await app.request("https://vps.example.com/api/capacity/admission", {
+        headers,
+      });
+      expect(statusRes.status).toBe(200);
+      const body = (await statusRes.json()) as { enforced: boolean; capacityRevision: number };
+      expect(body.enforced).toBe(true);
+      expect(body.capacityRevision).toBeGreaterThanOrEqual(1);
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

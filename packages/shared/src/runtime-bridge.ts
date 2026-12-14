@@ -24,6 +24,7 @@ import {
   ContainerResourceStatSchema,
   type DeploymentRecord,
   DiskMetricsSchema,
+  HostFilesystemMetricsSchema,
   HostProcessStatSchema,
   SystemMetricsSchema,
   TlsStatusSchema,
@@ -138,6 +139,7 @@ export async function getBridgeHostAppsRoot(
 export const RuntimeHostStatsResultSchema = z.object({
   metrics: SystemMetricsSchema,
   disk: DiskMetricsSchema,
+  filesystems: z.array(HostFilesystemMetricsSchema).optional(),
 });
 export type RuntimeHostStatsResult = z.infer<
   typeof RuntimeHostStatsResultSchema
@@ -146,6 +148,7 @@ export type RuntimeHostStatsResult = z.infer<
 export const RuntimeHostPerformanceResultSchema = z.object({
   metrics: SystemMetricsSchema,
   disk: DiskMetricsSchema,
+  filesystems: z.array(HostFilesystemMetricsSchema).optional(),
   containers: z.array(ContainerResourceStatSchema).default([]),
   topProcesses: z.array(HostProcessStatSchema).default([]),
   dockerStatsAvailable: z.boolean().default(true),

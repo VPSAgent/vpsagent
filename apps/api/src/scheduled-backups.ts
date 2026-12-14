@@ -13,6 +13,7 @@ import {
   redactSecrets,
   validateAppSlug,
 } from "@vpsagent/shared";
+import type { AdmissionController } from "./admission-controller.js";
 import type { AppExecutor } from "./executor.js";
 import type { NotificationService } from "./notifications.js";
 import {
@@ -31,6 +32,7 @@ export interface BackupSchedulerOptions {
   executor: AppExecutor;
   appsRoot: string;
   notifier?: NotificationService | undefined;
+  admissionController?: AdmissionController | undefined;
   s3Client?: S3CompatibleClient | undefined;
   lookupFn?: HostLookupFn | undefined;
   onIntentionalStop?: ((slug: string) => void) | undefined;
@@ -79,6 +81,7 @@ export class BackupScheduler {
   private readonly executor: AppExecutor;
   private readonly appsRoot: string;
   private readonly notifier?: NotificationService | undefined;
+  private readonly admissionController?: AdmissionController | undefined;
   private readonly s3: S3CompatibleClient;
   private readonly onIntentionalStop?: ((slug: string) => void) | undefined;
   private readonly onAppStarted?: ((slug: string) => void) | undefined;
@@ -87,12 +90,18 @@ export class BackupScheduler {
   private started = false;
   private runInFlight = false;
 
+  /** Read-only indicator for capacity summaries (true while a backup run is staging/uploading). */
+  isRunning(): boolean {
+    return this.runInFlight;
+  }
+
   constructor(options: BackupSchedulerOptions) {
     this.store = options.store;
     this.bridge = options.bridge;
     this.executor = options.executor;
     this.appsRoot = options.appsRoot;
     this.notifier = options.notifier;
+    this.admissionController = options.admissionController;
     this.s3 =
       options.s3Client ??
       new S3CompatibleClient({ lookupFn: options.lookupFn });
@@ -225,6 +234,23 @@ export class BackupScheduler {
     const { settings, target, encryptionKey } = this.getConfiguredTarget();
 
     return this.executor.runExclusiveForApp(slug, async () => {
+      let holdId: string | null = null;
+      if (this.admissionController?.isEnforced()) {
+        const acquired = await this.admissionController.acquireAdmission({
+          slug,
+          action: "backup",
+          additionalCpuMcpu: 0,
+          additionalMemoryMb: 0,
+          diskRequirements: [
+            { role: "backup_staging", peakGrowthMb: 256, peakInodes: 500 },
+          ],
+          requiresHeavyWork: true,
+        });
+        holdId = acquired.hold?.id ?? null;
+        if (holdId) {
+          this.admissionController.dispatchHold(holdId, null);
+        }
+      }
       const id = `rp_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
       const objectKey = buildObjectKey(settings.prefix, slug, id, this.nowFn());
       const tmpEncrypted = path.join(os.tmpdir(), `vpsagent-enc-${id}.vpb`);
@@ -274,7 +300,18 @@ export class BackupScheduler {
           this.store.deleteRecoveryPoint(old.id);
         }
 
+        this.admissionController?.settleAfterSuccess(
+          holdId,
+          `Settled backup hold for "${slug}".`,
+        );
         return created;
+      } catch (err) {
+        await this.admissionController?.releaseAfterFailure(holdId, {
+          slug,
+          existedBefore: true,
+          detail: `Released backup hold for "${slug}" after failure.`,
+        });
+        throw err;
       } finally {
         fs.rmSync(tmpEncrypted, { force: true });
       }
@@ -422,6 +459,27 @@ export class BackupScheduler {
     const { target, encryptionKey } = this.getConfiguredTarget();
 
     return this.executor.runExclusiveForApp(slug, async () => {
+      let holdId: string | null = null;
+      if (this.admissionController?.isEnforced()) {
+        const peakMb = Math.max(
+          256,
+          Math.ceil((rp.sizeBytes * 2) / (1024 * 1024)),
+        );
+        const acquired = await this.admissionController.acquireAdmission({
+          slug,
+          action: "restore",
+          additionalCpuMcpu: 0,
+          additionalMemoryMb: 0,
+          diskRequirements: [
+            { role: "app_data", peakGrowthMb: peakMb, peakInodes: 2_000 },
+          ],
+          requiresHeavyWork: true,
+        });
+        holdId = acquired.hold?.id ?? null;
+        if (holdId) {
+          this.admissionController.dispatchHold(holdId, null);
+        }
+      }
       const transfer = crypto.randomBytes(16).toString("hex");
       const transferPath = path.join(this.appsRoot, `.restore-${transfer}`);
       fs.mkdirSync(this.appsRoot, { recursive: true });
@@ -467,7 +525,18 @@ export class BackupScheduler {
           summary: `Restored "${slug}" from recovery point ${rp.id} (${rp.createdAt})`,
           riskLevel: "high",
         });
+        this.admissionController?.settleAfterSuccess(
+          holdId,
+          `Settled restore hold for "${slug}".`,
+        );
         return { restored: true, recoveryPoint: rp };
+      } catch (err) {
+        await this.admissionController?.releaseAfterFailure(holdId, {
+          slug,
+          existedBefore: true,
+          detail: `Released restore hold for "${slug}" after failure.`,
+        });
+        throw err;
       } finally {
         fs.rmSync(transferPath, { force: true });
       }
