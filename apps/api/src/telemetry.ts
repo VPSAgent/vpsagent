@@ -285,6 +285,10 @@ export class TelemetryCollector {
     }
   }
 
+  isRunning(): boolean {
+    return this.timer !== null;
+  }
+
   start(): void {
     if (this.timer) return;
     void this.sampleNow();

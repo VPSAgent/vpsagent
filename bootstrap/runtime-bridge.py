@@ -4584,6 +4584,7 @@ class RuntimeService:
         self._perf_cache_ttl_s = 5.0
         self._buildx_lock = threading.Lock()
         self._has_buildx_cache: bool | None = None
+        self._build_resource_limits_cache: bool | None = None
         self._io_pool = ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="vpsagent-io"
         )
@@ -5123,6 +5124,47 @@ class RuntimeService:
                 self._has_buildx_cache = has_buildx
             return self._has_buildx_cache
 
+    def _build_resource_limits_supported(self) -> bool:
+        """Return True only when the active Docker build path enforces --memory/--cpu-quota.
+
+        Buildx (DOCKER_BUILDKIT=1) accepts legacy --memory/--cpu-quota flags on the
+        default docker driver for CLI compatibility but ignores them during builds.
+        Classic Docker builder (DOCKER_BUILDKIT=0, when Buildx is absent) enforces
+        those cgroup limits on build containers.
+        """
+        with self._buildx_lock:
+            cached = self._build_resource_limits_cache
+        if cached is not None:
+            return cached
+
+        supported = False
+        if not self._host_has_buildx():
+            try:
+                proc = subprocess.run(
+                    [self.docker_bin, "build", "--help"],
+                    shell=False,
+                    env=_sanitized_subprocess_env(),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10,
+                    check=False,
+                )
+                help_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+                supported = (
+                    proc.returncode == 0
+                    and "--memory" in help_out
+                    and "--cpu-quota" in help_out
+                )
+            except (OSError, subprocess.SubprocessError):
+                supported = False
+
+        with self._buildx_lock:
+            if self._build_resource_limits_cache is None:
+                self._build_resource_limits_cache = supported
+            return self._build_resource_limits_cache
+
     def _run_docker(
         self,
         args: list[str],
@@ -5241,6 +5283,7 @@ class RuntimeService:
         if docker_root is not None:
             role_paths["docker"] = docker_root
         stats["filesystems"] = collect_host_filesystems(role_paths)
+        stats["buildResourceLimitsSupported"] = self._build_resource_limits_supported()
         return stats
 
     def _list_managed_slugs(self) -> set[str]:
@@ -5959,17 +6002,18 @@ class RuntimeService:
                     "--label",
                     f"vpsagent.slug={slug}",
                 ]
-                if build_memory_mb is not None:
-                    docker_build_cmd.extend(["--memory", f"{build_memory_mb}m"])
-                if build_cpu_quota_us is not None:
-                    docker_build_cmd.extend(
-                        [
-                            "--cpu-period",
-                            "100000",
-                            "--cpu-quota",
-                            str(build_cpu_quota_us),
-                        ]
-                    )
+                if self._build_resource_limits_supported():
+                    if build_memory_mb is not None:
+                        docker_build_cmd.extend(["--memory", f"{build_memory_mb}m"])
+                    if build_cpu_quota_us is not None:
+                        docker_build_cmd.extend(
+                            [
+                                "--cpu-period",
+                                "100000",
+                                "--cpu-quota",
+                                str(build_cpu_quota_us),
+                            ]
+                        )
                 for arg_key in sorted(build_args):
                     docker_build_cmd.extend(
                         ["--build-arg", f"{arg_key}={build_args[arg_key]}"]

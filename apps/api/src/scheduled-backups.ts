@@ -94,6 +94,7 @@ export class BackupScheduler {
   private runInFlight = false;
   private activeOpsCount = 0;
   private deferredRetryAtMs: number | null = null;
+  private deferredSlugsForDay: { dateUtc: string; slugs: Set<string> } | null = null;
 
   /** Read-only indicator for capacity summaries (true while any backup or restore is active). */
   isRunning(): boolean {
@@ -351,14 +352,23 @@ export class BackupScheduler {
     let attempted = 0;
     let succeeded = 0;
     let failed = 0;
-    let deferredByCapacity = 0;
+    const deferredSlugs = new Set<string>();
     const failedSlugs: string[] = [];
 
     try {
+      const retryOnlySlugs =
+        trigger === "scheduled" &&
+        this.deferredSlugsForDay?.dateUtc === todayUtc &&
+        this.deferredSlugsForDay.slugs.size > 0
+          ? this.deferredSlugsForDay.slugs
+          : null;
       const eligible = this.store
         .listApps()
         .filter(
-          (app) => app.status !== "building" && app.status !== "provisioning",
+          (app) =>
+            app.status !== "building" &&
+            app.status !== "provisioning" &&
+            (!retryOnlySlugs || retryOnlySlugs.has(app.slug)),
         );
 
       for (const app of eligible) {
@@ -372,7 +382,7 @@ export class BackupScheduler {
             err instanceof CapacityAdmissionError &&
             (err.statusCode === 409 || err.statusCode === 503)
           ) {
-            deferredByCapacity += 1;
+            deferredSlugs.add(app.slug);
           }
           const reason = err instanceof Error ? redactSecrets(err.message) : "failed";
           failedSlugs.push(`${app.slug} (${reason.slice(0, 80)})`);
@@ -402,14 +412,17 @@ export class BackupScheduler {
       })!;
 
       // If a scheduled run hit transient capacity contention (e.g. another heavy
-      // build/backup was running), retry cleanly in 15 minutes instead of skipping
-      // the rest of the UTC day.
+      // build/backup was running), retry ONLY the deferred apps in 15 minutes so
+      // apps already backed up today are never duplicated and older recovery points
+      // are never pruned early.
       const shouldDeferScheduledDay =
-        trigger === "scheduled" && deferredByCapacity > 0;
+        trigger === "scheduled" && deferredSlugs.size > 0;
       if (shouldDeferScheduledDay) {
         this.deferredRetryAtMs = this.nowFn().getTime() + 15 * 60_000;
+        this.deferredSlugsForDay = { dateUtc: todayUtc, slugs: deferredSlugs };
       } else if (trigger === "scheduled") {
         this.deferredRetryAtMs = null;
+        this.deferredSlugsForDay = null;
       }
 
       this.store.recordBackupRunStatus({

@@ -425,6 +425,7 @@ export function ServersTab({ session }: { session: SessionInfo }) {
     recommendSeqRef.current += 1;
     setRecommendation(null);
     setRecommendError(null);
+    setRecommendBusy(false);
   }, []);
 
   const applyPreset = (preset: "default" | "pg" | "pg-redis" | "t3") => {

@@ -578,21 +578,16 @@ export class AppExecutor {
     const retryDelaysMs = [5_000, 15_000, 30_000, 60_000, 60_000];
     const attempt = this.pendingWebhookRetryAttempts.get(slug) ?? 0;
     if (attempt >= retryDelaysMs.length) {
-      this.pendingWebhookRebuilds.delete(slug);
       this.clearWebhookRetryState(slug);
       return;
     }
     if (this.pendingWebhookRetryTimers.has(slug)) {
       return;
     }
-    this.pendingWebhookRebuilds.add(slug);
     this.pendingWebhookRetryAttempts.set(slug, attempt + 1);
     const delayMs = retryDelaysMs[attempt] ?? 30_000;
     const timer = setTimeout(() => {
       this.pendingWebhookRetryTimers.delete(slug);
-      if (!this.pendingWebhookRebuilds.delete(slug)) {
-        return;
-      }
       const latest = this.store.getApp(slug);
       if (!latest || latest.sourceType !== "git") {
         this.clearWebhookRetryState(slug);
@@ -605,6 +600,7 @@ export class AppExecutor {
         .catch((err) => {
           if (err instanceof RuntimeBridgeError && err.statusCode === 409) {
             this.pendingWebhookRebuilds.add(slug);
+            this.clearWebhookRetryState(slug);
           } else if (this.isTransientWebhookCapacityError(err)) {
             this.scheduleWebhookRebuildRetry(slug);
           } else {
@@ -1067,6 +1063,7 @@ export class AppExecutor {
       allowSavedGitCredentials?: boolean;
       preAcquiredAdmissionHoldId?: string | null;
       deleteAppOnPreDispatchFailure?: boolean;
+      buildMemoryLimitMb?: number | null;
     },
   ): Promise<StartDeploymentResult> {
     const input = DeployAppInputSchema.parse(rawInput);
@@ -1207,6 +1204,15 @@ export class AppExecutor {
         extractBuildArgsOr400(prospectivePublicBuildEnv, blueprint.companions);
       }
 
+      const previewParent = existing?.previewOfSlug
+        ? this.store.getApp(existing.previewOfSlug)
+        : null;
+      const effectiveBuildMemoryMb = Math.max(
+        input.memoryLimitMb,
+        options?.buildMemoryLimitMb ?? 0,
+        previewParent?.memoryLimitMb ?? 0,
+      );
+
       // Target-local capacity admission (PR 5, opt-in): acquire atomic reservation
       // before writing the blueprint, mutating the app registry, or dispatching Docker work.
       if (!admissionHoldId && this.admissionController?.isEnforced()) {
@@ -1236,18 +1242,52 @@ export class AppExecutor {
               additionalCpuMcpu: resolved.totalCpuMcpu,
               additionalMemoryMb: resolved.totalMemoryMb,
             };
+        const buildExtraMemoryMb =
+          input.sourceType === "git"
+            ? Math.max(0, effectiveBuildMemoryMb - input.memoryLimitMb)
+            : 0;
         const acquired = await this.admissionController.acquireAdmission({
           slug,
           action: "deploy",
+          sourceType: input.sourceType,
           additionalCpuMcpu: delta.additionalCpuMcpu,
-          additionalMemoryMb: delta.additionalMemoryMb,
+          additionalMemoryMb: delta.additionalMemoryMb + buildExtraMemoryMb,
           diskRequirements: deployDiskRequirements,
           requiresHeavyWork: input.sourceType === "git",
         });
         admissionHoldId = acquired.hold?.id ?? null;
       }
 
+      // Run live host pressure recheck BEFORE writing any files on disk, mutating the
+      // app registry/env vars, or creating a deployment row, so a rejected deploy never
+      // leaves modified settings behind or touches preserved files from an earlier app.
+      if (admissionHoldId && this.admissionController) {
+        await this.admissionController.recheckLivePressureForHold(admissionHoldId);
+      }
+
       const appDir = resolveScopedAppDir(this.appsRoot, slug);
+      const appDirExistedBefore = fs.existsSync(appDir);
+      const composePath = path.join(appDir, "docker-compose.yml");
+      const envPath = path.join(appDir, ".env");
+      const probeConfigPath = path.join(appDir, "probe.json");
+      const prevCompose = fs.existsSync(composePath)
+        ? fs.readFileSync(composePath, "utf8")
+        : null;
+      const prevEnv = fs.existsSync(envPath)
+        ? fs.readFileSync(envPath, "utf8")
+        : null;
+      const prevProbe = fs.existsSync(probeConfigPath)
+        ? fs.readFileSync(probeConfigPath, "utf8")
+        : null;
+      const prevStoredEnv = existing
+        ? this.store.listAppEnvVars(slug).map((entry) => ({
+            key: entry.key,
+            value: existingEnv[entry.key] ?? "",
+            isSecret: entry.isSecret,
+          }))
+        : [];
+      const prevEnvKeys = new Set(prevStoredEnv.map((entry) => entry.key));
+
       writeApartmentBlueprint(this.appsRoot, blueprint);
 
       this.store.upsertApp({
@@ -1318,33 +1358,75 @@ export class AppExecutor {
 
       if (admissionHoldId && this.admissionController) {
         try {
-          await this.admissionController.dispatchHoldWithPressureRecheck(
-            admissionHoldId,
-            deployment.id,
-            {
-              committedInRegistry: true,
-            },
-          );
+          this.admissionController.dispatchHold(admissionHoldId, deployment.id, {
+            committedInRegistry: true,
+          });
         } catch (dispatchErr) {
           const dispatchMessage =
             dispatchErr instanceof Error
               ? redactSecrets(dispatchErr.message)
-              : "Capacity admission recheck blocked deployment dispatch.";
+              : "Capacity admission blocked deployment dispatch.";
           this.store.updateDeployment(deployment.id, {
             status: "failed",
             phaseDetail: "Deployment blocked before launch.",
             error: dispatchMessage,
             finishedAt: new Date().toISOString(),
           });
+          // Roll back startup files safely — NEVER delete preserved files from a pre-existing directory!
+          try {
+            if (!appDirExistedBefore) {
+              fs.rmSync(appDir, { recursive: true, force: true });
+            } else {
+              if (prevCompose !== null) {
+                fs.writeFileSync(composePath, prevCompose, { encoding: "utf8", mode: 0o644 });
+              } else {
+                fs.rmSync(composePath, { force: true });
+              }
+              if (prevEnv !== null) {
+                fs.writeFileSync(envPath, prevEnv, { encoding: "utf8", mode: 0o600 });
+              } else {
+                fs.rmSync(envPath, { force: true });
+              }
+              if (prevProbe !== null) {
+                fs.writeFileSync(probeConfigPath, prevProbe, { encoding: "utf8", mode: 0o644 });
+              } else {
+                fs.rmSync(probeConfigPath, { force: true });
+              }
+            }
+          } catch {
+            // Best-effort file rollback
+          }
           if (!existing || options?.deleteAppOnPreDispatchFailure) {
             this.store.deleteApp(slug);
-            try {
-              fs.rmSync(appDir, { recursive: true, force: true });
-            } catch {
-              // Best-effort cleanup of unlaunched apartment blueprint
-            }
           } else {
-            this.store.updateAppStatus(slug, existing.status);
+            this.store.upsertApp({
+              slug: existing.slug,
+              name: existing.name,
+              sourceType: existing.sourceType,
+              image: existing.image,
+              gitRepoUrl: existing.gitRepoUrl,
+              gitBranch: existing.gitBranch,
+              dockerfilePath: existing.dockerfilePath,
+              domain: existing.domain,
+              folderPath: existing.folderPath,
+              internalPort: existing.internalPort,
+              probeHttp: existing.probeHttp,
+              probePath: existing.probePath,
+              status: existing.status,
+              cpuLimit: existing.cpuLimit,
+              memoryLimitMb: existing.memoryLimitMb,
+              companions: existing.companions,
+              gitCredentialId: existing.gitCredentialId,
+              runtimeOptions: existing.runtimeOptions,
+            });
+            for (const item of envToStore) {
+              if (!prevEnvKeys.has(item.key)) {
+                this.store.deleteAppEnvVar(slug, item.key);
+              }
+            }
+            if (prevStoredEnv.length > 0) {
+              this.store.setAppEnvVars(slug, prevStoredEnv);
+            }
           }
           throw dispatchErr;
         }
@@ -1391,7 +1473,7 @@ export class AppExecutor {
                       safeDockerfile === "auto",
                     timeoutSeconds: buildTimeoutSeconds,
                     previousMode,
-                    memoryLimitMb: input.memoryLimitMb,
+                    memoryLimitMb: effectiveBuildMemoryMb,
                     cpuLimit: input.cpuLimit,
                     ...(Object.keys(buildArgs).length > 0 ? { buildArgs } : {}),
                   }),
@@ -1680,6 +1762,7 @@ export class AppExecutor {
     options?: {
       preAcquiredAdmissionHoldId?: string | null;
       deleteAppOnPreDispatchFailure?: boolean;
+      buildMemoryLimitMb?: number | null;
     },
   ): Promise<{
     app: AppRecord;
@@ -1700,6 +1783,9 @@ export class AppExecutor {
         : {}),
       ...(options?.deleteAppOnPreDispatchFailure
         ? { deleteAppOnPreDispatchFailure: true }
+        : {}),
+      ...(typeof options?.buildMemoryLimitMb === "number"
+        ? { buildMemoryLimitMb: options.buildMemoryLimitMb }
         : {}),
     });
     if (!res.app) {
@@ -1756,12 +1842,24 @@ export class AppExecutor {
         });
       }
 
+      const rebuildPreviewParent = existing.previewOfSlug
+        ? this.store.getApp(existing.previewOfSlug)
+        : null;
+      const effectiveRebuildMemoryMb = Math.max(
+        existing.memoryLimitMb,
+        rebuildPreviewParent?.memoryLimitMb ?? 0,
+      );
+
       if (this.admissionController?.isEnforced()) {
         const acquired = await this.admissionController.acquireAdmission({
           slug,
           action: "rebuild",
+          sourceType: existing.sourceType,
           additionalCpuMcpu: 0,
-          additionalMemoryMb: 0,
+          additionalMemoryMb:
+            existing.sourceType === "git"
+              ? Math.max(0, effectiveRebuildMemoryMb - existing.memoryLimitMb)
+              : 0,
           diskRequirements: [
             { role: "docker", peakGrowthMb: 512, peakInodes: 2_000 },
             ...(existing.sourceType === "git"
@@ -1862,7 +1960,7 @@ export class AppExecutor {
                       existing.runtimeOptions,
                     ),
                     previousMode,
-                    memoryLimitMb: existing.memoryLimitMb,
+                    memoryLimitMb: effectiveRebuildMemoryMb,
                     cpuLimit: existing.cpuLimit,
                     ...(Object.keys(buildArgs).length > 0 ? { buildArgs } : {}),
                   }),
@@ -3204,6 +3302,7 @@ export class AppExecutor {
 
     const previewName = `${parent.name} (${safeBranch} preview)`.slice(0, 100);
     const previewMemoryMb = Math.min(parent.memoryLimitMb, 512);
+    const previewBuildMemoryMb = Math.max(parent.memoryLimitMb, previewMemoryMb);
     const previewFolder = resolveScopedAppDir(this.appsRoot, previewSlug);
     const previewTemplate =
       parent.runtimeOptions.template &&
@@ -3235,8 +3334,12 @@ export class AppExecutor {
       const acquired = await this.admissionController.acquireAdmission({
         slug: previewSlug,
         action: "deploy",
+        sourceType: "git",
         additionalCpuMcpu: resolvedPreview.totalCpuMcpu,
-        additionalMemoryMb: resolvedPreview.totalMemoryMb,
+        additionalMemoryMb: Math.max(
+          resolvedPreview.totalMemoryMb,
+          previewBuildMemoryMb + resolvedPreview.companionMemoryMb,
+        ),
         diskRequirements: previewDiskRequirements,
         requiresHeavyWork: true,
       });
@@ -3323,12 +3426,15 @@ export class AppExecutor {
         },
         actor,
         actorTokenId,
-        preAcquiredPreviewHoldId
-          ? {
-              preAcquiredAdmissionHoldId: preAcquiredPreviewHoldId,
-              deleteAppOnPreDispatchFailure: true,
-            }
-          : undefined,
+        {
+          ...(preAcquiredPreviewHoldId
+            ? {
+                preAcquiredAdmissionHoldId: preAcquiredPreviewHoldId,
+                deleteAppOnPreDispatchFailure: true,
+              }
+            : {}),
+          buildMemoryLimitMb: previewBuildMemoryMb,
+        },
       );
     } catch (err) {
       if (!handedOffToDeploy) {

@@ -67,6 +67,8 @@ export interface AdmissionPlanInput {
   }>;
   /** Whether this operation consumes the single per-VPS heavy-work slot (build/restore/backup). */
   requiresHeavyWork: boolean;
+  /** Workload source type (when "git", admission verifies whether host builder enforces build limits). */
+  sourceType?: "image" | "git" | undefined;
   /** Optional hook invoked right after reading fresh stats (useful in concurrency tests). */
   onAfterSampleForTest?: ((attempt: number) => void | Promise<void>) | undefined;
 }
@@ -227,7 +229,7 @@ export class AdmissionController {
    * Refuses disabling while active/uncertain holds remain unsettled (release gate).
    */
   setEnforced(enabled: boolean): { enforced: boolean } {
-    return this.store.admission.runInImmediateTransaction(() => {
+    const result = this.store.admission.runInImmediateTransaction(() => {
       if (!enabled) {
         const nowIso = new Date(this.nowFn()).toISOString();
         const active = this.store.admission.listActiveHoldsReadOnly(nowIso);
@@ -242,6 +244,12 @@ export class AdmissionController {
       this.store.setSetting(CAPACITY_ADMISSION_ENFORCED_SETTING, enabled);
       return { enforced: enabled };
     });
+    if (enabled && this.telemetryCollector && !this.telemetryCollector.isRunning()) {
+      // Keep the lightweight capacity sampler running whenever enforcement is enabled,
+      // even if background telemetry polling was disabled via VPSAGENT_TELEMETRY_POLL_MS=0.
+      this.telemetryCollector.start();
+    }
+    return result;
   }
 
   markHoldUncertain(holdId: string | null | undefined, detail: string): void {
@@ -373,6 +381,7 @@ export class AdmissionController {
   private evaluatePlanAgainstSnapshot(
     snapshot: ServerCapacitySnapshot,
     plan: AdmissionPlanInput,
+    buildResourceLimitsSupported?: boolean,
   ): {
     ok: true;
   } | {
@@ -386,8 +395,9 @@ export class AdmissionController {
     // valid aggregate limits like 64-core app + Postgres).
     const checkCpuMcpu = Math.max(0, Math.ceil(plan.additionalCpuMcpu));
     const checkMemoryMb = Math.max(0, Math.ceil(plan.additionalMemoryMb));
+    const isGitSource = plan.sourceType === "git";
     const resolvedWorkload: ResolvedWorkloadRequirements = {
-      sourceType: "image",
+      sourceType: isGitSource ? "git" : "image",
       template: null,
       appCpuMcpu: checkCpuMcpu,
       appMemoryMb: checkMemoryMb,
@@ -399,7 +409,7 @@ export class AdmissionController {
       companions: [],
       requiredArch: null,
       requiresHeavyWork: plan.requiresHeavyWork,
-      gitBuildBounded: true,
+      gitBuildBounded: isGitSource ? buildResourceLimitsSupported === true : true,
       diskRequirements: plan.diskRequirements.map((d) => ({
         role: d.role,
         peakGrowthMb: Math.max(0, Math.ceil(d.peakGrowthMb)),
@@ -530,7 +540,11 @@ export class AdmissionController {
             pending: activePending,
             nowMs,
           });
-          const check = this.evaluatePlanAgainstSnapshot(snapshot, plan);
+          const check = this.evaluatePlanAgainstSnapshot(
+            snapshot,
+            plan,
+            stats.buildResourceLimitsSupported,
+          );
           if (check.ok) return { ok: true };
           return {
             ok: false,
@@ -581,16 +595,12 @@ export class AdmissionController {
   }
 
   /**
-   * Step 3 (with live pressure recheck): Reads fresh host pressure outside any DB
-   * transaction immediately before dispatching; if pressure is now critical, releases
-   * the unstarted hold and refuses to start. Then performs the conditional
-   * `'held' -> 'dispatched'` transition (still enforcing the 60s start deadline).
+   * Re-reads live host pressure outside any DB transaction for an already-acquired
+   * unstarted hold BEFORE any files, registry rows, or env vars are mutated.
+   * Releases the unstarted hold and throws `CapacityAdmissionError` if pressure/state
+   * is no longer safe.
    */
-  async dispatchHoldWithPressureRecheck(
-    holdId: string,
-    deploymentId: string | null,
-    options?: { committedInRegistry?: boolean },
-  ): Promise<void> {
+  async recheckLivePressureForHold(holdId: string): Promise<void> {
     let stats: RuntimeHostStatsResult;
     try {
       stats = await this.bridge.getHostStats();
@@ -641,7 +651,20 @@ export class AdmissionController {
         },
       );
     }
+  }
 
+  /**
+   * Step 3 (with live pressure recheck): Reads fresh host pressure outside any DB
+   * transaction immediately before dispatching; if pressure is now critical, releases
+   * the unstarted hold and refuses to start. Then performs the conditional
+   * `'held' -> 'dispatched'` transition (still enforcing the 60s start deadline).
+   */
+  async dispatchHoldWithPressureRecheck(
+    holdId: string,
+    deploymentId: string | null,
+    options?: { committedInRegistry?: boolean },
+  ): Promise<void> {
+    await this.recheckLivePressureForHold(holdId);
     this.dispatchHold(holdId, deploymentId, options);
   }
 
@@ -803,14 +826,30 @@ export class AdmissionController {
         continue;
       }
 
-      // Non-slug heavy-work hold (e.g. server-wide backup) left behind by dead process
-      if (!hold.slug) {
+      // Non-slug heavy-work holds AND app backup holds do not modify app container
+      // revisions; once the owning API process has restarted, release them cleanly
+      // instead of checking deployment history.
+      if (!hold.slug || (hold.action === "backup" && hold.ownerProcessId !== this.processId)) {
         this.store.admission.releaseHold(
           hold.id,
-          "Released interrupted background job hold on startup.",
+          hold.action === "backup"
+            ? `Released interrupted backup hold${hold.slug ? ` for "${hold.slug}"` : ""} on startup.`
+            : "Released interrupted background job hold on startup.",
           nowIso,
         );
         summary.releasedDispatched += 1;
+        continue;
+      }
+
+      // Host restore stops the container before replacing data and restarting it.
+      // Neither a running nor a stopped/absent container proves a terminal restore outcome.
+      if (hold.action === "restore") {
+        this.store.admission.markHoldUncertain(
+          hold.id,
+          `Retained restore hold on startup: "${hold.slug}" requires terminal host restore confirmation before release.`,
+          nowIso,
+        );
+        summary.markedUncertain += 1;
         continue;
       }
 
@@ -850,7 +889,6 @@ export class AdmissionController {
         if (
           hold.action === "rebuild" ||
           hold.action === "settings_increase" ||
-          hold.action === "restore" ||
           hasPriorDeploymentHistory
         ) {
           this.store.admission.markHoldUncertain(

@@ -181,6 +181,7 @@ async function createPairedHubAndMemberFixture() {
   let hubOffline = false;
   let dropNextProposalStatusAck = false;
   let dropNextConfirmProposalAck = false;
+  let dropNextPollProposalsAck = false;
   let onBeforeConfirmProposalReturn: (() => void) | null = null;
   const memberTransport: FleetHttpTransport = {
     postJson: async (params) => {
@@ -198,6 +199,11 @@ async function createPairedHubAndMemberFixture() {
         body: params.body,
       });
       const bodyText = await res.text();
+      if (params.path === "/api/fleet/ingress/poll-proposals" && dropNextPollProposalsAck) {
+        dropNextPollProposalsAck = false;
+        // Hub ALREADY marked the proposal delivered & cached the reply, but response was lost!
+        throw new Error("Simulated lost poll-proposals response after hub delivery");
+      }
       if (params.path === "/api/fleet/ingress/confirm-proposal") {
         if (onBeforeConfirmProposalReturn) {
           const hook = onBeforeConfirmProposalReturn;
@@ -371,6 +377,9 @@ async function createPairedHubAndMemberFixture() {
     },
     dropNextConfirmAck: () => {
       dropNextConfirmProposalAck = true;
+    },
+    dropNextPollAck: () => {
+      dropNextPollProposalsAck = true;
     },
     onBeforeNextConfirmReturn: (fn: () => void) => {
       onBeforeConfirmProposalReturn = fn;
@@ -1058,6 +1067,61 @@ describe("PR 7: Member-opt-in, locally approved restart proposals and correlated
       expect(reportRes.status).toBe("active");
       expect(approveRes.status).toBe("succeeded");
       expect(fx.hubStore.fleet.getMember(fx.memberServerId)?.status).toBe("active");
+
+      // 6. Dropped poll-proposals reply recovered by an unrelated check-in STILL ingests the proposal
+      // Advance past the 5/hr per-hub rate-limit window used by checks 1-5 above
+      fx.advanceMs(61 * 60_000);
+      await fx.memberFleet.sendMemberReportNow();
+      const pLostPoll = fx.hubFleet.createRestartProposal({
+        serverId: fx.memberServerId,
+        slug: "shop",
+        initiatorKind: "owner",
+        initiatorLabel: "Hub owner",
+      });
+      fx.dropNextPollAck();
+      await expect(fx.memberFleet.pollNextProposalFromHub()).rejects.toThrow(
+        /lost poll-proposals/i,
+      );
+      // Hub already marked it delivered, member hasn't saved it yet:
+      expect(
+        fx.memberStore.fleet.getMemberProposalByOperationId(pLostPoll.operationId),
+      ).toBeNull();
+      // Next unrelated check-in recovers the pending poll exchange AND ingests the returned proposal!
+      const reportAfterLostPoll = await fx.memberFleet.sendMemberReportNow();
+      expect(reportAfterLostPoll.status).toBe("active");
+      const recoveredProp = fx.memberStore.fleet.getMemberProposalByOperationId(
+        pLostPoll.operationId,
+      );
+      expect(recoveredProp).not.toBeNull();
+      expect(recoveredProp?.status).toBe("awaiting_approval");
+      const approvedAfterRecovery = await fx.memberFleet.approveMemberProposal(
+        pLostPoll.operationId,
+        fx.memberExecutor,
+      );
+      expect(approvedAfterRecovery.status).toBe("succeeded");
+
+      // 7. Executor returning status: "error" without throwing must be recorded & reported as execution_failed!
+      const pErrorStatus = fx.hubFleet.createRestartProposal({
+        serverId: fx.memberServerId,
+        slug: "shop",
+        initiatorKind: "owner",
+        initiatorLabel: "Hub owner",
+      });
+      await fx.memberFleet.pollNextProposalFromHub();
+      const errorRes = await fx.memberFleet.approveMemberProposal(
+        pErrorStatus.operationId,
+        {
+          lifecycleApp: async () => ({ slug: "shop", status: "error" }),
+        },
+      );
+      expect(errorRes.status).toBe("failed");
+      expect(errorRes.reasonCode).toBe("execution_failed");
+      expect(
+        fx.hubFleet.getHubProposalForOwner(pErrorStatus.operationId)?.status,
+      ).toBe("failed");
+      expect(
+        fx.hubFleet.getHubProposalForOwner(pErrorStatus.operationId)?.reasonCode,
+      ).toBe("execution_failed");
     } finally {
       fx.cleanup();
     }

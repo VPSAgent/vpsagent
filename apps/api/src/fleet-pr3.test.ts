@@ -903,6 +903,31 @@ describe("PR 3: Fleet identity, pairing, signed closed-enum reports, backup scru
       );
       expect(legitAfterFlood.status).toBe("active");
       expect(hub.store.fleet.getMember(memberRecord.serverId)?.status).toBe("active");
+
+      // 8b. Unauthenticated flood from the EXACT SAME source address (shared NAT/proxy IP)
+      // must throttle invalid traffic with 429 WITHOUT blocking signed check-ins from that member.
+      let saw429FromSameIp = false;
+      for (let i = 0; i < 65; i += 1) {
+        const res = await hub.app.request("https://hub.example.com/api/fleet/ingress/report", {
+          method: "POST",
+          headers: {
+            host: "hub.example.com",
+            "x-forwarded-proto": "https",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ garbage: true }),
+        });
+        if (res.status === 429) {
+          saw429FromSameIp = true;
+        }
+      }
+      expect(saw429FromSameIp).toBe(true);
+      clockMs += 30_000;
+      const legitSameIp = await memberSvc.sendMemberReportNow(
+        makeValidReport(clockMs),
+      );
+      expect(legitSameIp.status).toBe("active");
+      expect(hub.store.fleet.getMember(memberRecord.serverId)?.status).toBe("active");
     } finally {
       hub.store.close();
       member.store.close();
@@ -1091,4 +1116,65 @@ describe("PR 3: Fleet identity, pairing, signed closed-enum reports, backup scru
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   }, 15_000);
+
+  it("maps legacy mount:root disk fallback to a valid outbound fs-0 deviceId for fleet reporting", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-pr3-legacy-fs-"));
+    const dataDir = path.join(tmp, "data");
+    fs.mkdirSync(dataDir, { recursive: true });
+    const secret = "pr3-legacy-fs-secret-32-bytes-minimum";
+    const store = new RegistryStore(path.join(dataDir, "registry.db"), {
+      encryptionSecret: secret,
+    });
+    const keyStore = new FleetKeyFileStore({
+      filePath: path.join(dataDir, FLEET_LINK_KEY_FILENAME),
+      encryptionSecret: secret,
+    });
+    const bridge = createMinimalBridge();
+    const telemetry = new TelemetryCollector({ store, bridge });
+    try {
+      const nowMs = Date.parse("2026-12-14T19:00:00.000Z");
+      // Legacy bridge response: only `disk` without `filesystems` or `deviceId`
+      // -> local capacity summary creates fallback `deviceId: "mount:root"`.
+      for (const offset of [-60_000, -30_000, 0]) {
+        telemetry.recordFromStats(
+          {
+            metrics: {
+              hostname: "legacy-member",
+              platform: "linux-x86_64",
+              uptimeSeconds: 3600,
+              cpuCount: 2,
+              loadAverage1m: 0.2,
+              memoryTotalMb: 4096,
+              memoryUsedMb: 1024,
+              memoryAvailableMb: 3072,
+              memoryUsagePercent: 25,
+              cpuUsagePercent: 10,
+              collectedAt: new Date(nowMs + offset).toISOString(),
+            },
+            disk: {
+              totalGb: 40,
+              usedGb: 10,
+              freeGb: 30,
+              usedPercent: 25,
+              mount: "/",
+            },
+          },
+          { force: true, nowMs: nowMs + offset },
+        );
+      }
+      const fleet = new FleetService({
+        store,
+        keyStore,
+        telemetryCollector: telemetry,
+        nowFn: () => nowMs,
+      });
+      const payload = fleet.buildOutboundReportPayload();
+      expect(payload.filesystems).toHaveLength(1);
+      expect(payload.filesystems[0]!.deviceId).toBe("fs-0");
+      expect(payload.filesystems[0]!.totalMb).toBeGreaterThan(0);
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

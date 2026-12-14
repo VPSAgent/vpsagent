@@ -246,6 +246,7 @@ export const pinnedHttpsFleetTransport: FleetHttpTransport = {
 
 class SlidingWindowRateLimiter {
   private readonly hits = new Map<string, number[]>();
+  private lastSweepMs = 0;
 
   isExceeded(
     key: string,
@@ -255,10 +256,11 @@ class SlidingWindowRateLimiter {
   ): boolean {
     const cutoff = nowMs - windowMs;
     const prev = this.hits.get(key);
-    const active = prev ? prev.filter((t) => t > cutoff) : [];
+    if (!prev) return false;
+    const active = prev.filter((t) => t > cutoff);
     if (active.length > 0) {
       this.hits.set(key, active);
-    } else if (prev) {
+    } else {
       this.hits.delete(key);
     }
     return active.length >= maxHits;
@@ -269,10 +271,21 @@ class SlidingWindowRateLimiter {
     const prev = this.hits.get(key);
     const active = prev ? prev.filter((t) => t > cutoff) : [];
     active.push(nowMs);
+    // Refresh insertion order for O(1) LRU eviction when bounded map fills
+    this.hits.delete(key);
     this.hits.set(key, active);
+
     if (this.hits.size > 2000) {
-      for (const [k, list] of this.hits.entries()) {
-        if (list.every((t) => t <= cutoff)) this.hits.delete(k);
+      if (nowMs - this.lastSweepMs >= 10_000) {
+        this.lastSweepMs = nowMs;
+        for (const [k, list] of this.hits.entries()) {
+          if (list.every((t) => t <= cutoff)) this.hits.delete(k);
+        }
+      }
+      while (this.hits.size > 2000) {
+        const oldestKey = this.hits.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.hits.delete(oldestKey);
       }
     }
   }
@@ -814,28 +827,41 @@ export class FleetService {
     const nowMs = this.nowFn();
     const nowIso = new Date(nowMs).toISOString();
     const unauthKey = `unauth:report:${sourceKey}`;
-    const recordUnauthReject = () => {
-      this.rateLimiter.record(unauthKey, 60_000, nowMs);
+    const unauthGlobalKey = "unauth:report:global";
+    const rejectUnauthenticated = (
+      status: number,
+      code: string,
+      message: string,
+    ): FleetServiceError => {
+      const perSourceAllowed = this.rateLimiter.check(
+        unauthKey,
+        60,
+        60_000,
+        nowMs,
+      );
+      const globalAllowed = this.rateLimiter.check(
+        unauthGlobalKey,
+        600,
+        60_000,
+        nowMs,
+      );
+      if (!perSourceAllowed || !globalAllowed) {
+        return new FleetServiceError(
+          429,
+          "rate_limited",
+          "Too many invalid fleet report requests.",
+          30,
+        );
+      }
+      return new FleetServiceError(status, code, message);
     };
 
     // 1. Pre-auth 4 KiB cap BEFORE JSON parsing
     if (Buffer.byteLength(rawBodyText, "utf8") > FLEET_MAX_REPORT_BYTES) {
-      recordUnauthReject();
-      throw new FleetServiceError(
+      throw rejectUnauthenticated(
         413,
         "payload_too_large",
         "Member report exceeds 4 KiB maximum payload.",
-      );
-    }
-
-    // 2. Per-source unauthenticated failure throttle (isolated from legitimate
-    // authenticated members so unauthenticated floods cannot block fleet check-ins)
-    if (this.rateLimiter.isExceeded(unauthKey, 60, 60_000, nowMs)) {
-      throw new FleetServiceError(
-        429,
-        "rate_limited",
-        "Too many invalid fleet report requests from this source.",
-        30,
       );
     }
 
@@ -845,38 +871,48 @@ export class FleetService {
     try {
       parsedJson = JSON.parse(rawBodyText);
     } catch {
-      recordUnauthReject();
-      throw new FleetServiceError(400, "invalid_json", "Invalid JSON payload.");
+      throw rejectUnauthenticated(400, "invalid_json", "Invalid JSON payload.");
     }
 
     const msgCheck = FleetSignedMessageSchema.safeParse(parsedJson);
     if (!msgCheck.success) {
-      recordUnauthReject();
-      throw new FleetServiceError(400, "invalid_envelope", "Invalid signed message format.");
+      throw rejectUnauthenticated(
+        400,
+        "invalid_envelope",
+        "Invalid signed message format.",
+      );
     }
     const { envelope, signature, body } = msgCheck.data;
 
-    // 3. Fast-path member lookup + status + generation + clock skew BEFORE Ed25519 verification
+    // 2. Fast-path member lookup + status + generation + clock skew BEFORE Ed25519 verification
     if (
       envelope.direction !== "member_to_hub" ||
       envelope.operation !== "report" ||
       envelope.hubServerId !== hub.serverId
     ) {
-      recordUnauthReject();
-      throw new FleetServiceError(400, "invalid_envelope", "Envelope target or operation mismatch.");
+      throw rejectUnauthenticated(
+        400,
+        "invalid_envelope",
+        "Envelope target or operation mismatch.",
+      );
     }
 
     const member = this.store.fleet.getMember(envelope.memberServerId);
     if (!member) {
-      recordUnauthReject();
-      throw new FleetServiceError(403, "unknown_member", "Unrecognized fleet member.");
+      throw rejectUnauthenticated(
+        403,
+        "unknown_member",
+        "Unrecognized fleet member.",
+      );
     }
     if (member.status === "revoked") {
-      recordUnauthReject();
-      throw new FleetServiceError(403, "link_revoked", "Fleet link has been revoked.");
+      throw rejectUnauthenticated(
+        403,
+        "link_revoked",
+        "Fleet link has been revoked.",
+      );
     }
     if (member.status === "quarantined") {
-      recordUnauthReject();
       throw new FleetServiceError(
         409,
         "member_quarantined",
@@ -884,28 +920,42 @@ export class FleetService {
       );
     }
     if (envelope.pairingGeneration !== member.pairingGeneration) {
-      recordUnauthReject();
-      throw new FleetServiceError(
+      throw rejectUnauthenticated(
         403,
         "generation_mismatch",
         "Stale pairing generation; re-pairing required.",
       );
     }
 
-    this.assertFreshEnvelopeTimestamps(envelope, nowMs);
+    try {
+      this.assertFreshEnvelopeTimestamps(envelope, nowMs);
+    } catch (err) {
+      if (err instanceof FleetServiceError) {
+        throw rejectUnauthenticated(err.statusCode, err.code, err.message);
+      }
+      throw err;
+    }
 
-    // 4. Verify body digest & Ed25519 signature BEFORE charging shared or per-member quotas
+    // 3. Verify body digest & Ed25519 signature BEFORE charging shared or per-member quotas
+    // (Valid signed check-ins from paired members are never blocked by unauthenticated
+    // traffic sharing the same NAT/proxy IP.)
     const computedDigest = sha256Base64Url(canonicalJson(body));
     if (computedDigest !== envelope.bodyDigest) {
-      recordUnauthReject();
-      throw new FleetServiceError(400, "digest_mismatch", "Report body digest mismatch.");
+      throw rejectUnauthenticated(
+        400,
+        "digest_mismatch",
+        "Report body digest mismatch.",
+      );
     }
     if (!this.verifyMemberSignatureWithGrace(envelope, signature, member, nowMs)) {
-      recordUnauthReject();
-      throw new FleetServiceError(401, "invalid_signature", "Invalid Ed25519 signature.");
+      throw rejectUnauthenticated(
+        401,
+        "invalid_signature",
+        "Invalid Ed25519 signature.",
+      );
     }
 
-    // 5. Authenticated per-member and global quotas (charged ONLY for cryptographically verified members)
+    // 4. Authenticated per-member and global quotas (charged ONLY for cryptographically verified members)
     if (
       !this.rateLimiter.check(
         `member:${member.serverId}`,
@@ -1503,6 +1553,26 @@ export class FleetService {
     const collectedAtMs = local.collectedAt
       ? Date.parse(local.collectedAt)
       : nowMs;
+    const localFilesystems = local.snapshot.filesystems ?? [];
+    const validFleetDeviceIdRe = /^(?:dev:\d{1,20}|fs-\d{1,6})$/;
+    const usedIds = new Set(
+      localFilesystems
+        .map((fs) => fs.deviceId)
+        .filter((id) => validFleetDeviceIdRe.test(id)),
+    );
+    let fallbackIndex = 0;
+    const outboundFilesystems = localFilesystems.map((fs) => {
+      if (validFleetDeviceIdRe.test(fs.deviceId)) {
+        return fs;
+      }
+      while (usedIds.has(`fs-${fallbackIndex}`)) {
+        fallbackIndex += 1;
+      }
+      const mappedId = `fs-${fallbackIndex}`;
+      usedIds.add(mappedId);
+      fallbackIndex += 1;
+      return { ...fs, deviceId: mappedId };
+    });
     return FleetMemberReportPayloadSchema.parse({
       operationalState: local.snapshot.operationalState,
       arch: local.snapshot.arch,
@@ -1512,7 +1582,7 @@ export class FleetService {
       counts: local.counts,
       cpu: local.snapshot.cpu,
       memory: local.snapshot.memory,
-      filesystems: local.snapshot.filesystems,
+      filesystems: outboundFilesystems,
       ...(local.snapshot.pressure ? { pressure: local.snapshot.pressure } : {}),
     });
   }
@@ -1709,11 +1779,17 @@ export class FleetService {
   private async recoverPendingMemberExchangeLocked(options?: {
     matchConfirmOperationId?: string;
     matchRotateKey?: boolean;
+    matchPollProposals?: boolean;
   }): Promise<{
     recoveredMatchingResponse?: {
       signedRes: z.output<typeof FleetSignedResponseSchema>;
       updatedLink: FleetMemberLinkRecord;
       pendingBody: unknown;
+    };
+    recoveredPollProposal?: {
+      proposal: FleetWireProposal;
+      link: FleetMemberLinkRecord;
+      memberServerId: string;
     };
   }> {
     const { link, memberKey } = this.requireActiveMemberLinkAndKey();
@@ -1763,6 +1839,15 @@ export class FleetService {
     }
 
     if (
+      options?.matchPollProposals &&
+      pending.operation === "poll_proposals"
+    ) {
+      return {
+        recoveredMatchingResponse: { signedRes, updatedLink, pendingBody },
+      };
+    }
+
+    if (
       options?.matchConfirmOperationId &&
       pending.operation === "confirm_proposal" &&
       typeof pendingBody === "object" &&
@@ -1775,6 +1860,24 @@ export class FleetService {
       };
     }
 
+    // If an unrelated exchange recovered a dropped `poll_proposals` reply that carried
+    // a delivered restart proposal, hand it back so the caller ingests it AFTER
+    // releasing `withMemberExchangeLock` (preventing both lost proposals and lock deadlock).
+    if (pending.operation === "poll_proposals") {
+      const parsedPoll = FleetPollProposalsResponseBodySchema.safeParse(
+        signedRes.body,
+      );
+      if (parsedPoll.success && parsedPoll.data.proposal) {
+        return {
+          recoveredPollProposal: {
+            proposal: parsedPoll.data.proposal,
+            link: updatedLink,
+            memberServerId: memberKey.serverId,
+          },
+        };
+      }
+    }
+
     return {};
   }
 
@@ -1785,8 +1888,16 @@ export class FleetService {
   async sendMemberReportNow(
     overridePayload?: FleetMemberReportPayload,
   ): Promise<FleetMemberLinkRecord> {
-    return this.withMemberExchangeLock(async () => {
-      await this.recoverPendingMemberExchangeLocked();
+    let recoveredPoll:
+      | {
+          proposal: FleetWireProposal;
+          link: FleetMemberLinkRecord;
+          memberServerId: string;
+        }
+      | undefined;
+    const updatedLink = await this.withMemberExchangeLock(async () => {
+      const recovered = await this.recoverPendingMemberExchangeLocked();
+      recoveredPoll = recovered.recoveredPollProposal;
       const { link, memberKey } = this.requireActiveMemberLinkAndKey();
       const body = overridePayload
         ? FleetMemberReportPayloadSchema.parse(overridePayload)
@@ -1804,15 +1915,23 @@ export class FleetService {
         body,
         createdAtMs: this.nowFn(),
       };
-      const { updatedLink } = await this.transmitMemberExchangeOnceLocked({
+      const result = await this.transmitMemberExchangeOnceLocked({
         link,
         memberKey,
         pending,
         body,
         errorCodeOnNon200: "report_delivery_failed",
       });
-      return updatedLink;
+      return result.updatedLink;
     });
+    if (recoveredPoll) {
+      await this.ingestProposalOnMember(
+        recoveredPoll.proposal,
+        recoveredPoll.link,
+        recoveredPoll.memberServerId,
+      ).catch(() => {});
+    }
+    return updatedLink;
   }
 
   /**
@@ -1824,10 +1943,18 @@ export class FleetService {
     link: FleetMemberLinkRecord;
     newPublicKeyB64: string;
   }> {
-    return this.withMemberExchangeLock(async () => {
+    let recoveredPoll:
+      | {
+          proposal: FleetWireProposal;
+          link: FleetMemberLinkRecord;
+          memberServerId: string;
+        }
+      | undefined;
+    const rotated = await this.withMemberExchangeLock(async () => {
       const recovered = await this.recoverPendingMemberExchangeLocked({
         matchRotateKey: true,
       });
+      recoveredPoll = recovered.recoveredPollProposal;
       if (recovered.recoveredMatchingResponse) {
         const body = recovered.recoveredMatchingResponse.pendingBody as {
           newPublicKey: string;
@@ -1890,6 +2017,14 @@ export class FleetService {
       });
       return { link: updatedLink, newPublicKeyB64: nextPair.publicKeyB64 };
     });
+    if (recoveredPoll) {
+      await this.ingestProposalOnMember(
+        recoveredPoll.proposal,
+        recoveredPoll.link,
+        recoveredPoll.memberServerId,
+      ).catch(() => {});
+    }
+    return rotated;
   }
 
   /**
@@ -3567,18 +3702,27 @@ export class FleetService {
     path: string,
     operation: FleetOperation,
     body: unknown,
-    options?: { matchConfirmOperationId?: string },
+    options?: { matchConfirmOperationId?: string; matchPollProposals?: boolean },
   ): Promise<{
     responseBody: unknown;
     link: FleetMemberLinkRecord;
     recoveredChallenge?: string;
   }> {
-    return this.withMemberExchangeLock(async () => {
+    let recoveredPoll:
+      | {
+          proposal: FleetWireProposal;
+          link: FleetMemberLinkRecord;
+          memberServerId: string;
+        }
+      | undefined;
+    const exchangeResult = await this.withMemberExchangeLock(async () => {
       const recovered = await this.recoverPendingMemberExchangeLocked({
         ...(options?.matchConfirmOperationId
           ? { matchConfirmOperationId: options.matchConfirmOperationId }
           : {}),
+        ...(options?.matchPollProposals ? { matchPollProposals: true } : {}),
       });
+      recoveredPoll = recovered.recoveredPollProposal;
       if (recovered.recoveredMatchingResponse) {
         const pendingChallenge =
           typeof recovered.recoveredMatchingResponse.pendingBody === "object" &&
@@ -3624,6 +3768,14 @@ export class FleetService {
       });
       return { responseBody: signedRes.body, link: updatedLink };
     });
+    if (recoveredPoll) {
+      await this.ingestProposalOnMember(
+        recoveredPoll.proposal,
+        recoveredPoll.link,
+        recoveredPoll.memberServerId,
+      ).catch(() => {});
+    }
+    return exchangeResult;
   }
 
   private async tryReportMemberProposalStatusToHub(params: {
@@ -3667,6 +3819,7 @@ export class FleetService {
       "/api/fleet/ingress/poll-proposals",
       "poll_proposals",
       {},
+      { matchPollProposals: true },
     );
     const parsed = FleetPollProposalsResponseBodySchema.parse(responseBody);
     if (!parsed.proposal) {
@@ -4145,7 +4298,20 @@ export class FleetService {
     let finalStatus: FleetProposalStatus = "succeeded";
     let finalReason: FleetProposalReasonCode = "none";
     try {
-      await executor.lifecycleApp(proposal.slug, "restart", "user");
+      const restartedApp = await executor.lifecycleApp(
+        proposal.slug,
+        "restart",
+        "user",
+      );
+      if (
+        restartedApp &&
+        typeof restartedApp === "object" &&
+        "status" in restartedApp &&
+        (restartedApp as { status?: unknown }).status !== "running"
+      ) {
+        finalStatus = "failed";
+        finalReason = "execution_failed";
+      }
     } catch {
       finalStatus = "failed";
       finalReason = "execution_failed";

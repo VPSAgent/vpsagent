@@ -21,7 +21,9 @@ function makeStats(overrides?: {
   memoryAvailableMb?: number;
   diskTotalMb?: number;
   diskFreeMb?: number;
+  cpuCount?: number;
   cpuUsagePercent?: number;
+  psiMemFullAvg10?: number;
   collectedAt?: string;
 }): RuntimeHostStatsResult {
   const totalMb = overrides?.diskTotalMb ?? 20_000; // 15% floor = 3000 MiB
@@ -31,7 +33,7 @@ function makeStats(overrides?: {
       hostname: "target-vps",
       platform: "linux-x86_64",
       uptimeSeconds: 3600,
-      cpuCount: 2,
+      cpuCount: overrides?.cpuCount ?? 2,
       loadAverage1m: 0.2,
       cpuUsagePercent: overrides?.cpuUsagePercent ?? 15,
       cpuBreakdown: {
@@ -48,6 +50,22 @@ function makeStats(overrides?: {
       swapTotalMb: 1024,
       swapUsedMb: 0,
       swapUsagePercent: 0,
+      ...(overrides?.psiMemFullAvg10 !== undefined
+        ? {
+            pressure: {
+              cpu: null,
+              memory: {
+                someAvg10: overrides.psiMemFullAvg10,
+                someAvg60: overrides.psiMemFullAvg10,
+                someAvg300: overrides.psiMemFullAvg10,
+                fullAvg10: overrides.psiMemFullAvg10,
+                fullAvg60: overrides.psiMemFullAvg10,
+                fullAvg300: overrides.psiMemFullAvg10,
+              },
+              io: null,
+            },
+          }
+        : {}),
       collectedAt: overrides?.collectedAt ?? new Date().toISOString(),
     },
     disk: {
@@ -779,6 +797,278 @@ describe("PR 5: Target-local admission, disk revision retry, heavy-work coordina
       });
       expect(warmed.hold).not.toBeNull();
       gatedAdmission.settleAfterSuccess(warmed.hold!.id);
+
+      // 5. Final live-pressure rejection on a redeploy or reused app directory preserves
+      // existing files, registry metadata, and env vars untouched.
+      let pressureSpike = false;
+      const spikeBridge = createMockBridge({
+        getStats: () =>
+          makeStats({
+            memoryTotalMb: 4096,
+            memoryAvailableMb: 2048,
+            cpuCount: 4,
+            cpuUsagePercent: 10,
+            psiMemFullAvg10: pressureSpike ? 25 : 0,
+          }),
+      }).bridge;
+      const appsRoot = path.join(tmp, "apps");
+      const spikeAdmission = new AdmissionController({
+        store,
+        bridge: spikeBridge,
+        processId: "proc-spike",
+      });
+      spikeAdmission.setEnforced(true);
+      const spikeExec = new AppExecutor({
+        store,
+        bridge: spikeBridge,
+        appsRoot,
+        admissionController: spikeAdmission,
+      });
+
+      // Scenario A: Reused slug with preserved data files (from prior delete with removeFiles=false)
+      const preservedDir = path.join(appsRoot, "reused-app");
+      fs.mkdirSync(path.join(preservedDir, "data"), { recursive: true });
+      fs.writeFileSync(path.join(preservedDir, "data", "important.db"), "keep-me");
+      const holdReuse = await spikeAdmission.acquireAdmission({
+        slug: "reused-app",
+        action: "deploy",
+        additionalCpuMcpu: 500,
+        additionalMemoryMb: 256,
+        diskRequirements: [{ role: "docker", peakGrowthMb: 128 }],
+        requiresHeavyWork: false,
+      });
+      pressureSpike = true;
+      await expect(
+        spikeExec.startDeployApp(
+          {
+            name: "Reused App",
+            slug: "reused-app",
+            sourceType: "image",
+            image: "nginx:alpine",
+            port: 80,
+            cpuLimit: "0.5",
+            memoryLimitMb: 256,
+          },
+          "user",
+          { preAcquiredAdmissionHoldId: holdReuse.hold!.id },
+        ),
+      ).rejects.toMatchObject({ statusCode: 409 });
+      expect(
+        fs.readFileSync(path.join(preservedDir, "data", "important.db"), "utf8"),
+      ).toBe("keep-me");
+
+      // Scenario B: Redeploy of existing app rejected at live pressure recheck keeps old settings & env
+      pressureSpike = false;
+      const existingDir = path.join(appsRoot, "live-app");
+      fs.mkdirSync(existingDir, { recursive: true });
+      fs.writeFileSync(path.join(existingDir, "docker-compose.yml"), "original-compose");
+      store.upsertApp({
+        slug: "live-app",
+        name: "Live App",
+        sourceType: "image",
+        image: "nginx:1.25",
+        gitRepoUrl: null,
+        gitBranch: null,
+        dockerfilePath: "Dockerfile",
+        folderPath: existingDir,
+        internalPort: 8080,
+        domain: null,
+        cpuLimit: "0.5",
+        memoryLimitMb: 256,
+        status: "running",
+      });
+      store.setAppEnvVars("live-app", [
+        { key: "API_MODE", value: "original", isSecret: false },
+      ]);
+      const holdRedeploy = await spikeAdmission.acquireAdmission({
+        slug: "live-app",
+        action: "deploy",
+        additionalCpuMcpu: 500,
+        additionalMemoryMb: 256,
+        diskRequirements: [{ role: "docker", peakGrowthMb: 128 }],
+        requiresHeavyWork: false,
+      });
+      pressureSpike = true;
+      await expect(
+        spikeExec.startDeployApp(
+          {
+            name: "Live App",
+            slug: "live-app",
+            sourceType: "image",
+            image: "nginx:1.27",
+            internalPort: 9090,
+            cpuLimit: "1",
+            memoryLimitMb: 512,
+            env: { API_MODE: "new-unapplied" },
+          },
+          "user",
+          { preAcquiredAdmissionHoldId: holdRedeploy.hold!.id },
+        ),
+      ).rejects.toMatchObject({ statusCode: 409 });
+      expect(store.getApp("live-app")?.image).toBe("nginx:1.25");
+      expect(store.getApp("live-app")?.internalPort).toBe(8080);
+      expect(store.getApp("live-app")?.status).toBe("running");
+      expect(store.getAppEnvMapForRuntime("live-app")).toEqual({ API_MODE: "original" });
+      expect(
+        fs.readFileSync(path.join(existingDir, "docker-compose.yml"), "utf8"),
+      ).toBe("original-compose");
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("releases interrupted app backups, keeps stopped restores uncertain, enforces git builder limits, and starts telemetry on enforcement", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-pr5-review2-"));
+    const store = new RegistryStore(path.join(tmp, "registry.db"), {
+      encryptionSecret: "pr5-review2-secret-32-bytes-minimum",
+    });
+    const tNow = Date.parse("2026-12-14T19:00:00.000Z");
+    try {
+      store.upsertApp({
+        slug: "live-app",
+        name: "Live App",
+        sourceType: "image",
+        image: "nginx:1.25",
+        gitRepoUrl: null,
+        gitBranch: null,
+        dockerfilePath: "Dockerfile",
+        domain: null,
+        folderPath: path.join(tmp, "apps", "live-app"),
+        internalPort: 8080,
+        probeHttp: true,
+        probePath: "/",
+        cpuLimit: "0.5",
+        memoryLimitMb: 256,
+        companions: [],
+        status: "running",
+      });
+      store.createDeployment({
+        slug: "live-app",
+        action: "deploy_app",
+        actor: "user",
+        sourceType: "image",
+      });
+
+      // 1. Interrupted app backup on a running app with prior deployment history
+      //    must be released on startup reconciliation (never stuck uncertain),
+      //    while an interrupted restore must stay uncertain even when the container is stopped.
+      const backupRestoreBridge = createMockBridge({
+        getStats: () => makeStats({ collectedAt: new Date(tNow).toISOString() }),
+        getStatuses: async () => ({ "live-app": "running", "restoring-app": "stopped" }),
+      });
+      const deadProcController = new AdmissionController({
+        store,
+        bridge: backupRestoreBridge.bridge,
+        processId: "proc_dead_backup_restore",
+        nowFn: () => tNow,
+      });
+      deadProcController.setEnforced(true);
+      const backupHold = await deadProcController.acquireAdmission({
+        slug: "live-app",
+        action: "backup",
+        additionalCpuMcpu: 0,
+        additionalMemoryMb: 0,
+        diskRequirements: [{ role: "backup_staging", peakGrowthMb: 128, peakInodes: 50 }],
+        requiresHeavyWork: true,
+      });
+      await deadProcController.dispatchHoldWithPressureRecheck(backupHold.hold!.id, null);
+
+      const liveProcController = new AdmissionController({
+        store,
+        bridge: backupRestoreBridge.bridge,
+        processId: "proc_live_reconciler",
+        nowFn: () => tNow,
+      });
+      const backupReconcile = await liveProcController.reconcileOnStartup();
+      expect(backupReconcile.releasedDispatched).toBeGreaterThanOrEqual(1);
+      expect(store.admission.getHold(backupHold.hold!.id)?.status).toBe("released");
+
+      // Now test restore hold when container is stopped -> MUST remain uncertain!
+      const restoreHold = await deadProcController.acquireAdmission({
+        slug: "restoring-app",
+        action: "restore",
+        additionalCpuMcpu: 0,
+        additionalMemoryMb: 0,
+        diskRequirements: [{ role: "app_data", peakGrowthMb: 128, peakInodes: 50 }],
+        requiresHeavyWork: true,
+      });
+      await deadProcController.dispatchHoldWithPressureRecheck(restoreHold.hold!.id, null);
+      const restoreReconcile = await liveProcController.reconcileOnStartup();
+      expect(restoreReconcile.markedUncertain).toBeGreaterThanOrEqual(1);
+      expect(store.admission.getHold(restoreHold.hold!.id)?.status).toBe("uncertain");
+      store.admission.releaseHold(
+        restoreHold.hold!.id,
+        "Manual cleanup after test verification",
+        new Date(tNow).toISOString(),
+      );
+
+      // 2. Git build admission respects bridge buildResourceLimitsSupported capability:
+      //    blocks with git_build_unbounded when false/absent, allows when true.
+      let buildLimitsSupported = false;
+      const gitCapBridge = createMockBridge({
+        getStats: () => ({
+          ...makeStats({ collectedAt: new Date(tNow).toISOString() }),
+          buildResourceLimitsSupported: buildLimitsSupported,
+        }),
+      });
+      const gitCapController = new AdmissionController({
+        store,
+        bridge: gitCapBridge.bridge,
+        processId: "proc_git_cap",
+        nowFn: () => tNow,
+      });
+      await expect(
+        gitCapController.acquireAdmission({
+          slug: "git-app",
+          action: "deploy",
+          sourceType: "git",
+          additionalCpuMcpu: 500,
+          additionalMemoryMb: 256,
+          diskRequirements: [{ role: "docker", peakGrowthMb: 256, peakInodes: 500 }],
+          requiresHeavyWork: true,
+        }),
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        reasonCodes: expect.arrayContaining(["git_build_unbounded"]),
+      });
+      buildLimitsSupported = true;
+      const boundedGitHold = await gitCapController.acquireAdmission({
+        slug: "git-app",
+        action: "deploy",
+        sourceType: "git",
+        additionalCpuMcpu: 500,
+        additionalMemoryMb: 256,
+        diskRequirements: [{ role: "docker", peakGrowthMb: 256, peakInodes: 500 }],
+        requiresHeavyWork: true,
+      });
+      expect(boundedGitHold.hold?.status).toBe("held");
+      store.admission.releaseHold(
+        boundedGitHold.hold!.id,
+        "Cleanup after git cap test",
+        new Date(tNow).toISOString(),
+      );
+
+      // 3. Enabling admission starts an attached TelemetryCollector even if it was not started yet.
+      const telemetryBridge = createMockBridge({
+        getStats: () => makeStats({ collectedAt: new Date(tNow).toISOString() }),
+      });
+      const idleTelemetry = new TelemetryCollector({
+        store,
+        bridge: telemetryBridge.bridge,
+        pollIntervalMs: 60_000,
+      });
+      expect(idleTelemetry.isRunning()).toBe(false);
+      const telemetryAdmission = new AdmissionController({
+        store,
+        bridge: telemetryBridge.bridge,
+        telemetryCollector: idleTelemetry,
+        processId: "proc_telemetry_start",
+        nowFn: () => tNow,
+      });
+      telemetryAdmission.setEnforced(true);
+      expect(idleTelemetry.isRunning()).toBe(true);
+      idleTelemetry.stop();
     } finally {
       store.close();
       fs.rmSync(tmp, { recursive: true, force: true });
