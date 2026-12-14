@@ -29,6 +29,7 @@ import {
   computePreviewExpiryIso,
   computeUpdateDeltaRequirements,
   extractBuildTimePublicEnvVars,
+  formatEnvFile,
   generateApartmentBlueprint,
   getAppTemplate,
   isBuildTimePublicEnvKey,
@@ -1419,10 +1420,11 @@ export class AppExecutor {
               fs.rmSync(composePath, { force: true });
             }
             if (envExistedBefore && prevStoredEnv.length > 0) {
-              const restoredEnvContent =
-                prevStoredEnv
-                  .map((entry) => `${entry.key}=${entry.value}`)
-                  .join("\n") + "\n";
+              const restoredEnvContent = formatEnvFile(
+                Object.fromEntries(
+                  prevStoredEnv.map((entry) => [entry.key, entry.value]),
+                ),
+              );
               fs.writeFileSync(envPath, restoredEnvContent, {
                 encoding: "utf8",
                 mode: 0o600,
@@ -1950,7 +1952,7 @@ export class AppExecutor {
             admissionHoldId,
             deployment.id,
             {
-              committedInRegistry: true,
+              committedInRegistry: false,
             },
           );
         } catch (dispatchErr) {

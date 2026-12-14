@@ -6043,12 +6043,10 @@ class RuntimeService:
                     try:
                         with open(real_dockerfile, "r", encoding="utf-8", errors="replace") as df_check:
                             df_text = df_check.read(262_144)
-                        if re.search(r"(?im)^\s*RUN\s+.*--mount=", df_text) or re.search(
-                            r"(?im)^\s*#\s*syntax\s*=", df_text
-                        ):
+                        if re.search(r"(?im)^\s*RUN\s+--mount=", df_text):
                             raise BridgeRequestError(
                                 400,
-                                "This repository's Dockerfile uses BuildKit-only instructions (such as RUN --mount or # syntax=), which cannot run under classic bounded builds while overload protection is enabled. Remove the BuildKit-only directive or temporarily disable overload protection to build with BuildKit.",
+                                "This repository's Dockerfile uses BuildKit-only RUN --mount instructions, which cannot run under classic bounded builds while overload protection is enabled. Remove the BuildKit-only RUN --mount flag or temporarily disable overload protection to build with BuildKit.",
                             )
                     except BridgeRequestError:
                         raise
