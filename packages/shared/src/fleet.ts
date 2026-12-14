@@ -173,7 +173,7 @@ export const FleetMemberReportPayloadSchema = z
     counts: FleetMemberReportCountsSchema,
     cpu: z
       .object({
-        cores: z.number().int().min(1).max(256),
+        cores: z.number().int().min(1).max(4096),
         committedMcpu: z.number().int().nonnegative(),
         pendingMcpu: z.number().int().nonnegative().default(0),
         avgUtilization1mPercent: z.number().min(0).max(100).nullable(),
@@ -776,6 +776,11 @@ export interface FleetKeyRingData {
     publicKeyB64: string;
     privateKeyB64: string;
   } | null;
+  pendingMember?: {
+    serverId: string;
+    publicKeyB64: string;
+    privateKeyB64: string;
+  } | null;
 }
 
 const FleetKeyRingSchema = z.object({
@@ -795,29 +800,63 @@ const FleetKeyRingSchema = z.object({
     })
     .nullable()
     .optional(),
+  pendingMember: z
+    .object({
+      serverId: FleetServerIdSchema,
+      publicKeyB64: z.string().min(40),
+      privateKeyB64: z.string().min(40),
+    })
+    .nullable()
+    .optional(),
 });
 
 export class FleetKeyFileStore {
   private readonly filePath: string | null;
   private readonly encKey: Buffer;
+  private readonly fallbackEncKeys: Buffer[];
   private memoryRing: FleetKeyRingData = {};
 
   constructor(options: {
     filePath: string | null;
     encryptionSecret: string;
+    fallbackEncryptionSecrets?: readonly string[];
   }) {
     if (!options.encryptionSecret || options.encryptionSecret.trim().length < 16) {
       throw new Error("FleetKeyFileStore requires an encryption secret (>= 16 chars).");
     }
     this.filePath = options.filePath;
-    this.encKey = crypto
-      .createHash("sha256")
-      .update(`vpsagent-fleet-keyfile-v1\0${options.encryptionSecret}`, "utf8")
-      .digest();
+    const derive = (secret: string) =>
+      crypto
+        .createHash("sha256")
+        .update(`vpsagent-fleet-keyfile-v1\0${secret}`, "utf8")
+        .digest();
+    this.encKey = derive(options.encryptionSecret);
+    this.fallbackEncKeys = (options.fallbackEncryptionSecrets ?? [])
+      .filter(
+        (s) =>
+          typeof s === "string" &&
+          s.trim().length >= 16 &&
+          s !== options.encryptionSecret,
+      )
+      .map(derive);
   }
 
   getPath(): string | null {
     return this.filePath;
+  }
+
+  private decryptWithKey(
+    key: Buffer,
+    iv: Buffer,
+    tag: Buffer,
+    ciphertext: Buffer,
+  ): string {
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([
+      decipher.update(ciphertext),
+      decipher.final(),
+    ]).toString("utf8");
   }
 
   read(): FleetKeyRingData {
@@ -836,39 +875,59 @@ export class FleetKeyFileStore {
     const iv = Buffer.from(parts[1]!, "base64");
     const tag = Buffer.from(parts[2]!, "base64");
     const ciphertext = Buffer.from(parts[3]!, "base64");
-    const decipher = crypto.createDecipheriv("aes-256-gcm", this.encKey, iv);
-    decipher.setAuthTag(tag);
-    const plaintext = Buffer.concat([
-      decipher.update(ciphertext),
-      decipher.final(),
-    ]).toString("utf8");
+
+    let plaintext: string | null = null;
+    let migratedFromFallback = false;
+    try {
+      plaintext = this.decryptWithKey(this.encKey, iv, tag, ciphertext);
+    } catch (primaryErr) {
+      for (const fallbackKey of this.fallbackEncKeys) {
+        try {
+          plaintext = this.decryptWithKey(fallbackKey, iv, tag, ciphertext);
+          migratedFromFallback = true;
+          break;
+        } catch {
+          // try next fallback key
+        }
+      }
+      if (plaintext === null) {
+        throw primaryErr;
+      }
+    }
+
     const parsed = FleetKeyRingSchema.parse(JSON.parse(plaintext));
-    return {
+    const result: FleetKeyRingData = {
       hub: parsed.hub ?? null,
       member: parsed.member ?? null,
+      pendingMember: parsed.pendingMember ?? null,
     };
+    if (migratedFromFallback) {
+      // Seamlessly re-encrypt legacy session-secret keyfile with stable data-encryption key
+      try {
+        this.write(result);
+      } catch {
+        // Non-fatal: still return decrypted ring
+      }
+    }
+    return result;
   }
 
   write(data: FleetKeyRingData): void {
     const validated = FleetKeyRingSchema.parse(data);
+    const normalized: FleetKeyRingData = {
+      hub: validated.hub ?? null,
+      member: validated.member ?? null,
+      pendingMember: validated.pendingMember ?? null,
+    };
     if (this.filePath === null) {
-      this.memoryRing = structuredClone({
-        hub: validated.hub ?? null,
-        member: validated.member ?? null,
-      });
+      this.memoryRing = structuredClone(normalized);
       return;
     }
     const dir = path.dirname(path.resolve(this.filePath));
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv("aes-256-gcm", this.encKey, iv);
-    const plaintext = Buffer.from(
-      JSON.stringify({
-        hub: validated.hub ?? null,
-        member: validated.member ?? null,
-      }),
-      "utf8",
-    );
+    const plaintext = Buffer.from(JSON.stringify(normalized), "utf8");
     const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
     const tag = cipher.getAuthTag();
     const encoded = `fk1:${iv.toString("base64")}:${tag.toString("base64")}:${encrypted.toString("base64")}\n`;
@@ -881,7 +940,7 @@ export class FleetKeyFileStore {
 
   clearMemberKey(): void {
     const current = this.read();
-    this.write({ ...current, member: null });
+    this.write({ ...current, member: null, pendingMember: null });
   }
 
   clearHubKey(): void {
@@ -956,6 +1015,8 @@ export interface EffectiveFleetGrants {
   appTargetsByServer: Map<string, Set<string>>;
   grantIdsByServerRead: Map<string, string[]>;
   grantIdsByAppServer: Map<string, string[]>;
+  /** Keyed by `${serverId}\0${slug}` for exact per-app usage tracking. */
+  grantIdsByAppTarget: Map<string, string[]>;
 }
 
 /**
@@ -971,6 +1032,7 @@ export function evaluateEffectiveFleetGrants(
   const appTargetsByServer = new Map<string, Set<string>>();
   const grantIdsByServerRead = new Map<string, string[]>();
   const grantIdsByAppServer = new Map<string, string[]>();
+  const grantIdsByAppTarget = new Map<string, string[]>();
 
   for (const grant of grants) {
     if (grant.revokedAt !== null) continue;
@@ -997,6 +1059,10 @@ export function evaluateEffectiveFleetGrants(
       const list = grantIdsByAppServer.get(target.serverId) ?? [];
       if (!list.includes(grant.id)) list.push(grant.id);
       grantIdsByAppServer.set(target.serverId, list);
+      const targetKey = `${target.serverId}\0${target.slug}`;
+      const targetList = grantIdsByAppTarget.get(targetKey) ?? [];
+      if (!targetList.includes(grant.id)) targetList.push(grant.id);
+      grantIdsByAppTarget.set(targetKey, targetList);
       contributed = true;
     }
 
@@ -1013,6 +1079,7 @@ export function evaluateEffectiveFleetGrants(
     appTargetsByServer,
     grantIdsByServerRead,
     grantIdsByAppServer,
+    grantIdsByAppTarget,
   };
 }
 

@@ -109,6 +109,7 @@ function startServerFromEnv(): void {
     appsRoot,
     hostAppsRoot,
     sessionSecret,
+    fleetKeyEncryptionSecret: encryptionSecret,
     fleetKeyFilePath:
       dbPath !== ":memory:"
         ? path.join(path.dirname(dbPath), FLEET_LINK_KEY_FILENAME)
@@ -123,6 +124,7 @@ function startServerFromEnv(): void {
   executor.restartRecovery.resume();
   void admissionController.reconcileOnStartup().catch(() => {});
   fleetService.markHubRestartStale();
+  fleetService.reconcileMemberProposalsOnStartup();
   if (store.fleet.getMemberLink()?.status === "active") {
     fleetService.startMemberReporter();
   }

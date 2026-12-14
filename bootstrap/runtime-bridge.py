@@ -3817,6 +3817,34 @@ def _resolve_existing_ancestor(target_path: str) -> str:
     return "/"
 
 
+def _resolve_verified_docker_root() -> Optional[str]:
+    """Resolves the verified Docker storage root without falling back to an ancestor mount.
+
+    Returns None when the Docker root cannot be verified so admission reports missing
+    coverage instead of measuring free space on the wrong filesystem.
+    """
+    override = os.environ.get("VPSAGENT_DOCKER_ROOT", "").strip()
+    if override:
+        resolved = os.path.abspath(override)
+        return resolved if os.path.isdir(resolved) else None
+
+    daemon_cfg = "/etc/docker/daemon.json"
+    if os.path.isfile(daemon_cfg):
+        try:
+            with open(daemon_cfg, "r", encoding="utf-8") as fh:
+                parsed = json.load(fh)
+            if isinstance(parsed, dict):
+                custom = parsed.get("data-root") or parsed.get("graph")
+                if isinstance(custom, str) and custom.strip():
+                    resolved = os.path.abspath(custom.strip())
+                    return resolved if os.path.isdir(resolved) else None
+        except (OSError, ValueError):
+            return None
+
+    default_root = "/var/lib/docker"
+    return default_root if os.path.isdir(default_root) else None
+
+
 def collect_host_filesystems(role_paths: dict[str, str]) -> list[dict[str, Any]]:
     """Groups affected host paths by underlying filesystem (st_dev) using stdlib statvfs.
 
@@ -5204,15 +5232,15 @@ class RuntimeService:
     def host_stats(self) -> dict[str, Any]:
         stats = self._telemetry_collector.collect("/")
         tmp_dir = tempfile.gettempdir()
-        docker_root = os.environ.get("VPSAGENT_DOCKER_ROOT", "/var/lib/docker")
-        stats["filesystems"] = collect_host_filesystems(
-            {
-                "docker": docker_root,
-                "app_data": self.apps_root,
-                "tmp": tmp_dir,
-                "backup_staging": tmp_dir,
-            }
-        )
+        role_paths: dict[str, str] = {
+            "app_data": self.apps_root,
+            "tmp": tmp_dir,
+            "backup_staging": tmp_dir,
+        }
+        docker_root = _resolve_verified_docker_root()
+        if docker_root is not None:
+            role_paths["docker"] = docker_root
+        stats["filesystems"] = collect_host_filesystems(role_paths)
         return stats
 
     def _list_managed_slugs(self) -> set[str]:
@@ -7122,6 +7150,7 @@ class RuntimeService:
                             "previous_public_key = NULL, previous_key_expires_at = NULL"
                         )
                     dst_conn.commit()
+                    dst_conn.execute("VACUUM")
                     registry_included = True
                 finally:
                     if dst_conn is not None:

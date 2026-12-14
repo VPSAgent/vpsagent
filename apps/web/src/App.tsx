@@ -1059,7 +1059,7 @@ export function App() {
             </div>
 
             <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
-              {tab !== "monitor" && (
+              {tab !== "monitor" && tab !== "servers" && (
                 <button
                   type="button"
                   onClick={handleHeaderRefresh}

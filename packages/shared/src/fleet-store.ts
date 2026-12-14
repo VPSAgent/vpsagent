@@ -73,6 +73,19 @@ export interface FleetMemberRecord {
   updatedAt: string;
 }
 
+export interface FleetPendingMemberExchange {
+  seq: number;
+  pairingGeneration: number;
+  hubServerId: string;
+  operation: string;
+  path: string;
+  bootNonce: string;
+  prevAckHash: string;
+  bodyDigest: string;
+  body: unknown;
+  createdAtMs: number;
+}
+
 export interface FleetMemberLinkRecord {
   hubServerId: string;
   hubOrigin: string;
@@ -85,6 +98,7 @@ export interface FleetMemberLinkRecord {
   hubNonce: string | null;
   lastSeq: number;
   nextAckToken: string | null;
+  pendingExchange?: FleetPendingMemberExchange | null;
   allowPrivateEndpoint: boolean;
   createdAt: string;
   updatedAt: string;
@@ -164,6 +178,7 @@ export class FleetStore {
         hub_nonce TEXT,
         last_seq INTEGER NOT NULL DEFAULT 0,
         next_ack_token TEXT,
+        pending_exchange_json TEXT,
         allow_private_endpoint INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -245,6 +260,15 @@ export class FleetStore {
         cooldown_until_ms INTEGER NOT NULL DEFAULT 0
       );
     `);
+    // Additive column migration for existing databases
+    const linkCols = this.db
+      .prepare("PRAGMA table_info(fleet_member_link)")
+      .all() as Array<{ name: string }>;
+    if (!linkCols.some((c) => c.name === "pending_exchange_json")) {
+      this.db.exec(
+        "ALTER TABLE fleet_member_link ADD COLUMN pending_exchange_json TEXT;",
+      );
+    }
   }
 
   private stmt(sql: string): StatementSync {
@@ -467,7 +491,8 @@ export class FleetStore {
       }
 
       const existing = this.getMember(invite.memberServerId);
-      if (!existing && this.countNonRevokedMembers() >= maxMembers) {
+      const addsNonRevokedMember = !existing || existing.status === "revoked";
+      if (addsNonRevokedMember && this.countNonRevokedMembers() >= maxMembers) {
         throw new Error(`Fleet member limit reached (${maxMembers}).`);
       }
 
@@ -529,6 +554,11 @@ export class FleetStore {
     });
   }
 
+  /**
+   * Returns the genesis ack token for an activated pairing invite so a lost activation
+   * reply can be retried cleanly until the member's first authenticated exchange
+   * (`last_seq >= 1`) advances the chain and clears the genesis token.
+   */
   claimInviteGenesisToken(inviteId: string, memberServerId: string): string | null {
     return this.runInImmediateTransaction(() => {
       const invite = this.getInvite(inviteId);
@@ -540,13 +570,21 @@ export class FleetStore {
       ) {
         return null;
       }
-      const token = invite.genesisAckToken;
-      // Clear genesis token once delivered to the member
-      this.stmt(
-        "UPDATE fleet_invites SET genesis_ack_token = NULL WHERE id = ?",
-      ).run(inviteId);
-      return token;
+      const member = this.getMember(memberServerId);
+      if (!member || member.status === "revoked" || member.lastSeq > 0) {
+        this.stmt(
+          "UPDATE fleet_invites SET genesis_ack_token = NULL WHERE id = ?",
+        ).run(inviteId);
+        return null;
+      }
+      return invite.genesisAckToken;
     });
+  }
+
+  private clearMemberGenesisTokensLocked(memberServerId: string): void {
+    this.stmt(
+      "UPDATE fleet_invites SET genesis_ack_token = NULL WHERE member_server_id = ? AND genesis_ack_token IS NOT NULL",
+    ).run(memberServerId);
   }
 
   // --- Hub Members (bounded latest-row cache) ---
@@ -751,6 +789,7 @@ export class FleetStore {
         params.nowIso,
         params.serverId,
       );
+      this.clearMemberGenesisTokensLocked(params.serverId);
       return this.getMember(params.serverId)!;
     });
   }
@@ -788,6 +827,7 @@ export class FleetStore {
         params.nowIso,
         params.serverId,
       );
+      this.clearMemberGenesisTokensLocked(params.serverId);
       return this.getMember(params.serverId)!;
     });
   }
@@ -844,6 +884,16 @@ export class FleetStore {
   // --- Member-side Link State (singleton: at most 1 hub per member) ---
 
   private mapMemberLink(row: Record<string, unknown>): FleetMemberLinkRecord {
+    let pendingExchange: FleetPendingMemberExchange | null = null;
+    if (row.pending_exchange_json) {
+      try {
+        pendingExchange = JSON.parse(
+          String(row.pending_exchange_json),
+        ) as FleetPendingMemberExchange;
+      } catch {
+        pendingExchange = null;
+      }
+    }
     return {
       hubServerId: String(row.hub_server_id),
       hubOrigin: String(row.hub_origin),
@@ -857,6 +907,7 @@ export class FleetStore {
       lastSeq: Number(row.last_seq),
       nextAckToken:
         row.next_ack_token === null ? null : String(row.next_ack_token),
+      pendingExchange,
       allowPrivateEndpoint: Number(row.allow_private_endpoint) === 1,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
@@ -875,8 +926,8 @@ export class FleetStore {
       `INSERT INTO fleet_member_link (
         id, hub_server_id, hub_origin, hub_public_key, pairing_generation,
         status, invite_id, sas_code, member_nonce, hub_nonce, last_seq,
-        next_ack_token, allow_private_endpoint, created_at, updated_at
-      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        next_ack_token, pending_exchange_json, allow_private_endpoint, created_at, updated_at
+      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         hub_server_id = excluded.hub_server_id,
         hub_origin = excluded.hub_origin,
@@ -889,6 +940,7 @@ export class FleetStore {
         hub_nonce = excluded.hub_nonce,
         last_seq = excluded.last_seq,
         next_ack_token = excluded.next_ack_token,
+        pending_exchange_json = excluded.pending_exchange_json,
         allow_private_endpoint = excluded.allow_private_endpoint,
         updated_at = excluded.updated_at`,
     ).run(
@@ -903,6 +955,7 @@ export class FleetStore {
       link.hubNonce,
       link.lastSeq,
       link.nextAckToken,
+      link.pendingExchange ? JSON.stringify(link.pendingExchange) : null,
       link.allowPrivateEndpoint ? 1 : 0,
       link.createdAt,
       link.updatedAt,
@@ -910,19 +963,55 @@ export class FleetStore {
     return this.getMemberLink()!;
   }
 
+  setPendingMemberExchange(
+    pending: FleetPendingMemberExchange | null,
+    fence?: { expectedHubServerId: string; expectedPairingGeneration: number },
+    nowIso = new Date().toISOString(),
+  ): boolean {
+    if (fence) {
+      const res = this.stmt(
+        `UPDATE fleet_member_link
+         SET pending_exchange_json = ?, updated_at = ?
+         WHERE id = 1 AND hub_server_id = ? AND pairing_generation = ?`,
+      ).run(
+        pending ? JSON.stringify(pending) : null,
+        nowIso,
+        fence.expectedHubServerId,
+        fence.expectedPairingGeneration,
+      );
+      return Number(res.changes) === 1;
+    }
+    const res = this.stmt(
+      `UPDATE fleet_member_link
+       SET pending_exchange_json = ?, updated_at = ?
+       WHERE id = 1`,
+    ).run(pending ? JSON.stringify(pending) : null, nowIso);
+    return Number(res.changes) === 1;
+  }
+
   updateMemberLinkStatus(
     status: FleetMemberLinkStatus,
     nowIso = new Date().toISOString(),
+    fence?: { expectedHubServerId: string; expectedPairingGeneration: number },
   ): FleetMemberLinkRecord | null {
     const current = this.getMemberLink();
     if (!current) return null;
+    if (
+      fence &&
+      (current.hubServerId !== fence.expectedHubServerId ||
+        current.pairingGeneration !== fence.expectedPairingGeneration)
+    ) {
+      // Stale response from an older pairing — never overwrite replacement link
+      return current;
+    }
     this.stmt(
       `UPDATE fleet_member_link
        SET status = ?,
            next_ack_token = CASE WHEN ? IN ('revoked', 'repair_required') THEN NULL ELSE next_ack_token END,
+           pending_exchange_json = CASE WHEN ? IN ('revoked', 'repair_required') THEN NULL ELSE pending_exchange_json END,
            updated_at = ?
        WHERE id = 1`,
-    ).run(status, status, nowIso);
+    ).run(status, status, status, nowIso);
     return this.getMemberLink();
   }
 
@@ -930,16 +1019,33 @@ export class FleetStore {
     seq: number;
     nextAckToken: string;
     pairingGeneration?: number;
+    expectedHubServerId?: string;
+    expectedPairingGeneration?: number;
     nowIso?: string;
   }): FleetMemberLinkRecord {
     const nowIso = params.nowIso ?? new Date().toISOString();
     const current = this.getMemberLink();
     if (!current) throw new Error("No member link configured.");
+    if (
+      params.expectedHubServerId !== undefined &&
+      current.hubServerId !== params.expectedHubServerId
+    ) {
+      throw new Error("Member link hub changed before acknowledgement committed.");
+    }
+    if (
+      params.expectedPairingGeneration !== undefined &&
+      current.pairingGeneration !== params.expectedPairingGeneration
+    ) {
+      throw new Error(
+        "Member link pairing generation changed before acknowledgement committed.",
+      );
+    }
     this.stmt(
       `UPDATE fleet_member_link
        SET last_seq = ?,
            next_ack_token = ?,
            pairing_generation = ?,
+           pending_exchange_json = NULL,
            updated_at = ?
        WHERE id = 1`,
     ).run(
@@ -1275,10 +1381,11 @@ export class FleetStore {
     operationId: string,
     nowIso = new Date().toISOString(),
   ): FleetHubProposalRecord | null {
+    // Record confirmation issuance timestamp without equating confirmation with
+    // verified execution start (member reports running/succeeded/failed once claimed).
     this.stmt(
       `UPDATE fleet_hub_proposals
        SET confirmed_at = ?,
-           status = CASE WHEN status IN ('requested', 'awaiting_approval') THEN 'running' ELSE status END,
            updated_at = ?
        WHERE operation_id = ?`,
     ).run(nowIso, nowIso, operationId);
@@ -1312,7 +1419,7 @@ export class FleetStore {
            reason_code = 'hub_contact_lost',
            updated_at = ?
        WHERE server_id = ?
-         AND status = 'running'`,
+         AND (status = 'running' OR (status = 'awaiting_approval' AND confirmed_at IS NOT NULL))`,
     ).run(nowIso, serverId);
     return Number(res.changes);
   }
@@ -1716,6 +1823,27 @@ export class FleetStore {
         };
       }
 
+      // Check expiry BEFORE recording rejection or applying cooldown
+      if (Date.parse(current.expiresAt) <= params.nowMs) {
+        this.stmt(
+          `UPDATE fleet_member_proposals
+           SET status = 'expired',
+               reason_code = 'expired',
+               status_synced_to_hub = 0,
+               updated_at = ?
+           WHERE pairing_generation = ? AND operation_id = ? AND status = 'awaiting_approval'`,
+        ).run(nowIso, params.pairingGeneration, params.operationId);
+        const rate = this.getMemberProposalRateState();
+        return {
+          proposal: this.getMemberProposal(
+            params.pairingGeneration,
+            params.operationId,
+          ),
+          consecutiveRejections: rate.consecutiveRejections,
+          cooldownUntilMs: rate.cooldownUntilMs,
+        };
+      }
+
       this.stmt(
         `UPDATE fleet_member_proposals
          SET status = 'rejected',
@@ -1787,5 +1915,37 @@ export class FleetStore {
        SET status_synced_to_hub = 1
        WHERE pairing_generation = ? AND operation_id = ? AND updated_at = ?`,
     ).run(pairingGeneration, operationId, expectedUpdatedAt);
+  }
+
+  /**
+   * Startup recovery for member proposals that were atomically claimed (`running`)
+   * before an unclean process restart. Preserves `claimed_for_execution = 1` so the
+   * restart can never replay, transitions status to `unknown` so the per-app open
+   * queue slot is released, and marks `status_synced_to_hub = 0` so the hub is updated.
+   */
+  reconcileInterruptedMemberProposalsOnStartup(
+    nowIso = new Date().toISOString(),
+  ): FleetMemberProposalRecord[] {
+    return this.runInImmediateTransaction(() => {
+      const running = this.stmt(
+        `SELECT * FROM fleet_member_proposals WHERE status = 'running'`,
+      ).all() as Array<Record<string, unknown>>;
+      const updated: FleetMemberProposalRecord[] = [];
+      for (const row of running) {
+        const gen = Number(row.pairing_generation);
+        const opId = String(row.operation_id);
+        this.stmt(
+          `UPDATE fleet_member_proposals
+           SET status = 'unknown',
+               reason_code = 'execution_failed',
+               status_synced_to_hub = 0,
+               updated_at = ?
+           WHERE pairing_generation = ? AND operation_id = ? AND status = 'running'`,
+        ).run(nowIso, gen, opId);
+        const next = this.getMemberProposal(gen, opId);
+        if (next) updated.push(next);
+      }
+      return updated;
+    });
   }
 }

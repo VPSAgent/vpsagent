@@ -535,8 +535,8 @@ describe("filesystem grouping, inodes, conflicting mounts, and ranking determini
     expect(sharedEval.verdict).toBe("excluded");
     expect(sharedEval.reasons.find((r) => r.code === "disk_insufficient")?.shortfall).toEqual({
       unit: "MiB",
-      needed: 4096,
-      available: 3072,
+      needed: 7096,
+      available: 6072,
       deficit: 1024,
     });
 
@@ -712,5 +712,51 @@ describe("filesystem grouping, inodes, conflicting mounts, and ranking determini
         diskRequirements: DEFAULT_DISK_REQS,
       }),
     ).toThrow(/Duplicate serverId/);
+  });
+
+  it("handles decimal CPU precision, t3-code git defaults, git heavy-work forcing, and >256-core servers", () => {
+    // Decimal CPU conversion: 0.29 stays exact 290; numeric 0.5000001 rounds UP to 501 (never underestimates)
+    expect(parseCpuLimitToMcpu(0.29)).toBe(290);
+    expect(parseCpuLimitToMcpu(0.5000001)).toBe(501);
+    expect(() => parseCpuLimitToMcpu("0.5000001")).toThrow(/Invalid CPU limit/i);
+
+    // t3-code resolves to sourceType "git" when omitted and forces requiresHeavyWork = true
+    const t3Resolved = resolveWorkloadRequirements({ template: "t3-code" });
+    expect(t3Resolved.sourceType).toBe("git");
+    expect(t3Resolved.requiresHeavyWork).toBe(true);
+    expect(t3Resolved.gitBuildBounded).toBe(false);
+
+    // Explicit sourceType: "image" with t3-code is rejected
+    expect(() =>
+      resolveWorkloadRequirements({ template: "t3-code", sourceType: "image" }),
+    ).toThrow(/cannot use sourceType "image"/i);
+
+    // Any git workload forces requiresHeavyWork = true even when omitted
+    const gitResolved = resolveWorkloadRequirements({
+      sourceType: "git",
+      gitBuildBounded: true,
+    });
+    expect(gitResolved.requiresHeavyWork).toBe(true);
+
+    // High-core servers (>256 cores) validate and evaluate cleanly
+    const bigServer = makeServer({
+      serverId: "srv-288c",
+      cpu: {
+        cores: 288,
+        committedMcpu: 4_000,
+        pendingMcpu: 0,
+        avgUtilization1mPercent: 5,
+      },
+      memory: {
+        totalMb: 131_072,
+        availableMb: 120_000,
+        committedMb: 4_096,
+        pendingMb: 0,
+      },
+    });
+    const bigEval = evaluateServerCapacity(bigServer, {
+      diskRequirements: DEFAULT_DISK_REQS,
+    });
+    expect(bigEval.verdict).toBe("fit");
   });
 });

@@ -2,6 +2,7 @@ import {
   type CapacityPolicy,
   DEFAULT_APP_CPU_LIMIT,
   DEFAULT_APP_MEMORY_LIMIT_MB,
+  DEFAULT_CAPACITY_POLICY,
   type RegistryStore,
   type ServerCapacitySnapshot,
   type ServerOperationalState,
@@ -48,6 +49,7 @@ export interface LocalCapacitySummary {
   room: ServerRoomSummary;
   baselineFit: ServerPlacementEvaluation;
   collectedAt: string | null;
+  placementPaused: boolean;
 }
 
 export interface BuildLocalCapacitySummaryOptions {
@@ -66,6 +68,7 @@ function resolveOperationalState(params: {
   selfUpdating: boolean;
   placementPaused: boolean;
   hasLatestStats: boolean;
+  isStale: boolean;
 }): ServerOperationalState {
   if (params.restartPhase === "scheduled" || params.restartPhase === "uncertain") {
     return "rebooting";
@@ -81,6 +84,9 @@ function resolveOperationalState(params: {
   }
   if (!params.hasLatestStats) {
     return "metrics_unavailable";
+  }
+  if (params.isStale) {
+    return "stale";
   }
   return "active";
 }
@@ -147,11 +153,21 @@ export function buildLocalCapacitySummary(
     appsProvisioningOrBuilding > 0;
 
   const latestStats = rawTelemetry.latestStats;
+  const staleAfterSeconds =
+    options.policy?.staleAfterSeconds ??
+    DEFAULT_CAPACITY_POLICY.staleAfterSeconds;
+  const isStale =
+    latestStats !== null &&
+    ((rawTelemetry.sampleAgeSeconds !== null &&
+      rawTelemetry.sampleAgeSeconds >= staleAfterSeconds) ||
+      (rawTelemetry.receivedAgeSeconds !== null &&
+        rawTelemetry.receivedAgeSeconds >= staleAfterSeconds));
   const operationalState = resolveOperationalState({
     restartPhase,
     selfUpdating,
     placementPaused,
     hasLatestStats: latestStats !== null,
+    isStale,
   });
 
   if (!latestStats) {
@@ -188,6 +204,7 @@ export function buildLocalCapacitySummary(
       room: baselineFit.room,
       baselineFit,
       collectedAt: null,
+      placementPaused,
     };
   }
 
@@ -305,5 +322,6 @@ export function buildLocalCapacitySummary(
     room: baselineFit.room,
     baselineFit,
     collectedAt: metrics.collectedAt,
+    placementPaused,
   };
 }

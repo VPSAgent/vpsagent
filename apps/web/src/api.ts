@@ -64,6 +64,7 @@ export interface FleetServerOverviewEntry {
   dashboardOrigin: string | null;
   isLocal: boolean;
   operationalState: FleetOperationalState;
+  placementPaused?: boolean;
   quarantineReason: string | null;
   arch: FleetServerArch;
   lastContactAgeSeconds: number | null;
@@ -197,6 +198,8 @@ export interface FleetGrantView {
   revokedAt: string | null;
   lastUsedAt: string | null;
   status: "active" | "expired" | "revoked";
+  effectiveExpiresAt?: string;
+  parentPassExpired?: boolean;
   tokenName: string | null;
   tokenPrefix: string | null;
   tokenScope: string | null;
@@ -980,21 +983,28 @@ export class ApiHttpError extends Error {
 
 async function apiFetch<T>(
   url: string,
-  init?: RequestInit,
+  init?: RequestInit & { fresh?: boolean },
 ): Promise<T> {
   const method = (init?.method ?? "GET").toUpperCase();
+  const { fresh, ...fetchInit } = init ?? {};
   // Mutating/long-running requests (deploy, update, ...) and calls with a
   // caller-provided abort signal bypass dedup and the default timeout so slow
   // builds/updates never abort prematurely.
-  if (method !== "GET" || init?.signal != null) {
-    return performFetch<T>(url, init);
+  if (method !== "GET" || fetchInit.signal != null) {
+    return performFetch<T>(url, fetchInit);
+  }
+  if (fresh) {
+    return performFetch<T>(url, {
+      ...fetchInit,
+      signal: AbortSignal.timeout(DEFAULT_GET_TIMEOUT_MS),
+    });
   }
   const existing = inFlightGetRequests.get(url);
   if (existing) {
     return existing as Promise<T>;
   }
   const request = performFetch<T>(url, {
-    ...init,
+    ...fetchInit,
     signal: AbortSignal.timeout(DEFAULT_GET_TIMEOUT_MS),
   });
   inFlightGetRequests.set(url, request);
@@ -1616,12 +1626,12 @@ export const api = {
       `/api/audit${query ? `?query=${encodeURIComponent(query)}` : ""}`,
     ),
 
-  listTokens: () =>
+  listTokens: (options?: { fresh?: boolean }) =>
     apiFetch<{
       tokens: McpTokenRecord[];
       hostAdminEnabled?: boolean;
       serverNow?: string;
-    }>("/api/mcp/tokens"),
+    }>("/api/mcp/tokens", options?.fresh ? { cache: "no-store", fresh: true } : undefined),
   createToken: (
     name: string,
     scope: McpTokenScope,
@@ -1666,13 +1676,15 @@ export const api = {
     ),
 
   // Multi-VPS Fleet (PR 4: read-only Servers view, pairing, and placement advisor)
-  getFleetServers: () =>
+  getFleetServers: (options?: { fresh?: boolean }) =>
     apiFetch<FleetServersOverviewResponse>("/api/fleet/servers", {
       cache: "no-store",
+      ...(options?.fresh ? { fresh: true } : {}),
     }),
-  getFleetStatus: () =>
+  getFleetStatus: (options?: { fresh?: boolean }) =>
     apiFetch<FleetStatusOverviewResponse>("/api/fleet/status", {
       cache: "no-store",
+      ...(options?.fresh ? { fresh: true } : {}),
     }),
   recommendFleetPlacement: (payload: FleetRecommendRequest) =>
     apiFetch<FleetRecommendResponse>("/api/fleet/recommend", {
@@ -1786,9 +1798,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify(params),
     }),
-  listFleetGrants: () =>
+  listFleetGrants: (options?: { fresh?: boolean }) =>
     apiFetch<{ grants: FleetGrantView[] }>("/api/fleet/grants", {
       cache: "no-store",
+      ...(options?.fresh ? { fresh: true } : {}),
     }),
   createFleetGrant: (params: {
     tokenId: string;
@@ -1808,9 +1821,10 @@ export const api = {
       `/api/fleet/grants/${encodeURIComponent(grantId)}/revoke`,
       { method: "POST" },
     ),
-  listMemberProposals: () =>
+  listMemberProposals: (options?: { fresh?: boolean }) =>
     apiFetch<FleetMemberProposalsResponse>("/api/fleet/member/proposals", {
       cache: "no-store",
+      ...(options?.fresh ? { fresh: true } : {}),
     }),
   updateMemberProposalPolicy: (params: {
     allowRemoteProposals: boolean;

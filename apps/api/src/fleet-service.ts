@@ -29,6 +29,7 @@ import {
   type FleetMemberReportPayload,
   FleetMemberReportPayloadSchema,
   type FleetOperation,
+  type FleetPendingMemberExchange,
   FleetPairingHelloSchema,
   FleetPollProposalsRequestBodySchema,
   FleetPollProposalsResponseBodySchema,
@@ -271,6 +272,7 @@ export interface FleetServiceOptions {
   telemetryCollector?: TelemetryCollector | undefined;
   restartRecovery?: Pick<RestartRecovery, "status"> | undefined;
   isHeavyWorkActive?: (() => boolean) | undefined;
+  isSelfUpdating?: (() => boolean) | undefined;
   transport?: FleetHttpTransport | undefined;
   lookupFn?: HostLookupFn | undefined;
   nowFn?: (() => number) | undefined;
@@ -292,6 +294,7 @@ export class FleetService {
   private readonly telemetryCollector?: TelemetryCollector | undefined;
   private readonly restartRecovery?: Pick<RestartRecovery, "status"> | undefined;
   private readonly isHeavyWorkActive?: (() => boolean) | undefined;
+  private readonly isSelfUpdating?: (() => boolean) | undefined;
   private readonly transport: FleetHttpTransport;
   private readonly lookupFn?: HostLookupFn | undefined;
   private readonly nowFn: () => number;
@@ -301,11 +304,12 @@ export class FleetService {
   private readonly globalRatePerMin: number;
   private readonly rateLimiter = new SlidingWindowRateLimiter();
 
-  // Member background reporter state
+  // Member background reporter state + single-lane outbound exchange queue
   private reporterTimer: ReturnType<typeof setTimeout> | null = null;
   private reporterStopped = true;
   private reportInFlight = false;
   private consecutiveFailures = 0;
+  private memberExchangeChain: Promise<unknown> = Promise.resolve();
 
   constructor(options: FleetServiceOptions) {
     this.store = options.store;
@@ -313,6 +317,7 @@ export class FleetService {
     this.telemetryCollector = options.telemetryCollector;
     this.restartRecovery = options.restartRecovery;
     this.isHeavyWorkActive = options.isHeavyWorkActive;
+    this.isSelfUpdating = options.isSelfUpdating;
     this.transport = options.transport ?? pinnedHttpsFleetTransport;
     this.lookupFn = options.lookupFn;
     this.nowFn = options.nowFn ?? (() => Date.now());
@@ -321,6 +326,40 @@ export class FleetService {
       options.instanceBootNonce ?? `boot_${generateRandomNonce(18)}`;
     this.perMemberRatePerMin = options.perMemberRatePerMin ?? 10;
     this.globalRatePerMin = options.globalRatePerMin ?? 300;
+  }
+
+  /**
+   * Serializes all outbound member->hub signed exchanges so concurrent reporter
+   * ticks, key rotations, proposal polls, confirmations, and status syncs never
+   * reuse the same `seq` or `prevAckHash` and falsely trigger clone quarantine.
+   */
+  private async withMemberExchangeLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.memberExchangeChain;
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.memberExchangeChain = prev.then(
+      () => next,
+      () => next,
+    );
+    await prev.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * Called on startup so any locally claimed member proposal left in `running`
+   * across a process crash transitions to `unknown` without replaying execution
+   * and frees the per-app queue slot.
+   */
+  reconcileMemberProposalsOnStartup(): number {
+    return this.store.fleet.reconcileInterruptedMemberProposalsOnStartup(
+      new Date(this.nowFn()).toISOString(),
+    ).length;
   }
 
   getInstanceBootNonce(): string {
@@ -979,9 +1018,6 @@ export class FleetService {
     if (!member || (member.status !== "active" && member.status !== "paused")) {
       throw new FleetServiceError(403, "member_inactive", "Member link is not active.");
     }
-    if (envelope.pairingGeneration !== member.pairingGeneration) {
-      throw new FleetServiceError(403, "generation_mismatch", "Pairing generation mismatch.");
-    }
     this.assertFreshEnvelopeTimestamps(envelope, nowMs);
 
     const bodyCheck = FleetRotateKeyBodySchema.safeParse(body);
@@ -989,6 +1025,37 @@ export class FleetService {
       throw new FleetServiceError(400, "invalid_body", "Invalid key rotation body.");
     }
     const rotateBody = bodyCheck.data;
+    if (sha256Base64Url(canonicalJson(rotateBody)) !== envelope.bodyDigest) {
+      throw new FleetServiceError(400, "digest_mismatch", "Body digest mismatch.");
+    }
+
+    // 1-step idempotent retry recovery for a lost key-rotation response:
+    // After committing rotation, `member.pairingGeneration` has incremented by 1 and
+    // the previous key moved to `member.previousPublicKey`. Allow replaying the exact
+    // cached rotation envelope to recover the signed acknowledgement without quarantining.
+    const cache = member.lastAckCache;
+    if (
+      cache &&
+      envelope.pairingGeneration === member.pairingGeneration - 1 &&
+      envelope.seq === cache.seq &&
+      envelope.instanceBootNonce === cache.bootNonce &&
+      envelope.prevAckHash === cache.prevAckHash &&
+      envelope.bodyDigest === cache.bodyDigest &&
+      member.previousPublicKey !== null &&
+      member.previousKeyExpiresAt !== null &&
+      Date.parse(member.previousKeyExpiresAt) > nowMs &&
+      verifyFleetEnvelope(envelope, signature, member.previousPublicKey)
+    ) {
+      return {
+        status: 200,
+        responseJson: cache.signedResponseJson,
+        member,
+      };
+    }
+
+    if (envelope.pairingGeneration !== member.pairingGeneration) {
+      throw new FleetServiceError(403, "generation_mismatch", "Pairing generation mismatch.");
+    }
     if (
       !isValidEd25519PublicKey(rotateBody.newPublicKey) ||
       rotateBody.newPublicKey === member.memberPublicKey
@@ -998,9 +1065,6 @@ export class FleetService {
         "invalid_new_key",
         "New public key must be a distinct, valid Ed25519 key.",
       );
-    }
-    if (sha256Base64Url(canonicalJson(rotateBody)) !== envelope.bodyDigest) {
-      throw new FleetServiceError(400, "digest_mismatch", "Body digest mismatch.");
     }
     // Must be signed by the CURRENT member key (not an old grace key)
     if (!verifyFleetEnvelope(envelope, signature, member.memberPublicKey)) {
@@ -1130,6 +1194,14 @@ export class FleetService {
       allowTailscaleCgnat: true,
       allowApprovedPrivateEndpoint: params.allowApprovedPrivateEndpoint === true,
     });
+    const existingLink = this.store.fleet.getMemberLink();
+    if (existingLink && existingLink.status === "active") {
+      throw new FleetServiceError(
+        409,
+        "already_paired",
+        "This server is already paired with a hub. Disconnect the active link before pairing with a new hub.",
+      );
+    }
     // Always generate a fresh dedicated Ed25519 keypair when pairing a member
     const existingRing = this.keyStore.read();
     const pair = generateFleetKeypair();
@@ -1138,7 +1210,7 @@ export class FleetService {
       publicKeyB64: pair.publicKeyB64,
       privateKeyB64: pair.privateKeyB64,
     };
-    this.keyStore.write({ ...existingRing, member: memberKey });
+    this.keyStore.write({ ...existingRing, member: memberKey, pendingMember: null });
 
     const memberNonce = generateRandomNonce(24);
     const memberProofSignature = signPairingHelloProof(
@@ -1377,6 +1449,7 @@ export class FleetService {
       telemetryCollector: this.telemetryCollector,
       restartRecovery: this.restartRecovery,
       isHeavyWorkActive: this.isHeavyWorkActive,
+      isSelfUpdating: this.isSelfUpdating,
       nowMs,
     });
     const collectedAtMs = local.collectedAt
@@ -1397,18 +1470,28 @@ export class FleetService {
   }
 
   /**
-   * Sends a single signed closed-enum capacity report from this member to its hub
-   * and cryptographically verifies the hub's signed acknowledgement.
+   * Low-level single outbound exchange executed strictly inside `withMemberExchangeLock`.
+   * Persists the exact request metadata in `fleet_member_link.pending_exchange_json` before
+   * sending over the network so any lost HTTP response can be replayed with the exact same
+   * `(seq, bootNonce, prevAckHash, bodyDigest)` and recovered from the hub's 1-step cache
+   * without advancing or forking the acknowledgement chain.
    */
-  async sendMemberReportNow(
-    overridePayload?: FleetMemberReportPayload,
-  ): Promise<FleetMemberLinkRecord> {
-    const { link, memberKey } = this.requireActiveMemberLinkAndKey();
+  private async transmitMemberExchangeOnceLocked(params: {
+    link: FleetMemberLinkRecord;
+    memberKey: { serverId: string; publicKeyB64: string; privateKeyB64: string };
+    pending: FleetPendingMemberExchange;
+    body: unknown;
+    errorCodeOnNon200: string;
+  }): Promise<{
+    signedRes: z.output<typeof FleetSignedResponseSchema>;
+    updatedLink: FleetMemberLinkRecord;
+  }> {
+    const { link, memberKey, pending, body, errorCodeOnNon200 } = params;
     const nowMs = this.nowFn();
-    const body = overridePayload
-      ? FleetMemberReportPayloadSchema.parse(overridePayload)
-      : this.buildOutboundReportPayload();
-    const nextSeq = link.lastSeq + 1;
+    const fence = {
+      expectedHubServerId: link.hubServerId,
+      expectedPairingGeneration: link.pairingGeneration,
+    };
 
     const envelope: FleetEnvelope = {
       v: FLEET_PROTOCOL_VERSION,
@@ -1416,32 +1499,45 @@ export class FleetService {
       memberServerId: memberKey.serverId,
       pairingGeneration: link.pairingGeneration,
       direction: "member_to_hub",
-      operation: "report",
-      seq: nextSeq,
-      instanceBootNonce: this.instanceBootNonce,
-      prevAckHash: sha256Base64Url(link.nextAckToken!),
+      operation: pending.operation as FleetOperation,
+      seq: pending.seq,
+      instanceBootNonce: pending.bootNonce,
+      prevAckHash: pending.prevAckHash,
       issuedAtMs: nowMs,
       expiresAtMs: nowMs + 30_000,
-      bodyDigest: sha256Base64Url(canonicalJson(body)),
+      bodyDigest: pending.bodyDigest,
     };
     const signature = signFleetEnvelope(envelope, memberKey.privateKeyB64);
     const serialized = JSON.stringify({ envelope, signature, body });
     if (Buffer.byteLength(serialized, "utf8") > FLEET_MAX_REPORT_BYTES) {
       throw new FleetServiceError(
         413,
-        "report_too_large",
-        "Outbound member report exceeded 4 KiB budget.",
+        pending.operation === "report" ? "report_too_large" : "payload_too_large",
+        pending.operation === "report"
+          ? "Outbound member report exceeded 4 KiB budget."
+          : "Outbound member message exceeded 4 KiB budget.",
       );
     }
 
+    // Persist exact pending exchange BEFORE transmitting so a lost reply or crash
+    // can safely replay this exact (seq, bootNonce, prevAckHash, bodyDigest).
+    this.store.fleet.setPendingMemberExchange(
+      pending,
+      fence,
+      new Date(nowMs).toISOString(),
+    );
+
     const resp = await this.transport.postJson({
       origin: link.hubOrigin,
-      path: "/api/fleet/ingress/report",
+      path: pending.path,
       body: serialized,
       timeoutMs: DEFAULT_HTTP_TIMEOUT_MS,
       allowPrivateEndpoint: link.allowPrivateEndpoint,
       ...(this.lookupFn ? { lookupFn: this.lookupFn } : {}),
     });
+
+    const afterMs = this.nowFn();
+    const afterIso = new Date(afterMs).toISOString();
 
     if (resp.status === 403 || resp.status === 409) {
       let code = "hub_rejected";
@@ -1452,30 +1548,34 @@ export class FleetService {
         // ignore
       }
       if (code === "link_revoked") {
-        this.store.fleet.updateMemberLinkStatus(
-          "revoked",
-          new Date(nowMs).toISOString(),
-        );
+        this.store.fleet.setPendingMemberExchange(null, fence, afterIso);
+        this.store.fleet.updateMemberLinkStatus("revoked", afterIso, fence);
       } else if (
         code === "member_quarantined" ||
         code === "clone_detected_quarantined"
       ) {
-        this.store.fleet.updateMemberLinkStatus(
-          "repair_required",
-          new Date(nowMs).toISOString(),
-        );
+        this.store.fleet.setPendingMemberExchange(null, fence, afterIso);
+        this.store.fleet.updateMemberLinkStatus("repair_required", afterIso, fence);
+      } else if (pending.operation !== "rotate_key") {
+        // Non-retryable rejection (e.g. invalid_envelope) — do not keep poisoned pending exchange
+        // unless it was a replay/fork error where keeping state helps diagnosis.
+        if (code !== "replay_rejected" && code !== "replay_or_fork") {
+          this.store.fleet.setPendingMemberExchange(null, fence, afterIso);
+        }
       }
       throw new FleetServiceError(
         resp.status,
         code,
-        `Hub rejected report (${code}).`,
+        pending.operation === "report"
+          ? `Hub rejected report (${code}).`
+          : `Hub rejected ${pending.operation} (${code}).`,
       );
     }
 
     if (resp.status !== 200) {
       throw new FleetServiceError(
         resp.status || 502,
-        "report_delivery_failed",
+        errorCodeOnNon200,
         `Hub returned HTTP ${resp.status}.`,
         resp.retryAfterSeconds,
       );
@@ -1483,11 +1583,15 @@ export class FleetService {
 
     const signedRes = FleetSignedResponseSchema.parse(JSON.parse(resp.bodyText));
     if (
-      !verifyFleetResponse(signedRes.response, signedRes.signature, link.hubPublicKey) ||
+      !verifyFleetResponse(
+        signedRes.response,
+        signedRes.signature,
+        link.hubPublicKey,
+      ) ||
       signedRes.response.hubServerId !== link.hubServerId ||
       signedRes.response.memberServerId !== memberKey.serverId ||
-      signedRes.response.requestSeq !== nextSeq ||
-      signedRes.response.requestBodyDigest !== envelope.bodyDigest
+      signedRes.response.requestSeq !== pending.seq ||
+      signedRes.response.requestBodyDigest !== pending.bodyDigest
     ) {
       throw new FleetServiceError(
         502,
@@ -1496,83 +1600,7 @@ export class FleetService {
       );
     }
 
-    return this.store.fleet.advanceMemberLinkAck({
-      seq: nextSeq,
-      nextAckToken: signedRes.response.nextAckToken,
-      pairingGeneration: signedRes.response.pairingGeneration,
-      nowIso: new Date(nowMs).toISOString(),
-    });
-  }
-
-  /**
-   * Owner-initiated link key rotation on the member: generates a fresh Ed25519 keypair,
-   * signs the rotation with BOTH old and new keys, verifies the hub's signed ack, and
-   * atomically replaces `fleet-link.key`.
-   */
-  async rotateOwnLinkKey(): Promise<{
-    link: FleetMemberLinkRecord;
-    newPublicKeyB64: string;
-  }> {
-    const { link, memberKey } = this.requireActiveMemberLinkAndKey();
-    const nowMs = this.nowFn();
-    const nextPair = generateFleetKeypair();
-    const nextSeq = link.lastSeq + 1;
-
-    const newKeyProofSignature = signKeyRotationProof(
-      {
-        hubServerId: link.hubServerId,
-        memberServerId: memberKey.serverId,
-        pairingGeneration: link.pairingGeneration,
-        seq: nextSeq,
-        oldPublicKey: memberKey.publicKeyB64,
-        newPublicKey: nextPair.publicKeyB64,
-      },
-      nextPair.privateKeyB64,
-    );
-    const body = {
-      newPublicKey: nextPair.publicKeyB64,
-      newKeyProofSignature,
-    };
-    const envelope: FleetEnvelope = {
-      v: FLEET_PROTOCOL_VERSION,
-      hubServerId: link.hubServerId,
-      memberServerId: memberKey.serverId,
-      pairingGeneration: link.pairingGeneration,
-      direction: "member_to_hub",
-      operation: "rotate_key",
-      seq: nextSeq,
-      instanceBootNonce: this.instanceBootNonce,
-      prevAckHash: sha256Base64Url(link.nextAckToken!),
-      issuedAtMs: nowMs,
-      expiresAtMs: nowMs + 30_000,
-      bodyDigest: sha256Base64Url(canonicalJson(body)),
-    };
-    const signature = signFleetEnvelope(envelope, memberKey.privateKeyB64);
-
-    const resp = await this.transport.postJson({
-      origin: link.hubOrigin,
-      path: "/api/fleet/ingress/rotate-key",
-      body: JSON.stringify({ envelope, signature, body }),
-      timeoutMs: DEFAULT_HTTP_TIMEOUT_MS,
-      allowPrivateEndpoint: link.allowPrivateEndpoint,
-      ...(this.lookupFn ? { lookupFn: this.lookupFn } : {}),
-    });
-
-    if (resp.status !== 200) {
-      throw new FleetServiceError(
-        resp.status || 502,
-        "key_rotation_failed",
-        `Hub rejected key rotation (HTTP ${resp.status}).`,
-      );
-    }
-
-    const signedRes = FleetSignedResponseSchema.parse(JSON.parse(resp.bodyText));
-    if (
-      !verifyFleetResponse(signedRes.response, signedRes.signature, link.hubPublicKey) ||
-      signedRes.response.status !== "rotated" ||
-      signedRes.response.requestSeq !== nextSeq ||
-      signedRes.response.requestBodyDigest !== envelope.bodyDigest
-    ) {
+    if (pending.operation === "rotate_key" && signedRes.response.status !== "rotated") {
       throw new FleetServiceError(
         502,
         "invalid_hub_response",
@@ -1580,24 +1608,240 @@ export class FleetService {
       );
     }
 
-    // Persist new private key to `fleet-link.key` and advance member link generation/ack
-    const ring = this.keyStore.read();
-    this.keyStore.write({
-      ...ring,
-      member: {
-        serverId: memberKey.serverId,
-        publicKeyB64: nextPair.publicKeyB64,
-        privateKeyB64: nextPair.privateKeyB64,
-      },
-    });
+    if (signedRes.response.responseBodyDigest !== undefined) {
+      const actualDigest = sha256Base64Url(canonicalJson(signedRes.body));
+      if (actualDigest !== signedRes.response.responseBodyDigest) {
+        throw new FleetServiceError(
+          502,
+          "invalid_hub_response",
+          "Hub response body digest mismatch.",
+        );
+      }
+    }
+
+    // If this exchange was a key rotation, promote the staged `pendingMember` keypair
+    // atomically before advancing the link's pairingGeneration and ack token.
+    if (pending.operation === "rotate_key") {
+      const rotateBody = body as { newPublicKey?: string };
+      const ring = this.keyStore.read();
+      if (
+        ring.pendingMember &&
+        ring.pendingMember.publicKeyB64 === rotateBody.newPublicKey
+      ) {
+        this.keyStore.write({
+          ...ring,
+          member: {
+            serverId: memberKey.serverId,
+            publicKeyB64: ring.pendingMember.publicKeyB64,
+            privateKeyB64: ring.pendingMember.privateKeyB64,
+          },
+          pendingMember: null,
+        });
+      }
+    }
+
     const updatedLink = this.store.fleet.advanceMemberLinkAck({
-      seq: nextSeq,
+      seq: pending.seq,
       nextAckToken: signedRes.response.nextAckToken,
       pairingGeneration: signedRes.response.pairingGeneration,
-      nowIso: new Date(nowMs).toISOString(),
+      nowIso: afterIso,
+      expectedHubServerId: link.hubServerId,
+      expectedPairingGeneration: link.pairingGeneration,
     });
 
-    return { link: updatedLink, newPublicKeyB64: nextPair.publicKeyB64 };
+    return { signedRes, updatedLink };
+  }
+
+  /**
+   * Replays any persisted unacknowledged exchange at `link.lastSeq + 1` before a new
+   * outbound exchange is sent. Returns the recovered response when the pending exchange
+   * matches the caller's exact request (e.g. retried `confirm_proposal` for the same
+   * `operationId`, or retried `rotate_key`).
+   */
+  private async recoverPendingMemberExchangeLocked(options?: {
+    matchConfirmOperationId?: string;
+    matchRotateKey?: boolean;
+  }): Promise<{
+    recoveredMatchingResponse?: {
+      signedRes: z.output<typeof FleetSignedResponseSchema>;
+      updatedLink: FleetMemberLinkRecord;
+      pendingBody: unknown;
+    };
+  }> {
+    const { link, memberKey } = this.requireActiveMemberLinkAndKey();
+    const pending = link.pendingExchange;
+    if (!pending) return {};
+
+    if (
+      pending.seq !== link.lastSeq + 1 ||
+      pending.hubServerId !== link.hubServerId ||
+      pending.pairingGeneration !== link.pairingGeneration ||
+      pending.prevAckHash !== sha256Base64Url(link.nextAckToken!)
+    ) {
+      // Stale leftover from an already-advanced ack or previous pairing — clear it.
+      this.store.fleet.setPendingMemberExchange(
+        null,
+        {
+          expectedHubServerId: link.hubServerId,
+          expectedPairingGeneration: link.pairingGeneration,
+        },
+        new Date(this.nowFn()).toISOString(),
+      );
+      return {};
+    }
+
+    const pendingBody = pending.body;
+
+    const { signedRes, updatedLink } = await this.transmitMemberExchangeOnceLocked({
+      link,
+      memberKey,
+      pending,
+      body: pendingBody,
+      errorCodeOnNon200:
+        pending.operation === "report"
+          ? "report_delivery_failed"
+          : pending.operation === "rotate_key"
+            ? "key_rotation_failed"
+            : "hub_unreachable",
+    });
+
+    if (
+      options?.matchRotateKey &&
+      pending.operation === "rotate_key"
+    ) {
+      return {
+        recoveredMatchingResponse: { signedRes, updatedLink, pendingBody },
+      };
+    }
+
+    if (
+      options?.matchConfirmOperationId &&
+      pending.operation === "confirm_proposal" &&
+      typeof pendingBody === "object" &&
+      pendingBody !== null &&
+      (pendingBody as { operationId?: unknown }).operationId ===
+        options.matchConfirmOperationId
+    ) {
+      return {
+        recoveredMatchingResponse: { signedRes, updatedLink, pendingBody },
+      };
+    }
+
+    return {};
+  }
+
+  /**
+   * Sends a single signed closed-enum capacity report from this member to its hub
+   * and cryptographically verifies the hub's signed acknowledgement.
+   */
+  async sendMemberReportNow(
+    overridePayload?: FleetMemberReportPayload,
+  ): Promise<FleetMemberLinkRecord> {
+    return this.withMemberExchangeLock(async () => {
+      await this.recoverPendingMemberExchangeLocked();
+      const { link, memberKey } = this.requireActiveMemberLinkAndKey();
+      const body = overridePayload
+        ? FleetMemberReportPayloadSchema.parse(overridePayload)
+        : this.buildOutboundReportPayload();
+      const nextSeq = link.lastSeq + 1;
+      const pending: FleetPendingMemberExchange = {
+        path: "/api/fleet/ingress/report",
+        operation: "report",
+        seq: nextSeq,
+        pairingGeneration: link.pairingGeneration,
+        hubServerId: link.hubServerId,
+        bootNonce: this.instanceBootNonce,
+        prevAckHash: sha256Base64Url(link.nextAckToken!),
+        bodyDigest: sha256Base64Url(canonicalJson(body)),
+        body,
+        createdAtMs: this.nowFn(),
+      };
+      const { updatedLink } = await this.transmitMemberExchangeOnceLocked({
+        link,
+        memberKey,
+        pending,
+        body,
+        errorCodeOnNon200: "report_delivery_failed",
+      });
+      return updatedLink;
+    });
+  }
+
+  /**
+   * Owner-initiated link key rotation on the member: generates a fresh Ed25519 keypair,
+   * stages it in `fleet-link.key` (`pendingMember`), signs the rotation with BOTH old
+   * and new keys, verifies the hub's signed ack, and atomically promotes the new key.
+   */
+  async rotateOwnLinkKey(): Promise<{
+    link: FleetMemberLinkRecord;
+    newPublicKeyB64: string;
+  }> {
+    return this.withMemberExchangeLock(async () => {
+      const recovered = await this.recoverPendingMemberExchangeLocked({
+        matchRotateKey: true,
+      });
+      if (recovered.recoveredMatchingResponse) {
+        const body = recovered.recoveredMatchingResponse.pendingBody as {
+          newPublicKey: string;
+        };
+        return {
+          link: recovered.recoveredMatchingResponse.updatedLink,
+          newPublicKeyB64: body.newPublicKey,
+        };
+      }
+
+      const { link, memberKey } = this.requireActiveMemberLinkAndKey();
+      const nextPair = generateFleetKeypair();
+      const nextSeq = link.lastSeq + 1;
+
+      // Stage the candidate keypair BEFORE sending so a lost reply can still promote it.
+      const ring = this.keyStore.read();
+      this.keyStore.write({
+        ...ring,
+        pendingMember: {
+          serverId: memberKey.serverId,
+          publicKeyB64: nextPair.publicKeyB64,
+          privateKeyB64: nextPair.privateKeyB64,
+        },
+      });
+
+      const newKeyProofSignature = signKeyRotationProof(
+        {
+          hubServerId: link.hubServerId,
+          memberServerId: memberKey.serverId,
+          pairingGeneration: link.pairingGeneration,
+          seq: nextSeq,
+          oldPublicKey: memberKey.publicKeyB64,
+          newPublicKey: nextPair.publicKeyB64,
+        },
+        nextPair.privateKeyB64,
+      );
+      const body = {
+        newPublicKey: nextPair.publicKeyB64,
+        newKeyProofSignature,
+      };
+      const pending: FleetPendingMemberExchange = {
+        path: "/api/fleet/ingress/rotate-key",
+        operation: "rotate_key",
+        seq: nextSeq,
+        pairingGeneration: link.pairingGeneration,
+        hubServerId: link.hubServerId,
+        bootNonce: this.instanceBootNonce,
+        prevAckHash: sha256Base64Url(link.nextAckToken!),
+        bodyDigest: sha256Base64Url(canonicalJson(body)),
+        body,
+        createdAtMs: this.nowFn(),
+      };
+
+      const { updatedLink } = await this.transmitMemberExchangeOnceLocked({
+        link,
+        memberKey,
+        pending,
+        body,
+        errorCodeOnNon200: "key_rotation_failed",
+      });
+      return { link: updatedLink, newPublicKeyB64: nextPair.publicKeyB64 };
+    });
   }
 
   /**
@@ -1644,7 +1888,14 @@ export class FleetService {
 
     const tick = async () => {
       if (this.reporterStopped || this.reportInFlight) return;
-      const link = this.store.fleet.getMemberLink();
+      let link: FleetMemberLinkRecord | null;
+      try {
+        link = this.store.fleet.getMemberLink();
+      } catch {
+        // Store closed during shutdown; stop background reporter cleanly.
+        this.stopMemberReporter();
+        return;
+      }
       if (!link || link.status !== "active") {
         scheduleNext(intervalMs);
         return;
@@ -1752,6 +2003,7 @@ export class FleetService {
       dashboardOrigin: string | null;
       isLocal: boolean;
       operationalState: ServerOperationalState;
+      placementPaused: boolean;
       quarantineReason: FleetQuarantineReason | null;
       arch: ServerCapacitySnapshot["arch"];
       lastContactAgeSeconds: number | null;
@@ -1775,6 +2027,7 @@ export class FleetService {
       dashboardOrigin: string | null;
       isLocal: boolean;
       operationalState: ServerOperationalState;
+      placementPaused: boolean;
       quarantineReason: FleetQuarantineReason | null;
       arch: ServerCapacitySnapshot["arch"];
       lastContactAgeSeconds: number | null;
@@ -1794,6 +2047,7 @@ export class FleetService {
         telemetryCollector: this.telemetryCollector,
         restartRecovery: this.restartRecovery,
         isHeavyWorkActive: this.isHeavyWorkActive,
+        isSelfUpdating: this.isSelfUpdating,
         serverId: localServerId,
         nowMs,
       });
@@ -1803,6 +2057,7 @@ export class FleetService {
         dashboardOrigin: hubOrigin,
         isLocal: true,
         operationalState: local.snapshot.operationalState ?? "active",
+        placementPaused: local.placementPaused,
         quarantineReason: null,
         arch: local.snapshot.arch ?? "unknown",
         lastContactAgeSeconds: local.snapshot.sampleAgeSeconds ?? null,
@@ -1902,6 +2157,7 @@ export class FleetService {
         dashboardOrigin: member.dashboardOrigin,
         isLocal: false,
         operationalState: effectiveState,
+        placementPaused: member.status === "paused",
         quarantineReason: member.quarantineReason,
         arch: report?.arch ?? "unknown",
         lastContactAgeSeconds: receivedAgeSeconds,
@@ -2076,6 +2332,8 @@ export class FleetService {
     grants: Array<
       FleetGrantRecord & {
         status: "active" | "expired" | "revoked";
+        effectiveExpiresAt: string;
+        parentPassExpired: boolean;
         tokenName: string | null;
         tokenPrefix: string | null;
         tokenScope: string | null;
@@ -2098,11 +2356,33 @@ export class FleetService {
 
     const grants = this.store.fleet.listGrants().map((grant) => {
       const token = tokensById.get(grant.tokenId) ?? null;
-      const expiresAtMs = Date.parse(grant.expiresAt);
+      const grantExpiresAtMs = Date.parse(grant.expiresAt);
+      const tokenExpiresAtMs =
+        token?.expiresAt !== null && token?.expiresAt !== undefined
+          ? Date.parse(token.expiresAt)
+          : null;
+      const effectiveExpiresAtMs =
+        tokenExpiresAtMs !== null && Number.isFinite(tokenExpiresAtMs)
+          ? Number.isFinite(grantExpiresAtMs)
+            ? Math.min(grantExpiresAtMs, tokenExpiresAtMs)
+            : tokenExpiresAtMs
+          : grantExpiresAtMs;
+      const effectiveExpiresAt = Number.isFinite(effectiveExpiresAtMs)
+        ? new Date(effectiveExpiresAtMs).toISOString()
+        : grant.expiresAt;
+      const parentPassRevoked = token !== null && token.revokedAt !== null;
+      const parentPassMissing = token === null;
+      const parentPassExpired =
+        parentPassMissing ||
+        parentPassRevoked ||
+        (tokenExpiresAtMs !== null &&
+          (!Number.isFinite(tokenExpiresAtMs) || nowMs >= tokenExpiresAtMs));
       const status: "active" | "expired" | "revoked" =
-        grant.revokedAt !== null
+        grant.revokedAt !== null || parentPassRevoked
           ? "revoked"
-          : !Number.isFinite(expiresAtMs) || nowMs >= expiresAtMs
+          : !Number.isFinite(grantExpiresAtMs) ||
+              nowMs >= grantExpiresAtMs ||
+              parentPassExpired
             ? "expired"
             : "active";
       const serverLabels: Record<string, string> = {};
@@ -2116,6 +2396,8 @@ export class FleetService {
       return {
         ...grant,
         status,
+        effectiveExpiresAt,
+        parentPassExpired,
         tokenName: token?.name ?? null,
         tokenPrefix: token?.tokenPrefix ?? null,
         tokenScope: token?.scope ?? null,
@@ -2755,7 +3037,9 @@ export class FleetService {
     }
     return {
       matchedGrantIds:
-        effective.grantIdsByAppServer.get(proposal.serverId) ?? [],
+        effective.grantIdsByAppTarget.get(
+          `${proposal.serverId}\0${proposal.slug}`,
+        ) ?? [],
       proposal: {
         operationId: proposal.operationId,
         serverId: proposal.serverId,
@@ -3097,15 +3381,6 @@ export class FleetService {
     if (proposal.requestDigest !== requestDigest) {
       return deny("digest_mismatch");
     }
-    if (Date.parse(proposal.expiresAt) <= verified.nowMs || proposal.status === "expired") {
-      this.store.fleet.updateHubProposalStatus({
-        operationId,
-        status: "expired",
-        reasonCode: "expired",
-        nowIso: verified.nowIso,
-      });
-      return deny("expired");
-    }
     if (
       proposal.status !== "requested" &&
       proposal.status !== "awaiting_approval"
@@ -3113,6 +3388,15 @@ export class FleetService {
       return deny(
         proposal.reasonCode !== "none" ? proposal.reasonCode : "expired",
       );
+    }
+    if (Date.parse(proposal.expiresAt) <= verified.nowMs) {
+      this.store.fleet.updateHubProposalStatus({
+        operationId,
+        status: "expired",
+        reasonCode: "expired",
+        nowIso: verified.nowIso,
+      });
+      return deny("expired");
     }
 
     // Recheck AI grant LIVE right before issuing fresh confirmation!
@@ -3228,124 +3512,70 @@ export class FleetService {
 
   /**
    * Member outbound signed exchange helper (used by poll, confirm, and status sync).
+   * Serialized through `withMemberExchangeLock` and protected by durable 1-step
+   * pending-exchange recovery so lost responses never quarantine the member.
    */
   private async sendSignedMemberExchange(
     path: string,
     operation: FleetOperation,
     body: unknown,
+    options?: { matchConfirmOperationId?: string },
   ): Promise<{
     responseBody: unknown;
     link: FleetMemberLinkRecord;
+    recoveredChallenge?: string;
   }> {
-    const { link, memberKey } = this.requireActiveMemberLinkAndKey();
-    const nowMs = this.nowFn();
-    const nextSeq = link.lastSeq + 1;
+    return this.withMemberExchangeLock(async () => {
+      const recovered = await this.recoverPendingMemberExchangeLocked({
+        ...(options?.matchConfirmOperationId
+          ? { matchConfirmOperationId: options.matchConfirmOperationId }
+          : {}),
+      });
+      if (recovered.recoveredMatchingResponse) {
+        const pendingChallenge =
+          typeof recovered.recoveredMatchingResponse.pendingBody === "object" &&
+          recovered.recoveredMatchingResponse.pendingBody !== null &&
+          typeof (
+            recovered.recoveredMatchingResponse.pendingBody as {
+              memberChallenge?: unknown;
+            }
+          ).memberChallenge === "string"
+            ? (
+                recovered.recoveredMatchingResponse.pendingBody as {
+                  memberChallenge: string;
+                }
+              ).memberChallenge
+            : undefined;
+        return {
+          responseBody: recovered.recoveredMatchingResponse.signedRes.body,
+          link: recovered.recoveredMatchingResponse.updatedLink,
+          ...(pendingChallenge ? { recoveredChallenge: pendingChallenge } : {}),
+        };
+      }
 
-    const envelope: FleetEnvelope = {
-      v: FLEET_PROTOCOL_VERSION,
-      hubServerId: link.hubServerId,
-      memberServerId: memberKey.serverId,
-      pairingGeneration: link.pairingGeneration,
-      direction: "member_to_hub",
-      operation,
-      seq: nextSeq,
-      instanceBootNonce: this.instanceBootNonce,
-      prevAckHash: sha256Base64Url(link.nextAckToken!),
-      issuedAtMs: nowMs,
-      expiresAtMs: nowMs + 30_000,
-      bodyDigest: sha256Base64Url(canonicalJson(body)),
-    };
-    const signature = signFleetEnvelope(envelope, memberKey.privateKeyB64);
-    const serialized = JSON.stringify({ envelope, signature, body });
-    if (Buffer.byteLength(serialized, "utf8") > FLEET_MAX_REPORT_BYTES) {
-      throw new FleetServiceError(
-        413,
-        "payload_too_large",
-        "Outbound member message exceeded 4 KiB budget.",
-      );
-    }
-
-    const resp = await this.transport.postJson({
-      origin: link.hubOrigin,
-      path,
-      body: serialized,
-      timeoutMs: DEFAULT_HTTP_TIMEOUT_MS,
-      allowPrivateEndpoint: link.allowPrivateEndpoint,
-      ...(this.lookupFn ? { lookupFn: this.lookupFn } : {}),
+      const { link, memberKey } = this.requireActiveMemberLinkAndKey();
+      const nextSeq = link.lastSeq + 1;
+      const pending: FleetPendingMemberExchange = {
+        path,
+        operation,
+        seq: nextSeq,
+        pairingGeneration: link.pairingGeneration,
+        hubServerId: link.hubServerId,
+        bootNonce: this.instanceBootNonce,
+        prevAckHash: sha256Base64Url(link.nextAckToken!),
+        bodyDigest: sha256Base64Url(canonicalJson(body)),
+        body,
+        createdAtMs: this.nowFn(),
+      };
+      const { signedRes, updatedLink } = await this.transmitMemberExchangeOnceLocked({
+        link,
+        memberKey,
+        pending,
+        body,
+        errorCodeOnNon200: "hub_unreachable",
+      });
+      return { responseBody: signedRes.body, link: updatedLink };
     });
-
-    if (resp.status === 403 || resp.status === 409) {
-      let code = "hub_rejected";
-      try {
-        const parsed = JSON.parse(resp.bodyText) as { code?: string };
-        if (parsed.code) code = parsed.code;
-      } catch {
-        // ignore
-      }
-      if (code === "link_revoked") {
-        this.store.fleet.updateMemberLinkStatus(
-          "revoked",
-          new Date(nowMs).toISOString(),
-        );
-      } else if (
-        code === "member_quarantined" ||
-        code === "clone_detected_quarantined"
-      ) {
-        this.store.fleet.updateMemberLinkStatus(
-          "repair_required",
-          new Date(nowMs).toISOString(),
-        );
-      }
-      throw new FleetServiceError(resp.status, code, `Hub rejected ${operation} (${code}).`);
-    }
-
-    if (resp.status !== 200) {
-      throw new FleetServiceError(
-        resp.status || 502,
-        "hub_unreachable",
-        `Hub returned HTTP ${resp.status}.`,
-        resp.retryAfterSeconds,
-      );
-    }
-
-    const signedRes = FleetSignedResponseSchema.parse(JSON.parse(resp.bodyText));
-    if (
-      !verifyFleetResponse(
-        signedRes.response,
-        signedRes.signature,
-        link.hubPublicKey,
-      ) ||
-      signedRes.response.hubServerId !== link.hubServerId ||
-      signedRes.response.memberServerId !== memberKey.serverId ||
-      signedRes.response.requestSeq !== nextSeq ||
-      signedRes.response.requestBodyDigest !== envelope.bodyDigest
-    ) {
-      throw new FleetServiceError(
-        502,
-        "invalid_hub_response",
-        "Hub response failed signature verification.",
-      );
-    }
-
-    if (signedRes.response.responseBodyDigest !== undefined) {
-      const actualDigest = sha256Base64Url(canonicalJson(signedRes.body));
-      if (actualDigest !== signedRes.response.responseBodyDigest) {
-        throw new FleetServiceError(
-          502,
-          "invalid_hub_response",
-          "Hub response body digest mismatch.",
-        );
-      }
-    }
-
-    const updatedLink = this.store.fleet.advanceMemberLinkAck({
-      seq: nextSeq,
-      nextAckToken: signedRes.response.nextAckToken,
-      pairingGeneration: signedRes.response.pairingGeneration,
-      nowIso: new Date(nowMs).toISOString(),
-    });
-
-    return { responseBody: signedRes.body, link: updatedLink };
   }
 
   private async tryReportMemberProposalStatusToHub(params: {
@@ -3701,7 +3931,9 @@ export class FleetService {
     }
 
     // Obtain fresh, single-use <=15s confirmation from hub bound to a fresh memberChallenge
-    const memberChallenge = generateRandomNonce(24);
+    // (or recover the cached confirmation for this exact operationId if the previous
+    // confirmation response was lost in transit).
+    let expectedChallenge = generateRandomNonce(24);
     let confirmResponseBody: unknown;
     try {
       const exchange = await this.sendSignedMemberExchange(
@@ -3710,10 +3942,14 @@ export class FleetService {
         {
           operationId: proposal.operationId,
           requestDigest: proposal.requestDigest,
-          memberChallenge,
+          memberChallenge: expectedChallenge,
         },
+        { matchConfirmOperationId: proposal.operationId },
       );
       confirmResponseBody = exchange.responseBody;
+      if (exchange.recoveredChallenge) {
+        expectedChallenge = exchange.recoveredChallenge;
+      }
     } catch (err) {
       throw new FleetServiceError(
         503,
@@ -3764,7 +4000,7 @@ export class FleetService {
       confirmation.pairingGeneration !== proposal.pairingGeneration ||
       confirmation.operationId !== proposal.operationId ||
       confirmation.requestDigest !== proposal.requestDigest ||
-      confirmation.memberChallenge !== memberChallenge
+      confirmation.memberChallenge !== expectedChallenge
     ) {
       throw new FleetServiceError(
         409,
@@ -3784,12 +4020,18 @@ export class FleetService {
       );
     }
 
-    // Recheck local policy and app revision right before atomic claim
+    // Recheck local policy (kill switch AND per-app allowlist) and app revision right before atomic claim
     const recheckedPolicy = this.getMemberProposalPolicy();
     const recheckedLink = this.store.fleet.getMemberLink();
     const appBeforeClaim = this.store.getApp(proposal.slug);
+    const protectedTarget = isProtectedProposalSlug(proposal.slug);
+    const appNotAllowed =
+      recheckedPolicy.allowedSlugs.length > 0 &&
+      !recheckedPolicy.allowedSlugs.includes(proposal.slug);
     if (
       !recheckedPolicy.allowRemoteProposals ||
+      protectedTarget ||
+      appNotAllowed ||
       !recheckedLink ||
       recheckedLink.status !== "active" ||
       !appBeforeClaim ||
@@ -3799,9 +4041,13 @@ export class FleetService {
       const reasonCode: FleetProposalReasonCode =
         !recheckedPolicy.allowRemoteProposals
           ? "member_disabled"
-          : !recheckedLink || recheckedLink.status !== "active"
-            ? "link_revoked"
-            : "app_revision_changed";
+          : protectedTarget
+            ? "protected_target"
+            : appNotAllowed
+              ? "app_not_allowlisted"
+              : !recheckedLink || recheckedLink.status !== "active"
+                ? "link_revoked"
+                : "app_revision_changed";
       const updated = this.store.fleet.setMemberProposalOutcome({
         pairingGeneration: proposal.pairingGeneration,
         operationId: proposal.operationId,

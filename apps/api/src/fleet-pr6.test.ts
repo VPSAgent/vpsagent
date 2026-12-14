@@ -461,15 +461,18 @@ describe("PR 6: Fleet read grants and filtered AI discovery", () => {
           expect(payload.text).not.toContain("London - Staging");
         }
 
-        // 3. get_server_info leaks zero paired members
+        // 3. get_server_info succeeds with local info and leaks zero paired members
         const infoRes = await fx.mcpCall(pass.rawToken, "tools/call", {
           name: "get_server_info",
           arguments: {},
         });
-        const infoText = parseToolPayload(infoRes.json.result).text;
-        expect(infoText).not.toContain(paris.memberServerId);
-        expect(infoText).not.toContain(london.memberServerId);
-        expect(infoText).not.toContain("Paris - Production");
+        expect(infoRes.status).toBe(200);
+        const infoPayload = parseToolPayload(infoRes.json.result);
+        expect(infoPayload.isError).toBe(false);
+        expect(infoPayload.text).toContain("hub.example.test");
+        expect(infoPayload.text).not.toContain(paris.memberServerId);
+        expect(infoPayload.text).not.toContain(london.memberServerId);
+        expect(infoPayload.text).not.toContain("Paris - Production");
       }
     } finally {
       fx.cleanup();
@@ -959,7 +962,37 @@ describe("PR 6: Fleet read grants and filtered AI discovery", () => {
       expect(createRes3.status).toBe(201);
       const grant3 = ((await createRes3.json()) as { grant: { id: string } }).grant;
       expect(fx.store.revokeMcpToken(pass2.record.id)).toBe(true);
-      expect(fx.store.fleet.getGrant(grant3.id)?.revokedAt).not.toBeNull();
+      const revokedGrant3 = fx.store.fleet.getGrant(grant3.id);
+      expect(revokedGrant3).not.toBeNull();
+      expect(typeof revokedGrant3?.revokedAt).toBe("string");
+
+      // 5. When a parent MCP pass expires before its fleet grant, listFleetGrants marks
+      // the grant expired with parentPassExpired = true and effectiveExpiresAt <= pass expiry.
+      const shortPass = fx.store.createMcpToken({
+        name: "Short-Lived Pass",
+        scope: "read-only",
+        ttlHours: 1,
+      });
+      const passExpiryMs = Date.parse(shortPass.record.expiresAt!);
+      fx.setNowMs(passExpiryMs - 1_800_000); // 30m before pass expires
+      const createRes4 = await fx.ownerFetch("/api/fleet/grants", {
+        method: "POST",
+        body: {
+          tokenId: shortPass.record.id,
+          label: "Longer grant on short pass",
+          serverReadIds: [paris.memberServerId],
+          expiresInHours: 24,
+          passphrase: fx.ownerPassphrase,
+        },
+      });
+      expect(createRes4.status).toBe(201);
+      const grant4 = ((await createRes4.json()) as { grant: { id: string } }).grant;
+
+      fx.setNowMs(passExpiryMs + 60_000); // pass expired, grant still < 24h
+      const listedAfterPassExpiry = fx.fleetService.listFleetGrants(fx.nowFn());
+      const listedGrant4 = listedAfterPassExpiry.grants.find((g) => g.id === grant4.id);
+      expect(listedGrant4?.status).toBe("expired");
+      expect(listedGrant4?.parentPassExpired).toBe(true);
     } finally {
       fx.cleanup();
     }

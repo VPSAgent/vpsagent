@@ -138,6 +138,7 @@ export interface VpsAgentAppOptions {
   admissionController?: AdmissionController | undefined;
   fleetService?: FleetService | undefined;
   fleetKeyFilePath?: string | null | undefined;
+  fleetKeyEncryptionSecret?: string | undefined;
   fleetTransport?: FleetHttpTransport | undefined;
   s3Client?: S3CompatibleClient | undefined;
   executor?: AppExecutor | undefined;
@@ -521,8 +522,16 @@ function handleError(err: unknown): {
 async function createSafeStreamedBackupResponse(
   result: RuntimeStreamedBinaryDownloadResult,
   signal?: AbortSignal,
+  onFinish?: () => void,
 ): Promise<Response> {
   const reader = result.stream.getReader();
+  let finishCalled = false;
+  const finishOnce = () => {
+    if (!finishCalled) {
+      finishCalled = true;
+      onFinish?.();
+    }
+  };
   let firstDone = false;
   let firstValue: Uint8Array | undefined;
   try {
@@ -548,6 +557,8 @@ async function createSafeStreamedBackupResponse(
       await reader.cancel(err);
     } catch {
       // The bridge stream is already dead; nothing to do.
+    } finally {
+      finishOnce();
     }
     throw err;
   }
@@ -566,6 +577,7 @@ async function createSafeStreamedBackupResponse(
     start(controller) {
       if (firstDone) {
         controller.close();
+        finishOnce();
         return;
       }
       // Not done implies a chunk was produced by the pre-read above.
@@ -576,16 +588,19 @@ async function createSafeStreamedBackupResponse(
         const { done, value } = await reader.read();
         if (done) {
           controller.close();
+          finishOnce();
           return;
         }
         controller.enqueue(value);
       } catch (err) {
         // Mid-stream failure: error the Web stream so the client observes a
         // truncated transfer (content-length mismatch), never a clean EOF.
+        finishOnce();
         controller.error(err);
       }
     },
     cancel(reason) {
+      finishOnce();
       return reader.cancel(reason);
     },
   });
@@ -798,17 +813,30 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       onAppStarted: (slug) => healthAlerter.clearIntentionalStop(slug),
     });
 
+  let selfUpdatingActive = false;
+  let manualBackupDownloadsActive = 0;
+  const isHeavyWorkActive = () =>
+    backupScheduler.isRunning() || manualBackupDownloadsActive > 0;
+  const isSelfUpdating = () => selfUpdatingActive;
+
   const fleetService =
     options.fleetService ??
     new FleetService({
       store,
       keyStore: new FleetKeyFileStore({
         filePath: options.fleetKeyFilePath ?? null,
-        encryptionSecret: options.sessionSecret,
+        encryptionSecret:
+          options.fleetKeyEncryptionSecret ?? options.sessionSecret,
+        fallbackEncryptionSecrets:
+          options.fleetKeyEncryptionSecret &&
+          options.fleetKeyEncryptionSecret !== options.sessionSecret
+            ? [options.sessionSecret]
+            : [],
       }),
       telemetryCollector,
       restartRecovery: executor.restartRecovery,
-      isHeavyWorkActive: () => backupScheduler.isRunning(),
+      isHeavyWorkActive,
+      isSelfUpdating,
       transport: options.fleetTransport,
       lookupFn: options.lookupFn,
     });
@@ -2325,7 +2353,8 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       store,
       telemetryCollector,
       restartRecovery: executor.restartRecovery,
-      isHeavyWorkActive: () => backupScheduler.isRunning(),
+      isHeavyWorkActive,
+      isSelfUpdating,
     });
     return c.json(summary);
   });
@@ -2375,10 +2404,13 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     return c.json({ error }, status);
   };
 
-  const requireStepUpOwnerAuth = async (params: {
-    passphrase?: string | undefined;
-    totpCode?: string | undefined;
-  }): Promise<{ ok: true } | { ok: false; status: ContentfulStatusCode; error: string }> => {
+  const requireStepUpOwnerAuth = async (
+    c: Context,
+    params: {
+      passphrase?: string | undefined;
+      totpCode?: string | undefined;
+    },
+  ): Promise<{ ok: true } | { ok: false; status: ContentfulStatusCode; error: string }> => {
     if (!params.passphrase || !params.passphrase.trim()) {
       return {
         ok: false,
@@ -2388,6 +2420,16 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     }
     if (!(await store.verifyAdminPassphraseAsync(params.passphrase))) {
       return { ok: false, status: 401, error: "Incorrect owner password." };
+    }
+    // Re-verify the owner session after async scrypt work so a session invalidated
+    // (logout / password change / 2FA reset) mid-request cannot consume a TOTP code
+    // or complete a privileged fleet action.
+    if (!sessions.isAuthenticatedRequest(c)) {
+      return {
+        ok: false,
+        status: 401,
+        error: "Your session expired. Sign in again to continue.",
+      };
     }
     if (store.getTwoFactorStatus().enabled) {
       if (!params.totpCode || !params.totpCode.trim()) {
@@ -2561,7 +2603,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           totpCode: z.string().max(32).optional(),
         })
         .parse(await c.req.json());
-      const stepUp = await requireStepUpOwnerAuth(body);
+      const stepUp = await requireStepUpOwnerAuth(c, body);
       if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
       const res = fleetService.enableHub(body.hubOrigin, {
         allowApprovedPrivateEndpoint: body.allowApprovedPrivateEndpoint === true,
@@ -2583,7 +2625,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           totpCode: z.string().max(32).optional(),
         })
         .parse(await c.req.json());
-      const stepUp = await requireStepUpOwnerAuth(body);
+      const stepUp = await requireStepUpOwnerAuth(c, body);
       if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
       const created = fleetService.createPairingInvite({
         label: body.label,
@@ -2610,7 +2652,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           totpCode: z.string().max(32).optional(),
         })
         .parse(await c.req.json());
-      const stepUp = await requireStepUpOwnerAuth(body);
+      const stepUp = await requireStepUpOwnerAuth(c, body);
       if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
       const member = fleetService.confirmPairingOnHub(c.req.param("id"));
       return c.json({ member });
@@ -2651,7 +2693,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           totpCode: z.string().max(32).optional(),
         })
         .parse(await c.req.json());
-      const stepUp = await requireStepUpOwnerAuth(body);
+      const stepUp = await requireStepUpOwnerAuth(c, body);
       if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
       const member = fleetService.revokeMemberOnHub(c.req.param("serverId"));
       return c.json({ member });
@@ -2694,7 +2736,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         })
         .strict()
         .parse(await c.req.json());
-      const stepUp = await requireStepUpOwnerAuth(body);
+      const stepUp = await requireStepUpOwnerAuth(c, body);
       if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
       const grant = fleetService.createFleetGrant({
         tokenId: body.tokenId,
@@ -2743,7 +2785,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           totpCode: z.string().max(32).optional(),
         })
         .parse(await c.req.json());
-      const stepUp = await requireStepUpOwnerAuth(body);
+      const stepUp = await requireStepUpOwnerAuth(c, body);
       if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
       const result = await fleetService.initiatePairingOnMember({
         hubOrigin: body.hubOrigin,
@@ -2765,9 +2807,12 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           totpCode: z.string().max(32).optional(),
         })
         .parse(await c.req.json());
-      const stepUp = await requireStepUpOwnerAuth(body);
+      const stepUp = await requireStepUpOwnerAuth(c, body);
       if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
       const link = await fleetService.confirmPairingOnMember();
+      if (link.status === "active" && !options.fleetTransport) {
+        fleetService.startMemberReporter();
+      }
       return c.json({ status: link.status, pairingGeneration: link.pairingGeneration });
     } catch (err) {
       return handleFleetError(c, err);
@@ -2782,7 +2827,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           totpCode: z.string().max(32).optional(),
         })
         .parse(await c.req.json());
-      const stepUp = await requireStepUpOwnerAuth(body);
+      const stepUp = await requireStepUpOwnerAuth(c, body);
       if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
       const res = await fleetService.rotateOwnLinkKey();
       return c.json({
@@ -2802,7 +2847,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           totpCode: z.string().max(32).optional(),
         })
         .parse(await c.req.json());
-      const stepUp = await requireStepUpOwnerAuth(body);
+      const stepUp = await requireStepUpOwnerAuth(c, body);
       if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
       const link = fleetService.revokeHubLinkOnMember();
       return c.json({ status: link?.status ?? "revoked" });
@@ -2883,7 +2928,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
             403,
           );
         }
-        const stepUp = await requireStepUpOwnerAuth({
+        const stepUp = await requireStepUpOwnerAuth(c, {
           passphrase: body.passphrase,
           totpCode: body.totpCode,
         });
@@ -3166,8 +3211,38 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     if (csrfBlocked) {
       return csrfBlocked;
     }
+    let backupHoldId: string | null = null;
+    let backupActiveIncremented = false;
+    let backupFinalized = false;
+    const finalizeBackupHold = (outcome: "success" | "failure", slugForHold: string) => {
+      if (backupFinalized) return;
+      backupFinalized = true;
+      if (backupActiveIncremented) {
+        backupActiveIncremented = false;
+        manualBackupDownloadsActive = Math.max(0, manualBackupDownloadsActive - 1);
+      }
+      if (backupHoldId) {
+        const holdId = backupHoldId;
+        backupHoldId = null;
+        if (outcome === "success") {
+          admissionController.settleAfterSuccess(
+            holdId,
+            `Settled dashboard backup download for "${slugForHold}".`,
+          );
+        } else {
+          void admissionController
+            .releaseAfterFailure(holdId, {
+              slug: slugForHold,
+              existedBefore: true,
+              detail: `Released dashboard backup download hold for "${slugForHold}" after failure.`,
+            })
+            .catch(() => {});
+        }
+      }
+    };
+    let slug = "";
     try {
-      const slug = validateAppSlug(c.req.param("slug"));
+      slug = validateAppSlug(c.req.param("slug"));
       if (!store.getApp(slug)) {
         return c.json({ error: `App "${slug}" not found.` }, 404);
       }
@@ -3183,6 +3258,28 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           501,
         );
       }
+      if (admissionController.isEnforced()) {
+        const acquired = await admissionController.acquireAdmission({
+          slug,
+          action: "backup",
+          additionalCpuMcpu: 0,
+          additionalMemoryMb: 0,
+          diskRequirements: [
+            { role: "backup_staging", peakGrowthMb: 256, peakInodes: 500 },
+          ],
+          requiresHeavyWork: true,
+        });
+        backupHoldId = acquired.hold?.id ?? null;
+        if (backupHoldId) {
+          await admissionController.dispatchHoldWithPressureRecheck(
+            backupHoldId,
+            null,
+          );
+        }
+      }
+      manualBackupDownloadsActive += 1;
+      backupActiveIncremented = true;
+
       // Prefer the streaming bridge download (flat ~64 KB RAM); the buffered
       // method stays as a fallback for older bridges and test stubs.
       const reqSignal = c.req.raw.signal;
@@ -3195,6 +3292,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         const response = await createSafeStreamedBackupResponse(
           streamed,
           reqSignal,
+          () => finalizeBackupHold("success", slug),
         );
         try {
           store.recordAudit({
@@ -3206,6 +3304,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           });
         } catch (auditErr) {
           await response.body?.cancel(auditErr).catch(() => {});
+          finalizeBackupHold("failure", slug);
           throw auditErr;
         }
         return response;
@@ -3218,6 +3317,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         summary: `Downloaded backup archive for "${slug}" (${bak.filename}, excludes secrets)`,
         riskLevel: "medium",
       });
+      finalizeBackupHold("success", slug);
       return c.body(Buffer.from(bak.bytes), 200, {
         "Content-Type": bak.contentType,
         "Content-Disposition": `attachment; filename="${bak.filename}"`,
@@ -3225,6 +3325,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         "Cache-Control": "no-store",
       });
     } catch (err) {
+      finalizeBackupHold("failure", slug || "unknown");
       const { status, error } = handleError(err);
       return c.json({ error }, status);
     }
@@ -4033,6 +4134,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         return c.json({ status: unavailableUpdateStatus });
       }
       const status = await bridge.getCoreUpdateStatus();
+      selfUpdatingActive = status.state === "updating";
       return c.json({
         status: {
           ...status,
@@ -4058,6 +4160,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         return c.json({ status: unavailableUpdateStatus });
       }
       const status = await bridge.checkCoreUpdate();
+      selfUpdatingActive = status.state === "updating";
       return c.json({
         status: {
           ...status,
@@ -4123,6 +4226,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         }
       }
       const result = await bridge.applyCoreUpdate(applyInput);
+      selfUpdatingActive = result.status.state === "updating";
       const releaseSummary =
         result.status.updateSource === "release" &&
         result.status.latestReleaseTag
@@ -4160,6 +4264,35 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     if (csrfBlocked) {
       return csrfBlocked;
     }
+    let backupHoldId: string | null = null;
+    let backupActiveIncremented = false;
+    let backupFinalized = false;
+    const finalizeSystemBackupHold = (outcome: "success" | "failure") => {
+      if (backupFinalized) return;
+      backupFinalized = true;
+      if (backupActiveIncremented) {
+        backupActiveIncremented = false;
+        manualBackupDownloadsActive = Math.max(0, manualBackupDownloadsActive - 1);
+      }
+      if (backupHoldId) {
+        const holdId = backupHoldId;
+        backupHoldId = null;
+        if (outcome === "success") {
+          admissionController.settleAfterSuccess(
+            holdId,
+            "Settled server backup download hold.",
+          );
+        } else {
+          void admissionController
+            .releaseAfterFailure(holdId, {
+              slug: null,
+              existedBefore: true,
+              detail: "Released server backup download hold after failure.",
+            })
+            .catch(() => {});
+        }
+      }
+    };
     try {
       let includeAppData = false;
       const rawBody = await c.req.text();
@@ -4186,6 +4319,32 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           501,
         );
       }
+      if (admissionController.isEnforced()) {
+        const acquired = await admissionController.acquireAdmission({
+          slug: null,
+          action: "backup",
+          additionalCpuMcpu: 0,
+          additionalMemoryMb: 0,
+          diskRequirements: [
+            {
+              role: "backup_staging",
+              peakGrowthMb: includeAppData ? 512 : 256,
+              peakInodes: 500,
+            },
+          ],
+          requiresHeavyWork: true,
+        });
+        backupHoldId = acquired.hold?.id ?? null;
+        if (backupHoldId) {
+          await admissionController.dispatchHoldWithPressureRecheck(
+            backupHoldId,
+            null,
+          );
+        }
+      }
+      manualBackupDownloadsActive += 1;
+      backupActiveIncremented = true;
+
       // Prefer the streaming bridge download (flat ~64 KB RAM); the buffered
       // method stays as a fallback for older bridges and test stubs.
       const reqSignal = c.req.raw.signal;
@@ -4201,6 +4360,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         const response = await createSafeStreamedBackupResponse(
           streamed,
           reqSignal,
+          () => finalizeSystemBackupHold("success"),
         );
         try {
           store.recordAudit({
@@ -4211,6 +4371,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           });
         } catch (auditErr) {
           await response.body?.cancel(auditErr).catch(() => {});
+          finalizeSystemBackupHold("failure");
           throw auditErr;
         }
         return response;
@@ -4222,6 +4383,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         summary: `Downloaded server backup (${bak.filename}, includeAppData=${String(includeAppData)}, excludes secrets)`,
         riskLevel: "high",
       });
+      finalizeSystemBackupHold("success");
       return c.body(Buffer.from(bak.bytes), 200, {
         "Content-Type": bak.contentType,
         "Content-Disposition": `attachment; filename="${bak.filename}"`,
@@ -4229,6 +4391,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         "Cache-Control": "no-store",
       });
     } catch (err) {
+      finalizeSystemBackupHold("failure");
       const { status, error } = handleError(err);
       return c.json({ error }, status);
     }

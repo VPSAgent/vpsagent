@@ -1406,14 +1406,20 @@ const RAW_FLEET_MCP_TOOLS: McpToolDefinition[] = [
         },
         shmSizeMb: {
           type: "integer",
-          minimum: 1,
-          maximum: 131072,
-          description: "Optional /dev/shm size in MiB (must be <= memoryLimitMb).",
+          minimum: 16,
+          maximum: 1024,
+          description: "Optional /dev/shm size in MiB (16-1024, must be <= memoryLimitMb).",
         },
         companions: {
           type: "array",
-          items: { type: "string", enum: ["postgres", "redis"] },
-          description: "Optional companion databases.",
+          items: {
+            type: "object",
+            properties: {
+              type: { type: "string", enum: ["postgres", "redis"] },
+            },
+            required: ["type"],
+          },
+          description: "Optional companion databases (e.g. [{ type: 'postgres' }]).",
         },
         requiredArch: {
           type: "string",
@@ -4169,6 +4175,18 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
         }
 
         case "fleet_recommend_placement": {
+          const normalizedArgs =
+            typeof args === "object" &&
+            args !== null &&
+            Array.isArray((args as { companions?: unknown }).companions)
+              ? {
+                  ...args,
+                  companions: (args as { companions: unknown[] }).companions.map(
+                    (entry) =>
+                      typeof entry === "string" ? { type: entry } : entry,
+                  ),
+                }
+              : args;
           const RecommendArgsSchema = ProposedWorkloadInputSchema.extend({
             serverIds: z
               .array(FleetServerIdSchema)
@@ -4176,7 +4194,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
               .max(50)
               .optional(),
           }).strict();
-          const inputCheck = RecommendArgsSchema.safeParse(args);
+          const inputCheck = RecommendArgsSchema.safeParse(normalizedArgs);
           if (!inputCheck.success) {
             callResult = toolErr(
               `Invalid fleet_recommend_placement arguments: ${inputCheck.error.issues[0]?.message ?? "invalid input"}`,
@@ -4257,7 +4275,9 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
             fleetNowMs,
           );
           const touched =
-            effective.grantIdsByAppServer.get(proposal.serverId) ?? [];
+            effective.grantIdsByAppTarget.get(
+              `${proposal.serverId}\0${proposal.slug}`,
+            ) ?? [];
           if (touched.length > 0) {
             store.fleet.touchGrantsUsed(touched, fleetNowIso);
           }

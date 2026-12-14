@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
+  computeServerTimeOffsetMs,
+  isMcpTokenActive,
+  msUntilNextTokenExpiry,
   type FleetGrantView,
   type FleetRecommendRequest,
   type FleetRecommendResponse,
@@ -113,6 +116,8 @@ export function ServersTab({ session }: { session: SessionInfo }) {
   const [recommendation, setRecommendation] = useState<FleetRecommendResponse | null>(
     null,
   );
+  const recommendSeqRef = useRef(0);
+  const loadSeqRef = useRef(0);
 
   // Connect & Pairing forms (step-up owner password + optional 2FA)
   const [hubOriginInput, setHubOriginInput] = useState(() =>
@@ -148,6 +153,9 @@ export function ServersTab({ session }: { session: SessionInfo }) {
   // Fleet AI Grants (PR 6: explicit expiring server_read / app_only grants)
   const [grants, setGrants] = useState<FleetGrantView[]>([]);
   const [mcpTokens, setMcpTokens] = useState<McpTokenRecord[]>([]);
+  const [aiAccessError, setAiAccessError] = useState<string | null>(null);
+  const [tokenClockOffsetMs, setTokenClockOffsetMs] = useState(0);
+  const [tokenNowTick, setTokenNowTick] = useState(() => Date.now());
   const [grantTokenId, setGrantTokenId] = useState("");
   const [grantLabel, setGrantLabel] = useState("Read-only fleet view");
   const [grantServerIds, setGrantServerIds] = useState<string[]>([]);
@@ -163,33 +171,88 @@ export function ServersTab({ session }: { session: SessionInfo }) {
   const [grantNotice, setGrantNotice] = useState<string | null>(null);
   const [grantError, setGrantError] = useState<string | null>(null);
 
-  const loadFleet = useCallback(async (isManual = false) => {
+  const loadFleet = useCallback(async (isManual = false, fresh = false) => {
+    const seq = ++loadSeqRef.current;
+    const useFresh = isManual || fresh;
     if (isManual) setRefreshing(true);
     try {
-      const [serversRes, statusRes, grantsRes, tokensRes] = await Promise.all([
-        api.getFleetServers(),
-        api.getFleetStatus(),
-        api.listFleetGrants(),
-        api.listTokens(),
-      ]);
-      setOverview(serversRes);
-      setStatus(statusRes);
-      setGrants(grantsRes.grants);
-      setMcpTokens(tokensRes.tokens);
-      setLoadError(null);
-    } catch (err) {
-      setLoadError(
-        err instanceof Error ? err.message : "Could not load server overview.",
-      );
+      const [serversSettled, statusSettled, grantsSettled, tokensSettled] =
+        await Promise.allSettled([
+          api.getFleetServers({ fresh: useFresh }),
+          api.getFleetStatus({ fresh: useFresh }),
+          api.listFleetGrants({ fresh: useFresh }),
+          api.listTokens({ fresh: useFresh }),
+        ]);
+      if (loadSeqRef.current !== seq) return;
+
+      const coreErrors: string[] = [];
+      if (serversSettled.status === "fulfilled") {
+        setOverview(serversSettled.value);
+      } else {
+        coreErrors.push(
+          serversSettled.reason instanceof Error
+            ? serversSettled.reason.message
+            : "Could not load server overview.",
+        );
+      }
+      if (statusSettled.status === "fulfilled") {
+        setStatus(statusSettled.value);
+      } else {
+        coreErrors.push(
+          statusSettled.reason instanceof Error
+            ? statusSettled.reason.message
+            : "Could not load hub/member status.",
+        );
+      }
+      setLoadError(coreErrors.length > 0 ? coreErrors.join(" ") : null);
+
+      const accessErrors: string[] = [];
+      if (grantsSettled.status === "fulfilled") {
+        setGrants(grantsSettled.value.grants);
+      } else {
+        accessErrors.push(
+          grantsSettled.reason instanceof Error
+            ? grantsSettled.reason.message
+            : "Could not load fleet AI grants.",
+        );
+      }
+      if (tokensSettled.status === "fulfilled") {
+        setMcpTokens(tokensSettled.value.tokens);
+        setTokenClockOffsetMs(
+          computeServerTimeOffsetMs(tokensSettled.value.serverNow),
+        );
+        setTokenNowTick(Date.now());
+      } else {
+        accessErrors.push(
+          tokensSettled.reason instanceof Error
+            ? tokensSettled.reason.message
+            : "Could not load AI visitor passes.",
+        );
+      }
+      setAiAccessError(accessErrors.length > 0 ? accessErrors.join(" ") : null);
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (loadSeqRef.current === seq) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    void loadFleet(false);
+    void loadFleet(false, false);
   }, [loadFleet]);
+
+  useEffect(() => {
+    const nextMs = msUntilNextTokenExpiry(
+      mcpTokens,
+      tokenNowTick + tokenClockOffsetMs,
+    );
+    if (nextMs === null) return;
+    const timer = window.setTimeout(() => {
+      setTokenNowTick(Date.now());
+    }, Math.min(nextMs, 2_147_483_647));
+    return () => window.clearTimeout(timer);
+  }, [mcpTokens, tokenNowTick, tokenClockOffsetMs]);
 
   const sortedServers = useMemo(
     () => sortFleetServersProblemsFirst(overview?.servers ?? []),
@@ -223,28 +286,29 @@ export function ServersTab({ session }: { session: SessionInfo }) {
     async (server: FleetServerOverviewEntry) => {
       const targetId = server.serverId;
       const gen = selectionRef.current.requestGeneration;
+      const wasPaused =
+        server.placementPaused ?? server.operationalState === "paused";
       setActionBusy(true);
       try {
         if (server.isLocal) {
-          if (server.operationalState === "paused") {
+          if (wasPaused) {
             await api.resumeLocalPlacements();
           } else {
             await api.pauseLocalPlacements();
           }
-        } else if (server.operationalState === "paused") {
+        } else if (wasPaused) {
           await api.resumeFleetMember(targetId);
         } else {
           await api.pauseFleetMember(targetId);
         }
-        await loadFleet(false);
+        await loadFleet(false, true);
         if (shouldApplyServerResponse(selectionRef.current, targetId, gen)) {
           setSelection((prev) => ({
             ...prev,
             actionError: null,
-            actionNotice:
-              server.operationalState === "paused"
-                ? `Resumed new app placements on "${server.label}".`
-                : `Paused new app placements on "${server.label}". Running apps were not touched.`,
+            actionNotice: wasPaused
+              ? `Resumed new app placements on "${server.label}".`
+              : `Paused new app placements on "${server.label}". Running apps were not touched.`,
           }));
         }
       } catch (err) {
@@ -273,7 +337,7 @@ export function ServersTab({ session }: { session: SessionInfo }) {
           label: selection.editLabel.trim(),
           dashboardOrigin: selection.editOrigin.trim(),
         });
-        await loadFleet(false);
+        await loadFleet(false, true);
         if (shouldApplyServerResponse(selectionRef.current, targetId, gen)) {
           setSelection((prev) => ({
             ...prev,
@@ -310,10 +374,12 @@ export function ServersTab({ session }: { session: SessionInfo }) {
           passphrase: disconnectPassphrase,
           ...(twoFactorEnabled ? { totpCode: disconnectTotp } : {}),
         });
-        setDisconnectPassphrase("");
-        setDisconnectTotp("");
-        setSelection((prev) => selectServerAndClearForms(prev, null));
-        await loadFleet(false);
+        if (shouldApplyServerResponse(selectionRef.current, targetId, gen)) {
+          setDisconnectPassphrase("");
+          setDisconnectTotp("");
+          setSelection((prev) => selectServerAndClearForms(prev, null));
+        }
+        await loadFleet(false, true);
       } catch (err) {
         if (shouldApplyServerResponse(selectionRef.current, targetId, gen)) {
           setSelection((prev) => ({
@@ -336,8 +402,14 @@ export function ServersTab({ session }: { session: SessionInfo }) {
     ],
   );
 
-  const applyPreset = (preset: "default" | "pg" | "pg-redis" | "t3") => {
+  const invalidateRecommendation = useCallback(() => {
+    recommendSeqRef.current += 1;
     setRecommendation(null);
+    setRecommendError(null);
+  }, []);
+
+  const applyPreset = (preset: "default" | "pg" | "pg-redis" | "t3") => {
+    invalidateRecommendation();
     if (preset === "default") {
       setFindTemplate("");
       setFindCpu("0.5");
@@ -370,15 +442,17 @@ export function ServersTab({ session }: { session: SessionInfo }) {
   };
 
   const handleFindRoom = useCallback(async () => {
+    const seq = ++recommendSeqRef.current;
     setRecommendBusy(true);
     setRecommendError(null);
+    setRecommendation(null);
     try {
       const companions: Array<{ type: "postgres" | "redis" }> = [];
       if (findPostgres) companions.push({ type: "postgres" });
       if (findRedis) companions.push({ type: "redis" });
       const payload: FleetRecommendRequest = {
         sourceType: findTemplate === "t3-code" ? "git" : "image",
-        ...(findTemplate ? { template: findTemplate, gitBuildBounded: true } : {}),
+        ...(findTemplate ? { template: findTemplate } : {}),
         cpuLimit: findCpu,
         memoryLimitMb: findRamMb,
         companions,
@@ -389,13 +463,18 @@ export function ServersTab({ session }: { session: SessionInfo }) {
         ],
       };
       const res = await api.recommendFleetPlacement(payload);
+      if (recommendSeqRef.current !== seq) return;
       setRecommendation(res);
     } catch (err) {
+      if (recommendSeqRef.current !== seq) return;
+      setRecommendation(null);
       setRecommendError(
         err instanceof Error ? err.message : "Could not calculate server fit.",
       );
     } finally {
-      setRecommendBusy(false);
+      if (recommendSeqRef.current === seq) {
+        setRecommendBusy(false);
+      }
     }
   }, [findCpu, findRamMb, findPostgres, findRedis, findTemplate, findArch, findDiskMb]);
 
@@ -412,7 +491,7 @@ export function ServersTab({ session }: { session: SessionInfo }) {
       setHubPassphrase("");
       setHubTotp("");
       setPairingNotice("Hub mode is enabled. You can now create one-time server invites.");
-      await loadFleet(false);
+      await loadFleet(false, true);
     } catch (err) {
       setPairingError(err instanceof Error ? err.message : "Could not enable hub mode.");
     } finally {
@@ -441,7 +520,7 @@ export function ServersTab({ session }: { session: SessionInfo }) {
       setInviteOrigin("");
       setInvitePassphrase("");
       setInviteTotp("");
-      await loadFleet(false);
+      await loadFleet(false, true);
     } catch (err) {
       setPairingError(err instanceof Error ? err.message : "Could not create invite.");
     } finally {
@@ -464,7 +543,7 @@ export function ServersTab({ session }: { session: SessionInfo }) {
       setPairingNotice(
         `Confirmed "${res.member.label}". Now click Confirm on that server to finish linking.`,
       );
-      await loadFleet(false);
+      await loadFleet(false, true);
     } catch (err) {
       setPairingError(err instanceof Error ? err.message : "Could not confirm pairing.");
     } finally {
@@ -490,7 +569,7 @@ export function ServersTab({ session }: { session: SessionInfo }) {
       setPairingNotice(
         `Verification code ready: ${res.sasCode}. Compare it with the hub, confirm on the hub first, then click Activate here.`,
       );
-      await loadFleet(false);
+      await loadFleet(false, true);
     } catch (err) {
       setPairingError(err instanceof Error ? err.message : "Could not start pairing.");
     } finally {
@@ -510,7 +589,7 @@ export function ServersTab({ session }: { session: SessionInfo }) {
       setMemberPassphrase("");
       setMemberTotp("");
       setPairingNotice("Connected! This server now sends read-only health summaries to the hub.");
-      await loadFleet(false);
+      await loadFleet(false, true);
     } catch (err) {
       setPairingError(
         err instanceof Error ? err.message : "Could not activate link yet.",
@@ -534,7 +613,7 @@ export function ServersTab({ session }: { session: SessionInfo }) {
       setPairingNotice(
         `Rotated link signing key cleanly (generation ${res.pairingGeneration}).`,
       );
-      await loadFleet(false);
+      await loadFleet(false, true);
     } catch (err) {
       setPairingError(err instanceof Error ? err.message : "Could not rotate key.");
     } finally {
@@ -556,7 +635,7 @@ export function ServersTab({ session }: { session: SessionInfo }) {
       setPairingNotice(
         "Disconnected from hub. Your apps, databases, domains, and backups were not touched.",
       );
-      await loadFleet(false);
+      await loadFleet(false, true);
     } catch (err) {
       setPairingError(err instanceof Error ? err.message : "Could not disconnect.");
     } finally {
@@ -574,12 +653,10 @@ export function ServersTab({ session }: { session: SessionInfo }) {
 
   const activeTokens = useMemo(
     () =>
-      mcpTokens.filter(
-        (t) =>
-          !t.revokedAt &&
-          (!t.expiresAt || Date.parse(t.expiresAt) > Date.now()),
+      mcpTokens.filter((t) =>
+        isMcpTokenActive(t, tokenNowTick + tokenClockOffsetMs),
       ),
-    [mcpTokens],
+    [mcpTokens, tokenNowTick, tokenClockOffsetMs],
   );
 
   const activeGrantCount = useMemo(
@@ -632,7 +709,7 @@ export function ServersTab({ session }: { session: SessionInfo }) {
       setGrantNotice(
         "Fleet access granted. It takes effect immediately and expires automatically.",
       );
-      await loadFleet(false);
+      await loadFleet(false, true);
     } catch (err) {
       setGrantError(
         err instanceof Error ? err.message : "Could not create fleet grant.",
@@ -661,7 +738,7 @@ export function ServersTab({ session }: { session: SessionInfo }) {
         setGrantNotice(
           "Fleet access revoked. The AI pass loses access on its very next request.",
         );
-        await loadFleet(false);
+        await loadFleet(false, true);
       } catch (err) {
         setGrantError(
           err instanceof Error ? err.message : "Could not revoke fleet grant.",
@@ -852,8 +929,13 @@ export function ServersTab({ session }: { session: SessionInfo }) {
                           </div>
                           <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted">
                             <span>
-                              Last update: {formatLastContactAge(server.lastContactAgeSeconds)}
+                              Last contact: {formatLastContactAge(server.lastContactAgeSeconds)}
                             </span>
+                            {server.sampleAgeSeconds !== null && (
+                              <span>
+                                Reading age: {formatLastContactAge(server.sampleAgeSeconds)}
+                              </span>
+                            )}
                             <span>
                               Apps:{" "}
                               {server.counts ? `${server.counts.appsTotal}` : "—"}
@@ -1005,7 +1087,8 @@ export function ServersTab({ session }: { session: SessionInfo }) {
                           onClick={() => void handleTogglePause(selectedServer)}
                           className={buttonSecondary}
                         >
-                          {selectedServer.operationalState === "paused"
+                          {(selectedServer.placementPaused ??
+                          selectedServer.operationalState === "paused")
                             ? "Resume placements"
                             : "Pause placements"}
                         </button>
@@ -1190,7 +1273,10 @@ export function ServersTab({ session }: { session: SessionInfo }) {
                 <input
                   type="text"
                   value={findCpu}
-                  onChange={(e) => setFindCpu(e.target.value)}
+                  onChange={(e) => {
+                    invalidateRecommendation();
+                    setFindCpu(e.target.value);
+                  }}
                   className="w-full rounded-[7px] border border-line bg-well px-3 py-2 text-sm font-mono text-fg"
                 />
               </label>
@@ -1201,7 +1287,10 @@ export function ServersTab({ session }: { session: SessionInfo }) {
                   min={64}
                   max={131072}
                   value={findRamMb}
-                  onChange={(e) => setFindRamMb(Number(e.target.value) || 512)}
+                  onChange={(e) => {
+                    invalidateRecommendation();
+                    setFindRamMb(Number(e.target.value) || 512);
+                  }}
                   className="w-full rounded-[7px] border border-line bg-well px-3 py-2 text-sm font-mono text-fg"
                 />
               </label>
@@ -1211,7 +1300,10 @@ export function ServersTab({ session }: { session: SessionInfo }) {
                   type="number"
                   min={128}
                   value={findDiskMb}
-                  onChange={(e) => setFindDiskMb(Number(e.target.value) || 768)}
+                  onChange={(e) => {
+                    invalidateRecommendation();
+                    setFindDiskMb(Number(e.target.value) || 768);
+                  }}
                   className="w-full rounded-[7px] border border-line bg-well px-3 py-2 text-sm font-mono text-fg"
                 />
               </label>
@@ -1219,9 +1311,10 @@ export function ServersTab({ session }: { session: SessionInfo }) {
                 <span className="text-muted">Required CPU chip</span>
                 <select
                   value={findArch}
-                  onChange={(e) =>
-                    setFindArch(e.target.value as "" | "amd64" | "arm64")
-                  }
+                  onChange={(e) => {
+                    invalidateRecommendation();
+                    setFindArch(e.target.value as "" | "amd64" | "arm64");
+                  }}
                   className="w-full rounded-[7px] border border-line bg-well px-3 py-2 text-sm text-fg"
                 >
                   <option value="">Any chip</option>
@@ -1236,7 +1329,10 @@ export function ServersTab({ session }: { session: SessionInfo }) {
                 <input
                   type="checkbox"
                   checked={findPostgres}
-                  onChange={(e) => setFindPostgres(e.target.checked)}
+                  onChange={(e) => {
+                    invalidateRecommendation();
+                    setFindPostgres(e.target.checked);
+                  }}
                 />
                 Include Postgres (+0.5 CPU, +256 MiB)
               </label>
@@ -1244,7 +1340,10 @@ export function ServersTab({ session }: { session: SessionInfo }) {
                 <input
                   type="checkbox"
                   checked={findRedis}
-                  onChange={(e) => setFindRedis(e.target.checked)}
+                  onChange={(e) => {
+                    invalidateRecommendation();
+                    setFindRedis(e.target.checked);
+                  }}
                 />
                 Include Redis (+0.25 CPU, +128 MiB)
               </label>
@@ -1412,6 +1511,11 @@ export function ServersTab({ session }: { session: SessionInfo }) {
               Existing AI visitor passes stay strictly local to this server (even full-access passes) until you add an expiring fleet grant here. Newly paired servers never inherit access automatically.
             </p>
 
+            {aiAccessError && (
+              <p className="rounded-[8px] border border-bad-line bg-bad-soft px-3 py-2 text-xs text-bad">
+                {aiAccessError}
+              </p>
+            )}
             {grantNotice && (
               <p className="rounded-[8px] border border-ok-line bg-ok-soft px-3 py-2 text-xs text-ok">
                 {grantNotice}
@@ -1659,7 +1763,9 @@ export function ServersTab({ session }: { session: SessionInfo }) {
                           : ""}
                       </p>
                       <p className="text-[11px] text-subtle">
-                        Expires {new Date(g.expiresAt).toLocaleString()}
+                        Expires{" "}
+                        {new Date(g.effectiveExpiresAt ?? g.expiresAt).toLocaleString()}
+                        {g.parentPassExpired ? " (parent AI pass inactive)" : ""}
                         {g.lastUsedAt
                           ? ` · Last used ${new Date(g.lastUsedAt).toLocaleString()}`
                           : " · Never used"}
@@ -1707,7 +1813,24 @@ export function ServersTab({ session }: { session: SessionInfo }) {
                 </h3>
               </div>
 
-              {!status?.hubEnabled ? (
+              {status === null ? (
+                <div className="space-y-2 text-xs text-muted">
+                  <p>
+                    {loading
+                      ? "Checking hub status…"
+                      : "Could not load hub status. Refresh to check whether Hub mode is enabled."}
+                  </p>
+                  {!loading && (
+                    <button
+                      type="button"
+                      onClick={() => void loadFleet(true, true)}
+                      className={buttonSecondary}
+                    >
+                      Retry
+                    </button>
+                  )}
+                </div>
+              ) : !status.hubEnabled ? (
                 <div className="space-y-3">
                   <p className="text-xs text-muted">
                     Turning on Hub mode lets other VPSAgent servers send read-only health check-ins here over HTTPS (preferring Tailscale <code className="text-fg-2">*.ts.net</code> when enabled).
@@ -1820,6 +1943,7 @@ export function ServersTab({ session }: { session: SessionInfo }) {
                           <span className="truncate">ID: {createdInvite.inviteId}</span>
                           <button
                             type="button"
+                            aria-label="Copy invite ID"
                             onClick={() =>
                               void handleCopy("inviteId", createdInvite.inviteId)
                             }
@@ -1836,6 +1960,7 @@ export function ServersTab({ session }: { session: SessionInfo }) {
                           <span className="truncate">Code: {createdInvite.inviteCode}</span>
                           <button
                             type="button"
+                            aria-label="Copy invite code"
                             onClick={() =>
                               void handleCopy("inviteCode", createdInvite.inviteCode)
                             }
@@ -1931,7 +2056,24 @@ export function ServersTab({ session }: { session: SessionInfo }) {
                 </h3>
               </div>
 
-              {status?.memberLink &&
+              {status === null ? (
+                <div className="space-y-2 text-xs text-muted">
+                  <p>
+                    {loading
+                      ? "Checking member connection status…"
+                      : "Could not load member connection status. Refresh to retry."}
+                  </p>
+                  {!loading && (
+                    <button
+                      type="button"
+                      onClick={() => void loadFleet(true, true)}
+                      className={buttonSecondary}
+                    >
+                      Retry
+                    </button>
+                  )}
+                </div>
+              ) : status.memberLink &&
               (status.memberLink.status === "active" ||
                 status.memberLink.status === "pending_confirmation" ||
                 status.memberLink.status === "repair_required") ? (

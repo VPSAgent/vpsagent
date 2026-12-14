@@ -115,7 +115,7 @@ export class AdmissionStore {
     return cached;
   }
 
-  private runInImmediateTransaction<T>(fn: () => T): T {
+  runInImmediateTransaction<T>(fn: () => T): T {
     this.db.exec("BEGIN IMMEDIATE;");
     try {
       const result = fn();
@@ -288,10 +288,26 @@ export class AdmissionStore {
     };
   }
 
+  /**
+   * Read-only view of currently active holds (filtering out expired unstarted `held`
+   * rows without acquiring SQLite's writer lock or incrementing `capacityRevision`).
+   */
+  listActiveHoldsReadOnly(
+    nowIso = new Date().toISOString(),
+  ): CapacityHoldRecord[] {
+    const rows = this.stmt(
+      `SELECT * FROM capacity_holds
+       WHERE status IN ('dispatched', 'uncertain')
+          OR (status = 'held' AND expires_at > ?)
+       ORDER BY created_at ASC`,
+    ).all(nowIso) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapHold(r));
+  }
+
   summarizeActivePending(
     nowIso = new Date().toISOString(),
   ): ActivePendingCapacitySummary {
-    const active = this.listActiveHolds(nowIso);
+    const active = this.listActiveHoldsReadOnly(nowIso);
     return this.aggregatePendingLocked(active);
   }
 

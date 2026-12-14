@@ -336,15 +336,35 @@ describe("PR 4: Servers overview, same-slug isolation, reconnect, placement advi
       hubFleet.confirmPairingOnHub(invL.invite.id);
       await londonFleet.confirmPairingOnMember();
 
-      // Paris is quiet & roomy; London has moderate swap pressure
+      // Paris is quiet & roomy (3 apps); London has moderate swap pressure (1 app)
       await parisFleet.sendMemberReportNow(
         makeReport(clockMs, {
+          counts: {
+            appsTotal: 3,
+            appsRunning: 3,
+            appsStopped: 0,
+            appsError: 0,
+            appsProvisioningOrBuilding: 0,
+            previewsActive: 0,
+            companionsPostgres: 1,
+            companionsRedis: 0,
+          },
           memory: { totalMb: 8192, availableMb: 6500, committedMb: 512, pendingMb: 0 },
           cpu: { cores: 4, committedMcpu: 500, pendingMcpu: 0, avgUtilization1mPercent: 10 },
         }),
       );
       await londonFleet.sendMemberReportNow(
         makeReport(clockMs, {
+          counts: {
+            appsTotal: 1,
+            appsRunning: 1,
+            appsStopped: 0,
+            appsError: 0,
+            appsProvisioningOrBuilding: 0,
+            previewsActive: 0,
+            companionsPostgres: 0,
+            companionsRedis: 0,
+          },
           memory: { totalMb: 8192, availableMb: 6500, committedMb: 512, pendingMb: 0 },
           pressure: {
             swapTotalMb: 2048,
@@ -358,6 +378,23 @@ describe("PR 4: Servers overview, same-slug isolation, reconnect, placement advi
           },
         }),
       );
+
+      // Verify /api/fleet/servers preserves each server's distinct app counts
+      const initialServersRes = await hubApp.request(
+        "https://hub.example.com/api/fleet/servers",
+        { headers: authHeaders },
+      );
+      const initialServersBody = (await initialServersRes.json()) as {
+        servers: Array<{ serverId: string; counts: { appsTotal: number } | null }>;
+      };
+      expect(
+        initialServersBody.servers.find((s) => s.serverId === parisKeyStore.read().member!.serverId)
+          ?.counts?.appsTotal,
+      ).toBe(3);
+      expect(
+        initialServersBody.servers.find((s) => s.serverId === londonKeyStore.read().member!.serverId)
+          ?.counts?.appsTotal,
+      ).toBe(1);
 
       // Owner-local rename on Paris via PATCH /api/fleet/members/:serverId
       const parisId = parisKeyStore.read().member!.serverId;
@@ -434,8 +471,12 @@ describe("PR 4: Servers overview, same-slug isolation, reconnect, placement advi
         reconnBody.servers.find((s) => s.serverId === parisId)?.operationalState,
       ).toBe("active");
       // Offline London must sort ahead of healthy Paris (problems first)
+      const londonEntry = reconnBody.servers.find((s) => s.serverId === londonId);
+      expect(londonEntry?.operationalState).toBe("offline");
       const idxLondon = reconnBody.servers.findIndex((s) => s.serverId === londonId);
       const idxParis = reconnBody.servers.findIndex((s) => s.serverId === parisId);
+      expect(idxLondon).toBeGreaterThanOrEqual(0);
+      expect(idxParis).toBeGreaterThanOrEqual(0);
       expect(idxLondon).toBeLessThan(idxParis);
 
       // Zero Docker or bridge calls triggered by any Servers view or recommend request

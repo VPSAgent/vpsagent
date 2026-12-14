@@ -13,7 +13,10 @@ import {
   redactSecrets,
   validateAppSlug,
 } from "@vpsagent/shared";
-import type { AdmissionController } from "./admission-controller.js";
+import {
+  type AdmissionController,
+  CapacityAdmissionError,
+} from "./admission-controller.js";
 import type { AppExecutor } from "./executor.js";
 import type { NotificationService } from "./notifications.js";
 import {
@@ -89,10 +92,12 @@ export class BackupScheduler {
   private timer: NodeJS.Timeout | null = null;
   private started = false;
   private runInFlight = false;
+  private activeOpsCount = 0;
+  private deferredRetryAtMs: number | null = null;
 
-  /** Read-only indicator for capacity summaries (true while a backup run is staging/uploading). */
+  /** Read-only indicator for capacity summaries (true while any backup or restore is active). */
   isRunning(): boolean {
-    return this.runInFlight;
+    return this.runInFlight || this.activeOpsCount > 0;
   }
 
   constructor(options: BackupSchedulerOptions) {
@@ -131,7 +136,7 @@ export class BackupScheduler {
     if (!settings.enabled || !settings.hasSecretAccessKey || !settings.hasEncryptionKey) {
       return;
     }
-    const waitMs = Math.min(
+    let waitMs = Math.min(
       MAX_SLEEP_MS,
       msUntilNextBackup(
         this.nowFn(),
@@ -139,6 +144,14 @@ export class BackupScheduler {
         settings.lastScheduledDateUtc,
       ),
     );
+    if (this.deferredRetryAtMs !== null) {
+      const remainingMs = this.deferredRetryAtMs - this.nowFn().getTime();
+      if (remainingMs > 0) {
+        waitMs = Math.max(waitMs, remainingMs);
+      } else {
+        this.deferredRetryAtMs = null;
+      }
+    }
     this.timer = setTimeout(() => {
       this.timer = null;
       void this.tick()
@@ -234,28 +247,32 @@ export class BackupScheduler {
     const { settings, target, encryptionKey } = this.getConfiguredTarget();
 
     return this.executor.runExclusiveForApp(slug, async () => {
-      let holdId: string | null = null;
-      if (this.admissionController?.isEnforced()) {
-        const acquired = await this.admissionController.acquireAdmission({
-          slug,
-          action: "backup",
-          additionalCpuMcpu: 0,
-          additionalMemoryMb: 0,
-          diskRequirements: [
-            { role: "backup_staging", peakGrowthMb: 256, peakInodes: 500 },
-          ],
-          requiresHeavyWork: true,
-        });
-        holdId = acquired.hold?.id ?? null;
-        if (holdId) {
-          this.admissionController.dispatchHold(holdId, null);
-        }
-      }
+      this.activeOpsCount += 1;
       const id = `rp_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
       const objectKey = buildObjectKey(settings.prefix, slug, id, this.nowFn());
       const tmpEncrypted = path.join(os.tmpdir(), `vpsagent-enc-${id}.vpb`);
-
+      let holdId: string | null = null;
       try {
+        if (this.admissionController?.isEnforced()) {
+          const acquired = await this.admissionController.acquireAdmission({
+            slug,
+            action: "backup",
+            additionalCpuMcpu: 0,
+            additionalMemoryMb: 0,
+            diskRequirements: [
+              { role: "backup_staging", peakGrowthMb: 256, peakInodes: 500 },
+            ],
+            requiresHeavyWork: true,
+          });
+          holdId = acquired.hold?.id ?? null;
+          if (holdId) {
+            await this.admissionController.dispatchHoldWithPressureRecheck(
+              holdId,
+              null,
+            );
+          }
+        }
+
         const streamed = await this.bridge.downloadRecoveryPointStream!(slug);
         // Single-pass stream: bridge -> SHA-256 + AES-256-GCM -> temp file (~64 KB RAM)
         const enc = await encryptStreamToFile({
@@ -306,13 +323,16 @@ export class BackupScheduler {
         );
         return created;
       } catch (err) {
-        await this.admissionController?.releaseAfterFailure(holdId, {
-          slug,
-          existedBefore: true,
-          detail: `Released backup hold for "${slug}" after failure.`,
-        });
+        await this.admissionController
+          ?.releaseAfterFailure(holdId, {
+            slug,
+            existedBefore: true,
+            detail: `Released backup hold for "${slug}" after failure.`,
+          })
+          .catch(() => {});
         throw err;
       } finally {
+        this.activeOpsCount = Math.max(0, this.activeOpsCount - 1);
         fs.rmSync(tmpEncrypted, { force: true });
       }
     });
@@ -331,6 +351,7 @@ export class BackupScheduler {
     let attempted = 0;
     let succeeded = 0;
     let failed = 0;
+    let deferredByCapacity = 0;
     const failedSlugs: string[] = [];
 
     try {
@@ -347,6 +368,12 @@ export class BackupScheduler {
           succeeded += 1;
         } catch (err) {
           failed += 1;
+          if (
+            err instanceof CapacityAdmissionError &&
+            (err.statusCode === 409 || err.statusCode === 503)
+          ) {
+            deferredByCapacity += 1;
+          }
           const reason = err instanceof Error ? redactSecrets(err.message) : "failed";
           failedSlugs.push(`${app.slug} (${reason.slice(0, 80)})`);
         }
@@ -374,11 +401,24 @@ export class BackupScheduler {
         summary,
       })!;
 
+      // If a scheduled run hit transient capacity contention (e.g. another heavy
+      // build/backup was running), retry cleanly in 15 minutes instead of skipping
+      // the rest of the UTC day.
+      const shouldDeferScheduledDay =
+        trigger === "scheduled" && deferredByCapacity > 0;
+      if (shouldDeferScheduledDay) {
+        this.deferredRetryAtMs = this.nowFn().getTime() + 15 * 60_000;
+      } else if (trigger === "scheduled") {
+        this.deferredRetryAtMs = null;
+      }
+
       this.store.recordBackupRunStatus({
         lastRunAt: finished.finishedAt ?? now.toISOString(),
         lastRunStatus: status,
         lastRunSummary: summary,
-        ...(trigger === "scheduled" ? { lastScheduledDateUtc: todayUtc } : {}),
+        ...(trigger === "scheduled" && !shouldDeferScheduledDay
+          ? { lastScheduledDateUtc: todayUtc }
+          : {}),
       });
 
       this.store.recordAudit({
@@ -459,32 +499,41 @@ export class BackupScheduler {
     const { target, encryptionKey } = this.getConfiguredTarget();
 
     return this.executor.runExclusiveForApp(slug, async () => {
-      let holdId: string | null = null;
-      if (this.admissionController?.isEnforced()) {
-        const peakMb = Math.max(
-          256,
-          Math.ceil((rp.sizeBytes * 2) / (1024 * 1024)),
-        );
-        const acquired = await this.admissionController.acquireAdmission({
-          slug,
-          action: "restore",
-          additionalCpuMcpu: 0,
-          additionalMemoryMb: 0,
-          diskRequirements: [
-            { role: "app_data", peakGrowthMb: peakMb, peakInodes: 2_000 },
-          ],
-          requiresHeavyWork: true,
-        });
-        holdId = acquired.hold?.id ?? null;
-        if (holdId) {
-          this.admissionController.dispatchHold(holdId, null);
-        }
-      }
+      this.activeOpsCount += 1;
       const transfer = crypto.randomBytes(16).toString("hex");
       const transferPath = path.join(this.appsRoot, `.restore-${transfer}`);
-      fs.mkdirSync(this.appsRoot, { recursive: true });
+      let holdId: string | null = null;
+      let restoreDispatchedToBridge = false;
 
       try {
+        fs.mkdirSync(this.appsRoot, { recursive: true });
+
+        if (this.admissionController?.isEnforced()) {
+          // Account conservatively for both the downloaded archive and its
+          // extracted/restored footprint on app_data (compressed archives often
+          // expand 2-3x on disk and unpack thousands of files).
+          const archiveMb = rp.sizeBytes / (1024 * 1024);
+          const peakMb = Math.max(512, Math.ceil(archiveMb * 3.5));
+          const peakInodes = Math.max(10_000, Math.ceil(archiveMb * 500));
+          const acquired = await this.admissionController.acquireAdmission({
+            slug,
+            action: "restore",
+            additionalCpuMcpu: 0,
+            additionalMemoryMb: 0,
+            diskRequirements: [
+              { role: "app_data", peakGrowthMb: peakMb, peakInodes },
+            ],
+            requiresHeavyWork: true,
+          });
+          holdId = acquired.hold?.id ?? null;
+          if (holdId) {
+            await this.admissionController.dispatchHoldWithPressureRecheck(
+              holdId,
+              null,
+            );
+          }
+        }
+
         // Single-pass stream: S3 -> AES-256-GCM decrypt + SHA-256 -> .restore-<transfer> (~64 KB RAM)
         const { plaintextSha256 } = await this.s3.getObjectStream(
           target,
@@ -505,6 +554,7 @@ export class BackupScheduler {
 
         this.onIntentionalStop?.(slug);
         try {
+          restoreDispatchedToBridge = true;
           await this.bridge.restoreRecoveryPoint!({
             slug,
             transfer,
@@ -531,13 +581,28 @@ export class BackupScheduler {
         );
         return { restored: true, recoveryPoint: rp };
       } catch (err) {
-        await this.admissionController?.releaseAfterFailure(holdId, {
-          slug,
-          existedBefore: true,
-          detail: `Released restore hold for "${slug}" after failure.`,
-        });
+        const isPostDispatchTimeout =
+          restoreDispatchedToBridge &&
+          ((err as { statusCode?: number } | null)?.statusCode === 504 ||
+            (err instanceof Error &&
+              /timeout|timed out|abort/i.test(err.message)));
+        if (isPostDispatchTimeout && holdId) {
+          this.admissionController?.markHoldUncertain(
+            holdId,
+            `Restore bridge request timed out for "${slug}"; retaining hold conservatively while host restore may still be finishing.`,
+          );
+        } else {
+          await this.admissionController
+            ?.releaseAfterFailure(holdId, {
+              slug,
+              existedBefore: true,
+              detail: `Released restore hold for "${slug}" after failure.`,
+            })
+            .catch(() => {});
+        }
         throw err;
       } finally {
+        this.activeOpsCount = Math.max(0, this.activeOpsCount - 1);
         fs.rmSync(transferPath, { force: true });
       }
     });

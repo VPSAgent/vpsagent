@@ -332,6 +332,10 @@ describe("PR 5: Target-local admission, disk revision retry, heavy-work coordina
       expect(summary.snapshot.cpu.pendingMcpu).toBe(500);
       expect(summary.snapshot.memory.pendingMb).toBe(256);
       expect(summary.snapshot.heavyWorkActive).toBe(true);
+      expect(
+        summary.snapshot.filesystems?.find((fs) => fs.deviceId === "dev:2049")
+          ?.pendingGrowthMb,
+      ).toBe(512);
 
       // Concurrent backup (heavy work) is rejected while git-app heavy-work hold is active
       await expect(
@@ -354,6 +358,16 @@ describe("PR 5: Target-local admission, disk revision retry, heavy-work coordina
         /expired or was lost before start/i,
       );
       expect(store.admission.getHold(held.hold!.id)?.status).toBe("expired");
+      const summaryAfterExpiry = buildLocalCapacitySummary({
+        store,
+        telemetryCollector: collector,
+        nowMs,
+      });
+      expect(
+        summaryAfterExpiry.snapshot.filesystems?.find(
+          (fs) => fs.deviceId === "dev:2049",
+        )?.pendingGrowthMb,
+      ).toBe(0);
     } finally {
       store.close();
       fs.rmSync(tmp, { recursive: true, force: true });
@@ -605,6 +619,90 @@ describe("PR 5: Target-local admission, disk revision retry, heavy-work coordina
       const body = (await statusRes.json()) as { enforced: boolean; capacityRevision: number };
       expect(body.enforced).toBe(true);
       expect(body.capacityRevision).toBeGreaterThanOrEqual(1);
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("evaluates exact small deltas without artificial floors and keeps indeterminate/rebuild holds uncertain", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-pr5-edge-"));
+    const store = new RegistryStore(path.join(tmp, "registry.db"), {
+      encryptionSecret: "pr5-edge-encryption-secret-32-bytes-long",
+    });
+
+    try {
+      const statuses: Record<string, "running" | "stopped" | "error"> = {
+        "errored-app": "error",
+        "rebuilding-app": "running",
+      };
+      const { bridge } = createMockBridge({
+        getStats: () =>
+          makeStats({
+            // 2048 MiB total, reserve = 410 MiB, available = 450 MiB -> room = 40 MiB (<64 MiB!)
+            memoryTotalMb: 2048,
+            memoryAvailableMb: 450,
+            cpuCount: 2,
+            cpuUsagePercent: 10,
+          }),
+        getStatuses: () => statuses,
+      });
+
+      const crashedProc = new AdmissionController({
+        store,
+        bridge,
+        processId: "proc-old",
+      });
+      crashedProc.setEnforced(true);
+
+      // 1. Small delta (+10 mCPU / +16 MiB) fits in 40 MiB room (never inflated to 64 MiB floor!)
+      const small = await crashedProc.acquireAdmission({
+        slug: "tiny-bump",
+        action: "settings_increase",
+        additionalCpuMcpu: 10,
+        additionalMemoryMb: 16,
+        diskRequirements: [],
+        requiresHeavyWork: false,
+      });
+      expect(small.hold).not.toBeNull();
+      crashedProc.settleAfterSuccess(small.hold!.id);
+
+      // 2. Indeterminate Docker "error" status must retain hold as uncertain (not falsely release)
+      const errHold = await crashedProc.acquireAdmission({
+        slug: "errored-app",
+        action: "deploy",
+        additionalCpuMcpu: 10,
+        additionalMemoryMb: 16,
+        diskRequirements: [],
+        requiresHeavyWork: false,
+      });
+      crashedProc.dispatchHold(errHold.hold!.id, null);
+      await crashedProc.releaseAfterFailure(errHold.hold!.id, {
+        slug: "errored-app",
+        existedBefore: false,
+      });
+      expect(store.admission.getHold(errHold.hold!.id)?.status).toBe("uncertain");
+
+      // 3. Interrupted dispatched rebuild on a still-running app must stay uncertain on startup
+      const rebuildHold = await crashedProc.acquireAdmission({
+        slug: "rebuilding-app",
+        action: "rebuild",
+        additionalCpuMcpu: 0,
+        additionalMemoryMb: 0,
+        diskRequirements: [{ role: "docker", peakGrowthMb: 128 }],
+        requiresHeavyWork: true,
+      });
+      crashedProc.dispatchHold(rebuildHold.hold!.id, null);
+
+      const restartedProc = new AdmissionController({
+        store,
+        bridge,
+        processId: "proc-new",
+      });
+      await restartedProc.reconcileOnStartup();
+      expect(store.admission.getHold(rebuildHold.hold!.id)?.status).toBe(
+        "uncertain",
+      );
     } finally {
       store.close();
       fs.rmSync(tmp, { recursive: true, force: true });

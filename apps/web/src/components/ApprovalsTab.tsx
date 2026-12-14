@@ -151,23 +151,44 @@ export function ApprovalsTab({
   const [notice, setNotice] = useState<string | null>(null);
   const [remoteState, setRemoteState] =
     useState<FleetMemberProposalsResponse | null>(null);
-  const [remoteBusyId, setRemoteBusyId] = useState<string | null>(null);
+  const [remoteError, setRemoteError] = useState<string | null>(null);
+  const [busyProposalIds, setBusyProposalIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [pauseBusy, setPauseBusy] = useState(false);
+  const [revokeBusy, setRevokeBusy] = useState(false);
+  const remotePollInFlightRef = useRef(false);
   const [showRevokeHub, setShowRevokeHub] = useState(false);
   const [revokePassphrase, setRevokePassphrase] = useState("");
   const [revokeTotp, setRevokeTotp] = useState("");
   const humanizeAction = useHumanizedActions();
 
-  const loadRemoteProposals = useCallback(async () => {
+  const loadRemoteProposals = useCallback(async (fresh = false) => {
+    if (remotePollInFlightRef.current && !fresh) return;
+    remotePollInFlightRef.current = true;
     try {
-      const res = await api.listMemberProposals();
+      const res = await api.listMemberProposals({ fresh });
       setRemoteState(res);
-    } catch {
-      // Ignore if endpoint is unavailable
+      setRemoteError(null);
+    } catch (err) {
+      setRemoteError(
+        err instanceof Error
+          ? err.message
+          : "Could not load remote restart requests.",
+      );
+    } finally {
+      remotePollInFlightRef.current = false;
     }
   }, []);
 
   useEffect(() => {
-    void loadRemoteProposals();
+    void loadRemoteProposals(true);
+    const interval = window.setInterval(() => {
+      void loadRemoteProposals(false);
+    }, 10_000);
+    return () => {
+      window.clearInterval(interval);
+    };
   }, [loadRemoteProposals]);
 
   const awaitingRemote = useMemo(
@@ -179,15 +200,25 @@ export function ApprovalsTab({
   );
 
   const handleRemoteDecision = async (operationId: string, approve: boolean) => {
-    setRemoteBusyId(operationId);
+    setBusyProposalIds((prev) => {
+      const next = new Set(prev);
+      next.add(operationId);
+      return next;
+    });
     setError(null);
     setNotice(null);
     try {
       if (approve) {
         const res = await api.approveMemberProposal(operationId);
-        setNotice(
-          `Approved remote restart for "${res.proposal.slug}" (${res.proposal.status}).`,
-        );
+        if (res.proposal.status === "failed") {
+          setError(
+            `Approved remote restart for "${res.proposal.slug}", but the restart failed (${res.proposal.reasonCode}).`,
+          );
+        } else {
+          setNotice(
+            `Approved remote restart for "${res.proposal.slug}" (${res.proposal.status}).`,
+          );
+        }
       } else {
         await api.rejectMemberProposal(operationId);
         setNotice("Remote restart request rejected. Cooldown timer updated.");
@@ -199,14 +230,18 @@ export function ApprovalsTab({
           : "Could not process remote restart request.",
       );
     } finally {
-      await loadRemoteProposals();
+      await loadRemoteProposals(true);
       await onRefresh(searchQueryRef.current);
-      setRemoteBusyId(null);
+      setBusyProposalIds((prev) => {
+        const next = new Set(prev);
+        next.delete(operationId);
+        return next;
+      });
     }
   };
 
   const handlePauseRemoteProposals = async () => {
-    setRemoteBusyId("__pause__");
+    setPauseBusy(true);
     setError(null);
     setNotice(null);
     try {
@@ -221,14 +256,14 @@ export function ApprovalsTab({
           : "Could not pause remote requests.",
       );
     } finally {
-      await loadRemoteProposals();
-      setRemoteBusyId(null);
+      await loadRemoteProposals(true);
+      setPauseBusy(false);
     }
   };
 
   const handleRevokeHubLink = async () => {
     if (!revokePassphrase) return;
-    setRemoteBusyId("__revoke__");
+    setRevokeBusy(true);
     setError(null);
     setNotice(null);
     try {
@@ -245,8 +280,8 @@ export function ApprovalsTab({
         err instanceof Error ? err.message : "Could not revoke hub link.",
       );
     } finally {
-      await loadRemoteProposals();
-      setRemoteBusyId(null);
+      await loadRemoteProposals(true);
+      setRevokeBusy(false);
     }
   };
 
@@ -317,6 +352,22 @@ export function ApprovalsTab({
         </div>
       )}
 
+      {/* Remote restart requests error fallback */}
+      {remoteError && !remoteState && (
+        <section className="surface-panel p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
+          <p className="text-xs text-bad">
+            Could not load remote restart requests: {remoteError}
+          </p>
+          <button
+            type="button"
+            onClick={() => void loadRemoteProposals(true)}
+            className={buttonSecondary}
+          >
+            Retry
+          </button>
+        </section>
+      )}
+
       {/* Remote restart requests from a verified hub (shown only when linked or present) */}
       {remoteState &&
         (remoteState.linkStatus === "active" ||
@@ -346,17 +397,17 @@ export function ApprovalsTab({
                 {remoteState.policy.allowRemoteProposals && (
                   <button
                     type="button"
-                    disabled={remoteBusyId !== null}
+                    disabled={pauseBusy}
                     onClick={() => void handlePauseRemoteProposals()}
                     className={buttonSecondary}
                   >
-                    Pause remote requests
+                    {pauseBusy ? "Pausing…" : "Pause remote requests"}
                   </button>
                 )}
                 {remoteState.linkStatus === "active" && (
                   <button
                     type="button"
-                    disabled={remoteBusyId !== null}
+                    disabled={revokeBusy}
                     onClick={() => setShowRevokeHub((prev) => !prev)}
                     className="btn-press inline-flex items-center justify-center min-h-[34px] rounded-[7px] border border-bad-line bg-bad-soft px-3 py-1.5 text-xs font-semibold text-bad hover:bg-bad/20 cursor-pointer"
                   >
@@ -365,6 +416,19 @@ export function ApprovalsTab({
                 )}
               </div>
             </div>
+
+            {remoteError && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-bad-line bg-bad-soft px-3 py-2 text-xs text-bad">
+                <span>Could not refresh remote requests: {remoteError}</span>
+                <button
+                  type="button"
+                  onClick={() => void loadRemoteProposals(true)}
+                  className={buttonSecondary}
+                >
+                  Retry
+                </button>
+              </div>
+            )}
 
             {showRevokeHub && (
               <div className="rounded-[8px] border border-bad-line bg-bad-soft p-3.5 space-y-2.5">
@@ -389,11 +453,11 @@ export function ApprovalsTab({
                 </div>
                 <button
                   type="button"
-                  disabled={!revokePassphrase || remoteBusyId !== null}
+                  disabled={!revokePassphrase || revokeBusy}
                   onClick={() => void handleRevokeHubLink()}
                   className="btn-press inline-flex items-center justify-center min-h-[32px] rounded-[7px] border border-bad-line bg-bad text-white px-3 py-1 text-xs font-semibold cursor-pointer disabled:opacity-40"
                 >
-                  Confirm revoke hub
+                  {revokeBusy ? "Revoking…" : "Confirm revoke hub"}
                 </button>
               </div>
             )}
@@ -405,7 +469,7 @@ export function ApprovalsTab({
             ) : (
               <div className="space-y-3">
                 {awaitingRemote.map((p) => {
-                  const busy = remoteBusyId === p.operationId;
+                  const busy = busyProposalIds.has(p.operationId);
                   return (
                     <article
                       key={`${p.pairingGeneration}:${p.operationId}`}

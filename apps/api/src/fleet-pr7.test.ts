@@ -180,6 +180,8 @@ async function createPairedHubAndMemberFixture() {
   // Fault-injectable in-memory transport from member -> hub HTTP routes
   let hubOffline = false;
   let dropNextProposalStatusAck = false;
+  let dropNextConfirmProposalAck = false;
+  let onBeforeConfirmProposalReturn: (() => void) | null = null;
   const memberTransport: FleetHttpTransport = {
     postJson: async (params) => {
       if (hubOffline) {
@@ -196,6 +198,17 @@ async function createPairedHubAndMemberFixture() {
         body: params.body,
       });
       const bodyText = await res.text();
+      if (params.path === "/api/fleet/ingress/confirm-proposal") {
+        if (onBeforeConfirmProposalReturn) {
+          const hook = onBeforeConfirmProposalReturn;
+          onBeforeConfirmProposalReturn = null;
+          hook();
+        }
+        if (dropNextConfirmProposalAck) {
+          dropNextConfirmProposalAck = false;
+          throw new Error("Simulated lost confirmation response after hub commit");
+        }
+      }
       if (
         dropNextProposalStatusAck &&
         params.path === "/api/fleet/ingress/proposal-status"
@@ -355,6 +368,12 @@ async function createPairedHubAndMemberFixture() {
     },
     dropNextStatusAck: () => {
       dropNextProposalStatusAck = true;
+    },
+    dropNextConfirmAck: () => {
+      dropNextConfirmProposalAck = true;
+    },
+    onBeforeNextConfirmReturn: (fn: () => void) => {
+      onBeforeConfirmProposalReturn = fn;
     },
     cleanup: () => {
       hubStore.close();
@@ -894,6 +913,127 @@ describe("PR 7: Member-opt-in, locally approved restart proposals and correlated
       expect(
         fx.hubFleet.getHubProposalForOwner(p2.operationId)?.reasonCode,
       ).toBe("hub_contact_lost");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("handles grant expiry, lost confirmation recovery, mid-wait allowlist narrowing, and startup claim reconciliation", async () => {
+    const fx = await createPairedHubAndMemberFixture();
+    try {
+      fx.memberFleet.updateMemberProposalPolicy({
+        allowRemoteProposals: true,
+        allowedSlugs: ["shop", "billing"],
+      });
+
+      // 1. Dedicated grant EXPIRY test (separate from manual revocation)
+      const aiPass = fx.hubStore.createMcpToken({
+        name: "Expiring Restart AI",
+        scope: "approval-required",
+      });
+      // Create a grant expiring in 2 minutes (before the 5m proposal TTL)
+      const createdGrant = fx.hubStore.fleet.createGrant({
+        tokenId: aiPass.record.id,
+        label: "2m shop restart",
+        serverReadIds: [],
+        appTargets: [{ serverId: fx.memberServerId, slug: "shop" }],
+        createdAt: new Date(fx.nowFn()).toISOString(),
+        expiresAt: new Date(fx.nowFn() + 2 * 60_000).toISOString(),
+      });
+      const pExpiry = fx.hubFleet.createRestartProposal({
+        serverId: fx.memberServerId,
+        slug: "shop",
+        initiatorKind: "ai_pass",
+        initiatorTokenId: aiPass.record.id,
+        initiatorLabel: "Expiring Restart AI",
+        grants: [createdGrant],
+      });
+      await fx.memberFleet.pollNextProposalFromHub();
+      // Advance 2m10s -> grant expired, proposal itself still valid (<5m)
+      fx.advanceMs(130_000);
+      await expect(
+        fx.memberFleet.approveMemberProposal(pExpiry.operationId, fx.memberExecutor),
+      ).rejects.toThrow(/grant_revoked_or_expired/i);
+      expect(fx.memberLifecycleCalls).toHaveLength(0);
+      expect(fx.hubFleet.getHubProposalForOwner(pExpiry.operationId)?.status).toBe(
+        "cancelled",
+      );
+
+      // 2. Lost confirmation response -> retrying Approve recovers cleanly without quarantining
+      const pLostConfirm = fx.hubFleet.createRestartProposal({
+        serverId: fx.memberServerId,
+        slug: "shop",
+        initiatorKind: "owner",
+        initiatorLabel: "Hub owner",
+      });
+      await fx.memberFleet.pollNextProposalFromHub();
+      fx.dropNextConfirmAck();
+      await expect(
+        fx.memberFleet.approveMemberProposal(
+          pLostConfirm.operationId,
+          fx.memberExecutor,
+        ),
+      ).rejects.toThrow(/unreachable|lost confirmation/i);
+      expect(fx.memberLifecycleCalls).toHaveLength(0);
+
+      // Immediate retry (<15s) replays exact pending confirm_proposal from hub 1-step cache
+      const recovered = await fx.memberFleet.approveMemberProposal(
+        pLostConfirm.operationId,
+        fx.memberExecutor,
+      );
+      expect(recovered.status).toBe("succeeded");
+      expect(fx.memberLifecycleCalls).toHaveLength(1);
+      expect(fx.hubStore.fleet.getMember(fx.memberServerId)?.status).toBe("active");
+
+      // 3. Allowlist narrowed DURING hub confirmation wait -> blocked right before atomic claim!
+      const pAllowlistRace = fx.hubFleet.createRestartProposal({
+        serverId: fx.memberServerId,
+        slug: "billing",
+        initiatorKind: "owner",
+        initiatorLabel: "Hub owner",
+      });
+      await fx.memberFleet.pollNextProposalFromHub();
+      fx.onBeforeNextConfirmReturn(() => {
+        fx.memberFleet.updateMemberProposalPolicy({
+          allowRemoteProposals: true,
+          allowedSlugs: ["shop"], // removed "billing" mid-confirmation!
+        });
+      });
+      await expect(
+        fx.memberFleet.approveMemberProposal(
+          pAllowlistRace.operationId,
+          fx.memberExecutor,
+        ),
+      ).rejects.toThrow(/app_not_allowlisted/i);
+      expect(fx.memberLifecycleCalls).toHaveLength(1); // still 1 — billing never restarted!
+
+      // 4. Startup reconciliation of an interrupted `running` member claim -> `unknown` without replay
+      const pCrash = fx.hubFleet.createRestartProposal({
+        serverId: fx.memberServerId,
+        slug: "shop",
+        initiatorKind: "owner",
+        initiatorLabel: "Hub owner",
+      });
+      await fx.memberFleet.pollNextProposalFromHub();
+      const claimed = fx.memberStore.fleet.claimMemberProposalForExecutionAtomic({
+        pairingGeneration: pCrash.pairingGeneration,
+        operationId: pCrash.operationId,
+        expectedDigest: pCrash.requestDigest,
+        nowMs: fx.nowFn(),
+      });
+      expect(claimed.ok).toBe(true);
+      expect(
+        fx.memberStore.fleet.getMemberProposalByOperationId(pCrash.operationId)?.status,
+      ).toBe("running");
+
+      const reconciledCount = fx.memberFleet.reconcileMemberProposalsOnStartup();
+      expect(reconciledCount).toBe(1);
+      const afterCrash = fx.memberStore.fleet.getMemberProposalByOperationId(
+        pCrash.operationId,
+      );
+      expect(afterCrash?.status).toBe("unknown");
+      expect(afterCrash?.claimedForExecution).toBe(true);
+      expect(afterCrash?.statusSyncedToHub).toBe(false);
     } finally {
       fx.cleanup();
     }

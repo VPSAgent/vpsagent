@@ -521,7 +521,8 @@ describe("PR 2: local read-only capacity summary", () => {
         nowMs: baseMs + 35_000,
       });
       expect(warmingSummary.snapshot.cpuWarmupComplete).toBe(false);
-      expect(warmingSummary.snapshot.cpu.avgUtilization1mPercent).toBe(15);
+      // Interval-weighted 1m average over the single 30s delta [t0, t0+30s] is 18%
+      expect(warmingSummary.snapshot.cpu.avgUtilization1mPercent).toBe(18);
       expect(warmingSummary.baselineFit.verdict).toBe("needs_local_review");
 
       // Add the 60s sample -> warmup completes -> fits!
@@ -694,6 +695,77 @@ describe("PR 2: local read-only capacity summary", () => {
       expect(getHostPerformance).not.toHaveBeenCalled();
       expect(getStatuses).not.toHaveBeenCalled();
       expect(inspectWorkload).not.toHaveBeenCalled();
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("uses interval-weighted 1m CPU averages, preserves warmup across healthy polls, and rejects older raw stats", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-cap-telemetry-"));
+    const store = new RegistryStore(path.join(tmp, "registry.db"), {
+      encryptionSecret: "cap-telemetry-secret-32-bytes-long",
+    });
+
+    try {
+      const { bridge } = createNoopBridge(makeStats());
+      const collector = new TelemetryCollector({ store, bridge });
+      const t0 = Date.parse("2026-12-14T10:00:00.000Z");
+
+      // Record baseline at t0, then 50s at 100% CPU, then ten 1s bursts at 50% CPU
+      // Expected interval-weighted average over [t0, t0+60s]: (50*100 + 10*50) / 60 = 91.67 -> ~91.7%
+      collector.recordFromStats(
+        makeStats({ cpuUsagePercent: 100, collectedAt: new Date(t0).toISOString() }),
+        { nowMs: t0, force: true },
+      );
+      collector.recordFromStats(
+        makeStats({
+          cpuUsagePercent: 100,
+          collectedAt: new Date(t0 + 50_000).toISOString(),
+        }),
+        { nowMs: t0 + 50_000, force: true },
+      );
+      for (let i = 1; i <= 10; i += 1) {
+        const ts = t0 + 50_000 + i * 1_000;
+        collector.recordFromStats(
+          makeStats({ cpuUsagePercent: 50, collectedAt: new Date(ts).toISOString() }),
+          { nowMs: ts, force: true },
+        );
+      }
+      const weighted = collector.getRawCapacityTelemetry(t0 + 60_000);
+      expect(weighted.cpuWarmupComplete).toBe(true);
+      expect(weighted.avgCpu1mPercent).toBeGreaterThan(90);
+      expect(weighted.avgCpu1mPercent).toBeLessThan(93);
+
+      // Healthy 30s polling keeps warmupComplete true well past 90s even when only
+      // 2 recent points remain inside the 60s window
+      collector.recordFromStats(
+        makeStats({
+          cpuUsagePercent: 25,
+          collectedAt: new Date(t0 + 90_000).toISOString(),
+        }),
+        { nowMs: t0 + 90_000, force: true },
+      );
+      collector.recordFromStats(
+        makeStats({
+          cpuUsagePercent: 25,
+          collectedAt: new Date(t0 + 120_000).toISOString(),
+        }),
+        { nowMs: t0 + 120_000, force: true },
+      );
+      const sustained = collector.getRawCapacityTelemetry(t0 + 125_000);
+      expect(sustained.cpuWarmupComplete).toBe(true);
+
+      // Older cached stats must NEVER overwrite newer latestRawStats
+      const newerIso = new Date(t0 + 120_000).toISOString();
+      const olderIso = new Date(t0 + 10_000).toISOString();
+      collector.recordFromStats(
+        makeStats({ memoryAvailableMb: 999, collectedAt: olderIso }),
+        { nowMs: t0 + 125_000 },
+      );
+      expect(
+        collector.getRawCapacityTelemetry(t0 + 125_000).latestStats?.metrics.collectedAt,
+      ).toBe(newerIso);
     } finally {
       store.close();
       fs.rmSync(tmp, { recursive: true, force: true });

@@ -9,6 +9,7 @@ import {
   type DiskPathRole,
   type LimitingResource,
   type RegistryStore,
+  type ResolvedWorkloadRequirements,
   type RuntimeBridge,
   type RuntimeHostStatsResult,
   type ServerCapacitySnapshot,
@@ -128,7 +129,8 @@ function resolveDiskByDevice(
         ? [
             {
               deviceId: stats.disk.deviceId ?? "mount:root",
-              coveredRoles: ["docker", "app_data", "tmp", "backup_staging"],
+              // Legacy root-only stats establish only app_data; never assume docker/tmp/backup share `/`
+              coveredRoles: ["app_data"],
               totalMb: Math.max(1, Math.floor(stats.disk.totalGb * 1024)),
               freeMb: Math.max(0, Math.floor(stats.disk.freeGb * 1024)),
               pendingGrowthMb: 0,
@@ -225,20 +227,30 @@ export class AdmissionController {
    * Refuses disabling while active/uncertain holds remain unsettled (release gate).
    */
   setEnforced(enabled: boolean): { enforced: boolean } {
-    if (!enabled) {
-      const active = this.store.admission.listActiveHolds(
-        new Date(this.nowFn()).toISOString(),
-      );
-      if (active.length > 0) {
-        throw new CapacityAdmissionError(
-          409,
-          "active_holds_present",
-          `Cannot disable admission while ${active.length} active or uncertain capacity hold(s) remain. Wait for running jobs or reconcile holds first.`,
-        );
+    return this.store.admission.runInImmediateTransaction(() => {
+      if (!enabled) {
+        const nowIso = new Date(this.nowFn()).toISOString();
+        const active = this.store.admission.listActiveHoldsReadOnly(nowIso);
+        if (active.length > 0) {
+          throw new CapacityAdmissionError(
+            409,
+            "active_holds_present",
+            `Cannot disable admission while ${active.length} active or uncertain capacity hold(s) remain. Wait for running jobs or reconcile holds first.`,
+          );
+        }
       }
-    }
-    this.store.setSetting(CAPACITY_ADMISSION_ENFORCED_SETTING, enabled);
-    return { enforced: enabled };
+      this.store.setSetting(CAPACITY_ADMISSION_ENFORCED_SETTING, enabled);
+      return { enforced: enabled };
+    });
+  }
+
+  markHoldUncertain(holdId: string | null | undefined, detail: string): void {
+    if (!holdId) return;
+    this.store.admission.markHoldUncertain(
+      holdId,
+      detail,
+      new Date(this.nowFn()).toISOString(),
+    );
   }
 
   getStatus() {
@@ -357,82 +369,50 @@ export class AdmissionController {
     limitingResource: LimitingResource | null;
     reasonCodes: string[];
   } {
-    // When additional CPU/RAM is > 0, use PR 1's full `evaluateServerCapacity`.
-    // When additional CPU/RAM is 0 (e.g., in-place rebuild, backup staging, restore),
-    // evaluate operational/pressure/heavy-work/disk/inode gates directly with zero fake RAM/CPU floors.
+    // Pass exact resolved totals directly to PR 1's evaluator without re-validating
+    // per-app min/max bounds (allows +10 mCPU / +16 MiB settings increases AND
+    // valid aggregate limits like 64-core app + Postgres).
     const checkCpuMcpu = Math.max(0, Math.ceil(plan.additionalCpuMcpu));
     const checkMemoryMb = Math.max(0, Math.ceil(plan.additionalMemoryMb));
+    const resolvedWorkload: ResolvedWorkloadRequirements = {
+      sourceType: "image",
+      template: null,
+      appCpuMcpu: checkCpuMcpu,
+      appMemoryMb: checkMemoryMb,
+      companionCpuMcpu: 0,
+      companionMemoryMb: 0,
+      totalCpuMcpu: checkCpuMcpu,
+      totalMemoryMb: checkMemoryMb,
+      shmSizeMb: null,
+      companions: [],
+      requiredArch: null,
+      requiresHeavyWork: plan.requiresHeavyWork,
+      gitBuildBounded: true,
+      diskRequirements: plan.diskRequirements.map((d) => ({
+        role: d.role,
+        peakGrowthMb: Math.max(0, Math.ceil(d.peakGrowthMb)),
+        peakInodes: Math.max(0, Math.ceil(d.peakInodes ?? 0)),
+      })),
+      limitsUnknown: false,
+    };
 
-    if (checkCpuMcpu > 0 || checkMemoryMb > 0) {
-      const cpuCores = Math.max(0.1, checkCpuMcpu / 1000);
-      const memMb = Math.max(64, checkMemoryMb);
-      const evalRes = evaluateServerCapacity(
-        snapshot,
-        {
-          sourceType: "image",
-          cpuLimit: cpuCores,
-          memoryLimitMb: memMb,
-          requiresHeavyWork: plan.requiresHeavyWork,
-          diskRequirements: plan.diskRequirements.map((d) => ({
-            role: d.role,
-            peakGrowthMb: d.peakGrowthMb,
-            peakInodes: d.peakInodes ?? 0,
-          })),
-        },
-        this.policy,
-      );
-
-      // Filter out only synthetic minimum RAM/CPU checks when the caller actually asked for 0 of one of them
-      const relevantReasons = evalRes.reasons.filter((r) => {
-        if (r.severity === "warn") return false;
-        if (checkCpuMcpu === 0 && r.code === "cpu_insufficient") return false;
-        if (checkMemoryMb === 0 && r.code === "ram_insufficient") return false;
-        return true;
-      });
-      if (relevantReasons.length === 0) {
-        return { ok: true };
-      }
-      return {
-        ok: false,
-        message: relevantReasons.map((r) => r.message).join(" "),
-        limitingResource:
-          relevantReasons.find((r) => r.resource)?.resource ??
-          evalRes.limitingResource,
-        reasonCodes: relevantReasons.map((r) => r.code),
-      };
-    }
-
-    // Zero additional CPU & RAM delta (e.g., backup staging, restore, or in-place rebuild):
-    // still enforce operational state, pressure, heavy-work, disk, and inode gates via PR 1 engine!
-    const evalZeroDelta = evaluateServerCapacity(
-      snapshot,
-      {
-        sourceType: "image",
-        cpuLimit: "0.1",
-        memoryLimitMb: 64,
-        requiresHeavyWork: plan.requiresHeavyWork,
-        diskRequirements: plan.diskRequirements.map((d) => ({
-          role: d.role,
-          peakGrowthMb: d.peakGrowthMb,
-          peakInodes: d.peakInodes ?? 0,
-        })),
-      },
-      this.policy,
-    );
-    const blocking = evalZeroDelta.reasons.filter(
-      (r) =>
-        r.severity !== "warn" &&
-        r.code !== "cpu_insufficient" &&
-        r.code !== "ram_insufficient",
-    );
-    if (blocking.length === 0) {
+    const evalRes = evaluateServerCapacity(snapshot, resolvedWorkload, this.policy);
+    const relevantReasons = evalRes.reasons.filter((r) => {
+      if (r.severity === "warn") return false;
+      if (checkCpuMcpu === 0 && r.code === "cpu_insufficient") return false;
+      if (checkMemoryMb === 0 && r.code === "ram_insufficient") return false;
+      return true;
+    });
+    if (relevantReasons.length === 0) {
       return { ok: true };
     }
     return {
       ok: false,
-      message: blocking.map((r) => r.message).join(" "),
-      limitingResource: blocking.find((r) => r.resource)?.resource ?? null,
-      reasonCodes: blocking.map((r) => r.code),
+      message: relevantReasons.map((r) => r.message).join(" "),
+      limitingResource:
+        relevantReasons.find((r) => r.resource)?.resource ??
+        evalRes.limitingResource,
+      reasonCodes: relevantReasons.map((r) => r.code),
     };
   }
 
@@ -500,6 +480,7 @@ export class AdmissionController {
 
       // Step 2: short SQLite BEGIN IMMEDIATE check + atomic hold insert
       const result = this.store.admission.tryAcquireHoldAtomic<{
+        disabled?: boolean;
         message: string;
         limitingResource: LimitingResource | null;
         reasonCodes: string[];
@@ -518,6 +499,19 @@ export class AdmissionController {
         nowIso,
         expiresAt,
         checkEligible: (activePending) => {
+          // Recheck enforcement inside the BEGIN IMMEDIATE transaction so disabling
+          // admission while sampling host stats cannot leave a stray hold behind.
+          if (!this.isEnforced()) {
+            return {
+              ok: false,
+              reason: {
+                disabled: true,
+                message: "Admission disabled.",
+                limitingResource: null,
+                reasonCodes: [],
+              },
+            };
+          }
           const snapshot = this.buildSnapshotForAdmission({
             stats,
             filesystems,
@@ -539,6 +533,9 @@ export class AdmissionController {
 
       if (result.outcome === "acquired" || result.outcome === "idempotent") {
         return { enforced: true, hold: result.hold, attempts: attempt };
+      }
+      if (result.outcome === "rejected" && result.reason.disabled) {
+        return { enforced: false, hold: null, attempts: attempt };
       }
       if (result.outcome === "revision_changed") {
         if (attempt < maxAttempts) {
@@ -569,6 +566,71 @@ export class AdmissionController {
       "capacity_busy",
       "Server capacity is busy; retry shortly.",
     );
+  }
+
+  /**
+   * Step 3 (with live pressure recheck): Reads fresh host pressure outside any DB
+   * transaction immediately before dispatching; if pressure is now critical, releases
+   * the unstarted hold and refuses to start. Then performs the conditional
+   * `'held' -> 'dispatched'` transition (still enforcing the 60s start deadline).
+   */
+  async dispatchHoldWithPressureRecheck(
+    holdId: string,
+    deploymentId: string | null,
+    options?: { committedInRegistry?: boolean },
+  ): Promise<void> {
+    let stats: RuntimeHostStatsResult;
+    try {
+      stats = await this.bridge.getHostStats();
+    } catch {
+      this.store.admission.releaseHold(
+        holdId,
+        "Cancelled before start: could not recheck host pressure via Runtime Bridge.",
+        new Date(this.nowFn()).toISOString(),
+      );
+      throw new CapacityAdmissionError(
+        503,
+        "metrics_unavailable",
+        "Could not recheck host pressure before starting operation.",
+      );
+    }
+
+    const nowMs = this.nowFn();
+    const nowIso = new Date(nowMs).toISOString();
+    const pending = this.store.admission.summarizeActivePending(nowIso);
+    const { filesystems } = resolveDiskByDevice(stats, []);
+    const snapshot = this.buildSnapshotForAdmission({
+      stats,
+      filesystems,
+      pending,
+      nowMs,
+    });
+    const pressureEval = this.evaluatePlanAgainstSnapshot(snapshot, {
+      slug: null,
+      action: "deploy",
+      additionalCpuMcpu: 0,
+      additionalMemoryMb: 0,
+      diskRequirements: [],
+      requiresHeavyWork: false,
+    });
+    if (!pressureEval.ok) {
+      this.store.admission.releaseHold(
+        holdId,
+        `Cancelled before start due to host pressure/state: ${pressureEval.message}`,
+        nowIso,
+      );
+      throw new CapacityAdmissionError(
+        409,
+        "host_pressure_high",
+        `Host pressure/state changed before start: ${pressureEval.message}`,
+        {
+          limitingResource: pressureEval.limitingResource,
+          reasonCodes: pressureEval.reasonCodes,
+        },
+      );
+    }
+
+    this.dispatchHold(holdId, deploymentId, options);
   }
 
   /**
@@ -650,10 +712,12 @@ export class AdmissionController {
       try {
         const statuses = await this.bridge.getStatuses([slug]);
         const liveStatus = statuses[slug];
-        if (liveStatus === "running") {
+        if (liveStatus === "running" || liveStatus === "error") {
           this.store.admission.markHoldUncertain(
             holdId,
-            `Failed new deploy for "${slug}" still reports a running container; blocking conflicting work until reconciled.`,
+            liveStatus === "running"
+              ? `Failed new deploy for "${slug}" still reports a running container; blocking conflicting work until reconciled.`
+              : `Docker status for failed deploy "${slug}" is indeterminate ("error"); blocking conflicting work until cleanup is confirmed.`,
             nowIso,
           );
           return;
@@ -753,8 +817,32 @@ export class AdmissionController {
         continue;
       }
 
-      if (liveStatus === "running") {
-        // The workload actually started before crash — reconcile without replaying!
+      if (liveStatus === "error") {
+        // Indeterminate Docker status ("error") is NOT proof of cleanup!
+        this.store.admission.markHoldUncertain(
+          hold.id,
+          `Retained hold on startup: Docker status for "${hold.slug}" is indeterminate ("error").`,
+          nowIso,
+        );
+        summary.markedUncertain += 1;
+      } else if (liveStatus === "running") {
+        // For rebuilds/updates/restores, a running container under the same slug may be
+        // the PRIOR revision still running — never falsely mark the interrupted rebuild
+        // succeeded without deployment-specific evidence!
+        if (
+          hold.action === "rebuild" ||
+          hold.action === "settings_increase" ||
+          hold.action === "restore"
+        ) {
+          this.store.admission.markHoldUncertain(
+            hold.id,
+            `Retained ${hold.action} hold on startup: "${hold.slug}" is running, but cannot confirm whether it is the new or prior revision.`,
+            nowIso,
+          );
+          summary.markedUncertain += 1;
+          continue;
+        }
+        // Brand-new deploy/preview actually started before crash — reconcile without replaying!
         const app = this.store.getApp(hold.slug);
         if (app && app.status !== "running") {
           this.store.updateAppStatus(hold.slug, "running");

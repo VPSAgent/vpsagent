@@ -429,10 +429,12 @@ release; the rest are separately gated. All database changes are additive.
 
 **Release gate:** With the hub stopped, verify a real app still serves traffic,
 local sign-in and recovery work, and backup schedules continue. Verify a core
-backup archive contains no fleet private keys or active link tokens. Disable
-the feature on both ends to roll back sharing without touching workloads or
-rewriting the registry. Stop accepting new proposals first; reconcile any
-running jobs and holds before disabling admission. Retain local history.
+backup archive contains no fleet private keys or active link tokens. To roll
+back sharing without touching workloads or rewriting the registry, revoke the
+hub link on each member and revoke paired members individually on the hub (hub
+mode stays enabled when empty, with zero paired members). Stop accepting new
+proposals first; reconcile any running jobs and holds before disabling
+admission. Retain local history.
 
 ### Ready-to-use brief for PR 1
 

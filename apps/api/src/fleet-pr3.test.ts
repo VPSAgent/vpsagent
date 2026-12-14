@@ -691,6 +691,48 @@ describe("PR 3: Fleet identity, pairing, signed closed-enum reports, backup scru
           { encoding: "utf8" },
         );
         expect(pyOut).toContain("BACKUP_SCRUB_VERIFIED");
+
+        // Also verify member-side backup scrubs populated `fleet_member_link` AND
+        // VACUUMs freed pages so deleted link state does not linger in raw SQLite bytes.
+        const memberHubIdBeforeBackup =
+          origStore2.fleet.getMemberLink()?.hubServerId ?? "";
+        expect(memberHubIdBeforeBackup.length).toBeGreaterThan(8);
+        const memberBackupScript = [
+          "import importlib.util, os, sqlite3, sys, tarfile",
+          "bridge_path, root_dir, out_dir, leaked_tok = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]",
+          "spec = importlib.util.spec_from_file_location('rb', bridge_path)",
+          "rb = importlib.util.module_from_spec(spec)",
+          "spec.loader.exec_module(rb)",
+          "for p in ('apps', 'caddy/core.d', 'caddy/apps.d'): os.makedirs(os.path.join(root_dir, p), exist_ok=True)",
+          "svc = rb.RuntimeService(apps_root=os.path.join(root_dir,'apps'), caddy_apps_dir=os.path.join(root_dir,'caddy/apps.d'), caddy_core_dir=os.path.join(root_dir,'caddy/core.d'), caddy_container='vpsagent-caddy', runtime_token='t'*32, vpsagent_root=root_dir)",
+          "tar_path, _ = svc.create_core_backup({'includeAppData': False})",
+          "with tarfile.open(tar_path, 'r:gz') as tf:",
+          "    names = tf.getnames()",
+          "    assert not any('fleet-link.key' in n for n in names), names",
+          "    db_m = next(n for n in names if n.endswith('/registry.db'))",
+          "    dst = os.path.join(out_dir, 'member_backed_up.db')",
+          "    with tf.extractfile(db_m) as src, open(dst, 'wb') as out: out.write(src.read())",
+          "os.unlink(tar_path)",
+          "raw = open(dst, 'rb').read()",
+          "assert leaked_tok.encode('utf-8') not in raw, 'hub id survived in raw sqlite bytes'",
+          "c = sqlite3.connect(dst)",
+          "assert c.execute('SELECT COUNT(*) FROM fleet_member_link').fetchone()[0] == 0",
+          "c.close()",
+          "print('MEMBER_BACKUP_SCRUB_VERIFIED')",
+        ].join("\n");
+        const memberPyOut = execFileSync(
+          "python3",
+          [
+            "-c",
+            memberBackupScript,
+            bridgePath,
+            path.join(tmp, "member-orig"),
+            tmp,
+            memberHubIdBeforeBackup,
+          ],
+          { encoding: "utf8" },
+        );
+        expect(memberPyOut).toContain("MEMBER_BACKUP_SCRUB_VERIFIED");
       } finally {
         origStore2.close();
         cloneStore.close();
@@ -739,5 +781,92 @@ describe("PR 3: Fleet identity, pairing, signed closed-enum reports, backup scru
         lookupFn: async () => [{ address: "100.100.100.200", family: 4 }],
       }),
     ).rejects.toThrow(/metadata/i);
+  });
+
+  it("recovers cleanly from lost activation, lost report ack, and lost key-rotation replies without false quarantine", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-pr3-loss-"));
+    let clockMs = Date.parse("2026-12-14T18:00:00.000Z");
+    const nowFn = () => clockMs;
+
+    const hub = await setupAuthedNode({
+      dir: path.join(tmp, "hub"),
+      domain: "hub.example.com",
+      passphrase: "HubOwnerPassword123!",
+      nowFn,
+    });
+    let dropNextPath: string | null = null;
+    const baseTransport = createInProcessHubTransport(hub.app);
+    const flakyTransport: FleetHttpTransport = {
+      postJson: async (params) => {
+        const res = await baseTransport.postJson(params);
+        if (dropNextPath === params.path) {
+          dropNextPath = null;
+          throw new Error(`Simulated dropped response for ${params.path}`);
+        }
+        return res;
+      },
+    };
+    const member = await setupAuthedNode({
+      dir: path.join(tmp, "member"),
+      domain: "retry.example.com",
+      passphrase: "RetryOwnerPassword123!",
+      transport: flakyTransport,
+      nowFn,
+    });
+
+    try {
+      const hubSvc = hub.fleetService;
+      const memberSvc = member.fleetService;
+      hubSvc.enableHub("https://hub.example.com");
+
+      const invite = hubSvc.createPairingInvite({
+        label: "Retry Node",
+        dashboardOrigin: "https://retry.example.com",
+      });
+      await memberSvc.initiatePairingOnMember({
+        hubOrigin: "https://hub.example.com",
+        inviteId: invite.invite.id,
+        inviteCode: invite.inviteCode,
+      });
+      const memberRecord = hubSvc.confirmPairingOnHub(invite.invite.id);
+
+      // 1. Lost pair-activate reply -> retrying confirmPairingOnMember succeeds cleanly!
+      dropNextPath = "/api/fleet/ingress/pair-activate";
+      await expect(memberSvc.confirmPairingOnMember()).rejects.toThrow(/dropped response/);
+      const activated = await memberSvc.confirmPairingOnMember();
+      expect(activated.status).toBe("active");
+
+      // 2. Lost report reply -> sending a newer report recovers the pending exchange first,
+      // advances the ack chain, and delivers the newer report WITHOUT quarantining!
+      dropNextPath = "/api/fleet/ingress/report";
+      await expect(
+        memberSvc.sendMemberReportNow(makeValidReport(clockMs)),
+      ).rejects.toThrow(/dropped response/);
+      clockMs += 30_000;
+      const afterReportRecovery = await memberSvc.sendMemberReportNow(
+        makeValidReport(clockMs),
+      );
+      expect(afterReportRecovery.status).toBe("active");
+      expect(afterReportRecovery.lastSeq).toBe(2);
+      expect(hub.store.fleet.getMember(memberRecord.serverId)?.status).toBe("active");
+
+      // 3. Lost rotate-key reply -> retrying rotateOwnLinkKey recovers cached ack,
+      // promotes staged pendingMember key, and subsequent reports work cleanly!
+      dropNextPath = "/api/fleet/ingress/rotate-key";
+      await expect(memberSvc.rotateOwnLinkKey()).rejects.toThrow(/dropped response/);
+      const rotated = await memberSvc.rotateOwnLinkKey();
+      expect(rotated.link.pairingGeneration).toBe(2);
+      clockMs += 30_000;
+      const postRotateReport = await memberSvc.sendMemberReportNow(
+        makeValidReport(clockMs),
+      );
+      expect(postRotateReport.status).toBe("active");
+      expect(postRotateReport.pairingGeneration).toBe(2);
+      expect(hub.store.fleet.getMember(memberRecord.serverId)?.status).toBe("active");
+    } finally {
+      hub.store.close();
+      member.store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

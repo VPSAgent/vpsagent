@@ -61,6 +61,8 @@ export class TelemetryCollector {
     timestampMs: number;
     cpuUsagePercent: number;
   }> = [];
+  private cpuWarmupEstablished = false;
+  private lastMeasuredCpuTsMs: number | null = null;
   private readonly historyCache = new Map<
     string,
     {
@@ -102,11 +104,20 @@ export class TelemetryCollector {
       ? parsedCollectedMs
       : null;
 
-    this.latestRawStats = {
-      stats,
-      receivedAtMs: nowMs,
-      collectedAtMs,
-    };
+    const retainedCollectedMs = this.latestRawStats?.collectedAtMs ?? null;
+    const shouldReplaceRaw =
+      !this.latestRawStats ||
+      (collectedAtMs !== null &&
+        (retainedCollectedMs === null ||
+          collectedAtMs >= retainedCollectedMs)) ||
+      (collectedAtMs === null && retainedCollectedMs === null);
+    if (shouldReplaceRaw) {
+      this.latestRawStats = {
+        stats,
+        receivedAtMs: nowMs,
+        collectedAtMs,
+      };
+    }
 
     // Only record genuinely measured CPU utilization (never loadAverage1m fallback).
     if (
@@ -115,6 +126,18 @@ export class TelemetryCollector {
     ) {
       const clampedCpu = Math.min(100, Math.max(0, stats.metrics.cpuUsagePercent));
       const sampleTsMs = collectedAtMs ?? nowMs;
+      if (
+        this.lastMeasuredCpuTsMs !== null &&
+        sampleTsMs - this.lastMeasuredCpuTsMs > CPU_WINDOW_RETENTION_MS
+      ) {
+        this.cpuWarmupEstablished = false;
+      }
+      if (
+        this.lastMeasuredCpuTsMs === null ||
+        sampleTsMs >= this.lastMeasuredCpuTsMs
+      ) {
+        this.lastMeasuredCpuTsMs = sampleTsMs;
+      }
       const existingIdx = this.measuredCpuWindow.findIndex(
         (entry) => entry.timestampMs === sampleTsMs,
       );
@@ -134,6 +157,15 @@ export class TelemetryCollector {
       this.measuredCpuWindow = this.measuredCpuWindow
         .filter((entry) => entry.timestampMs >= pruneBefore)
         .slice(-MAX_CPU_WINDOW_SAMPLES);
+
+      if (
+        this.measuredCpuWindow.length >= 2 &&
+        this.measuredCpuWindow[this.measuredCpuWindow.length - 1]!.timestampMs -
+          this.measuredCpuWindow[0]!.timestampMs >=
+          CPU_WARMUP_REQUIRED_SPAN_MS
+      ) {
+        this.cpuWarmupEstablished = true;
+      }
     }
 
     if (options?.force || nowMs - this.lastRecordedMs >= this.minRecordGapMs) {
@@ -200,18 +232,36 @@ export class TelemetryCollector {
     const newestTs = activeWindow[activeWindow.length - 1]!.timestampMs;
     const oldestTs = activeWindow[0]!.timestampMs;
     const spanMs = newestTs - oldestTs;
+    const latestGapMs = Math.max(0, nowMs - newestTs);
+    if (latestGapMs > CPU_WINDOW_RETENTION_MS) {
+      this.cpuWarmupEstablished = false;
+    }
     const cpuWarmupComplete =
-      activeWindow.length >= 2 && spanMs >= CPU_WARMUP_REQUIRED_SPAN_MS;
+      (activeWindow.length >= 2 && spanMs >= CPU_WARMUP_REQUIRED_SPAN_MS) ||
+      (this.cpuWarmupEstablished && latestGapMs <= CPU_WINDOW_RETENTION_MS);
 
-    const lastMinuteSamples = activeWindow.filter(
-      (entry) => entry.timestampMs >= newestTs - CPU_WARMUP_REQUIRED_SPAN_MS,
-    );
-    const sum = lastMinuteSamples.reduce(
-      (acc, entry) => acc + entry.cpuUsagePercent,
-      0,
-    );
+    // Interval-weighted 1-minute CPU average: each reading represents the delta since
+    // the previous reading, weighted by its overlap with [newestTs - 60s, newestTs].
+    const windowStart = newestTs - CPU_WARMUP_REQUIRED_SPAN_MS;
+    let weightedSum = 0;
+    let totalWeight = 0;
+    if (activeWindow.length >= 2) {
+      for (let i = 1; i < activeWindow.length; i += 1) {
+        const prev = activeWindow[i - 1]!;
+        const curr = activeWindow[i]!;
+        const overlapStart = Math.max(windowStart, prev.timestampMs);
+        const overlapEnd = Math.min(newestTs, curr.timestampMs);
+        const weight = Math.max(0, overlapEnd - overlapStart);
+        if (weight > 0) {
+          weightedSum += curr.cpuUsagePercent * weight;
+          totalWeight += weight;
+        }
+      }
+    }
     const avgCpu1mPercent =
-      Math.round((sum / lastMinuteSamples.length) * 10) / 10;
+      totalWeight > 0
+        ? Math.round((weightedSum / totalWeight) * 10) / 10
+        : Math.round(activeWindow[activeWindow.length - 1]!.cpuUsagePercent * 10) / 10;
 
     return {
       latestStats: latest.stats,

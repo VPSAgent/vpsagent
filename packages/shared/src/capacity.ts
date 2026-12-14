@@ -221,7 +221,7 @@ export const DiskGrowthRequirementSchema = z.object({
 export type DiskGrowthRequirement = z.infer<typeof DiskGrowthRequirementSchema>;
 
 export const ProposedWorkloadInputSchema = z.object({
-  sourceType: AppSourceTypeSchema.default("image"),
+  sourceType: AppSourceTypeSchema.optional(),
   template: AppTemplateIdSchema.nullable().optional(),
   cpuLimit: z.union([z.string().min(1).max(16), z.number().positive()]).optional(),
   memoryLimitMb: z.number().positive().optional(),
@@ -305,7 +305,7 @@ export const ServerCapacitySnapshotSchema = z.object({
   cpuWarmupComplete: z.boolean().default(true),
   heavyWorkActive: z.boolean().default(false),
   cpu: z.object({
-    cores: z.number().int().min(1).max(256),
+    cores: z.number().int().min(1).max(4096),
     committedMcpu: z.number().int().nonnegative(),
     pendingMcpu: z.number().int().nonnegative().default(0),
     avgUtilization1mPercent: z.number().min(0).max(100).nullable(),
@@ -428,9 +428,31 @@ export function parseCpuLimitToMcpu(raw: string | number): number {
     if (!Number.isFinite(raw) || raw <= 0) {
       throw new Error(`Invalid CPU limit "${raw}": expected a positive finite number.`);
     }
-    // Scale to micro-cores first to avoid IEEE-754 drift (e.g. 0.29 * 1000 = 289.99999999999994).
-    const microCores = Math.round(raw * 1_000_000);
-    mcpu = Math.ceil(microCores / 1000);
+    // Expand to an exact 15-significant-digit decimal string so exact decimal inputs
+    // like 0.29 (or 0.1+0.2) stay exact while any positive remainder (e.g. 0.5000001)
+    // always rounds UP to the next millicore without micro-core truncation.
+    const expStr = raw.toPrecision(15);
+    const [mantissa, expPart] = expStr.split("e");
+    const exponent = expPart ? Number.parseInt(expPart, 10) : 0;
+    const dotIdx = mantissa!.indexOf(".");
+    const digits = (dotIdx >= 0 ? mantissa!.replace(".", "") : mantissa!).replace(
+      /^0+/,
+      "",
+    );
+    const fracLen = dotIdx >= 0 ? mantissa!.length - dotIdx - 1 : 0;
+    // Shift decimal point right by (exponent + 3) to convert cores -> millicores
+    const shift = exponent + 3 - fracLen;
+    if (!digits) {
+      mcpu = 0;
+    } else if (shift >= 0) {
+      mcpu = Number.parseInt(digits + "0".repeat(shift), 10);
+    } else {
+      const splitAt = digits.length + shift;
+      const wholePart = splitAt > 0 ? digits.slice(0, splitAt) : "0";
+      const remPart = splitAt > 0 ? digits.slice(splitAt) : digits;
+      const hasRemainder = /[1-9]/.test(remPart);
+      mcpu = Number.parseInt(wholePart, 10) + (hasRemainder ? 1 : 0);
+    }
   }
 
   if (mcpu < MIN_CPU_LIMIT_MCPU || mcpu > MAX_CPU_LIMIT_MCPU) {
@@ -574,8 +596,20 @@ export function resolveWorkloadRequirements(
     diskRequirements = Array.from(mergedByRole.values());
   }
 
+  const resolvedSourceType: "image" | "git" =
+    input.template === "t3-code"
+      ? (() => {
+          if (input.sourceType === "image") {
+            throw new Error(
+              'Template "t3-code" deploys from Git and cannot use sourceType "image".',
+            );
+          }
+          return "git" as const;
+        })()
+      : (input.sourceType ?? "image");
+
   return {
-    sourceType: input.sourceType,
+    sourceType: resolvedSourceType,
     template: input.template ?? null,
     appCpuMcpu,
     appMemoryMb,
@@ -586,7 +620,8 @@ export function resolveWorkloadRequirements(
     shmSizeMb,
     companions: companionTypes,
     requiredArch: input.requiredArch ?? null,
-    requiresHeavyWork: input.requiresHeavyWork,
+    // Git builds always require exclusive heavy work even when peak bounds are known.
+    requiresHeavyWork: input.requiresHeavyWork || resolvedSourceType === "git",
     gitBuildBounded: input.gitBuildBounded,
     diskRequirements,
     limitsUnknown: input.limitsUnknown,
@@ -1162,14 +1197,15 @@ export function evaluateServerCapacity(
         hasInvalidDiskDenom = true;
       } else if (rawDiskAfterMb < 0) {
         const deficit = -rawDiskAfterMb;
+        const neededTotalMb = floorMb + fs.pendingGrowthMb + requestedMb;
         reasons.push(
           makeReason("disk_insufficient", "exclude", {
             resource: "disk",
-            message: `Needs ${deficit} MiB more free disk space on an affected filesystem (${roomMb} MiB room above safety floor, ${requestedMb} MiB peak needed).`,
+            message: `Needs ${deficit} MiB more free disk space on an affected filesystem (${fs.freeMb} MiB free, ${neededTotalMb} MiB needed including safety floor and pending writes).`,
             shortfall: {
               unit: "MiB",
-              needed: requestedMb,
-              available: roomMb,
+              needed: neededTotalMb,
+              available: fs.freeMb,
               deficit,
             },
           }),
@@ -1192,14 +1228,17 @@ export function evaluateServerCapacity(
         } else if (rawInodeAfter < 0) {
           hasInodeShortfall = true;
           const deficit = -rawInodeAfter;
+          const freeInodes = fs.freeInodes ?? 0;
+          const neededTotalInodes =
+            inodeFloor + fs.pendingInodes + requestedInodes;
           reasons.push(
             makeReason("inodes_insufficient", "exclude", {
               resource: "inodes",
               message: `Affected filesystem needs ${deficit} more free file slots (inodes) above the safety floor.`,
               shortfall: {
                 unit: "inodes",
-                needed: Math.max(requestedInodes, inodeFloor),
-                available: inodeRoom,
+                needed: neededTotalInodes,
+                available: freeInodes,
                 deficit,
               },
             }),
