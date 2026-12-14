@@ -950,11 +950,21 @@ describe("PR 5: Target-local admission, disk revision retry, heavy-work coordina
         sourceType: "image",
       });
 
-      // 1. Interrupted app backup on a running app with prior deployment history
-      //    must be released on startup reconciliation (never stuck uncertain),
-      //    while an interrupted restore must stay uncertain even when the container is stopped.
+      // 1. Backup & restore crash reconciliation tracks live host activeHeavyJobs:
+      //    - Active host backup stays uncertain (preserves exclusive slot) until host finishes, then releases cleanly.
+      //    - Active host restore stays uncertain even while container is stopped, then releases once host finishes.
+      let hostActiveHeavyJobs: Array<{ action: "backup" | "restore"; slug: string | null }> = [
+        { action: "backup", slug: "live-app" },
+      ];
       const backupRestoreBridge = createMockBridge({
-        getStats: () => makeStats({ collectedAt: new Date(tNow).toISOString() }),
+        getStats: () => ({
+          ...makeStats({
+            collectedAt: new Date(tNow).toISOString(),
+            memoryTotalMb: 4096,
+            memoryAvailableMb: 2400,
+          }),
+          activeHeavyJobs: hostActiveHeavyJobs,
+        }),
         getStatuses: async () => ({ "live-app": "running", "restoring-app": "stopped" }),
       });
       const deadProcController = new AdmissionController({
@@ -980,11 +990,19 @@ describe("PR 5: Target-local admission, disk revision retry, heavy-work coordina
         processId: "proc_live_reconciler",
         nowFn: () => tNow,
       });
+      // While host is still creating archive -> hold stays uncertain!
+      const backupStillActive = await liveProcController.reconcileOnStartup();
+      expect(backupStillActive.markedUncertain).toBeGreaterThanOrEqual(1);
+      expect(store.admission.getHold(backupHold.hold!.id)?.status).toBe("uncertain");
+      // Once host finishes -> reconciliation releases it cleanly!
+      hostActiveHeavyJobs = [];
       const backupReconcile = await liveProcController.reconcileOnStartup();
       expect(backupReconcile.releasedDispatched).toBeGreaterThanOrEqual(1);
       expect(store.admission.getHold(backupHold.hold!.id)?.status).toBe("released");
 
-      // Now test restore hold when container is stopped -> MUST remain uncertain!
+      // Now test restore hold when container is stopped:
+      // stays uncertain while host reports restore active, releases once host reports idle!
+      hostActiveHeavyJobs = [{ action: "restore", slug: "restoring-app" }];
       const restoreHold = await deadProcController.acquireAdmission({
         slug: "restoring-app",
         action: "restore",
@@ -994,12 +1012,37 @@ describe("PR 5: Target-local admission, disk revision retry, heavy-work coordina
         requiresHeavyWork: true,
       });
       await deadProcController.dispatchHoldWithPressureRecheck(restoreHold.hold!.id, null);
-      const restoreReconcile = await liveProcController.reconcileOnStartup();
-      expect(restoreReconcile.markedUncertain).toBeGreaterThanOrEqual(1);
+      const restoreReconcileActive = await liveProcController.reconcileOnStartup();
+      expect(restoreReconcileActive.markedUncertain).toBeGreaterThanOrEqual(1);
       expect(store.admission.getHold(restoreHold.hold!.id)?.status).toBe("uncertain");
+      hostActiveHeavyJobs = [];
+      const restoreReconcileDone = await liveProcController.reconcileOnStartup();
+      expect(restoreReconcileDone.releasedDispatched).toBeGreaterThanOrEqual(1);
+      expect(store.admission.getHold(restoreHold.hold!.id)?.status).toBe("released");
+
+      // 1b. Dispatched preview hold with extra build memory only subtracts the runtime
+      //     portion committed to the registry, preserving temporary build RAM in pending.
+      const previewHold = await liveProcController.acquireAdmission({
+        slug: "preview-build-mem",
+        action: "deploy",
+        additionalCpuMcpu: 500,
+        additionalMemoryMb: 1024,
+        diskRequirements: [{ role: "docker", peakGrowthMb: 128, peakInodes: 100 }],
+        requiresHeavyWork: true,
+      });
+      liveProcController.dispatchHold(previewHold.hold!.id, null, {
+        committedInRegistry: true,
+        committedCpuMcpu: 500,
+        committedMemoryMb: 512,
+      });
+      const pendingDuringBuild = store.admission.summarizeActivePending(
+        new Date(tNow).toISOString(),
+      );
+      expect(pendingDuringBuild.pendingMemoryMb).toBe(1024);
+      expect(pendingDuringBuild.alreadyCommittedMemoryMb).toBe(512);
       store.admission.releaseHold(
-        restoreHold.hold!.id,
-        "Manual cleanup after test verification",
+        previewHold.hold!.id,
+        "Cleanup after build-memory accounting test",
         new Date(tNow).toISOString(),
       );
 

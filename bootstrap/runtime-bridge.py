@@ -4585,6 +4585,8 @@ class RuntimeService:
         self._buildx_lock = threading.Lock()
         self._has_buildx_cache: bool | None = None
         self._build_resource_limits_cache: bool | None = None
+        self._heavy_jobs_lock = threading.Lock()
+        self._active_heavy_jobs: dict[tuple[str, str | None], int] = {}
         self._io_pool = ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="vpsagent-io"
         )
@@ -5271,6 +5273,21 @@ class RuntimeService:
             return "error"
         return derive_app_status(parse_compose_ps_output(proc.stdout))
 
+    @contextmanager
+    def _track_heavy_job(self, action: str, slug: str | None) -> Any:
+        key = (action, slug)
+        with self._heavy_jobs_lock:
+            self._active_heavy_jobs[key] = self._active_heavy_jobs.get(key, 0) + 1
+        try:
+            yield
+        finally:
+            with self._heavy_jobs_lock:
+                remaining = self._active_heavy_jobs.get(key, 1) - 1
+                if remaining <= 0:
+                    self._active_heavy_jobs.pop(key, None)
+                else:
+                    self._active_heavy_jobs[key] = remaining
+
     def host_stats(self) -> dict[str, Any]:
         stats = self._telemetry_collector.collect("/")
         tmp_dir = tempfile.gettempdir()
@@ -5284,6 +5301,14 @@ class RuntimeService:
             role_paths["docker"] = docker_root
         stats["filesystems"] = collect_host_filesystems(role_paths)
         stats["buildResourceLimitsSupported"] = self._build_resource_limits_supported()
+        with self._heavy_jobs_lock:
+            stats["activeHeavyJobs"] = [
+                {"action": action, "slug": slug}
+                for (action, slug) in sorted(
+                    self._active_heavy_jobs.keys(),
+                    key=lambda item: (item[0], item[1] or ""),
+                )
+            ]
         return stats
 
     def _list_managed_slugs(self) -> set[str]:
@@ -6981,7 +7006,7 @@ class RuntimeService:
     def create_recovery_point(self, payload: dict[str, Any]) -> tuple[str, str]:
         slug = validate_slug(payload.get("slug"))
         budget = [MAX_BACKUP_STAGING_BYTES]
-        with self._lock_for(slug), tempfile.TemporaryDirectory() as staging:
+        with self._track_heavy_job("backup", slug), self._lock_for(slug), tempfile.TemporaryDirectory() as staging:
             app_dir = resolve_scoped_app_dir(self.apps_root, slug, require_exists=True)
             data = _validate_no_symlink_volume_source(app_dir, "data", slug)
             manifest = self._collect_app_backup_into(slug, staging, budget, recovery=True)
@@ -7061,7 +7086,7 @@ class RuntimeService:
         if not isinstance(transfer, str) or not re.fullmatch(r"[a-f0-9]{32}", transfer):
             raise BridgeRequestError(400, "Invalid recovery transfer.")
         path = os.path.join(self.apps_root, ".restore-" + transfer)
-        with self._lock_for(slug):
+        with self._track_heavy_job("restore", slug), self._lock_for(slug):
             app_dir = resolve_scoped_app_dir(self.apps_root, slug, require_exists=True)
             data = _validate_no_symlink_volume_source(app_dir, "data", slug)
             staging = tempfile.mkdtemp(dir=app_dir, prefix=".recovery-")
@@ -7135,7 +7160,7 @@ class RuntimeService:
         staging_dir = tempfile.mkdtemp(prefix=f"vpsagent-appbak-{slug}-")
         os.chmod(staging_dir, 0o700)
         try:
-            with self._lock_for(slug):
+            with self._track_heavy_job("backup", slug), self._lock_for(slug):
                 info = self._collect_app_backup_into(slug, staging_dir, budget)
             manifest = {
                 "type": "app-backup",

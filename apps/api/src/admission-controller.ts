@@ -662,7 +662,11 @@ export class AdmissionController {
   async dispatchHoldWithPressureRecheck(
     holdId: string,
     deploymentId: string | null,
-    options?: { committedInRegistry?: boolean },
+    options?: {
+      committedInRegistry?: boolean;
+      committedCpuMcpu?: number | null;
+      committedMemoryMb?: number | null;
+    },
   ): Promise<void> {
     await this.recheckLivePressureForHold(holdId);
     this.dispatchHold(holdId, deploymentId, options);
@@ -676,7 +680,11 @@ export class AdmissionController {
   dispatchHold(
     holdId: string,
     deploymentId: string | null,
-    options?: { committedInRegistry?: boolean },
+    options?: {
+      committedInRegistry?: boolean;
+      committedCpuMcpu?: number | null;
+      committedMemoryMb?: number | null;
+    },
   ): void {
     const restartPhase = this.restartRecovery?.status()?.phase ?? null;
     if (
@@ -701,6 +709,12 @@ export class AdmissionController {
       deploymentId,
       ...(options?.committedInRegistry !== undefined
         ? { committedInRegistry: options.committedInRegistry }
+        : {}),
+      ...(options?.committedCpuMcpu !== undefined
+        ? { committedCpuMcpu: options.committedCpuMcpu }
+        : {}),
+      ...(options?.committedMemoryMb !== undefined
+        ? { committedMemoryMb: options.committedMemoryMb }
         : {}),
       nowIso: new Date(this.nowFn()).toISOString(),
     });
@@ -791,6 +805,17 @@ export class AdmissionController {
     summary.expiredUnstarted += this.store.admission.expireUnstartedHolds(nowIso);
     const activeHolds = this.store.admission.listActiveHolds(nowIso);
 
+    // Query host active heavy jobs once when any backup/restore hold needs reconciliation.
+    const needsHostHeavyJobCheck = activeHolds.some(
+      (h) =>
+        (h.ownerProcessId !== this.processId || h.status === "uncertain") &&
+        h.status !== "held" &&
+        (!h.slug || h.action === "backup" || h.action === "restore"),
+    );
+    const hostStatsForReconcile = needsHostHeavyJobCheck
+      ? await this.bridge.getHostStats().catch(() => null)
+      : null;
+
     for (const hold of activeHolds) {
       // Skip holds owned by the currently running live process (unless already uncertain)
       if (
@@ -826,30 +851,48 @@ export class AdmissionController {
         continue;
       }
 
-      // Non-slug heavy-work holds AND app backup holds do not modify app container
-      // revisions; once the owning API process has restarted, release them cleanly
-      // instead of checking deployment history.
-      if (!hold.slug || (hold.action === "backup" && hold.ownerProcessId !== this.processId)) {
+      // Backup and restore holds execute inside the host Runtime Bridge process.
+      // Check live host activeHeavyJobs before releasing so an active host archive/restore
+      // never loses its exclusive slot, while a finished/absent job clears cleanly.
+      if (!hold.slug || hold.action === "backup" || hold.action === "restore") {
+        const reportedJobs = hostStatsForReconcile?.activeHeavyJobs;
+        if (Array.isArray(reportedJobs)) {
+          const stillActiveOnHost = reportedJobs.some(
+            (job) => job.action === hold.action && job.slug === hold.slug,
+          );
+          if (stillActiveOnHost) {
+            this.store.admission.markHoldUncertain(
+              hold.id,
+              `Retained ${hold.action} hold on startup: host Runtime Bridge reports ${hold.action}${hold.slug ? ` for "${hold.slug}"` : ""} is still in progress.`,
+              nowIso,
+            );
+            summary.markedUncertain += 1;
+            continue;
+          }
+          this.store.admission.releaseHold(
+            hold.id,
+            `Released ${hold.action} hold on startup: host Runtime Bridge confirmed ${hold.action}${hold.slug ? ` for "${hold.slug}"` : ""} is no longer running.`,
+            nowIso,
+          );
+          summary.releasedDispatched += 1;
+          continue;
+        }
+        // Fallback when bridge is unreachable or predates activeHeavyJobs reporting:
+        if (!hostStatsForReconcile || hold.action === "restore") {
+          this.store.admission.markHoldUncertain(
+            hold.id,
+            `Retained ${hold.action} hold on startup: could not confirm terminal host status${hold.slug ? ` for "${hold.slug}"` : ""}.`,
+            nowIso,
+          );
+          summary.markedUncertain += 1;
+          continue;
+        }
         this.store.admission.releaseHold(
           hold.id,
-          hold.action === "backup"
-            ? `Released interrupted backup hold${hold.slug ? ` for "${hold.slug}"` : ""} on startup.`
-            : "Released interrupted background job hold on startup.",
+          `Released interrupted ${hold.action} hold${hold.slug ? ` for "${hold.slug}"` : ""} on startup.`,
           nowIso,
         );
         summary.releasedDispatched += 1;
-        continue;
-      }
-
-      // Host restore stops the container before replacing data and restarting it.
-      // Neither a running nor a stopped/absent container proves a terminal restore outcome.
-      if (hold.action === "restore") {
-        this.store.admission.markHoldUncertain(
-          hold.id,
-          `Retained restore hold on startup: "${hold.slug}" requires terminal host restore confirmation before release.`,
-          nowIso,
-        );
-        summary.markedUncertain += 1;
         continue;
       }
 

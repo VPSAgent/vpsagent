@@ -865,6 +865,26 @@ export class FleetService {
       );
     }
 
+    // 1b. Pre-parse fast-reject when source or global invalid-report buckets are already
+    // exhausted: drop malformed/unsigned floods immediately before JSON.parse or Ed25519
+    // verification, while still allowing a bounded verification slot for paired members
+    // sharing a NAT/proxy IP.
+    const unauthThrottled =
+      this.rateLimiter.isExceeded(unauthKey, 60, 60_000, nowMs) ||
+      this.rateLimiter.isExceeded(unauthGlobalKey, 600, 60_000, nowMs);
+    if (
+      unauthThrottled &&
+      (!rawBodyText.includes('"memberServerId"') ||
+        !rawBodyText.includes('"signature"'))
+    ) {
+      throw new FleetServiceError(
+        429,
+        "rate_limited",
+        "Too many invalid fleet report requests.",
+        30,
+      );
+    }
+
     const hub = this.requireActiveHubKey();
 
     let parsedJson: unknown;
@@ -936,9 +956,27 @@ export class FleetService {
       throw err;
     }
 
-    // 3. Verify body digest & Ed25519 signature BEFORE charging shared or per-member quotas
+    // 3. Bound pre-verification crypto work when under unauthenticated flood, then
+    // verify body digest & Ed25519 signature BEFORE charging shared or per-member quotas
     // (Valid signed check-ins from paired members are never blocked by unauthenticated
     // traffic sharing the same NAT/proxy IP.)
+    if (
+      unauthThrottled &&
+      (!this.rateLimiter.check(
+        `verify:report:${member.serverId}`,
+        Math.max(15, this.perMemberRatePerMin),
+        60_000,
+        nowMs,
+      ) ||
+        !this.rateLimiter.check("verify:report:global", 240, 60_000, nowMs))
+    ) {
+      throw new FleetServiceError(
+        429,
+        "rate_limited",
+        "Too many fleet report verification attempts.",
+        30,
+      );
+    }
     const computedDigest = sha256Base64Url(canonicalJson(body));
     if (computedDigest !== envelope.bodyDigest) {
       throw rejectUnauthenticated(

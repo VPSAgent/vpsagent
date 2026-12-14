@@ -33,6 +33,8 @@ export interface CapacityHoldRecord {
   diskByDevice: Record<string, DiskHoldDelta>;
   requiresHeavyWork: boolean;
   committedInRegistry: boolean;
+  committedCpuMcpu: number | null;
+  committedMemoryMb: number | null;
   deploymentId: string | null;
   ownerProcessId: string;
   expiresAt: string;
@@ -93,6 +95,8 @@ export class AdmissionStore {
         disk_growth_json TEXT NOT NULL DEFAULT '{}',
         requires_heavy_work INTEGER NOT NULL DEFAULT 0,
         committed_in_registry INTEGER NOT NULL DEFAULT 0,
+        committed_cpu_mcpu INTEGER,
+        committed_memory_mb INTEGER,
         deployment_id TEXT,
         owner_process_id TEXT NOT NULL,
         expires_at TEXT NOT NULL,
@@ -104,6 +108,17 @@ export class AdmissionStore {
       CREATE INDEX IF NOT EXISTS idx_capacity_holds_status
         ON capacity_holds (status, expires_at);
     `);
+
+    const cols = this.db
+      .prepare("PRAGMA table_info(capacity_holds)")
+      .all() as Array<{ name?: string }>;
+    const colNames = new Set(cols.map((c) => String(c.name ?? "")));
+    if (!colNames.has("committed_cpu_mcpu")) {
+      this.db.exec("ALTER TABLE capacity_holds ADD COLUMN committed_cpu_mcpu INTEGER;");
+    }
+    if (!colNames.has("committed_memory_mb")) {
+      this.db.exec("ALTER TABLE capacity_holds ADD COLUMN committed_memory_mb INTEGER;");
+    }
   }
 
   private stmt(sql: string): StatementSync {
@@ -154,6 +169,14 @@ export class AdmissionStore {
       diskByDevice,
       requiresHeavyWork: Number(row.requires_heavy_work) === 1,
       committedInRegistry: Number(row.committed_in_registry) === 1,
+      committedCpuMcpu:
+        row.committed_cpu_mcpu === null || row.committed_cpu_mcpu === undefined
+          ? null
+          : Number(row.committed_cpu_mcpu),
+      committedMemoryMb:
+        row.committed_memory_mb === null || row.committed_memory_mb === undefined
+          ? null
+          : Number(row.committed_memory_mb),
       deploymentId:
         row.deployment_id === null ? null : String(row.deployment_id),
       ownerProcessId: String(row.owner_process_id),
@@ -257,8 +280,14 @@ export class AdmissionStore {
       pendingCpuMcpu += h.cpuMcpu;
       pendingMemoryMb += h.memoryMb;
       if (h.committedInRegistry) {
-        alreadyCommittedCpuMcpu += h.cpuMcpu;
-        alreadyCommittedMemoryMb += h.memoryMb;
+        alreadyCommittedCpuMcpu += Math.min(
+          h.cpuMcpu,
+          h.committedCpuMcpu ?? h.cpuMcpu,
+        );
+        alreadyCommittedMemoryMb += Math.min(
+          h.memoryMb,
+          h.committedMemoryMb ?? h.memoryMb,
+        );
       }
       if (h.requiresHeavyWork) heavyWorkActive = true;
       if (h.status === "uncertain") uncertainHoldCount += 1;
@@ -445,6 +474,10 @@ export class AdmissionStore {
     deploymentId: string | null;
     /** Set true when the caller has already written the app's new CPU/RAM limits into `apps`. */
     committedInRegistry?: boolean;
+    /** Exact runtime CPU mCPU now represented in `apps` (defaults to full hold cpuMcpu). */
+    committedCpuMcpu?: number | null;
+    /** Exact runtime RAM MiB now represented in `apps` (defaults to full hold memoryMb; excludes temporary build-only RAM). */
+    committedMemoryMb?: number | null;
     nowIso?: string;
   }): boolean {
     const nowIso = params.nowIso ?? new Date().toISOString();
@@ -452,11 +485,24 @@ export class AdmissionStore {
       this.expireStaleHoldsLocked(nowIso);
       const res = this.stmt(
         `UPDATE capacity_holds
-         SET status = 'dispatched', deployment_id = ?, committed_in_registry = ?, updated_at = ?
+         SET status = 'dispatched',
+             deployment_id = ?,
+             committed_in_registry = ?,
+             committed_cpu_mcpu = ?,
+             committed_memory_mb = ?,
+             updated_at = ?
          WHERE id = ? AND status = 'held' AND expires_at > ?`,
       ).run(
         params.deploymentId,
         params.committedInRegistry ? 1 : 0,
+        params.committedInRegistry &&
+          typeof params.committedCpuMcpu === "number"
+          ? Math.max(0, Math.ceil(params.committedCpuMcpu))
+          : null,
+        params.committedInRegistry &&
+          typeof params.committedMemoryMb === "number"
+          ? Math.max(0, Math.ceil(params.committedMemoryMb))
+          : null,
         nowIso,
         params.holdId,
         nowIso,

@@ -539,12 +539,6 @@ export class BackupScheduler {
             requiresHeavyWork: true,
           });
           holdId = acquired.hold?.id ?? null;
-          if (holdId) {
-            await this.admissionController.dispatchHoldWithPressureRecheck(
-              holdId,
-              null,
-            );
-          }
         }
 
         // Single-pass stream: S3 -> AES-256-GCM decrypt + SHA-256 -> .restore-<transfer> (~64 KB RAM)
@@ -562,6 +556,15 @@ export class BackupScheduler {
         if (plaintextSha256 !== rp.plaintextSha256) {
           throw new Error(
             "Backup integrity check failed (checksum mismatch). Restore was cancelled before touching your app.",
+          );
+        }
+
+        // Mark restore hold dispatched right before invoking the host Runtime Bridge,
+        // so a crash during S3 download leaves an unstarted hold that expires cleanly.
+        if (holdId && this.admissionController) {
+          await this.admissionController.dispatchHoldWithPressureRecheck(
+            holdId,
+            null,
           );
         }
 

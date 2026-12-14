@@ -559,10 +559,20 @@ export class AppExecutor {
   }
 
   private isTransientWebhookCapacityError(err: unknown): boolean {
-    return (
-      err instanceof CapacityAdmissionError &&
-      (err.statusCode === 409 || err.statusCode === 503)
-    );
+    if (
+      !(err instanceof CapacityAdmissionError) ||
+      (err.statusCode !== 409 && err.statusCode !== 503)
+    ) {
+      return false;
+    }
+    const nonTransientCodes = new Set([
+      "git_build_unbounded",
+      "arch_mismatch",
+      "arch_unknown",
+      "limits_unknown",
+      "mount_coverage_incomplete",
+    ]);
+    return !err.reasonCodes.some((code) => nonTransientCodes.has(code));
   }
 
   private clearWebhookRetryState(slug: string): void {
@@ -1213,35 +1223,37 @@ export class AppExecutor {
         previewParent?.memoryLimitMb ?? 0,
       );
 
-      // Target-local capacity admission (PR 5, opt-in): acquire atomic reservation
-      // before writing the blueprint, mutating the app registry, or dispatching Docker work.
-      if (!admissionHoldId && this.admissionController?.isEnforced()) {
-        const deployDiskRequirements = [
-          { role: "docker" as const, peakGrowthMb: 512, peakInodes: 2_000 },
-          { role: "app_data" as const, peakGrowthMb: 256, peakInodes: 500 },
-          ...(input.sourceType === "git"
-            ? [{ role: "tmp" as const, peakGrowthMb: 256, peakInodes: 1_500 }]
-            : []),
-        ];
-        const resolved = resolveWorkloadRequirements({
-          sourceType: input.sourceType,
-          template: runtimeOptions.template,
-          cpuLimit: input.cpuLimit,
-          memoryLimitMb: input.memoryLimitMb,
-          shmSizeMb: runtimeOptions.shmSizeMb,
-          companions: blueprint.companions,
-          requiresHeavyWork: input.sourceType === "git",
-          gitBuildBounded: true,
-          diskRequirements: deployDiskRequirements,
-        });
-        const delta = existing
-          ? computeUpdateDeltaRequirements(existing, resolved, {
+      const deployDiskRequirements = [
+        { role: "docker" as const, peakGrowthMb: 512, peakInodes: 2_000 },
+        { role: "app_data" as const, peakGrowthMb: 256, peakInodes: 500 },
+        ...(input.sourceType === "git"
+          ? [{ role: "tmp" as const, peakGrowthMb: 256, peakInodes: 1_500 }]
+          : []),
+      ];
+      const resolvedRuntime = resolveWorkloadRequirements({
+        sourceType: input.sourceType,
+        template: runtimeOptions.template,
+        cpuLimit: input.cpuLimit,
+        memoryLimitMb: input.memoryLimitMb,
+        shmSizeMb: runtimeOptions.shmSizeMb,
+        companions: blueprint.companions,
+        requiresHeavyWork: input.sourceType === "git",
+        gitBuildBounded: true,
+        diskRequirements: deployDiskRequirements,
+      });
+      const runtimeDelta =
+        existing && !options?.preAcquiredAdmissionHoldId
+          ? computeUpdateDeltaRequirements(existing, resolvedRuntime, {
               overlapDuringUpdate: false,
             })
           : {
-              additionalCpuMcpu: resolved.totalCpuMcpu,
-              additionalMemoryMb: resolved.totalMemoryMb,
+              additionalCpuMcpu: resolvedRuntime.totalCpuMcpu,
+              additionalMemoryMb: resolvedRuntime.totalMemoryMb,
             };
+
+      // Target-local capacity admission (PR 5, opt-in): acquire atomic reservation
+      // before writing the blueprint, mutating the app registry, or dispatching Docker work.
+      if (!admissionHoldId && this.admissionController?.isEnforced()) {
         const buildExtraMemoryMb =
           input.sourceType === "git"
             ? Math.max(0, effectiveBuildMemoryMb - input.memoryLimitMb)
@@ -1250,8 +1262,8 @@ export class AppExecutor {
           slug,
           action: "deploy",
           sourceType: input.sourceType,
-          additionalCpuMcpu: delta.additionalCpuMcpu,
-          additionalMemoryMb: delta.additionalMemoryMb + buildExtraMemoryMb,
+          additionalCpuMcpu: runtimeDelta.additionalCpuMcpu,
+          additionalMemoryMb: runtimeDelta.additionalMemoryMb + buildExtraMemoryMb,
           diskRequirements: deployDiskRequirements,
           requiresHeavyWork: input.sourceType === "git",
         });
@@ -1270,22 +1282,36 @@ export class AppExecutor {
       const composePath = path.join(appDir, "docker-compose.yml");
       const envPath = path.join(appDir, ".env");
       const probeConfigPath = path.join(appDir, "probe.json");
-      const prevCompose = fs.existsSync(composePath)
-        ? fs.readFileSync(composePath, "utf8")
-        : null;
-      const prevEnv = fs.existsSync(envPath)
-        ? fs.readFileSync(envPath, "utf8")
-        : null;
-      const prevProbe = fs.existsSync(probeConfigPath)
-        ? fs.readFileSync(probeConfigPath, "utf8")
-        : null;
-      const prevStoredEnv = existing
-        ? this.store.listAppEnvVars(slug).map((entry) => ({
-            key: entry.key,
-            value: existingEnv[entry.key] ?? "",
-            isSecret: entry.isSecret,
-          }))
-        : [];
+      const needsPreDispatchRollback = Boolean(
+        admissionHoldId && this.admissionController,
+      );
+      const prevCompose =
+        needsPreDispatchRollback && fs.existsSync(composePath)
+          ? fs.readFileSync(composePath, "utf8")
+          : null;
+      const prevProbe =
+        needsPreDispatchRollback && fs.existsSync(probeConfigPath)
+          ? fs.readFileSync(probeConfigPath, "utf8")
+          : null;
+      // Never read .env plaintext into JS memory; preserve an existing .env on disk
+      // via a 0600 sibling copy only while an admission dispatch rollback is possible.
+      let envBackupPath: string | null = null;
+      if (needsPreDispatchRollback && appDirExistedBefore && fs.existsSync(envPath)) {
+        envBackupPath = path.join(
+          appDir,
+          `.env.rollback-${crypto.randomUUID().slice(0, 12)}`,
+        );
+        fs.copyFileSync(envPath, envBackupPath);
+        fs.chmodSync(envBackupPath, 0o600);
+      }
+      const prevStoredEnv =
+        needsPreDispatchRollback && existing
+          ? this.store.listAppEnvVars(slug).map((entry) => ({
+              key: entry.key,
+              value: existingEnv[entry.key] ?? "",
+              isSecret: entry.isSecret,
+            }))
+          : [];
       const prevEnvKeys = new Set(prevStoredEnv.map((entry) => entry.key));
 
       writeApartmentBlueprint(this.appsRoot, blueprint);
@@ -1360,7 +1386,13 @@ export class AppExecutor {
         try {
           this.admissionController.dispatchHold(admissionHoldId, deployment.id, {
             committedInRegistry: true,
+            committedCpuMcpu: runtimeDelta.additionalCpuMcpu,
+            committedMemoryMb: runtimeDelta.additionalMemoryMb,
           });
+          if (envBackupPath) {
+            fs.rmSync(envBackupPath, { force: true });
+            envBackupPath = null;
+          }
         } catch (dispatchErr) {
           const dispatchMessage =
             dispatchErr instanceof Error
@@ -1382,8 +1414,9 @@ export class AppExecutor {
               } else {
                 fs.rmSync(composePath, { force: true });
               }
-              if (prevEnv !== null) {
-                fs.writeFileSync(envPath, prevEnv, { encoding: "utf8", mode: 0o600 });
+              if (envBackupPath && fs.existsSync(envBackupPath)) {
+                fs.renameSync(envBackupPath, envPath);
+                envBackupPath = null;
               } else {
                 fs.rmSync(envPath, { force: true });
               }
@@ -1395,6 +1428,15 @@ export class AppExecutor {
             }
           } catch {
             // Best-effort file rollback
+          } finally {
+            if (envBackupPath) {
+              try {
+                fs.rmSync(envBackupPath, { force: true });
+              } catch {
+                // ignore cleanup failure
+              }
+              envBackupPath = null;
+            }
           }
           if (!existing || options?.deleteAppOnPreDispatchFailure) {
             this.store.deleteApp(slug);
@@ -1856,10 +1898,10 @@ export class AppExecutor {
           action: "rebuild",
           sourceType: existing.sourceType,
           additionalCpuMcpu: 0,
+          // During a Git rebuild the existing container stays running while the builder runs,
+          // so the builder's full memory budget is additive on top of committed runtime RAM.
           additionalMemoryMb:
-            existing.sourceType === "git"
-              ? Math.max(0, effectiveRebuildMemoryMb - existing.memoryLimitMb)
-              : 0,
+            existing.sourceType === "git" ? effectiveRebuildMemoryMb : 0,
           diskRequirements: [
             { role: "docker", peakGrowthMb: 512, peakInodes: 2_000 },
             ...(existing.sourceType === "git"

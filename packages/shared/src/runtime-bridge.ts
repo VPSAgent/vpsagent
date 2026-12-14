@@ -141,6 +141,14 @@ export const RuntimeHostStatsResultSchema = z.object({
   disk: DiskMetricsSchema,
   filesystems: z.array(HostFilesystemMetricsSchema).optional(),
   buildResourceLimitsSupported: z.boolean().optional(),
+  activeHeavyJobs: z
+    .array(
+      z.object({
+        action: z.enum(["backup", "restore"]),
+        slug: z.string().nullable(),
+      }),
+    )
+    .optional(),
 });
 export type RuntimeHostStatsResult = z.infer<
   typeof RuntimeHostStatsResultSchema
