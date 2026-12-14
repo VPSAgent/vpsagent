@@ -2703,7 +2703,7 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
           );
           if (listOnly) tools.push(listOnly);
         }
-        if (effective.appTargetsByServer.size > 0) {
+        if (effective.restartTargetsByServer.size > 0) {
           tools.push(...FLEET_PROPOSAL_MCP_TOOLS);
         }
       }

@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import {
@@ -39,6 +38,7 @@ import {
   T3_CODE_VERSION_FILE,
   redactSecrets,
   resolveScopedAppDir,
+  parseCpuLimitToMcpu,
   resolveWorkloadRequirements,
   scrubAppCommandResult,
   scrubTokenFromText,
@@ -1303,18 +1303,7 @@ export class AppExecutor {
       const prevProbe = fs.existsSync(probeConfigPath)
         ? fs.readFileSync(probeConfigPath, "utf8")
         : null;
-      // Never read .env plaintext into JS memory, and never place a rollback copy
-      // inside appDir (where app-scoped file tools operate); use a 0600 temp file
-      // in os.tmpdir() and always remove it once setup finishes or rolls back.
-      let envBackupPath: string | null = null;
-      if (appDirExistedBefore && fs.existsSync(envPath)) {
-        envBackupPath = path.join(
-          os.tmpdir(),
-          `vpsagent-env-rollback-${crypto.randomUUID().slice(0, 12)}`,
-        );
-        fs.copyFileSync(envPath, envBackupPath);
-        fs.chmodSync(envBackupPath, 0o600);
-      }
+      const envExistedBefore = appDirExistedBefore && fs.existsSync(envPath);
       const prevStoredEnv = existing
         ? this.store.listAppEnvVars(slug).map((entry) => ({
             key: entry.key,
@@ -1405,10 +1394,6 @@ export class AppExecutor {
             committedMemoryMb: runtimeDelta.additionalMemoryMb,
           });
         }
-        if (envBackupPath) {
-          fs.rmSync(envBackupPath, { force: true });
-          envBackupPath = null;
-        }
       } catch (setupErr) {
         if (deployment) {
           const dispatchMessage =
@@ -1422,7 +1407,8 @@ export class AppExecutor {
             finishedAt: new Date().toISOString(),
           });
         }
-        // Roll back startup files safely — NEVER delete preserved files from a pre-existing directory!
+        // Roll back startup files safely — NEVER delete preserved files from a pre-existing directory,
+        // and re-render .env directly from the encrypted SQLite store without creating plaintext temp files.
         try {
           if (!appDirExistedBefore) {
             fs.rmSync(appDir, { recursive: true, force: true });
@@ -1432,10 +1418,16 @@ export class AppExecutor {
             } else {
               fs.rmSync(composePath, { force: true });
             }
-            if (envBackupPath && fs.existsSync(envBackupPath)) {
-              fs.copyFileSync(envBackupPath, envPath);
-              fs.chmodSync(envPath, 0o600);
-            } else {
+            if (envExistedBefore && prevStoredEnv.length > 0) {
+              const restoredEnvContent =
+                prevStoredEnv
+                  .map((entry) => `${entry.key}=${entry.value}`)
+                  .join("\n") + "\n";
+              fs.writeFileSync(envPath, restoredEnvContent, {
+                encoding: "utf8",
+                mode: 0o600,
+              });
+            } else if (!envExistedBefore) {
               fs.rmSync(envPath, { force: true });
             }
             if (prevProbe !== null) {
@@ -1446,15 +1438,6 @@ export class AppExecutor {
           }
         } catch {
           // Best-effort file rollback
-        } finally {
-          if (envBackupPath) {
-            try {
-              fs.rmSync(envBackupPath, { force: true });
-            } catch {
-              // ignore cleanup failure
-            }
-            envBackupPath = null;
-          }
         }
         if (mutatedAppRow) {
           if (!existing || options?.deleteAppOnPreDispatchFailure) {
@@ -1922,9 +1905,12 @@ export class AppExecutor {
           slug,
           action: "rebuild",
           sourceType: existing.sourceType,
-          additionalCpuMcpu: 0,
           // During a Git rebuild the existing container stays running while the builder runs,
-          // so the builder's full memory budget is additive on top of committed runtime RAM.
+          // so the builder's full CPU and RAM budgets are additive on top of committed runtime limits.
+          additionalCpuMcpu:
+            existing.sourceType === "git"
+              ? parseCpuLimitToMcpu(existing.cpuLimit)
+              : 0,
           additionalMemoryMb:
             existing.sourceType === "git" ? effectiveRebuildMemoryMb : 0,
           diskRequirements: [
@@ -1936,6 +1922,11 @@ export class AppExecutor {
           requiresHeavyWork: existing.sourceType === "git",
         });
         admissionHoldId = acquired.hold?.id ?? null;
+      }
+
+      // A manual rebuild supersedes any stale delayed webhook capacity retry for this app.
+      if (actor !== "system") {
+        this.clearWebhookRetryState(slug);
       }
 
       const deployment = this.store.createDeployment({

@@ -200,6 +200,7 @@ export class FleetStore {
         label TEXT NOT NULL,
         server_read_ids_json TEXT NOT NULL DEFAULT '[]',
         app_targets_json TEXT NOT NULL DEFAULT '[]',
+        can_propose_restarts INTEGER NOT NULL DEFAULT 1,
         created_at TEXT NOT NULL,
         expires_at TEXT NOT NULL,
         revoked_at TEXT,
@@ -267,6 +268,14 @@ export class FleetStore {
     if (!linkCols.some((c) => c.name === "pending_exchange_json")) {
       this.db.exec(
         "ALTER TABLE fleet_member_link ADD COLUMN pending_exchange_json TEXT;",
+      );
+    }
+    const grantCols = this.db
+      .prepare("PRAGMA table_info(fleet_grants)")
+      .all() as Array<{ name: string }>;
+    if (!grantCols.some((c) => c.name === "can_propose_restarts")) {
+      this.db.exec(
+        "ALTER TABLE fleet_grants ADD COLUMN can_propose_restarts INTEGER NOT NULL DEFAULT 1;",
       );
     }
   }
@@ -1090,6 +1099,10 @@ export class FleetStore {
       label: String(row.label),
       serverReadIds,
       appTargets,
+      canProposeRestarts:
+        row.can_propose_restarts === undefined || row.can_propose_restarts === null
+          ? appTargets.length > 0
+          : Number(row.can_propose_restarts) === 1,
       createdAt: String(row.created_at),
       expiresAt: String(row.expires_at),
       revokedAt: row.revoked_at ? String(row.revoked_at) : null,
@@ -1103,6 +1116,7 @@ export class FleetStore {
     label: string;
     serverReadIds: string[];
     appTargets: FleetGrantAppTarget[];
+    canProposeRestarts?: boolean;
     createdAt?: string;
     expiresAt: string;
   }): FleetGrantRecord {
@@ -1123,18 +1137,21 @@ export class FleetStore {
         ? a.serverId.localeCompare(b.serverId)
         : a.slug.localeCompare(b.slug),
     );
+    const canProposeRestarts =
+      dedupTargets.length > 0 && (input.canProposeRestarts ?? true);
 
     this.stmt(
       `INSERT INTO fleet_grants (
         id, token_id, label, server_read_ids_json, app_targets_json,
-        created_at, expires_at, revoked_at, last_used_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+        can_propose_restarts, created_at, expires_at, revoked_at, last_used_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
     ).run(
       id,
       input.tokenId,
       input.label,
       JSON.stringify(dedupServerIds),
       JSON.stringify(dedupTargets),
+      canProposeRestarts ? 1 : 0,
       createdAt,
       input.expiresAt,
     );

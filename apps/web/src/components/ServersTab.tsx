@@ -752,16 +752,16 @@ export function ServersTab({ session }: { session: SessionInfo }) {
     setGrantError(null);
     setGrantNotice(null);
     try {
-      const effectiveAppTargets = grantAllowRestarts ? grantAppTargets : [];
       await api.createFleetGrant({
         tokenId: grantTokenId,
         label:
           grantLabel.trim() ||
-          (effectiveAppTargets.length > 0
+          (grantAppTargets.length > 0 && grantAllowRestarts
             ? "Fleet app restart proposals"
             : "Read-only fleet view"),
         serverReadIds: grantServerIds,
-        appTargets: effectiveAppTargets,
+        appTargets: grantAppTargets,
+        canProposeRestarts: grantAppTargets.length > 0 && grantAllowRestarts,
         expiresInHours: grantExpiresHours,
         passphrase: grantPassphrase,
         ...(grantTotp.trim() ? { totpCode: grantTotp.trim() } : {}),
@@ -1739,7 +1739,80 @@ export function ServersTab({ session }: { session: SessionInfo }) {
                 </div>
 
                 <div className="space-y-2.5 pt-2 border-t border-line">
-                  <label className="inline-flex items-start gap-2 text-xs text-fg-2 cursor-pointer">
+                  <p className="text-xs text-fg-2">
+                    <strong className="text-fg">
+                      2. Specific apps only
+                    </strong>{" "}
+                    (optional — lets this AI pass see specific apps without exposing server totals or metrics)
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={grantAppServerId}
+                      onChange={(e) => setGrantAppServerId(e.target.value)}
+                      className="rounded-[7px] border border-line bg-well px-3 py-2 text-xs text-fg"
+                    >
+                      <option value="">Choose server…</option>
+                      {sortedServers.map((s) => (
+                        <option key={s.serverId} value={s.serverId}>
+                          {s.label}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      value={grantAppSlug}
+                      onChange={(e) => setGrantAppSlug(e.target.value)}
+                      placeholder="App name (e.g. shop)"
+                      className="rounded-[7px] border border-line bg-well px-3 py-2 text-xs font-mono text-fg"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddAppTarget}
+                      disabled={!grantAppServerId || !grantAppSlug.trim()}
+                      className={buttonSecondary}
+                    >
+                      Add app
+                    </button>
+                  </div>
+                  {grantAppTargets.length > 0 && (
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      {grantAppTargets.map((t) => {
+                        const srv = sortedServers.find(
+                          (s) => s.serverId === t.serverId,
+                        );
+                        return (
+                          <span
+                            key={`${t.serverId}:${t.slug}`}
+                            className="inline-flex items-center gap-1.5 rounded-[6px] border border-line bg-surface-2 px-2.5 py-1 text-xs text-fg"
+                          >
+                            <span>
+                              {srv?.label ?? t.serverId} /{" "}
+                              <strong className="font-mono">{t.slug}</strong>
+                            </span>
+                            <button
+                              type="button"
+                              aria-label={`Remove ${t.slug}`}
+                              onClick={() =>
+                                setGrantAppTargets((prev) =>
+                                  prev.filter(
+                                    (x) =>
+                                      !(
+                                        x.serverId === t.serverId &&
+                                        x.slug === t.slug
+                                      ),
+                                  ),
+                                )
+                              }
+                              className="text-muted hover:text-bad cursor-pointer"
+                            >
+                              ×
+                            </button>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <label className="inline-flex items-start gap-2 text-xs text-fg-2 cursor-pointer pt-1">
                     <input
                       type="checkbox"
                       checked={grantAllowRestarts}
@@ -1747,7 +1820,6 @@ export function ServersTab({ session }: { session: SessionInfo }) {
                         const checked = e.target.checked;
                         setGrantAllowRestarts(checked);
                         if (!checked) {
-                          setGrantAppTargets([]);
                           if (grantLabel === "Fleet app restart proposals") {
                             setGrantLabel("Read-only fleet view");
                           }
@@ -1759,82 +1831,11 @@ export function ServersTab({ session }: { session: SessionInfo }) {
                     />
                     <span>
                       <strong className="text-fg">
-                        2. Allow proposing app restarts for specific apps
+                        Allow proposing app restarts for the selected apps
                       </strong>{" "}
-                      (optional, off by default — reveals zero server totals or metrics, and every restart still requires your local approval on that server)
+                      (off by default — every restart still requires your local approval on that server)
                     </span>
                   </label>
-                  {grantAllowRestarts && (
-                    <>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <select
-                          value={grantAppServerId}
-                          onChange={(e) => setGrantAppServerId(e.target.value)}
-                          className="rounded-[7px] border border-line bg-well px-3 py-2 text-xs text-fg"
-                        >
-                          <option value="">Choose server…</option>
-                          {sortedServers.map((s) => (
-                            <option key={s.serverId} value={s.serverId}>
-                              {s.label}
-                            </option>
-                          ))}
-                        </select>
-                        <input
-                          type="text"
-                          value={grantAppSlug}
-                          onChange={(e) => setGrantAppSlug(e.target.value)}
-                          placeholder="App name (e.g. shop)"
-                          className="rounded-[7px] border border-line bg-well px-3 py-2 text-xs font-mono text-fg"
-                        />
-                        <button
-                          type="button"
-                          onClick={handleAddAppTarget}
-                          disabled={!grantAppServerId || !grantAppSlug.trim()}
-                          className={buttonSecondary}
-                        >
-                          Add app
-                        </button>
-                      </div>
-                      {grantAppTargets.length > 0 && (
-                        <div className="flex flex-wrap gap-2 pt-1">
-                          {grantAppTargets.map((t) => {
-                            const srv = sortedServers.find(
-                              (s) => s.serverId === t.serverId,
-                            );
-                            return (
-                              <span
-                                key={`${t.serverId}:${t.slug}`}
-                                className="inline-flex items-center gap-1.5 rounded-[6px] border border-line bg-surface-2 px-2.5 py-1 text-xs text-fg"
-                              >
-                                <span>
-                                  {srv?.label ?? t.serverId} /{" "}
-                                  <strong className="font-mono">{t.slug}</strong>
-                                </span>
-                                <button
-                                  type="button"
-                                  aria-label={`Remove ${t.slug}`}
-                                  onClick={() =>
-                                    setGrantAppTargets((prev) =>
-                                      prev.filter(
-                                        (x) =>
-                                          !(
-                                            x.serverId === t.serverId &&
-                                            x.slug === t.slug
-                                          ),
-                                      ),
-                                    )
-                                  }
-                                  className="text-muted hover:text-bad cursor-pointer"
-                                >
-                                  ×
-                                </button>
-                              </span>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </>
-                  )}
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-line">
@@ -1861,8 +1862,7 @@ export function ServersTab({ session }: { session: SessionInfo }) {
                     grantBusy ||
                     !grantTokenId ||
                     !grantPassphrase ||
-                    (grantServerIds.length === 0 &&
-                      (!grantAllowRestarts || grantAppTargets.length === 0))
+                    (grantServerIds.length === 0 && grantAppTargets.length === 0)
                   }
                   onClick={() => void handleCreateGrant()}
                   className={buttonPrimary}

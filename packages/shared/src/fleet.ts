@@ -978,6 +978,7 @@ export const FleetGrantCreateInputSchema = z
       .array(FleetGrantAppTargetSchema)
       .max(FLEET_GRANT_MAX_APP_TARGETS)
       .default([]),
+    canProposeRestarts: z.boolean().optional(),
     expiresInHours: z
       .number()
       .finite()
@@ -1001,6 +1002,7 @@ export interface FleetGrantRecord {
   label: string;
   serverReadIds: string[];
   appTargets: FleetGrantAppTarget[];
+  canProposeRestarts: boolean;
   createdAt: string;
   expiresAt: string;
   revokedAt: string | null;
@@ -1013,6 +1015,7 @@ export interface EffectiveFleetGrants {
   hasServerRead: boolean;
   serverReadIds: Set<string>;
   appTargetsByServer: Map<string, Set<string>>;
+  restartTargetsByServer: Map<string, Set<string>>;
   grantIdsByServerRead: Map<string, string[]>;
   grantIdsByAppServer: Map<string, string[]>;
   /** Keyed by `${serverId}\0${slug}` for exact per-app usage tracking. */
@@ -1030,6 +1033,7 @@ export function evaluateEffectiveFleetGrants(
   const activeGrantIds: string[] = [];
   const serverReadIds = new Set<string>();
   const appTargetsByServer = new Map<string, Set<string>>();
+  const restartTargetsByServer = new Map<string, Set<string>>();
   const grantIdsByServerRead = new Map<string, string[]>();
   const grantIdsByAppServer = new Map<string, string[]>();
   const grantIdsByAppTarget = new Map<string, string[]>();
@@ -1056,6 +1060,14 @@ export function evaluateEffectiveFleetGrants(
         appTargetsByServer.set(target.serverId, slugSet);
       }
       slugSet.add(target.slug);
+      if (grant.canProposeRestarts !== false) {
+        let restartSet = restartTargetsByServer.get(target.serverId);
+        if (!restartSet) {
+          restartSet = new Set<string>();
+          restartTargetsByServer.set(target.serverId, restartSet);
+        }
+        restartSet.add(target.slug);
+      }
       const list = grantIdsByAppServer.get(target.serverId) ?? [];
       if (!list.includes(grant.id)) list.push(grant.id);
       grantIdsByAppServer.set(target.serverId, list);
@@ -1077,6 +1089,7 @@ export function evaluateEffectiveFleetGrants(
     hasServerRead: serverReadIds.size > 0,
     serverReadIds,
     appTargetsByServer,
+    restartTargetsByServer,
     grantIdsByServerRead,
     grantIdsByAppServer,
     grantIdsByAppTarget,

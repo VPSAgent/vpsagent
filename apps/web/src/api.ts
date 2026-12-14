@@ -1835,6 +1835,7 @@ export const api = {
     label: string;
     serverReadIds: string[];
     appTargets: FleetGrantAppTarget[];
+    canProposeRestarts?: boolean;
     expiresInHours: number;
     passphrase: string;
     totpCode?: string;

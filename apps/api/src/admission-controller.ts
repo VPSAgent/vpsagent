@@ -479,7 +479,7 @@ export class AdmissionController {
       }),
     );
 
-    const maxAttempts = 2;
+    const maxAttempts = 3;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       // Step 1: note capacityRevision BEFORE sampling fresh host stats
       const expectedRevision = this.store.admission.getCapacityRevision();
@@ -505,9 +505,8 @@ export class AdmissionController {
       const nowIso = new Date(nowMs).toISOString();
 
       // Auto-release any previously uncertain backup/restore holds that the host
-      // Runtime Bridge now confirms are no longer running, so completed background
-      // jobs never leave heavy work blocked after an API restart.
-      let effectiveExpectedRevision = expectedRevision;
+      // Runtime Bridge now confirms are no longer running, then resample fresh disk
+      // metrics on the next iteration before evaluating admission.
       if (Array.isArray(stats.activeHeavyJobs)) {
         let clearedCount = 0;
         for (const hold of this.store.admission.listActiveHoldsReadOnly(nowIso)) {
@@ -530,9 +529,9 @@ export class AdmissionController {
             }
           }
         }
-        // Only account for the revisions incremented by our own releases above so
-        // any concurrent disk hold settling during sampling still triggers a fresh retry.
-        effectiveExpectedRevision = expectedRevision + clearedCount;
+        if (clearedCount > 0 && attempt < maxAttempts) {
+          continue;
+        }
       }
 
       const expiresAt = new Date(nowMs + this.holdTtlMs).toISOString();
@@ -560,7 +559,7 @@ export class AdmissionController {
         slug: plan.slug,
         action: plan.action,
         planRevision,
-        expectedRevision: effectiveExpectedRevision,
+        expectedRevision,
         cpuMcpu: plan.additionalCpuMcpu,
         memoryMb: plan.additionalMemoryMb,
         diskByDevice,

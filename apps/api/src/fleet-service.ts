@@ -2553,6 +2553,9 @@ export class FleetService {
       label: input.label,
       serverReadIds: input.serverReadIds,
       appTargets: input.appTargets,
+      ...(input.canProposeRestarts !== undefined
+        ? { canProposeRestarts: input.canProposeRestarts }
+        : {}),
       createdAt: nowIso,
       expiresAt,
     });
@@ -3148,7 +3151,7 @@ export class FleetService {
 
     if (input.initiatorKind === "ai_pass") {
       const effective = evaluateEffectiveFleetGrants(input.grants ?? [], nowMs);
-      const allowedSlugs = effective.appTargetsByServer.get(input.serverId);
+      const allowedSlugs = effective.restartTargetsByServer.get(input.serverId);
       if (!allowedSlugs || !allowedSlugs.has(slug)) {
         throw new FleetServiceError(
           403,
@@ -3257,7 +3260,7 @@ export class FleetService {
       );
     }
     const effective = evaluateEffectiveFleetGrants(grants, nowMs);
-    const allowedSlugs = effective.appTargetsByServer.get(proposal.serverId);
+    const allowedSlugs = effective.restartTargetsByServer.get(proposal.serverId);
     if (!allowedSlugs || !allowedSlugs.has(proposal.slug)) {
       throw new FleetServiceError(
         403,
@@ -3645,7 +3648,7 @@ export class FleetService {
         activeGrants,
         verified.nowMs,
       );
-      const allowedSlugs = effective.appTargetsByServer.get(proposal.serverId);
+      const allowedSlugs = effective.restartTargetsByServer.get(proposal.serverId);
       if (!tokenActive || !allowedSlugs || !allowedSlugs.has(proposal.slug)) {
         this.store.fleet.updateHubProposalStatus({
           operationId,
@@ -3929,11 +3932,8 @@ export class FleetService {
       return rejectRemotely("rejected", "protected_target");
     }
 
-    // 3. Per-app allowlist (when configured)
-    if (
-      policy.allowedSlugs.length > 0 &&
-      !policy.allowedSlugs.includes(proposal.slug)
-    ) {
+    // 3. Per-app allowlist (fail-closed: empty list allows nothing)
+    if (!policy.allowedSlugs.includes(proposal.slug)) {
       return rejectRemotely("rejected", "app_not_allowlisted");
     }
 
@@ -4134,8 +4134,7 @@ export class FleetService {
     }
     if (
       isProtectedProposalSlug(proposal.slug) ||
-      (policy.allowedSlugs.length > 0 &&
-        !policy.allowedSlugs.includes(proposal.slug))
+      !policy.allowedSlugs.includes(proposal.slug)
     ) {
       throw new FleetServiceError(
         403,
@@ -4276,9 +4275,7 @@ export class FleetService {
     const recheckedLink = this.store.fleet.getMemberLink();
     const appBeforeClaim = this.store.getApp(proposal.slug);
     const protectedTarget = isProtectedProposalSlug(proposal.slug);
-    const appNotAllowed =
-      recheckedPolicy.allowedSlugs.length > 0 &&
-      !recheckedPolicy.allowedSlugs.includes(proposal.slug);
+    const appNotAllowed = !recheckedPolicy.allowedSlugs.includes(proposal.slug);
     const linkMatchesPairing =
       recheckedLink !== null &&
       recheckedLink.status === "active" &&

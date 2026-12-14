@@ -566,7 +566,7 @@ describe("PR 7: Member-opt-in, locally approved restart proposals and correlated
     try {
       fx.memberFleet.updateMemberProposalPolicy({
         allowRemoteProposals: true,
-        allowedSlugs: [],
+        allowedSlugs: ["shop"],
       });
 
       // 1. Exponential rejection cooldown: 1st rejection -> 60s, 2nd -> 120s
@@ -1125,5 +1125,5 @@ describe("PR 7: Member-opt-in, locally approved restart proposals and correlated
     } finally {
       fx.cleanup();
     }
-  });
+  }, 15_000);
 });

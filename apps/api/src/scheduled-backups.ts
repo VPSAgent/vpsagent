@@ -379,14 +379,19 @@ export class BackupScheduler {
         this.deferredSlugsForDay.slugs.size > 0
           ? this.deferredSlugsForDay.slugs
           : null;
-      const eligible = this.store
-        .listApps()
-        .filter(
-          (app) =>
-            app.status !== "building" &&
-            app.status !== "provisioning" &&
-            (!retryOnlySlugs || retryOnlySlugs.has(app.slug)),
-        );
+      const allApps = this.store.listApps();
+      const eligible = allApps.filter((app) => {
+        if (retryOnlySlugs && !retryOnlySlugs.has(app.slug)) {
+          return false;
+        }
+        if (app.status === "building" || app.status === "provisioning") {
+          if (trigger === "scheduled") {
+            deferredSlugs.add(app.slug);
+          }
+          return false;
+        }
+        return true;
+      });
 
       for (const app of eligible) {
         attempted += 1;
@@ -565,14 +570,29 @@ export class BackupScheduler {
 
         // Single-pass stream: S3 -> AES-256-GCM decrypt + SHA-256 -> .restore-<transfer> (~64 KB RAM)
         // Refresh the unstarted hold periodically so slow downloads > 60s never expire mid-transfer,
-        // while a crashed API process still lets the unstarted hold expire cleanly within 60s.
+        // and abort the download if renewal fails so we never download without an active reservation.
+        let renewalFailed = false;
+        let activeDownloadStream: NodeJS.ReadableStream | null = null;
         const holdRefreshTimer =
           holdId && this.admissionController
             ? setInterval(() => {
+                let renewed = false;
                 try {
-                  this.admissionController?.refreshUnstartedHold(holdId!);
+                  renewed =
+                    this.admissionController?.refreshUnstartedHold(holdId!) ?? false;
                 } catch {
-                  // Ignore transient SQLite renewal errors inside timer callback
+                  renewed = false;
+                }
+                if (!renewed) {
+                  renewalFailed = true;
+                  const destroyable = activeDownloadStream as {
+                    destroy?: (err?: Error) => void;
+                  } | null;
+                  destroyable?.destroy?.(
+                    new Error(
+                      "Restore reservation could not be renewed; download cancelled.",
+                    ),
+                  );
                 }
               }, 20_000)
             : null;
@@ -582,16 +602,29 @@ export class BackupScheduler {
           const downloaded = await this.s3.getObjectStream(
             target,
             rp.objectKey,
-            (stream) =>
-              decryptStreamToFile({
+            (stream) => {
+              activeDownloadStream = stream;
+              if (renewalFailed) {
+                throw new Error(
+                  "Restore reservation could not be renewed; download cancelled.",
+                );
+              }
+              return decryptStreamToFile({
                 source: stream,
                 destPath: transferPath,
                 key: encryptionKey,
                 aad: buildAad(slug, rp.id),
-              }),
+              });
+            },
           );
+          if (renewalFailed) {
+            throw new Error(
+              "Restore reservation could not be renewed; download cancelled.",
+            );
+          }
           plaintextSha256 = downloaded.plaintextSha256;
         } finally {
+          activeDownloadStream = null;
           if (holdRefreshTimer) clearInterval(holdRefreshTimer);
         }
         if (plaintextSha256 !== rp.plaintextSha256) {

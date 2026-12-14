@@ -2743,6 +2743,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
             .min(FLEET_GRANT_MIN_TTL_HOURS)
             .max(FLEET_GRANT_MAX_TTL_HOURS)
             .default(24),
+          canProposeRestarts: z.boolean().optional(),
           passphrase: z.string().min(1).max(256),
           totpCode: z.string().max(32).optional(),
         })
@@ -2755,6 +2756,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         label: body.label,
         serverReadIds: body.serverReadIds,
         appTargets: body.appTargets,
+        ...(body.canProposeRestarts !== undefined
+          ? { canProposeRestarts: body.canProposeRestarts }
+          : {}),
         expiresInHours: body.expiresInHours,
       });
       store.recordAudit({
@@ -2959,7 +2963,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           ? "fleet.remote_proposals_enabled"
           : "fleet.remote_proposals_paused",
         summary: body.allowRemoteProposals
-          ? `Enabled locally approved remote restart proposals (${policy.allowedSlugs.length > 0 ? `allowlist: ${policy.allowedSlugs.join(", ")}` : "all managed apps"}).`
+          ? `Enabled locally approved remote restart proposals (${policy.allowedSlugs.length > 0 ? `allowlist: ${policy.allowedSlugs.join(", ")}` : "none allowlisted — blocks all apps"}).`
           : "Paused remote restart proposals on this server.",
         riskLevel: body.allowRemoteProposals ? "medium" : "low",
       });

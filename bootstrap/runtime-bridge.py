@@ -6039,6 +6039,22 @@ class RuntimeService:
                             difh.write("\n".join(ignore_entries))
                         os.chmod(dockerignore_path, 0o600)
 
+                if use_bounded_classic_builder and not used_auto_dockerfile:
+                    try:
+                        with open(real_dockerfile, "r", encoding="utf-8", errors="replace") as df_check:
+                            df_text = df_check.read(262_144)
+                        if re.search(r"(?im)^\s*RUN\s+.*--mount=", df_text) or re.search(
+                            r"(?im)^\s*#\s*syntax\s*=", df_text
+                        ):
+                            raise BridgeRequestError(
+                                400,
+                                "This repository's Dockerfile uses BuildKit-only instructions (such as RUN --mount or # syntax=), which cannot run under classic bounded builds while overload protection is enabled. Remove the BuildKit-only directive or temporarily disable overload protection to build with BuildKit.",
+                            )
+                    except BridgeRequestError:
+                        raise
+                    except OSError:
+                        pass
+
                 iid_path = os.path.join(build_dir, "image.iid")
                 docker_build_cmd = [
                     "build",
@@ -7218,8 +7234,8 @@ class RuntimeService:
             tar_path = self._package_staging_dir_to_tar_gz(staging_dir, archive_stem)
             return tar_path, filename
         finally:
-            self._exit_heavy_job("backup", slug)
             shutil.rmtree(staging_dir, ignore_errors=True)
+            self._exit_heavy_job("backup", slug)
 
     def create_core_backup(self, payload: dict[str, Any]) -> tuple[str, str]:
         include_app_data = bool(payload.get("includeAppData", False))
@@ -7380,8 +7396,8 @@ class RuntimeService:
             tar_path = self._package_staging_dir_to_tar_gz(staging_dir, archive_stem)
             return tar_path, filename
         finally:
-            self._exit_heavy_job("backup", None)
             shutil.rmtree(staging_dir, ignore_errors=True)
+            self._exit_heavy_job("backup", None)
 
     @staticmethod
     def _parse_docker_ps_row(state_raw: str, status_raw: str) -> dict[str, Any]:

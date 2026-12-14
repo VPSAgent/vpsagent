@@ -289,7 +289,7 @@ export function ApprovalsTab({
         res.policy.allowRemoteProposals
           ? res.policy.allowedSlugs.length > 0
             ? `Remote restart requests enabled for: ${res.policy.allowedSlugs.join(", ")}. Every request still requires your approval here.`
-            : "Remote restart requests enabled. Every request still requires your approval here."
+            : "Remote restart requests enabled, but no apps are allowlisted yet (empty list blocks all remote restarts)."
           : "Remote restart settings saved (currently paused).",
       );
     } catch (err) {
@@ -484,7 +484,7 @@ export function ApprovalsTab({
                 </p>
                 <label className="block space-y-1 text-xs">
                   <span className="text-muted">
-                    Allowed app short IDs (comma-separated; leave empty to allow any non-protected app)
+                    Allowed app short IDs (comma-separated; empty list blocks all remote restarts)
                   </span>
                   <input
                     type="text"
