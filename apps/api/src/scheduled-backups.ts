@@ -569,7 +569,11 @@ export class BackupScheduler {
         const holdRefreshTimer =
           holdId && this.admissionController
             ? setInterval(() => {
-                this.admissionController?.refreshUnstartedHold(holdId!);
+                try {
+                  this.admissionController?.refreshUnstartedHold(holdId!);
+                } catch {
+                  // Ignore transient SQLite renewal errors inside timer callback
+                }
               }, 20_000)
             : null;
         holdRefreshTimer?.unref?.();

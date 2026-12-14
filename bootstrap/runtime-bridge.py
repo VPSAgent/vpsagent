@@ -5280,20 +5280,27 @@ class RuntimeService:
             return "error"
         return derive_app_status(parse_compose_ps_output(proc.stdout))
 
-    @contextmanager
-    def _track_heavy_job(self, action: str, slug: str | None) -> Any:
+    def _enter_heavy_job(self, action: str, slug: str | None) -> None:
         key = (action, slug)
         with self._heavy_jobs_lock:
             self._active_heavy_jobs[key] = self._active_heavy_jobs.get(key, 0) + 1
+
+    def _exit_heavy_job(self, action: str, slug: str | None) -> None:
+        key = (action, slug)
+        with self._heavy_jobs_lock:
+            remaining = self._active_heavy_jobs.get(key, 1) - 1
+            if remaining <= 0:
+                self._active_heavy_jobs.pop(key, None)
+            else:
+                self._active_heavy_jobs[key] = remaining
+
+    @contextmanager
+    def _track_heavy_job(self, action: str, slug: str | None) -> Any:
+        self._enter_heavy_job(action, slug)
         try:
             yield
         finally:
-            with self._heavy_jobs_lock:
-                remaining = self._active_heavy_jobs.get(key, 1) - 1
-                if remaining <= 0:
-                    self._active_heavy_jobs.pop(key, None)
-                else:
-                    self._active_heavy_jobs[key] = remaining
+            self._exit_heavy_job(action, slug)
 
     def host_stats(self) -> dict[str, Any]:
         stats = self._telemetry_collector.collect("/")
@@ -7173,8 +7180,9 @@ class RuntimeService:
         budget = [MAX_BACKUP_STAGING_BYTES]
         staging_dir = tempfile.mkdtemp(prefix=f"vpsagent-appbak-{slug}-")
         os.chmod(staging_dir, 0o700)
+        self._enter_heavy_job("backup", slug)
         try:
-            with self._track_heavy_job("backup", slug), self._lock_for(slug):
+            with self._lock_for(slug):
                 info = self._collect_app_backup_into(slug, staging_dir, budget)
             manifest = {
                 "type": "app-backup",
@@ -7210,6 +7218,7 @@ class RuntimeService:
             tar_path = self._package_staging_dir_to_tar_gz(staging_dir, archive_stem)
             return tar_path, filename
         finally:
+            self._exit_heavy_job("backup", slug)
             shutil.rmtree(staging_dir, ignore_errors=True)
 
     def create_core_backup(self, payload: dict[str, Any]) -> tuple[str, str]:
@@ -7220,6 +7229,7 @@ class RuntimeService:
         budget = [MAX_BACKUP_STAGING_BYTES]
         staging_dir = tempfile.mkdtemp(prefix="vpsagent-corebak-")
         os.chmod(staging_dir, 0o700)
+        self._enter_heavy_job("backup", None)
         try:
             db_candidates = [
                 os.path.join(self.vpsagent_root, "data", "registry.db"),
@@ -7370,6 +7380,7 @@ class RuntimeService:
             tar_path = self._package_staging_dir_to_tar_gz(staging_dir, archive_stem)
             return tar_path, filename
         finally:
+            self._exit_heavy_job("backup", None)
             shutil.rmtree(staging_dir, ignore_errors=True)
 
     @staticmethod

@@ -509,7 +509,7 @@ export class AdmissionController {
       // jobs never leave heavy work blocked after an API restart.
       let effectiveExpectedRevision = expectedRevision;
       if (Array.isArray(stats.activeHeavyJobs)) {
-        let clearedUncertain = false;
+        let clearedCount = 0;
         for (const hold of this.store.admission.listActiveHoldsReadOnly(nowIso)) {
           if (
             hold.status === "uncertain" &&
@@ -519,18 +519,20 @@ export class AdmissionController {
               (job) => job.action === hold.action && job.slug === hold.slug,
             );
             if (!stillRunning) {
-              this.store.admission.releaseHold(
+              const released = this.store.admission.releaseHold(
                 hold.id,
                 `Auto-released ${hold.action} hold: host Runtime Bridge confirmed job is no longer running.`,
                 nowIso,
               );
-              clearedUncertain = true;
+              if (released) {
+                clearedCount += 1;
+              }
             }
           }
         }
-        if (clearedUncertain) {
-          effectiveExpectedRevision = this.store.admission.getCapacityRevision();
-        }
+        // Only account for the revisions incremented by our own releases above so
+        // any concurrent disk hold settling during sampling still triggers a fresh retry.
+        effectiveExpectedRevision = expectedRevision + clearedCount;
       }
 
       const expiresAt = new Date(nowMs + this.holdTtlMs).toISOString();
