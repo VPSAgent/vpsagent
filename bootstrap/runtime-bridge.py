@@ -154,6 +154,8 @@ SECRET_FILE_BASENAMES = frozenset(
         "id_ecdsa",
         "id_dsa",
         "runtime.token",
+        "fleet-link.key",
+        "fleet-link.key.tmp",
         "registry.db",
         "registry.db-wal",
         "registry.db-shm",
@@ -3752,6 +3754,22 @@ class HostTelemetryCollector:
             if usage.total > 0
             else 0.0
         )
+        disk_payload: dict[str, Any] = {
+            "totalGb": total_gb,
+            "usedGb": used_gb,
+            "freeGb": free_gb,
+            "usedPercent": used_pct,
+            "mount": mount_target,
+        }
+        try:
+            disk_payload["deviceId"] = f"dev:{os.stat(mount_target).st_dev}"
+            if hasattr(os, "statvfs"):
+                stv = os.statvfs(mount_target)
+                if stv.f_files > 0:
+                    disk_payload["totalInodes"] = int(stv.f_files)
+                    disk_payload["freeInodes"] = int(stv.f_favail)
+        except OSError:
+            pass
 
         if self._hostname is None:
             self._hostname = socket.gethostname()
@@ -3783,14 +3801,103 @@ class HostTelemetryCollector:
 
         return {
             "metrics": metrics,
-            "disk": {
-                "totalGb": total_gb,
-                "usedGb": used_gb,
-                "freeGb": free_gb,
-                "usedPercent": used_pct,
-                "mount": mount_target,
-            },
+            "disk": disk_payload,
         }
+
+
+def _resolve_existing_ancestor(target_path: str) -> str:
+    candidate = os.path.abspath(target_path)
+    for _ in range(16):
+        if os.path.exists(candidate):
+            return candidate
+        parent = os.path.dirname(candidate)
+        if parent == candidate:
+            break
+        candidate = parent
+    return "/"
+
+
+def _resolve_verified_docker_root() -> Optional[str]:
+    """Resolves the verified Docker storage root without falling back to an ancestor mount.
+
+    Returns None when the Docker root cannot be verified so admission reports missing
+    coverage instead of measuring free space on the wrong filesystem.
+    """
+    override = os.environ.get("VPSAGENT_DOCKER_ROOT", "").strip()
+    if override:
+        resolved = os.path.abspath(override)
+        return resolved if os.path.isdir(resolved) else None
+
+    daemon_cfg = "/etc/docker/daemon.json"
+    if os.path.isfile(daemon_cfg):
+        try:
+            with open(daemon_cfg, "r", encoding="utf-8") as fh:
+                parsed = json.load(fh)
+            if isinstance(parsed, dict):
+                custom = parsed.get("data-root") or parsed.get("graph")
+                if isinstance(custom, str) and custom.strip():
+                    resolved = os.path.abspath(custom.strip())
+                    return resolved if os.path.isdir(resolved) else None
+        except (OSError, ValueError):
+            return None
+
+    default_root = "/var/lib/docker"
+    return default_root if os.path.isdir(default_root) else None
+
+
+def collect_host_filesystems(role_paths: dict[str, str]) -> list[dict[str, Any]]:
+    """Groups affected host paths by underlying filesystem (st_dev) using stdlib statvfs.
+
+    Always reports unprivileged available space (f_bavail) and free inodes (f_favail) so
+    filesystem-reserved blocks are never counted as free room for new apps.
+    """
+    mib = 1024 * 1024
+    by_device: dict[str, dict[str, Any]] = {}
+    ordered_devices: list[str] = []
+
+    for role, raw_path in role_paths.items():
+        try:
+            resolved = _resolve_existing_ancestor(raw_path)
+            st = os.stat(resolved)
+            device_id = f"dev:{st.st_dev}"
+            existing = by_device.get(device_id)
+            if existing is not None:
+                if role not in existing["coveredRoles"]:
+                    existing["coveredRoles"].append(role)
+                continue
+
+            total_inodes: int | None = None
+            free_inodes: int | None = None
+            if hasattr(os, "statvfs"):
+                stv = os.statvfs(resolved)
+                block_size = stv.f_frsize or stv.f_bsize
+                total_bytes = max(0, int(stv.f_blocks) * int(block_size))
+                free_bytes = max(0, int(stv.f_bavail) * int(block_size))
+                used_bytes = max(0, int(stv.f_blocks - stv.f_bfree) * int(block_size))
+                if stv.f_files > 0:
+                    total_inodes = int(stv.f_files)
+                    free_inodes = int(stv.f_favail)
+            else:
+                usage = shutil.disk_usage(resolved)
+                total_bytes = max(0, int(usage.total))
+                free_bytes = max(0, int(usage.free))
+                used_bytes = max(0, int(usage.used))
+
+            entry = {
+                "deviceId": device_id,
+                "coveredRoles": [role],
+                "totalMb": total_bytes // mib,
+                "freeMb": free_bytes // mib,
+                "usedMb": (used_bytes + mib - 1) // mib,
+                "totalInodes": total_inodes,
+                "freeInodes": free_inodes,
+            }
+            by_device[device_id] = entry
+            ordered_devices.append(device_id)
+        except OSError:
+            continue
+
+    return [by_device[dev_id] for dev_id in ordered_devices]
 
 
 _DEFAULT_TELEMETRY_COLLECTOR = HostTelemetryCollector()
@@ -4477,6 +4584,9 @@ class RuntimeService:
         self._perf_cache_ttl_s = 5.0
         self._buildx_lock = threading.Lock()
         self._has_buildx_cache: bool | None = None
+        self._build_resource_limits_cache: bool | None = None
+        self._heavy_jobs_lock = threading.Lock()
+        self._active_heavy_jobs: dict[tuple[str, str | None], int] = {}
         self._io_pool = ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="vpsagent-io"
         )
@@ -5016,6 +5126,49 @@ class RuntimeService:
                 self._has_buildx_cache = has_buildx
             return self._has_buildx_cache
 
+    def _build_resource_limits_supported(self) -> bool:
+        """Return True when classic Docker builder (DOCKER_BUILDKIT=0) supports --memory/--cpu-quota.
+
+        Buildx (DOCKER_BUILDKIT=1) accepts legacy --memory/--cpu-quota flags on the
+        default docker driver for CLI compatibility but ignores them during builds.
+        When bounded resource limits are requested for a Git build, we invoke Docker
+        with DOCKER_BUILDKIT=0 so the daemon's classic builder actually enforces the
+        cgroup memory and CPU quota limits even on standard Buildx installations.
+        """
+        with self._buildx_lock:
+            cached = self._build_resource_limits_cache
+        if cached is not None:
+            return cached
+
+        supported = False
+        try:
+            env = _sanitized_subprocess_env()
+            env["DOCKER_BUILDKIT"] = "0"
+            proc = subprocess.run(
+                [self.docker_bin, "build", "--help"],
+                shell=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+            help_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            supported = (
+                proc.returncode == 0
+                and "--memory" in help_out
+                and "--cpu-quota" in help_out
+            )
+        except (OSError, subprocess.SubprocessError):
+            supported = False
+
+        with self._buildx_lock:
+            if self._build_resource_limits_cache is None:
+                self._build_resource_limits_cache = supported
+            return self._build_resource_limits_cache
+
     def _run_docker(
         self,
         args: list[str],
@@ -5023,6 +5176,7 @@ class RuntimeService:
         timeout: float = 120,
         check: bool = True,
         cwd: str | None = None,
+        force_classic_builder: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         is_build_cmd = bool(
             args
@@ -5034,11 +5188,15 @@ class RuntimeService:
                 )
             )
         )
-        extra_env = (
-            {"DOCKER_BUILDKIT": "1", "COMPOSE_DOCKER_CLI_BUILD": "1"}
-            if is_build_cmd and self._host_has_buildx()
-            else None
-        )
+        if is_build_cmd and force_classic_builder:
+            extra_env: dict[str, str] | None = {
+                "DOCKER_BUILDKIT": "0",
+                "COMPOSE_DOCKER_CLI_BUILD": "0",
+            }
+        elif is_build_cmd and self._host_has_buildx():
+            extra_env = {"DOCKER_BUILDKIT": "1", "COMPOSE_DOCKER_CLI_BUILD": "1"}
+        else:
+            extra_env = None
         return self._run_cmd(
             [self.docker_bin, *args],
             label="Docker",
@@ -5122,8 +5280,50 @@ class RuntimeService:
             return "error"
         return derive_app_status(parse_compose_ps_output(proc.stdout))
 
+    def _enter_heavy_job(self, action: str, slug: str | None) -> None:
+        key = (action, slug)
+        with self._heavy_jobs_lock:
+            self._active_heavy_jobs[key] = self._active_heavy_jobs.get(key, 0) + 1
+
+    def _exit_heavy_job(self, action: str, slug: str | None) -> None:
+        key = (action, slug)
+        with self._heavy_jobs_lock:
+            remaining = self._active_heavy_jobs.get(key, 1) - 1
+            if remaining <= 0:
+                self._active_heavy_jobs.pop(key, None)
+            else:
+                self._active_heavy_jobs[key] = remaining
+
+    @contextmanager
+    def _track_heavy_job(self, action: str, slug: str | None) -> Any:
+        self._enter_heavy_job(action, slug)
+        try:
+            yield
+        finally:
+            self._exit_heavy_job(action, slug)
+
     def host_stats(self) -> dict[str, Any]:
-        return self._telemetry_collector.collect("/")
+        stats = self._telemetry_collector.collect("/")
+        tmp_dir = tempfile.gettempdir()
+        role_paths: dict[str, str] = {
+            "app_data": self.apps_root,
+            "tmp": tmp_dir,
+            "backup_staging": tmp_dir,
+        }
+        docker_root = _resolve_verified_docker_root()
+        if docker_root is not None:
+            role_paths["docker"] = docker_root
+        stats["filesystems"] = collect_host_filesystems(role_paths)
+        stats["buildResourceLimitsSupported"] = self._build_resource_limits_supported()
+        with self._heavy_jobs_lock:
+            stats["activeHeavyJobs"] = [
+                {"action": action, "slug": slug}
+                for (action, slug) in sorted(
+                    self._active_heavy_jobs.keys(),
+                    key=lambda item: (item[0], item[1] or ""),
+                )
+            ]
+        return stats
 
     def _list_managed_slugs(self) -> set[str]:
         slugs: set[str] = set()
@@ -5219,6 +5419,7 @@ class RuntimeService:
             result = {
                 "metrics": stats["metrics"],
                 "disk": stats["disk"],
+                "filesystems": stats.get("filesystems", []),
                 "containers": containers,
                 "topProcesses": top_processes,
                 "dockerStatsAvailable": docker_available,
@@ -5606,6 +5807,34 @@ class RuntimeService:
                 "Field 'previousMode' must be one of: save, preserve, clear.",
             )
         previous_mode = str(raw_previous_mode)
+        raw_build_mem = payload.get("memoryLimitMb")
+        build_memory_mb: int | None = None
+        if raw_build_mem is not None:
+            if (
+                not isinstance(raw_build_mem, int)
+                or isinstance(raw_build_mem, bool)
+                or raw_build_mem < 64
+                or raw_build_mem > 131072
+            ):
+                raise BridgeRequestError(
+                    400, "Field 'memoryLimitMb' must be an integer between 64 and 131072."
+                )
+            build_memory_mb = raw_build_mem
+        raw_build_cpu = payload.get("cpuLimit")
+        build_cpu_quota_us: int | None = None
+        if raw_build_cpu is not None:
+            if not isinstance(raw_build_cpu, str) or not re.fullmatch(
+                r"\d+(?:\.\d{1,3})?", raw_build_cpu.strip()
+            ):
+                raise BridgeRequestError(
+                    400, "Field 'cpuLimit' must be a positive decimal string."
+                )
+            cpu_val = float(raw_build_cpu.strip())
+            if cpu_val <= 0 or cpu_val > 1024:
+                raise BridgeRequestError(
+                    400, "Field 'cpuLimit' must be between 0.01 and 1024."
+                )
+            build_cpu_quota_us = max(10_000, int(round(cpu_val * 100_000)))
         image_tag = f"vpsagent-app-{slug}:latest"
 
         t0 = time.monotonic()
@@ -5669,6 +5898,10 @@ class RuntimeService:
                         git_token=git_token,
                     )
 
+                use_bounded_classic_builder = (
+                    (build_memory_mb is not None or build_cpu_quota_us is not None)
+                    and self._build_resource_limits_supported()
+                )
                 inspected = _inspect_cloned_repo(
                     clone_dir,
                     repo_url,
@@ -5676,7 +5909,9 @@ class RuntimeService:
                     commit_sha,
                     dockerfile_rel,
                     build_arg_keys=list(build_args.keys()),
-                    use_buildkit_cache=self._host_has_buildx(),
+                    use_buildkit_cache=(
+                        self._host_has_buildx() and not use_bounded_classic_builder
+                    ),
                 )
                 real_clone_dir = os.path.realpath(clone_dir)
                 used_auto_dockerfile = False
@@ -5804,6 +6039,20 @@ class RuntimeService:
                             difh.write("\n".join(ignore_entries))
                         os.chmod(dockerignore_path, 0o600)
 
+                if use_bounded_classic_builder and not used_auto_dockerfile:
+                    try:
+                        with open(real_dockerfile, "r", encoding="utf-8", errors="replace") as df_check:
+                            df_text = df_check.read(262_144)
+                        if re.search(r"(?im)^\s*RUN\s+--mount=", df_text):
+                            raise BridgeRequestError(
+                                400,
+                                "This repository's Dockerfile uses BuildKit-only RUN --mount instructions, which cannot run under classic bounded builds while overload protection is enabled. Remove the BuildKit-only RUN --mount flag or temporarily disable overload protection to build with BuildKit.",
+                            )
+                    except BridgeRequestError:
+                        raise
+                    except OSError:
+                        pass
+
                 iid_path = os.path.join(build_dir, "image.iid")
                 docker_build_cmd = [
                     "build",
@@ -5812,6 +6061,18 @@ class RuntimeService:
                     "--label",
                     f"vpsagent.slug={slug}",
                 ]
+                if use_bounded_classic_builder:
+                    if build_memory_mb is not None:
+                        docker_build_cmd.extend(["--memory", f"{build_memory_mb}m"])
+                    if build_cpu_quota_us is not None:
+                        docker_build_cmd.extend(
+                            [
+                                "--cpu-period",
+                                "100000",
+                                "--cpu-quota",
+                                str(build_cpu_quota_us),
+                            ]
+                        )
                 for arg_key in sorted(build_args):
                     docker_build_cmd.extend(
                         ["--build-arg", f"{arg_key}={build_args[arg_key]}"]
@@ -5831,6 +6092,7 @@ class RuntimeService:
                     docker_build_cmd,
                     timeout=remaining_s,
                     check=False,
+                    force_classic_builder=use_bounded_classic_builder,
                 )
                 combined = "\n".join(
                     p for p in (build_proc.stdout, build_proc.stderr) if p
@@ -6779,7 +7041,7 @@ class RuntimeService:
     def create_recovery_point(self, payload: dict[str, Any]) -> tuple[str, str]:
         slug = validate_slug(payload.get("slug"))
         budget = [MAX_BACKUP_STAGING_BYTES]
-        with self._lock_for(slug), tempfile.TemporaryDirectory() as staging:
+        with self._track_heavy_job("backup", slug), self._lock_for(slug), tempfile.TemporaryDirectory() as staging:
             app_dir = resolve_scoped_app_dir(self.apps_root, slug, require_exists=True)
             data = _validate_no_symlink_volume_source(app_dir, "data", slug)
             manifest = self._collect_app_backup_into(slug, staging, budget, recovery=True)
@@ -6859,7 +7121,7 @@ class RuntimeService:
         if not isinstance(transfer, str) or not re.fullmatch(r"[a-f0-9]{32}", transfer):
             raise BridgeRequestError(400, "Invalid recovery transfer.")
         path = os.path.join(self.apps_root, ".restore-" + transfer)
-        with self._lock_for(slug):
+        with self._track_heavy_job("restore", slug), self._lock_for(slug):
             app_dir = resolve_scoped_app_dir(self.apps_root, slug, require_exists=True)
             data = _validate_no_symlink_volume_source(app_dir, "data", slug)
             staging = tempfile.mkdtemp(dir=app_dir, prefix=".recovery-")
@@ -6932,6 +7194,7 @@ class RuntimeService:
         budget = [MAX_BACKUP_STAGING_BYTES]
         staging_dir = tempfile.mkdtemp(prefix=f"vpsagent-appbak-{slug}-")
         os.chmod(staging_dir, 0o700)
+        self._enter_heavy_job("backup", slug)
         try:
             with self._lock_for(slug):
                 info = self._collect_app_backup_into(slug, staging_dir, budget)
@@ -6970,6 +7233,7 @@ class RuntimeService:
             return tar_path, filename
         finally:
             shutil.rmtree(staging_dir, ignore_errors=True)
+            self._exit_heavy_job("backup", slug)
 
     def create_core_backup(self, payload: dict[str, Any]) -> tuple[str, str]:
         include_app_data = bool(payload.get("includeAppData", False))
@@ -6979,6 +7243,7 @@ class RuntimeService:
         budget = [MAX_BACKUP_STAGING_BYTES]
         staging_dir = tempfile.mkdtemp(prefix="vpsagent-corebak-")
         os.chmod(staging_dir, 0o700)
+        self._enter_heavy_job("backup", None)
         try:
             db_candidates = [
                 os.path.join(self.vpsagent_root, "data", "registry.db"),
@@ -7003,7 +7268,35 @@ class RuntimeService:
                     src_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
                     dst_conn = sqlite3.connect(dst_db)
                     src_conn.backup(dst_conn)
+                    # Defense in depth: strip fleet pairing invites, member link credentials,
+                    # and active ack tokens from portable backups so restored nodes must re-pair.
+                    existing_tables = {
+                        row[0]
+                        for row in dst_conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type = 'table'"
+                        ).fetchall()
+                    }
+                    if "fleet_invites" in existing_tables:
+                        dst_conn.execute("DELETE FROM fleet_invites")
+                    if "fleet_member_link" in existing_tables:
+                        dst_conn.execute("DELETE FROM fleet_member_link")
+                    if "fleet_grants" in existing_tables:
+                        dst_conn.execute("DELETE FROM fleet_grants")
+                    if "fleet_hub_proposals" in existing_tables:
+                        dst_conn.execute("DELETE FROM fleet_hub_proposals")
+                    if "fleet_member_proposals" in existing_tables:
+                        dst_conn.execute("DELETE FROM fleet_member_proposals")
+                    if "fleet_member_proposal_rate" in existing_tables:
+                        dst_conn.execute("DELETE FROM fleet_member_proposal_rate")
+                    if "fleet_members" in existing_tables:
+                        dst_conn.execute(
+                            "UPDATE fleet_members "
+                            "SET status = 'revoked', expected_ack_hash = '', "
+                            "last_ack_cache_json = NULL, member_public_key = '', "
+                            "previous_public_key = NULL, previous_key_expires_at = NULL"
+                        )
                     dst_conn.commit()
+                    dst_conn.execute("VACUUM")
                     registry_included = True
                 finally:
                     if dst_conn is not None:
@@ -7102,6 +7395,7 @@ class RuntimeService:
             return tar_path, filename
         finally:
             shutil.rmtree(staging_dir, ignore_errors=True)
+            self._exit_heavy_job("backup", None)
 
     @staticmethod
     def _parse_docker_ps_row(state_raw: str, status_raw: str) -> dict[str, Any]:

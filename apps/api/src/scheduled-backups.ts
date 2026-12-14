@@ -13,6 +13,10 @@ import {
   redactSecrets,
   validateAppSlug,
 } from "@vpsagent/shared";
+import {
+  type AdmissionController,
+  CapacityAdmissionError,
+} from "./admission-controller.js";
 import type { AppExecutor } from "./executor.js";
 import type { NotificationService } from "./notifications.js";
 import {
@@ -31,6 +35,7 @@ export interface BackupSchedulerOptions {
   executor: AppExecutor;
   appsRoot: string;
   notifier?: NotificationService | undefined;
+  admissionController?: AdmissionController | undefined;
   s3Client?: S3CompatibleClient | undefined;
   lookupFn?: HostLookupFn | undefined;
   onIntentionalStop?: ((slug: string) => void) | undefined;
@@ -79,6 +84,7 @@ export class BackupScheduler {
   private readonly executor: AppExecutor;
   private readonly appsRoot: string;
   private readonly notifier?: NotificationService | undefined;
+  private readonly admissionController?: AdmissionController | undefined;
   private readonly s3: S3CompatibleClient;
   private readonly onIntentionalStop?: ((slug: string) => void) | undefined;
   private readonly onAppStarted?: ((slug: string) => void) | undefined;
@@ -86,6 +92,14 @@ export class BackupScheduler {
   private timer: NodeJS.Timeout | null = null;
   private started = false;
   private runInFlight = false;
+  private activeOpsCount = 0;
+  private deferredRetryAtMs: number | null = null;
+  private deferredSlugsForDay: { dateUtc: string; slugs: Set<string> } | null = null;
+
+  /** Read-only indicator for capacity summaries (true while any backup or restore is active). */
+  isRunning(): boolean {
+    return this.runInFlight || this.activeOpsCount > 0;
+  }
 
   constructor(options: BackupSchedulerOptions) {
     this.store = options.store;
@@ -93,6 +107,7 @@ export class BackupScheduler {
     this.executor = options.executor;
     this.appsRoot = options.appsRoot;
     this.notifier = options.notifier;
+    this.admissionController = options.admissionController;
     this.s3 =
       options.s3Client ??
       new S3CompatibleClient({ lookupFn: options.lookupFn });
@@ -122,7 +137,7 @@ export class BackupScheduler {
     if (!settings.enabled || !settings.hasSecretAccessKey || !settings.hasEncryptionKey) {
       return;
     }
-    const waitMs = Math.min(
+    let waitMs = Math.min(
       MAX_SLEEP_MS,
       msUntilNextBackup(
         this.nowFn(),
@@ -130,6 +145,14 @@ export class BackupScheduler {
         settings.lastScheduledDateUtc,
       ),
     );
+    if (this.deferredRetryAtMs !== null) {
+      const remainingMs = this.deferredRetryAtMs - this.nowFn().getTime();
+      if (remainingMs > 0) {
+        waitMs = Math.max(waitMs, remainingMs);
+      } else {
+        this.deferredRetryAtMs = null;
+      }
+    }
     this.timer = setTimeout(() => {
       this.timer = null;
       void this.tick()
@@ -225,11 +248,32 @@ export class BackupScheduler {
     const { settings, target, encryptionKey } = this.getConfiguredTarget();
 
     return this.executor.runExclusiveForApp(slug, async () => {
+      this.activeOpsCount += 1;
       const id = `rp_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
       const objectKey = buildObjectKey(settings.prefix, slug, id, this.nowFn());
       const tmpEncrypted = path.join(os.tmpdir(), `vpsagent-enc-${id}.vpb`);
-
+      let holdId: string | null = null;
       try {
+        if (this.admissionController?.isEnforced()) {
+          const acquired = await this.admissionController.acquireAdmission({
+            slug,
+            action: "backup",
+            additionalCpuMcpu: 0,
+            additionalMemoryMb: 0,
+            diskRequirements: [
+              { role: "backup_staging", peakGrowthMb: 256, peakInodes: 500 },
+            ],
+            requiresHeavyWork: true,
+          });
+          holdId = acquired.hold?.id ?? null;
+          if (holdId) {
+            await this.admissionController.dispatchHoldWithPressureRecheck(
+              holdId,
+              null,
+            );
+          }
+        }
+
         const streamed = await this.bridge.downloadRecoveryPointStream!(slug);
         // Single-pass stream: bridge -> SHA-256 + AES-256-GCM -> temp file (~64 KB RAM)
         const enc = await encryptStreamToFile({
@@ -274,8 +318,22 @@ export class BackupScheduler {
           this.store.deleteRecoveryPoint(old.id);
         }
 
+        this.admissionController?.settleAfterSuccess(
+          holdId,
+          `Settled backup hold for "${slug}".`,
+        );
         return created;
+      } catch (err) {
+        await this.admissionController
+          ?.releaseAfterFailure(holdId, {
+            slug,
+            existedBefore: true,
+            detail: `Released backup hold for "${slug}" after failure.`,
+          })
+          .catch(() => {});
+        throw err;
       } finally {
+        this.activeOpsCount = Math.max(0, this.activeOpsCount - 1);
         fs.rmSync(tmpEncrypted, { force: true });
       }
     });
@@ -294,14 +352,46 @@ export class BackupScheduler {
     let attempted = 0;
     let succeeded = 0;
     let failed = 0;
+    const deferredSlugs = new Set<string>();
     const failedSlugs: string[] = [];
 
     try {
-      const eligible = this.store
-        .listApps()
-        .filter(
-          (app) => app.status !== "building" && app.status !== "provisioning",
-        );
+      const persistedDeferred = this.store.getSetting<{
+        dateUtc?: unknown;
+        slugs?: unknown;
+      }>("scheduled_backup_deferred_slugs");
+      if (
+        !this.deferredSlugsForDay &&
+        persistedDeferred &&
+        persistedDeferred.dateUtc === todayUtc &&
+        Array.isArray(persistedDeferred.slugs)
+      ) {
+        this.deferredSlugsForDay = {
+          dateUtc: todayUtc,
+          slugs: new Set(
+            persistedDeferred.slugs.filter((s): s is string => typeof s === "string"),
+          ),
+        };
+      }
+      const retryOnlySlugs =
+        trigger === "scheduled" &&
+        this.deferredSlugsForDay?.dateUtc === todayUtc &&
+        this.deferredSlugsForDay.slugs.size > 0
+          ? this.deferredSlugsForDay.slugs
+          : null;
+      const allApps = this.store.listApps();
+      const eligible = allApps.filter((app) => {
+        if (retryOnlySlugs && !retryOnlySlugs.has(app.slug)) {
+          return false;
+        }
+        if (app.status === "building" || app.status === "provisioning") {
+          if (trigger === "scheduled") {
+            deferredSlugs.add(app.slug);
+          }
+          return false;
+        }
+        return true;
+      });
 
       for (const app of eligible) {
         attempted += 1;
@@ -310,6 +400,12 @@ export class BackupScheduler {
           succeeded += 1;
         } catch (err) {
           failed += 1;
+          if (
+            err instanceof CapacityAdmissionError &&
+            (err.statusCode === 409 || err.statusCode === 503)
+          ) {
+            deferredSlugs.add(app.slug);
+          }
           const reason = err instanceof Error ? redactSecrets(err.message) : "failed";
           failedSlugs.push(`${app.slug} (${reason.slice(0, 80)})`);
         }
@@ -337,11 +433,32 @@ export class BackupScheduler {
         summary,
       })!;
 
+      // If a scheduled run hit transient capacity contention (e.g. another heavy
+      // build/backup was running), retry ONLY the deferred apps in 15 minutes so
+      // apps already backed up today are never duplicated and older recovery points
+      // are never pruned early.
+      const shouldDeferScheduledDay =
+        trigger === "scheduled" && deferredSlugs.size > 0;
+      if (shouldDeferScheduledDay) {
+        this.deferredRetryAtMs = this.nowFn().getTime() + 15 * 60_000;
+        this.deferredSlugsForDay = { dateUtc: todayUtc, slugs: deferredSlugs };
+        this.store.setSetting("scheduled_backup_deferred_slugs", {
+          dateUtc: todayUtc,
+          slugs: Array.from(deferredSlugs),
+        });
+      } else if (trigger === "scheduled") {
+        this.deferredRetryAtMs = null;
+        this.deferredSlugsForDay = null;
+        this.store.setSetting("scheduled_backup_deferred_slugs", null);
+      }
+
       this.store.recordBackupRunStatus({
         lastRunAt: finished.finishedAt ?? now.toISOString(),
         lastRunStatus: status,
         lastRunSummary: summary,
-        ...(trigger === "scheduled" ? { lastScheduledDateUtc: todayUtc } : {}),
+        ...(trigger === "scheduled" && !shouldDeferScheduledDay
+          ? { lastScheduledDateUtc: todayUtc }
+          : {}),
       });
 
       this.store.recordAudit({
@@ -422,31 +539,112 @@ export class BackupScheduler {
     const { target, encryptionKey } = this.getConfiguredTarget();
 
     return this.executor.runExclusiveForApp(slug, async () => {
+      this.activeOpsCount += 1;
       const transfer = crypto.randomBytes(16).toString("hex");
       const transferPath = path.join(this.appsRoot, `.restore-${transfer}`);
-      fs.mkdirSync(this.appsRoot, { recursive: true });
+      let holdId: string | null = null;
+      let restoreDispatchedToBridge = false;
 
       try {
+        fs.mkdirSync(this.appsRoot, { recursive: true });
+
+        if (this.admissionController?.isEnforced()) {
+          // Account conservatively for both the downloaded archive and its
+          // extracted/restored footprint on app_data (compressed archives often
+          // expand 2-3x on disk and unpack thousands of files).
+          const archiveMb = rp.sizeBytes / (1024 * 1024);
+          const peakMb = Math.max(512, Math.ceil(archiveMb * 3.5));
+          const peakInodes = Math.max(10_000, Math.ceil(archiveMb * 500));
+          const acquired = await this.admissionController.acquireAdmission({
+            slug,
+            action: "restore",
+            additionalCpuMcpu: 0,
+            additionalMemoryMb: 0,
+            diskRequirements: [
+              { role: "app_data", peakGrowthMb: peakMb, peakInodes },
+            ],
+            requiresHeavyWork: true,
+          });
+          holdId = acquired.hold?.id ?? null;
+        }
+
         // Single-pass stream: S3 -> AES-256-GCM decrypt + SHA-256 -> .restore-<transfer> (~64 KB RAM)
-        const { plaintextSha256 } = await this.s3.getObjectStream(
-          target,
-          rp.objectKey,
-          (stream) =>
-            decryptStreamToFile({
-              source: stream,
-              destPath: transferPath,
-              key: encryptionKey,
-              aad: buildAad(slug, rp.id),
-            }),
-        );
+        // Refresh the unstarted hold periodically so slow downloads > 60s never expire mid-transfer,
+        // and abort the download if renewal fails so we never download without an active reservation.
+        let renewalFailed = false;
+        let activeDownloadStream: NodeJS.ReadableStream | null = null;
+        const holdRefreshTimer =
+          holdId && this.admissionController
+            ? setInterval(() => {
+                let renewed = false;
+                try {
+                  renewed =
+                    this.admissionController?.refreshUnstartedHold(holdId!) ?? false;
+                } catch {
+                  renewed = false;
+                }
+                if (!renewed) {
+                  renewalFailed = true;
+                  const destroyable = activeDownloadStream as {
+                    destroy?: (err?: Error) => void;
+                  } | null;
+                  destroyable?.destroy?.(
+                    new Error(
+                      "Restore reservation could not be renewed; download cancelled.",
+                    ),
+                  );
+                }
+              }, 20_000)
+            : null;
+        holdRefreshTimer?.unref?.();
+        let plaintextSha256: string;
+        try {
+          const downloaded = await this.s3.getObjectStream(
+            target,
+            rp.objectKey,
+            (stream) => {
+              activeDownloadStream = stream;
+              if (renewalFailed) {
+                throw new Error(
+                  "Restore reservation could not be renewed; download cancelled.",
+                );
+              }
+              return decryptStreamToFile({
+                source: stream,
+                destPath: transferPath,
+                key: encryptionKey,
+                aad: buildAad(slug, rp.id),
+              });
+            },
+          );
+          if (renewalFailed) {
+            throw new Error(
+              "Restore reservation could not be renewed; download cancelled.",
+            );
+          }
+          plaintextSha256 = downloaded.plaintextSha256;
+        } finally {
+          activeDownloadStream = null;
+          if (holdRefreshTimer) clearInterval(holdRefreshTimer);
+        }
         if (plaintextSha256 !== rp.plaintextSha256) {
           throw new Error(
             "Backup integrity check failed (checksum mismatch). Restore was cancelled before touching your app.",
           );
         }
 
+        // Mark restore hold dispatched right before invoking the host Runtime Bridge,
+        // so a crash during S3 download leaves an unstarted hold that expires cleanly.
+        if (holdId && this.admissionController) {
+          await this.admissionController.dispatchHoldWithPressureRecheck(
+            holdId,
+            null,
+          );
+        }
+
         this.onIntentionalStop?.(slug);
         try {
+          restoreDispatchedToBridge = true;
           await this.bridge.restoreRecoveryPoint!({
             slug,
             transfer,
@@ -467,8 +665,34 @@ export class BackupScheduler {
           summary: `Restored "${slug}" from recovery point ${rp.id} (${rp.createdAt})`,
           riskLevel: "high",
         });
+        this.admissionController?.settleAfterSuccess(
+          holdId,
+          `Settled restore hold for "${slug}".`,
+        );
         return { restored: true, recoveryPoint: rp };
+      } catch (err) {
+        const isPostDispatchTimeout =
+          restoreDispatchedToBridge &&
+          ((err as { statusCode?: number } | null)?.statusCode === 504 ||
+            (err instanceof Error &&
+              /timeout|timed out|abort/i.test(err.message)));
+        if (isPostDispatchTimeout && holdId) {
+          this.admissionController?.markHoldUncertain(
+            holdId,
+            `Restore bridge request timed out for "${slug}"; retaining hold conservatively while host restore may still be finishing.`,
+          );
+        } else {
+          await this.admissionController
+            ?.releaseAfterFailure(holdId, {
+              slug,
+              existedBefore: true,
+              detail: `Released restore hold for "${slug}" after failure.`,
+            })
+            .catch(() => {});
+        }
+        throw err;
       } finally {
+        this.activeOpsCount = Math.max(0, this.activeOpsCount - 1);
         fs.rmSync(transferPath, { force: true });
       }
     });

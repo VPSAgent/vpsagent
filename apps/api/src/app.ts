@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
-import { Hono } from "hono";
+import { type Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { z } from "zod";
@@ -15,8 +15,17 @@ import {
   type ApprovalRequest,
   ApprovalTokenRevokedError,
   CreateMcpTokenInputSchema,
+  FLEET_GRANT_MAX_APP_TARGETS,
+  FLEET_GRANT_MAX_SERVERS,
+  FLEET_GRANT_MAX_TTL_HOURS,
+  FLEET_GRANT_MIN_TTL_HOURS,
+  FLEET_MAX_REPORT_BYTES,
+  FleetGrantAppTargetSchema,
+  FleetKeyFileStore,
+  FleetServerIdSchema,
   type HostLookupFn,
   NotificationChannelSchema,
+  ProposedWorkloadInputSchema,
   type RegistryStore,
   type RuntimeBridge,
   RuntimeBridgeError,
@@ -43,6 +52,7 @@ import {
   syncAppStatuses,
   validateAppSlug,
   validateDomain,
+  validateFleetOrigin,
   validateHttpBaseUrl,
   validateTailscaleAuthKey,
   verifyTotpCode,
@@ -55,6 +65,19 @@ import {
   getRequestProtocol,
   normalizeHostWithoutDefaultPort,
 } from "./auth.js";
+import {
+  AdmissionController,
+  CapacityAdmissionError,
+} from "./admission-controller.js";
+import {
+  FLEET_PLACEMENT_PAUSED_SETTING,
+  buildLocalCapacitySummary,
+} from "./capacity-summary.js";
+import {
+  type FleetHttpTransport,
+  FleetService,
+  FleetServiceError,
+} from "./fleet-service.js";
 import {
   AppExecutor,
   CreatePreviewInputSchema,
@@ -112,6 +135,11 @@ export interface VpsAgentAppOptions {
   telemetryCollector?: TelemetryCollector | undefined;
   previewSweeper?: PreviewExpirySweeper | undefined;
   backupScheduler?: BackupScheduler | undefined;
+  admissionController?: AdmissionController | undefined;
+  fleetService?: FleetService | undefined;
+  fleetKeyFilePath?: string | null | undefined;
+  fleetKeyEncryptionSecret?: string | undefined;
+  fleetTransport?: FleetHttpTransport | undefined;
   s3Client?: S3CompatibleClient | undefined;
   executor?: AppExecutor | undefined;
   /** Optional shared instances when running both primary and local-setup listeners in one process. */
@@ -449,6 +477,9 @@ function handleError(err: unknown): {
   if (err instanceof RuntimeBridgeError) {
     return { status: toStatusCode(err.statusCode), error: err.message };
   }
+  if (err instanceof CapacityAdmissionError) {
+    return { status: toStatusCode(err.statusCode), error: err.message };
+  }
   if (
     err instanceof ApprovalExpiredError ||
     err instanceof ApprovalPayloadMismatchError ||
@@ -491,8 +522,16 @@ function handleError(err: unknown): {
 async function createSafeStreamedBackupResponse(
   result: RuntimeStreamedBinaryDownloadResult,
   signal?: AbortSignal,
+  onFinish?: () => void,
 ): Promise<Response> {
   const reader = result.stream.getReader();
+  let finishCalled = false;
+  const finishOnce = () => {
+    if (!finishCalled) {
+      finishCalled = true;
+      onFinish?.();
+    }
+  };
   let firstDone = false;
   let firstValue: Uint8Array | undefined;
   try {
@@ -518,6 +557,8 @@ async function createSafeStreamedBackupResponse(
       await reader.cancel(err);
     } catch {
       // The bridge stream is already dead; nothing to do.
+    } finally {
+      finishOnce();
     }
     throw err;
   }
@@ -536,6 +577,7 @@ async function createSafeStreamedBackupResponse(
     start(controller) {
       if (firstDone) {
         controller.close();
+        finishOnce();
         return;
       }
       // Not done implies a chunk was produced by the pre-read above.
@@ -546,16 +588,19 @@ async function createSafeStreamedBackupResponse(
         const { done, value } = await reader.read();
         if (done) {
           controller.close();
+          finishOnce();
           return;
         }
         controller.enqueue(value);
       } catch (err) {
         // Mid-stream failure: error the Web stream so the client observes a
         // truncated transfer (content-length mismatch), never a clean EOF.
+        finishOnce();
         controller.error(err);
       }
     },
     cancel(reason) {
+      finishOnce();
       return reader.cancel(reason);
     },
   });
@@ -675,6 +720,8 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   telemetryCollector: TelemetryCollector;
   previewSweeper: PreviewExpirySweeper;
   backupScheduler: BackupScheduler;
+  admissionController: AdmissionController;
+  fleetService: FleetService;
   generatedClaimToken: string | null;
 } {
   const { store, bridge } = options;
@@ -739,6 +786,18 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     });
   const webhookHitsBySlug = new Map<string, number[]>();
 
+  const admissionController =
+    options.admissionController ??
+    new AdmissionController({
+      store,
+      bridge,
+      telemetryCollector,
+      restartRecovery: executor.restartRecovery,
+    });
+  if (!options.executor && !options.shared?.executor) {
+    executor.setAdmissionController(admissionController);
+  }
+
   const backupScheduler =
     options.backupScheduler ??
     new BackupScheduler({
@@ -747,10 +806,39 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       executor,
       appsRoot: options.appsRoot,
       notifier,
+      admissionController,
       s3Client: options.s3Client,
       lookupFn: options.lookupFn,
       onIntentionalStop: (slug) => healthAlerter.markIntentionalStop(slug),
       onAppStarted: (slug) => healthAlerter.clearIntentionalStop(slug),
+    });
+
+  let selfUpdatingActive = false;
+  let manualBackupDownloadsActive = 0;
+  const isHeavyWorkActive = () =>
+    backupScheduler.isRunning() || manualBackupDownloadsActive > 0;
+  const isSelfUpdating = () => selfUpdatingActive;
+
+  const fleetService =
+    options.fleetService ??
+    new FleetService({
+      store,
+      keyStore: new FleetKeyFileStore({
+        filePath: options.fleetKeyFilePath ?? null,
+        encryptionSecret:
+          options.fleetKeyEncryptionSecret ?? options.sessionSecret,
+        fallbackEncryptionSecrets:
+          options.fleetKeyEncryptionSecret &&
+          options.fleetKeyEncryptionSecret !== options.sessionSecret
+            ? [options.sessionSecret]
+            : [],
+      }),
+      telemetryCollector,
+      restartRecovery: executor.restartRecovery,
+      isHeavyWorkActive,
+      isSelfUpdating,
+      transport: options.fleetTransport,
+      lookupFn: options.lookupFn,
     });
 
   const app = new Hono();
@@ -889,7 +977,8 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         method === "PUT" ||
         method === "PATCH" ||
         method === "DELETE") &&
-      !c.req.path.startsWith("/api/webhooks/")
+      !c.req.path.startsWith("/api/webhooks/") &&
+      !c.req.path.startsWith("/api/fleet/ingress/")
     ) {
       const blocked = assertSameOriginRequest(c, {
         requireJsonContentType: false,
@@ -915,13 +1004,26 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     onError: (c) =>
       c.json({ error: "Request body too large (maximum 1 MB)." }, 413),
   });
+  const fleetIngressBodyLimit = bodyLimit({
+    maxSize: FLEET_MAX_REPORT_BYTES,
+    onError: (c) =>
+      c.json(
+        {
+          code: "payload_too_large",
+          error: `Fleet ingress payload too large (maximum ${FLEET_MAX_REPORT_BYTES} bytes).`,
+        },
+        413,
+      ),
+  });
   app.use("/api/auth/*", authBodyLimit);
   app.use("/api/setup/claim", authBodyLimit);
+  app.use("/api/fleet/ingress/*", fleetIngressBodyLimit);
   app.use("/mcp", defaultBodyLimit);
   app.use("/api/*", async (c, next) => {
     if (
       c.req.path.startsWith("/api/webhooks/") ||
       c.req.path.startsWith("/api/auth/") ||
+      c.req.path.startsWith("/api/fleet/ingress/") ||
       c.req.path === "/api/setup/claim"
     ) {
       await next();
@@ -1219,6 +1321,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       sessions: mcpSessions,
       notifier,
       telemetryCollector,
+      fleetService,
     }),
   );
 
@@ -1465,6 +1568,20 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   app.use("/api/overview", requireOwner);
   app.use("/api/metrics", requireOwner);
   app.use("/api/performance", requireOwner);
+  app.use("/api/capacity/*", requireOwner);
+  app.use("/api/fleet/status", requireOwner);
+  app.use("/api/fleet/servers", requireOwner);
+  app.use("/api/fleet/recommend", requireOwner);
+  app.use("/api/fleet/local/*", requireOwner);
+  app.use("/api/fleet/hub/*", requireOwner);
+  app.use("/api/fleet/invites", requireOwner);
+  app.use("/api/fleet/invites/*", requireOwner);
+  app.use("/api/fleet/grants", requireOwner);
+  app.use("/api/fleet/grants/*", requireOwner);
+  app.use("/api/fleet/proposals", requireOwner);
+  app.use("/api/fleet/proposals/*", requireOwner);
+  app.use("/api/fleet/members/*", requireOwner);
+  app.use("/api/fleet/member/*", requireOwner);
   app.use("/api/git/*", requireOwner);
   app.use("/api/deployments/*", requireOwner);
   app.use("/api/deployments", requireOwner);
@@ -2208,6 +2325,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       telemetryCollector.recordFromStats({
         metrics: perf.metrics,
         disk: perf.disk,
+        ...(perf.filesystems ? { filesystems: perf.filesystems } : {}),
       });
       const { history, summary } = telemetryCollector.getHistory(range, 120);
       const insights = analyzePerformanceInsights({
@@ -2225,6 +2343,670 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     } catch (err) {
       const { status, error } = handleError(err);
       return c.json({ error }, status);
+    }
+  });
+
+  // Read-only local capacity summary (served strictly from in-memory raw sampler + registry;
+  // never spawns Docker commands or network fan-out)
+  app.get("/api/capacity/summary", (c) => {
+    const summary = buildLocalCapacitySummary({
+      store,
+      telemetryCollector,
+      restartRecovery: executor.restartRecovery,
+      isHeavyWorkActive,
+      isSelfUpdating,
+    });
+    return c.json(summary);
+  });
+
+  const requireStepUpOwnerAuth = async (
+    c: Context,
+    params: {
+      passphrase?: string | undefined;
+      totpCode?: string | undefined;
+    },
+  ): Promise<{ ok: true } | { ok: false; status: ContentfulStatusCode; error: string }> => {
+    if (!params.passphrase || !params.passphrase.trim()) {
+      return {
+        ok: false,
+        status: 401,
+        error: "Confirm your owner password to perform this security action.",
+      };
+    }
+    if (!(await store.verifyAdminPassphraseAsync(params.passphrase))) {
+      return { ok: false, status: 401, error: "Incorrect owner password." };
+    }
+    // Re-verify the owner session after async scrypt work so a session invalidated
+    // (logout / password change / 2FA reset) mid-request cannot consume a TOTP code
+    // or complete a privileged security action.
+    if (!sessions.isAuthenticatedRequest(c)) {
+      return {
+        ok: false,
+        status: 401,
+        error: "Your session expired. Sign in again to continue.",
+      };
+    }
+    if (store.getTwoFactorStatus().enabled) {
+      if (!params.totpCode || !params.totpCode.trim()) {
+        return {
+          ok: false,
+          status: 401,
+          error: "Enter your 2FA code to confirm this security action.",
+        };
+      }
+      const check = store.verifyTwoFactorCode(params.totpCode.trim(), {
+        allowRecoveryCode: true,
+      });
+      if (!check.valid) {
+        return { ok: false, status: 401, error: "Invalid 2FA verification code." };
+      }
+    }
+    return { ok: true };
+  };
+
+  // Target-local capacity admission controls & crash reconciliation (PR 5, opt-in)
+  app.get("/api/capacity/admission", (c) => {
+    return c.json(admissionController.getStatus());
+  });
+
+  app.post("/api/capacity/admission", async (c) => {
+    try {
+      const body = z
+        .object({
+          enforced: z.boolean(),
+          passphrase: z.string().min(1).max(256),
+          totpCode: z.string().max(32).optional(),
+        })
+        .strict()
+        .parse(await c.req.json());
+      const stepUp = await requireStepUpOwnerAuth(c, body);
+      if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
+      return c.json(admissionController.setEnforced(body.enforced));
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.post("/api/capacity/admission/reconcile", async (c) => {
+    try {
+      const result = await admissionController.reconcileOnStartup();
+      return c.json({ ok: true, ...result, status: admissionController.getStatus() });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Multi-VPS Fleet Protocol (PR 3: Opt-in pairing, signed reports, key rotation)
+  // ---------------------------------------------------------------------------
+
+  const handleFleetError = (c: Context, err: unknown) => {
+    if (err instanceof FleetServiceError) {
+      if (err.retryAfterSeconds !== undefined) {
+        c.header("Retry-After", String(err.retryAfterSeconds));
+      }
+      return c.json(
+        { code: err.code, error: err.message },
+        err.statusCode as ContentfulStatusCode,
+      );
+    }
+    const { status, error } = handleError(err);
+    return c.json({ error }, status);
+  };
+
+  // Member -> Hub signed ingress routes (4 KiB pre-auth limit enforced above)
+  app.post("/api/fleet/ingress/pair-hello", async (c) => {
+    try {
+      const rawText = await c.req.text();
+      const sourceKey =
+        c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || "local";
+      const result = fleetService.handlePairingHelloRaw(rawText, sourceKey);
+      return c.json(result);
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  app.post("/api/fleet/ingress/pair-activate", async (c) => {
+    try {
+      const rawText = await c.req.text();
+      const responseJson = fleetService.handlePairingActivateRaw(rawText);
+      return c.body(responseJson, 200, { "Content-Type": "application/json" });
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  app.post("/api/fleet/ingress/report", async (c) => {
+    try {
+      const rawText = await c.req.text();
+      const sourceKey =
+        c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || "local";
+      const { status, responseJson } = fleetService.handleMemberReportRaw(
+        rawText,
+        sourceKey,
+      );
+      return c.body(responseJson, status as ContentfulStatusCode, {
+        "Content-Type": "application/json",
+      });
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  app.post("/api/fleet/ingress/rotate-key", async (c) => {
+    try {
+      const rawText = await c.req.text();
+      const { status, responseJson } = fleetService.handleMemberKeyRotationRaw(rawText);
+      return c.body(responseJson, status as ContentfulStatusCode, {
+        "Content-Type": "application/json",
+      });
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  app.post("/api/fleet/ingress/poll-proposals", async (c) => {
+    try {
+      const rawText = await c.req.text();
+      const { status, responseJson } =
+        fleetService.handleMemberPollProposalsRaw(rawText);
+      return c.body(responseJson, status as ContentfulStatusCode, {
+        "Content-Type": "application/json",
+      });
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  app.post("/api/fleet/ingress/confirm-proposal", async (c) => {
+    try {
+      const rawText = await c.req.text();
+      const { status, responseJson } =
+        fleetService.handleMemberConfirmProposalRaw(rawText);
+      return c.body(responseJson, status as ContentfulStatusCode, {
+        "Content-Type": "application/json",
+      });
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  app.post("/api/fleet/ingress/proposal-status", async (c) => {
+    try {
+      const rawText = await c.req.text();
+      const { status, responseJson } =
+        fleetService.handleMemberProposalStatusRaw(rawText);
+      return c.body(responseJson, status as ContentfulStatusCode, {
+        "Content-Type": "application/json",
+      });
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  // Owner-only fleet overview (read strictly from local SQLite cache, zero network fan-out)
+  app.get("/api/fleet/status", (c) => {
+    return c.json(fleetService.getStatusOverview());
+  });
+
+  // Unified servers list (this server + all non-revoked paired members, zero member traffic)
+  app.get("/api/fleet/servers", (c) => {
+    return c.json(fleetService.listServersOverview());
+  });
+
+  // Read-only placement advisor ("Find room"), computed 100% from hub local cache
+  app.post("/api/fleet/recommend", async (c) => {
+    try {
+      const workload = ProposedWorkloadInputSchema.parse(await c.req.json());
+      return c.json(fleetService.recommendPlacement(workload));
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  app.post("/api/fleet/local/pause", (c) => {
+    store.setSetting(FLEET_PLACEMENT_PAUSED_SETTING, true);
+    return c.json({ paused: true });
+  });
+
+  app.post("/api/fleet/local/resume", (c) => {
+    store.setSetting(FLEET_PLACEMENT_PAUSED_SETTING, false);
+    return c.json({ paused: false });
+  });
+
+  app.patch("/api/fleet/members/:serverId", async (c) => {
+    try {
+      const body = z
+        .object({
+          label: z.string().trim().min(1).max(64).optional(),
+          dashboardOrigin: z.string().min(8).max(255).optional(),
+          allowApprovedPrivateEndpoint: z.boolean().optional(),
+        })
+        .parse(await c.req.json());
+      const validatedOrigin =
+        body.dashboardOrigin !== undefined
+          ? validateFleetOrigin(body.dashboardOrigin, {
+              allowTailscaleCgnat: true,
+              allowApprovedPrivateEndpoint: body.allowApprovedPrivateEndpoint === true,
+            })
+          : undefined;
+      const member = store.fleet.updateMemberOwnerMeta(c.req.param("serverId"), {
+        ...(body.label !== undefined ? { label: body.label } : {}),
+        ...(validatedOrigin !== undefined ? { dashboardOrigin: validatedOrigin } : {}),
+      });
+      if (!member) return c.json({ error: "Fleet member not found." }, 404);
+      return c.json({ member });
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  // Owner-only Hub controls (requireOwner + CSRF + step-up auth)
+  app.post("/api/fleet/hub/enable", async (c) => {
+    try {
+      const body = z
+        .object({
+          hubOrigin: z.string().min(8).max(255),
+          allowApprovedPrivateEndpoint: z.boolean().optional(),
+          passphrase: z.string().min(1).max(256),
+          totpCode: z.string().max(32).optional(),
+        })
+        .parse(await c.req.json());
+      const stepUp = await requireStepUpOwnerAuth(c, body);
+      if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
+      const res = fleetService.enableHub(body.hubOrigin, {
+        allowApprovedPrivateEndpoint: body.allowApprovedPrivateEndpoint === true,
+      });
+      return c.json(res);
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  app.post("/api/fleet/invites", async (c) => {
+    try {
+      const body = z
+        .object({
+          label: z.string().min(1).max(64),
+          dashboardOrigin: z.string().min(8).max(255),
+          allowApprovedPrivateEndpoint: z.boolean().optional(),
+          passphrase: z.string().min(1).max(256),
+          totpCode: z.string().max(32).optional(),
+        })
+        .parse(await c.req.json());
+      const stepUp = await requireStepUpOwnerAuth(c, body);
+      if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
+      const created = fleetService.createPairingInvite({
+        label: body.label,
+        dashboardOrigin: body.dashboardOrigin,
+        allowApprovedPrivateEndpoint: body.allowApprovedPrivateEndpoint === true,
+      });
+      return c.json({
+        inviteId: created.invite.id,
+        inviteCode: created.inviteCode,
+        hubOrigin: created.hubOrigin,
+        hubPublicKey: created.hubPublicKey,
+        expiresAt: created.invite.expiresAt,
+      });
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  app.post("/api/fleet/invites/:id/confirm", async (c) => {
+    try {
+      const body = z
+        .object({
+          passphrase: z.string().min(1).max(256),
+          totpCode: z.string().max(32).optional(),
+        })
+        .parse(await c.req.json());
+      const stepUp = await requireStepUpOwnerAuth(c, body);
+      if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
+      const member = fleetService.confirmPairingOnHub(c.req.param("id"));
+      return c.json({ member });
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  app.post("/api/fleet/members/:serverId/pause", async (c) => {
+    try {
+      const member = store.fleet.updateMemberOwnerMeta(c.req.param("serverId"), {
+        status: "paused",
+      });
+      if (!member) return c.json({ error: "Fleet member not found." }, 404);
+      return c.json({ member });
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  app.post("/api/fleet/members/:serverId/resume", async (c) => {
+    try {
+      const member = store.fleet.updateMemberOwnerMeta(c.req.param("serverId"), {
+        status: "active",
+      });
+      if (!member) return c.json({ error: "Fleet member not found." }, 404);
+      return c.json({ member });
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  app.post("/api/fleet/members/:serverId/revoke", async (c) => {
+    try {
+      const body = z
+        .object({
+          passphrase: z.string().min(1).max(256),
+          totpCode: z.string().max(32).optional(),
+        })
+        .parse(await c.req.json());
+      const stepUp = await requireStepUpOwnerAuth(c, body);
+      if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
+      const member = fleetService.revokeMemberOnHub(c.req.param("serverId"));
+      return c.json({ member });
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  // Owner-only Fleet AI Grant controls (PR 6: expiring, explicit server/app grants)
+  app.get("/api/fleet/grants", (c) => {
+    try {
+      return c.json(fleetService.listFleetGrants());
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  app.post("/api/fleet/grants", async (c) => {
+    try {
+      const body = z
+        .object({
+          tokenId: z.string().trim().min(1).max(128),
+          label: z.string().trim().min(1).max(80).default("Fleet access grant"),
+          serverReadIds: z
+            .array(FleetServerIdSchema)
+            .max(FLEET_GRANT_MAX_SERVERS)
+            .default([]),
+          appTargets: z
+            .array(FleetGrantAppTargetSchema)
+            .max(FLEET_GRANT_MAX_APP_TARGETS)
+            .default([]),
+          expiresInHours: z
+            .number()
+            .finite()
+            .min(FLEET_GRANT_MIN_TTL_HOURS)
+            .max(FLEET_GRANT_MAX_TTL_HOURS)
+            .default(24),
+          canProposeRestarts: z.boolean().optional(),
+          passphrase: z.string().min(1).max(256),
+          totpCode: z.string().max(32).optional(),
+        })
+        .strict()
+        .parse(await c.req.json());
+      const stepUp = await requireStepUpOwnerAuth(c, body);
+      if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
+      const grant = fleetService.createFleetGrant({
+        tokenId: body.tokenId,
+        label: body.label,
+        serverReadIds: body.serverReadIds,
+        appTargets: body.appTargets,
+        ...(body.canProposeRestarts !== undefined
+          ? { canProposeRestarts: body.canProposeRestarts }
+          : {}),
+        expiresInHours: body.expiresInHours,
+      });
+      store.recordAudit({
+        actor: "user",
+        action: "fleet.grant_created",
+        summary: `Granted fleet AI access "${grant.label}" (${grant.serverReadIds.length} server read, ${grant.appTargets.length} app target, expires ${grant.expiresAt}).`,
+        riskLevel: "medium",
+      });
+      return c.json({ grant }, 201);
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  app.post("/api/fleet/grants/:id/revoke", (c) => {
+    try {
+      const grant = fleetService.revokeFleetGrant(c.req.param("id"));
+      store.recordAudit({
+        actor: "user",
+        action: "fleet.grant_revoked",
+        summary: `Revoked fleet AI grant "${grant.label}" (${grant.id}).`,
+        riskLevel: "low",
+      });
+      return c.json({ grant });
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  // Owner-only Member controls (requireOwner + CSRF + step-up auth)
+  app.post("/api/fleet/member/pair", async (c) => {
+    try {
+      const body = z
+        .object({
+          hubOrigin: z.string().min(8).max(255),
+          inviteId: z.string().min(8).max(64),
+          inviteCode: z.string().min(16).max(128),
+          allowApprovedPrivateEndpoint: z.boolean().optional(),
+          passphrase: z.string().min(1).max(256),
+          totpCode: z.string().max(32).optional(),
+        })
+        .parse(await c.req.json());
+      const stepUp = await requireStepUpOwnerAuth(c, body);
+      if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
+      const result = await fleetService.initiatePairingOnMember({
+        hubOrigin: body.hubOrigin,
+        inviteId: body.inviteId,
+        inviteCode: body.inviteCode,
+        allowApprovedPrivateEndpoint: body.allowApprovedPrivateEndpoint === true,
+      });
+      return c.json({ sasCode: result.sasCode, status: result.link.status });
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  app.post("/api/fleet/member/confirm", async (c) => {
+    try {
+      const body = z
+        .object({
+          passphrase: z.string().min(1).max(256),
+          totpCode: z.string().max(32).optional(),
+        })
+        .parse(await c.req.json());
+      const stepUp = await requireStepUpOwnerAuth(c, body);
+      if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
+      const link = await fleetService.confirmPairingOnMember();
+      if (link.status === "active") {
+        fleetService.startMemberReporter();
+      }
+      return c.json({ status: link.status, pairingGeneration: link.pairingGeneration });
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  app.post("/api/fleet/member/rotate-key", async (c) => {
+    try {
+      const body = z
+        .object({
+          passphrase: z.string().min(1).max(256),
+          totpCode: z.string().max(32).optional(),
+        })
+        .parse(await c.req.json());
+      const stepUp = await requireStepUpOwnerAuth(c, body);
+      if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
+      const res = await fleetService.rotateOwnLinkKey();
+      return c.json({
+        status: res.link.status,
+        pairingGeneration: res.link.pairingGeneration,
+      });
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  app.post("/api/fleet/member/revoke", async (c) => {
+    try {
+      const body = z
+        .object({
+          passphrase: z.string().min(1).max(256),
+          totpCode: z.string().max(32).optional(),
+        })
+        .parse(await c.req.json());
+      const stepUp = await requireStepUpOwnerAuth(c, body);
+      if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
+      const link = fleetService.revokeHubLinkOnMember();
+      return c.json({ status: link?.status ?? "revoked" });
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  // Hub-side Owner Proposal controls (PR 7: restart_app ONLY)
+  app.get("/api/fleet/proposals", (c) => {
+    try {
+      const serverId = c.req.query("serverId")?.trim() || undefined;
+      return c.json({
+        proposals: fleetService.listHubProposalsForOwner(serverId),
+      });
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  app.post("/api/fleet/proposals/restart", async (c) => {
+    try {
+      const body = z
+        .object({
+          serverId: FleetServerIdSchema,
+          slug: z.string().trim().min(1).max(63),
+        })
+        .strict()
+        .parse(await c.req.json());
+      const proposal = fleetService.createRestartProposal({
+        serverId: body.serverId,
+        slug: body.slug,
+        initiatorKind: "owner",
+        initiatorLabel: "Hub owner",
+      });
+      store.recordAudit({
+        actor: "user",
+        action: "fleet.proposal_created",
+        summary: `Proposed restart of "${proposal.slug}" on server ${proposal.serverId} (${proposal.operationId}).`,
+        riskLevel: "low",
+      });
+      return c.json({ proposal }, 201);
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  // Member-side Local Approval & Kill-Switch controls (PR 7)
+  app.get("/api/fleet/member/proposals", (c) => {
+    try {
+      return c.json(fleetService.listMemberProposalsForOwner());
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  app.post("/api/fleet/member/proposal-policy", async (c) => {
+    try {
+      const body = z
+        .object({
+          allowRemoteProposals: z.boolean(),
+          allowedSlugs: z.array(z.string().trim().min(1).max(63)).max(100).optional(),
+          passphrase: z.string().min(1).max(256).optional(),
+          totpCode: z.string().max(32).optional(),
+        })
+        .strict()
+        .parse(await c.req.json());
+
+      // Turning OFF remote proposals (kill switch) is one-click (session + CSRF);
+      // turning ON or editing allowlist requires step-up owner password (+2FA if enabled).
+      if (body.allowRemoteProposals || body.allowedSlugs !== undefined) {
+        if (!body.passphrase) {
+          return c.json(
+            {
+              error:
+                "Confirm your owner password to enable or configure remote proposals.",
+            },
+            403,
+          );
+        }
+        const stepUp = await requireStepUpOwnerAuth(c, {
+          passphrase: body.passphrase,
+          totpCode: body.totpCode,
+        });
+        if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
+      }
+
+      const policy = fleetService.updateMemberProposalPolicy({
+        allowRemoteProposals: body.allowRemoteProposals,
+        ...(body.allowedSlugs !== undefined
+          ? { allowedSlugs: body.allowedSlugs }
+          : {}),
+      });
+      store.recordAudit({
+        actor: "user",
+        action: body.allowRemoteProposals
+          ? "fleet.remote_proposals_enabled"
+          : "fleet.remote_proposals_paused",
+        summary: body.allowRemoteProposals
+          ? `Enabled locally approved remote restart proposals (${policy.allowedSlugs.length > 0 ? `allowlist: ${policy.allowedSlugs.join(", ")}` : "none allowlisted — blocks all apps"}).`
+          : "Paused remote restart proposals on this server.",
+        riskLevel: body.allowRemoteProposals ? "medium" : "low",
+      });
+      return c.json({ policy });
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  app.post("/api/fleet/member/proposals/:operationId/approve", async (c) => {
+    try {
+      const operationId = c.req.param("operationId");
+      const proposal = await fleetService.approveMemberProposal(
+        operationId,
+        executor,
+      );
+      store.recordAudit({
+        actor: "user",
+        action: "fleet.proposal_approved",
+        targetSlug: proposal.slug,
+        summary: `Approved remote restart proposal ${proposal.operationId} for "${proposal.slug}" (outcome: ${proposal.status}).`,
+        riskLevel: "low",
+      });
+      return c.json({ proposal });
+    } catch (err) {
+      return handleFleetError(c, err);
+    }
+  });
+
+  app.post("/api/fleet/member/proposals/:operationId/reject", async (c) => {
+    try {
+      const operationId = c.req.param("operationId");
+      const res = await fleetService.rejectMemberProposal(operationId);
+      store.recordAudit({
+        actor: "user",
+        action: "fleet.proposal_rejected",
+        targetSlug: res.proposal.slug,
+        summary: `Rejected remote restart proposal ${res.proposal.operationId} for "${res.proposal.slug}" (consecutive rejections: ${res.consecutiveRejections}).`,
+        riskLevel: "low",
+      });
+      return c.json(res);
+    } catch (err) {
+      return handleFleetError(c, err);
     }
   });
 
@@ -2445,8 +3227,38 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     if (csrfBlocked) {
       return csrfBlocked;
     }
+    let backupHoldId: string | null = null;
+    let backupActiveIncremented = false;
+    let backupFinalized = false;
+    const finalizeBackupHold = (outcome: "success" | "failure", slugForHold: string) => {
+      if (backupFinalized) return;
+      backupFinalized = true;
+      if (backupActiveIncremented) {
+        backupActiveIncremented = false;
+        manualBackupDownloadsActive = Math.max(0, manualBackupDownloadsActive - 1);
+      }
+      if (backupHoldId) {
+        const holdId = backupHoldId;
+        backupHoldId = null;
+        if (outcome === "success") {
+          admissionController.settleAfterSuccess(
+            holdId,
+            `Settled dashboard backup download for "${slugForHold}".`,
+          );
+        } else {
+          void admissionController
+            .releaseAfterFailure(holdId, {
+              slug: slugForHold,
+              existedBefore: true,
+              detail: `Released dashboard backup download hold for "${slugForHold}" after failure.`,
+            })
+            .catch(() => {});
+        }
+      }
+    };
+    let slug = "";
     try {
-      const slug = validateAppSlug(c.req.param("slug"));
+      slug = validateAppSlug(c.req.param("slug"));
       if (!store.getApp(slug)) {
         return c.json({ error: `App "${slug}" not found.` }, 404);
       }
@@ -2462,6 +3274,28 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           501,
         );
       }
+      if (admissionController.isEnforced()) {
+        const acquired = await admissionController.acquireAdmission({
+          slug,
+          action: "backup",
+          additionalCpuMcpu: 0,
+          additionalMemoryMb: 0,
+          diskRequirements: [
+            { role: "backup_staging", peakGrowthMb: 256, peakInodes: 500 },
+          ],
+          requiresHeavyWork: true,
+        });
+        backupHoldId = acquired.hold?.id ?? null;
+        if (backupHoldId) {
+          await admissionController.dispatchHoldWithPressureRecheck(
+            backupHoldId,
+            null,
+          );
+        }
+      }
+      manualBackupDownloadsActive += 1;
+      backupActiveIncremented = true;
+
       // Prefer the streaming bridge download (flat ~64 KB RAM); the buffered
       // method stays as a fallback for older bridges and test stubs.
       const reqSignal = c.req.raw.signal;
@@ -2474,6 +3308,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         const response = await createSafeStreamedBackupResponse(
           streamed,
           reqSignal,
+          () => finalizeBackupHold("success", slug),
         );
         try {
           store.recordAudit({
@@ -2485,6 +3320,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           });
         } catch (auditErr) {
           await response.body?.cancel(auditErr).catch(() => {});
+          finalizeBackupHold("failure", slug);
           throw auditErr;
         }
         return response;
@@ -2497,6 +3333,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         summary: `Downloaded backup archive for "${slug}" (${bak.filename}, excludes secrets)`,
         riskLevel: "medium",
       });
+      finalizeBackupHold("success", slug);
       return c.body(Buffer.from(bak.bytes), 200, {
         "Content-Type": bak.contentType,
         "Content-Disposition": `attachment; filename="${bak.filename}"`,
@@ -2504,6 +3341,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         "Cache-Control": "no-store",
       });
     } catch (err) {
+      finalizeBackupHold("failure", slug || "unknown");
       const { status, error } = handleError(err);
       return c.json({ error }, status);
     }
@@ -3312,6 +4150,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         return c.json({ status: unavailableUpdateStatus });
       }
       const status = await bridge.getCoreUpdateStatus();
+      selfUpdatingActive = status.state === "updating";
       return c.json({
         status: {
           ...status,
@@ -3337,6 +4176,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         return c.json({ status: unavailableUpdateStatus });
       }
       const status = await bridge.checkCoreUpdate();
+      selfUpdatingActive = status.state === "updating";
       return c.json({
         status: {
           ...status,
@@ -3402,6 +4242,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         }
       }
       const result = await bridge.applyCoreUpdate(applyInput);
+      selfUpdatingActive = result.status.state === "updating";
       const releaseSummary =
         result.status.updateSource === "release" &&
         result.status.latestReleaseTag
@@ -3439,6 +4280,35 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     if (csrfBlocked) {
       return csrfBlocked;
     }
+    let backupHoldId: string | null = null;
+    let backupActiveIncremented = false;
+    let backupFinalized = false;
+    const finalizeSystemBackupHold = (outcome: "success" | "failure") => {
+      if (backupFinalized) return;
+      backupFinalized = true;
+      if (backupActiveIncremented) {
+        backupActiveIncremented = false;
+        manualBackupDownloadsActive = Math.max(0, manualBackupDownloadsActive - 1);
+      }
+      if (backupHoldId) {
+        const holdId = backupHoldId;
+        backupHoldId = null;
+        if (outcome === "success") {
+          admissionController.settleAfterSuccess(
+            holdId,
+            "Settled server backup download hold.",
+          );
+        } else {
+          void admissionController
+            .releaseAfterFailure(holdId, {
+              slug: null,
+              existedBefore: true,
+              detail: "Released server backup download hold after failure.",
+            })
+            .catch(() => {});
+        }
+      }
+    };
     try {
       let includeAppData = false;
       const rawBody = await c.req.text();
@@ -3465,6 +4335,32 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           501,
         );
       }
+      if (admissionController.isEnforced()) {
+        const acquired = await admissionController.acquireAdmission({
+          slug: null,
+          action: "backup",
+          additionalCpuMcpu: 0,
+          additionalMemoryMb: 0,
+          diskRequirements: [
+            {
+              role: "backup_staging",
+              peakGrowthMb: includeAppData ? 512 : 256,
+              peakInodes: 500,
+            },
+          ],
+          requiresHeavyWork: true,
+        });
+        backupHoldId = acquired.hold?.id ?? null;
+        if (backupHoldId) {
+          await admissionController.dispatchHoldWithPressureRecheck(
+            backupHoldId,
+            null,
+          );
+        }
+      }
+      manualBackupDownloadsActive += 1;
+      backupActiveIncremented = true;
+
       // Prefer the streaming bridge download (flat ~64 KB RAM); the buffered
       // method stays as a fallback for older bridges and test stubs.
       const reqSignal = c.req.raw.signal;
@@ -3480,6 +4376,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         const response = await createSafeStreamedBackupResponse(
           streamed,
           reqSignal,
+          () => finalizeSystemBackupHold("success"),
         );
         try {
           store.recordAudit({
@@ -3490,6 +4387,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           });
         } catch (auditErr) {
           await response.body?.cancel(auditErr).catch(() => {});
+          finalizeSystemBackupHold("failure");
           throw auditErr;
         }
         return response;
@@ -3501,6 +4399,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         summary: `Downloaded server backup (${bak.filename}, includeAppData=${String(includeAppData)}, excludes secrets)`,
         riskLevel: "high",
       });
+      finalizeSystemBackupHold("success");
       return c.body(Buffer.from(bak.bytes), 200, {
         "Content-Type": bak.contentType,
         "Content-Disposition": `attachment; filename="${bak.filename}"`,
@@ -3508,6 +4407,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         "Cache-Control": "no-store",
       });
     } catch (err) {
+      finalizeSystemBackupHold("failure");
       const { status, error } = handleError(err);
       return c.json({ error }, status);
     }
@@ -3951,6 +4851,8 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     telemetryCollector,
     previewSweeper,
     backupScheduler,
+    admissionController,
+    fleetService,
     generatedClaimToken,
   };
 }

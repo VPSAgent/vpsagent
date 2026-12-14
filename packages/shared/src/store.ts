@@ -13,6 +13,8 @@ import {
   RecoveryPointRecordSchema,
   type UpdateBackupStorageInput,
 } from "./backups.js";
+import { AdmissionStore } from "./admission-store.js";
+import { FleetStore } from "./fleet-store.js";
 import { SelfHealingStore } from "./self-healing.js";
 import {
   type CreateMcpTokenInput,
@@ -372,6 +374,8 @@ function maskEnvValue(plaintext: string, isSecret: boolean): string {
  */
 export class RegistryStore {
   readonly selfHealing: SelfHealingStore;
+  readonly fleet: FleetStore;
+  readonly admission: AdmissionStore;
   private readonly db: DatabaseSync;
   private readonly encryptionKey: Buffer | null;
   private readonly stmts = new Map<string, StatementSync>();
@@ -415,6 +419,8 @@ export class RegistryStore {
     this.db.exec("PRAGMA mmap_size = 67108864;");
     this.migrate();
     this.selfHealing = new SelfHealingStore(this.db);
+    this.fleet = new FleetStore(this.db);
+    this.admission = new AdmissionStore(this.db);
   }
 
   private stmt(sql: string): StatementSync {
@@ -2694,53 +2700,78 @@ export class RegistryStore {
 
   revokeMcpToken(id: string): boolean {
     const now = new Date().toISOString();
-    const res = this.stmt(
-      `UPDATE mcp_tokens SET revoked_at = ? WHERE id = ? AND ${ACTIVE_TOKEN_SQL}`,
-    ).run(now, id, now);
-    if (Number(res.changes) === 0) {
-      return false;
-    }
+    const notifications: ApprovalRequest[] = [];
+    let revoked = false;
 
-    const pendingRows = this.stmt(
-      "SELECT id, action, target_slug FROM approval_requests WHERE token_id = ? AND status = 'pending'",
-    ).all(id) as Array<{
-      id: string;
-      action: ApprovalActionType;
-      target_slug: string | null;
-    }>;
-
-    if (pendingRows.length > 0) {
-      const rejectStmt = this.stmt(
-        `UPDATE approval_requests
-         SET status = 'rejected', decided_by = 'system', decision_note = ?, decided_at = ?
-         WHERE id = ? AND status = 'pending'`,
-      );
-      const dropPayloadStmt = this.stmt(
-        "DELETE FROM approval_execution_payloads WHERE approval_id = ?",
-      );
-      for (const row of pendingRows) {
-        rejectStmt.run(APPROVAL_TOKEN_REVOKED_NOTE, now, row.id);
-        dropPayloadStmt.run(row.id);
-        if (this.approvalListeners.has(row.id)) {
-          const updatedRow = this.stmt(
-            "SELECT * FROM approval_requests WHERE id = ?",
-          ).get(row.id) as ApprovalRow | undefined;
-          if (updatedRow) {
-            this.emitApprovalUpdated(this.mapApprovalRow(updatedRow));
-          }
-        }
-        this.recordAudit({
-          actor: "system",
-          actorTokenId: id,
-          action: "approval.cancelled_token_revoked",
-          targetSlug: row.target_slug,
-          summary: `Cancelled pending ${row.action} (${row.id}): AI pass was revoked`,
-          riskLevel: "medium",
-        });
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const res = this.stmt(
+        `UPDATE mcp_tokens SET revoked_at = ? WHERE id = ? AND ${ACTIVE_TOKEN_SQL}`,
+      ).run(now, id, now);
+      if (Number(res.changes) === 0) {
+        this.db.exec("COMMIT;");
+        return false;
       }
+      revoked = true;
+
+      // Revoke any fleet grants bound to this visitor pass atomically in the same transaction.
+      this.fleet.revokeGrantsForToken(id, now);
+
+      const pendingRows = this.stmt(
+        "SELECT id, action, target_slug FROM approval_requests WHERE token_id = ? AND status = 'pending'",
+      ).all(id) as Array<{
+        id: string;
+        action: ApprovalActionType;
+        target_slug: string | null;
+      }>;
+
+      if (pendingRows.length > 0) {
+        const rejectStmt = this.stmt(
+          `UPDATE approval_requests
+           SET status = 'rejected', decided_by = 'system', decision_note = ?, decided_at = ?
+           WHERE id = ? AND status = 'pending'`,
+        );
+        const dropPayloadStmt = this.stmt(
+          "DELETE FROM approval_execution_payloads WHERE approval_id = ?",
+        );
+        for (const row of pendingRows) {
+          rejectStmt.run(APPROVAL_TOKEN_REVOKED_NOTE, now, row.id);
+          dropPayloadStmt.run(row.id);
+          if (this.approvalListeners.has(row.id)) {
+            const updatedRow = this.stmt(
+              "SELECT * FROM approval_requests WHERE id = ?",
+            ).get(row.id) as ApprovalRow | undefined;
+            if (updatedRow) {
+              notifications.push(this.mapApprovalRow(updatedRow));
+            }
+          }
+          this.recordAudit({
+            actor: "system",
+            actorTokenId: id,
+            action: "approval.cancelled_token_revoked",
+            targetSlug: row.target_slug,
+            summary: `Cancelled pending ${row.action} (${row.id}): AI pass was revoked`,
+            riskLevel: "medium",
+          });
+        }
+      }
+
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;");
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
     }
 
-    return true;
+    // Notify approval listeners strictly AFTER commit
+    for (const approval of notifications) {
+      this.emitApprovalUpdated(approval);
+    }
+
+    return revoked;
   }
 
   // ---------------------------------------------------------------------------

@@ -1,15 +1,20 @@
 import crypto from "node:crypto";
+import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { serve } from "@hono/node-server";
 import {
+  FLEET_LINK_KEY_FILENAME,
   RegistryStore,
   createRuntimeBridgeFromEnv,
 } from "@vpsagent/shared";
 import { createVpsAgentApp } from "./app.js";
 
+export * from "./admission-controller.js";
 export * from "./app.js";
 export * from "./auth.js";
+export * from "./capacity-summary.js";
 export * from "./executor.js";
+export * from "./fleet-service.js";
 export * from "./github.js";
 export * from "./mcp-gateway.js";
 export * from "./notifications.js";
@@ -95,6 +100,8 @@ function startServerFromEnv(): void {
     telemetryCollector,
     previewSweeper,
     backupScheduler,
+    admissionController,
+    fleetService,
     generatedClaimToken,
   } = createVpsAgentApp({
     store,
@@ -102,6 +109,11 @@ function startServerFromEnv(): void {
     appsRoot,
     hostAppsRoot,
     sessionSecret,
+    fleetKeyEncryptionSecret: encryptionSecret,
+    fleetKeyFilePath:
+      dbPath !== ":memory:"
+        ? path.join(path.dirname(dbPath), FLEET_LINK_KEY_FILENAME)
+        : null,
     claimToken: process.env.VPSAGENT_CLAIM_TOKEN,
     webDistDir: process.env.VPSAGENT_WEB_DIST,
     publicIp: process.env.VPSAGENT_PUBLIC_IP,
@@ -110,11 +122,19 @@ function startServerFromEnv(): void {
   });
 
   executor.restartRecovery.resume();
+  void admissionController.reconcileOnStartup().catch(() => {});
+  fleetService.markHubRestartStale();
+  fleetService.reconcileMemberProposalsOnStartup();
+  if (store.fleet.getMemberLink()?.status === "active") {
+    fleetService.startMemberReporter();
+  }
   if (process.env.VPSAGENT_ALERT_POLL_MS !== "0") {
     healthAlerter.start();
   }
   if (process.env.VPSAGENT_TELEMETRY_POLL_MS !== "0") {
     telemetryCollector.start();
+  } else {
+    admissionController.ensureTelemetryRunningForEnforcement();
   }
   if (process.env.VPSAGENT_PREVIEW_SWEEP_MS !== "0") {
     previewSweeper.start();
@@ -153,6 +173,8 @@ function startServerFromEnv(): void {
       telemetryCollector,
       previewSweeper,
       backupScheduler,
+      admissionController,
+      fleetService,
       shared: { sessions, executor, mcpSessions, assetCache },
     });
     serve({ fetch: localApp.fetch, port: localSetupPort }, (info) => {

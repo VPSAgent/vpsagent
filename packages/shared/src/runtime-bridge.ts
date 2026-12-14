@@ -24,6 +24,7 @@ import {
   ContainerResourceStatSchema,
   type DeploymentRecord,
   DiskMetricsSchema,
+  HostFilesystemMetricsSchema,
   HostProcessStatSchema,
   SystemMetricsSchema,
   TlsStatusSchema,
@@ -138,6 +139,16 @@ export async function getBridgeHostAppsRoot(
 export const RuntimeHostStatsResultSchema = z.object({
   metrics: SystemMetricsSchema,
   disk: DiskMetricsSchema,
+  filesystems: z.array(HostFilesystemMetricsSchema).optional(),
+  buildResourceLimitsSupported: z.boolean().optional(),
+  activeHeavyJobs: z
+    .array(
+      z.object({
+        action: z.enum(["backup", "restore"]),
+        slug: z.string().nullable(),
+      }),
+    )
+    .optional(),
 });
 export type RuntimeHostStatsResult = z.infer<
   typeof RuntimeHostStatsResultSchema
@@ -146,6 +157,7 @@ export type RuntimeHostStatsResult = z.infer<
 export const RuntimeHostPerformanceResultSchema = z.object({
   metrics: SystemMetricsSchema,
   disk: DiskMetricsSchema,
+  filesystems: z.array(HostFilesystemMetricsSchema).optional(),
   containers: z.array(ContainerResourceStatSchema).default([]),
   topProcesses: z.array(HostProcessStatSchema).default([]),
   dockerStatsAvailable: z.boolean().default(true),
@@ -677,6 +689,8 @@ export interface RuntimeBuildGitInput {
   timeoutSeconds?: number | undefined;
   previousMode?: "save" | "preserve" | "clear" | undefined;
   buildArgs?: Record<string, string> | undefined;
+  memoryLimitMb?: number | undefined;
+  cpuLimit?: string | undefined;
 }
 
 export interface RuntimeInspectGitInput {
@@ -1028,6 +1042,14 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
           ...(input.previousMode ? { previousMode: input.previousMode } : {}),
           ...(safeBuildArgs && Object.keys(safeBuildArgs).length > 0
             ? { buildArgs: safeBuildArgs }
+            : {}),
+          ...(typeof input.memoryLimitMb === "number" &&
+          Number.isFinite(input.memoryLimitMb) &&
+          input.memoryLimitMb >= 64
+            ? { memoryLimitMb: Math.floor(input.memoryLimitMb) }
+            : {}),
+          ...(typeof input.cpuLimit === "string" && input.cpuLimit.trim()
+            ? { cpuLimit: input.cpuLimit.trim() }
             : {}),
         },
         httpTimeoutMs,

@@ -27,7 +27,9 @@ import {
   buildPreviewSlug,
   clampPreviewTtlHours,
   computePreviewExpiryIso,
+  computeUpdateDeltaRequirements,
   extractBuildTimePublicEnvVars,
+  formatEnvFile,
   generateApartmentBlueprint,
   getAppTemplate,
   isBuildTimePublicEnvKey,
@@ -37,6 +39,8 @@ import {
   T3_CODE_VERSION_FILE,
   redactSecrets,
   resolveScopedAppDir,
+  parseCpuLimitToMcpu,
+  resolveWorkloadRequirements,
   scrubAppCommandResult,
   scrubTokenFromText,
   validateAppSlug,
@@ -47,6 +51,10 @@ import {
   validateGitRepoUrl,
   writeApartmentBlueprint,
 } from "@vpsagent/shared";
+import {
+  type AdmissionController,
+  CapacityAdmissionError,
+} from "./admission-controller.js";
 import { listGithubReposForToken } from "./github.js";
 import type { NotificationService } from "./notifications.js";
 import { restartUnhealthyApp } from "./self-healing.js";
@@ -370,6 +378,7 @@ export interface AppExecutorOptions {
   githubApiBaseUrl?: string | undefined;
   githubFetchFn?: typeof fetch | undefined;
   notifier?: NotificationService | undefined;
+  admissionController?: AdmissionController | undefined;
   onIntentionalStop?: ((slug: string) => void) | undefined;
   onAppStarted?: ((slug: string) => void) | undefined;
 }
@@ -431,10 +440,13 @@ export class AppExecutor {
   private readonly githubApiBaseUrl: string | undefined;
   private readonly githubFetchFn: typeof fetch | undefined;
   private readonly notifier: NotificationService | undefined;
+  private admissionController: AdmissionController | undefined;
   private readonly onIntentionalStop: ((slug: string) => void) | undefined;
   private readonly onAppStarted: ((slug: string) => void) | undefined;
   private readonly activeSlugs = new Set<string>();
   private readonly pendingWebhookRebuilds = new Set<string>();
+  private readonly pendingWebhookRetryTimers = new Map<string, NodeJS.Timeout>();
+  private readonly pendingWebhookRetryAttempts = new Map<string, number>();
 
   constructor(options: AppExecutorOptions) {
     this.restartRecovery = new RestartRecovery(options.store, options.bridge);
@@ -452,8 +464,13 @@ export class AppExecutor {
     this.githubApiBaseUrl = options.githubApiBaseUrl;
     this.githubFetchFn = options.githubFetchFn;
     this.notifier = options.notifier;
+    this.admissionController = options.admissionController;
     this.onIntentionalStop = options.onIntentionalStop;
     this.onAppStarted = options.onAppStarted;
+  }
+
+  setAdmissionController(controller: AdmissionController | undefined): void {
+    this.admissionController = controller;
   }
 
   /**
@@ -543,6 +560,70 @@ export class AppExecutor {
       : this.buildTimeoutSeconds;
   }
 
+  private isTransientWebhookCapacityError(err: unknown): boolean {
+    if (
+      !(err instanceof CapacityAdmissionError) ||
+      (err.statusCode !== 409 && err.statusCode !== 503)
+    ) {
+      return false;
+    }
+    const nonTransientCodes = new Set([
+      "git_build_unbounded",
+      "arch_mismatch",
+      "arch_unknown",
+      "limits_unknown",
+      "mount_coverage_incomplete",
+    ]);
+    return !err.reasonCodes.some((code) => nonTransientCodes.has(code));
+  }
+
+  private clearWebhookRetryState(slug: string): void {
+    const existingTimer = this.pendingWebhookRetryTimers.get(slug);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      this.pendingWebhookRetryTimers.delete(slug);
+    }
+    this.pendingWebhookRetryAttempts.delete(slug);
+  }
+
+  private scheduleWebhookRebuildRetry(slug: string): void {
+    const retryDelaysMs = [5_000, 15_000, 30_000, 60_000, 60_000];
+    const attempt = this.pendingWebhookRetryAttempts.get(slug) ?? 0;
+    if (attempt >= retryDelaysMs.length) {
+      this.clearWebhookRetryState(slug);
+      return;
+    }
+    if (this.pendingWebhookRetryTimers.has(slug)) {
+      return;
+    }
+    this.pendingWebhookRetryAttempts.set(slug, attempt + 1);
+    const delayMs = retryDelaysMs[attempt] ?? 30_000;
+    const timer = setTimeout(() => {
+      this.pendingWebhookRetryTimers.delete(slug);
+      const latest = this.store.getApp(slug);
+      if (!latest || latest.sourceType !== "git") {
+        this.clearWebhookRetryState(slug);
+        return;
+      }
+      void this.startRebuildApp(slug, "system", { waitMs: 0 })
+        .then(() => {
+          this.clearWebhookRetryState(slug);
+        })
+        .catch((err) => {
+          if (err instanceof RuntimeBridgeError && err.statusCode === 409) {
+            this.pendingWebhookRebuilds.add(slug);
+            this.clearWebhookRetryState(slug);
+          } else if (this.isTransientWebhookCapacityError(err)) {
+            this.scheduleWebhookRebuildRetry(slug);
+          } else {
+            this.clearWebhookRetryState(slug);
+          }
+        });
+    }, delayMs);
+    timer.unref();
+    this.pendingWebhookRetryTimers.set(slug, timer);
+  }
+
   private acquireSlugLock(slug: string): () => void {
     if (this.activeSlugs.has(slug)) {
       throw new RuntimeBridgeError(
@@ -560,15 +641,22 @@ export class AppExecutor {
           queueMicrotask(() => {
             const latest = this.store.getApp(slug);
             if (!latest || latest.sourceType !== "git") {
+              this.clearWebhookRetryState(slug);
               return;
             }
-            void this.startRebuildApp(slug, "system", { waitMs: 0 }).catch(
-              (err) => {
+            void this.startRebuildApp(slug, "system", { waitMs: 0 })
+              .then(() => {
+                this.clearWebhookRetryState(slug);
+              })
+              .catch((err) => {
                 if (err instanceof RuntimeBridgeError && err.statusCode === 409) {
                   this.pendingWebhookRebuilds.add(slug);
+                } else if (this.isTransientWebhookCapacityError(err)) {
+                  this.scheduleWebhookRebuildRetry(slug);
+                } else {
+                  this.clearWebhookRetryState(slug);
                 }
-              },
-            );
+              });
           });
         }
       }
@@ -586,6 +674,7 @@ export class AppExecutor {
       const started = await this.startRebuildApp(slug, "system", {
         waitMs: 0,
       });
+      this.clearWebhookRetryState(slug);
       return {
         triggered: true,
         queued: false,
@@ -599,6 +688,15 @@ export class AppExecutor {
           queued: true,
           reason:
             "Rebuild already in progress; queued a follow-up rebuild for the latest push.",
+        };
+      }
+      if (this.isTransientWebhookCapacityError(err)) {
+        this.scheduleWebhookRebuildRetry(slug);
+        return {
+          triggered: false,
+          queued: true,
+          reason:
+            "Server is temporarily busy with another heavy task; queued a retry rebuild for the latest push.",
         };
       }
       throw err;
@@ -975,6 +1073,9 @@ export class AppExecutor {
       waitMs?: number;
       throwOnImmediateFailure?: boolean;
       allowSavedGitCredentials?: boolean;
+      preAcquiredAdmissionHoldId?: string | null;
+      deleteAppOnPreDispatchFailure?: boolean;
+      buildMemoryLimitMb?: number | null;
     },
   ): Promise<StartDeploymentResult> {
     const input = DeployAppInputSchema.parse(rawInput);
@@ -998,6 +1099,7 @@ export class AppExecutor {
 
     const releaseLock = this.acquireSlugLock(slug);
     let backgroundStarted = false;
+    let admissionHoldId: string | null = options?.preAcquiredAdmissionHoldId ?? null;
     try {
       const existing = this.store.getApp(slug);
       const priorCommitSha = existing?.lastCommitSha ?? null;
@@ -1114,33 +1216,103 @@ export class AppExecutor {
         extractBuildArgsOr400(prospectivePublicBuildEnv, blueprint.companions);
       }
 
+      const previewParent =
+        !options?.preAcquiredAdmissionHoldId && existing?.previewOfSlug
+          ? this.store.getApp(existing.previewOfSlug)
+          : null;
+      const effectiveBuildMemoryMb =
+        options?.preAcquiredAdmissionHoldId &&
+        typeof options?.buildMemoryLimitMb === "number"
+          ? Math.max(input.memoryLimitMb, options.buildMemoryLimitMb)
+          : Math.max(
+              input.memoryLimitMb,
+              options?.buildMemoryLimitMb ?? 0,
+              previewParent?.memoryLimitMb ?? 0,
+            );
+
+      const needsCapacityAdmission = Boolean(
+        admissionHoldId || this.admissionController?.isEnforced(),
+      );
+      let runtimeDelta = {
+        additionalCpuMcpu: 0,
+        additionalMemoryMb: 0,
+      };
+      if (needsCapacityAdmission) {
+        const deployDiskRequirements = [
+          { role: "docker" as const, peakGrowthMb: 512, peakInodes: 2_000 },
+          { role: "app_data" as const, peakGrowthMb: 256, peakInodes: 500 },
+          ...(input.sourceType === "git"
+            ? [{ role: "tmp" as const, peakGrowthMb: 256, peakInodes: 1_500 }]
+            : []),
+        ];
+        const resolvedRuntime = resolveWorkloadRequirements({
+          sourceType: input.sourceType,
+          template: runtimeOptions.template,
+          cpuLimit: input.cpuLimit,
+          memoryLimitMb: input.memoryLimitMb,
+          shmSizeMb: runtimeOptions.shmSizeMb,
+          companions: blueprint.companions,
+          requiresHeavyWork: input.sourceType === "git",
+          gitBuildBounded: true,
+          diskRequirements: deployDiskRequirements,
+        });
+        runtimeDelta =
+          existing && !options?.preAcquiredAdmissionHoldId
+            ? computeUpdateDeltaRequirements(existing, resolvedRuntime, {
+                overlapDuringUpdate: false,
+              })
+            : {
+                additionalCpuMcpu: resolvedRuntime.totalCpuMcpu,
+                additionalMemoryMb: resolvedRuntime.totalMemoryMb,
+              };
+
+        // Target-local capacity admission (PR 5, opt-in): acquire atomic reservation
+        // before writing the blueprint, mutating the app registry, or dispatching Docker work.
+        if (!admissionHoldId && this.admissionController?.isEnforced()) {
+          const buildExtraMemoryMb =
+            input.sourceType === "git"
+              ? Math.max(0, effectiveBuildMemoryMb - input.memoryLimitMb)
+              : 0;
+          const acquired = await this.admissionController.acquireAdmission({
+            slug,
+            action: "deploy",
+            sourceType: input.sourceType,
+            additionalCpuMcpu: runtimeDelta.additionalCpuMcpu,
+            additionalMemoryMb: runtimeDelta.additionalMemoryMb + buildExtraMemoryMb,
+            diskRequirements: deployDiskRequirements,
+            requiresHeavyWork: input.sourceType === "git",
+          });
+          admissionHoldId = acquired.hold?.id ?? null;
+        }
+      }
+
+      // Run live host pressure recheck BEFORE writing any files on disk, mutating the
+      // app registry/env vars, or creating a deployment row, so a rejected deploy never
+      // leaves modified settings behind or touches preserved files from an earlier app.
+      if (admissionHoldId && this.admissionController) {
+        await this.admissionController.recheckLivePressureForHold(admissionHoldId);
+      }
+
       const appDir = resolveScopedAppDir(this.appsRoot, slug);
-      writeApartmentBlueprint(this.appsRoot, blueprint);
-
-      this.store.upsertApp({
-        slug,
-        name: input.name,
-        sourceType: input.sourceType,
-        image: blueprint.imageRef,
-        gitRepoUrl: validatedGitUrl,
-        gitBranch: safeBranch,
-        dockerfilePath: safeDockerfile,
-        domain: existing?.domain ?? null,
-        folderPath: appDir,
-        internalPort: initialPort,
-        probeHttp: input.probeHttp,
-        probePath: input.probePath,
-        status: input.sourceType === "git" ? "building" : "provisioning",
-        cpuLimit: input.cpuLimit,
-        memoryLimitMb: input.memoryLimitMb,
-        companions: blueprint.companions,
-        gitCredentialId:
-          input.sourceType === "git"
-            ? (explicitCredentialId ?? existing?.gitCredentialId ?? null)
-            : null,
-        runtimeOptions,
-      });
-
+      const appDirExistedBefore = fs.existsSync(appDir);
+      const composePath = path.join(appDir, "docker-compose.yml");
+      const envPath = path.join(appDir, ".env");
+      const probeConfigPath = path.join(appDir, "probe.json");
+      const prevCompose = fs.existsSync(composePath)
+        ? fs.readFileSync(composePath, "utf8")
+        : null;
+      const prevProbe = fs.existsSync(probeConfigPath)
+        ? fs.readFileSync(probeConfigPath, "utf8")
+        : null;
+      const envExistedBefore = appDirExistedBefore && fs.existsSync(envPath);
+      const prevStoredEnv = existing
+        ? this.store.listAppEnvVars(slug).map((entry) => ({
+            key: entry.key,
+            value: existingEnv[entry.key] ?? "",
+            isSecret: entry.isSecret,
+          }))
+        : [];
+      const prevEnvKeys = new Set(prevStoredEnv.map((entry) => entry.key));
       const envToStore = Object.entries(blueprint.envVars).map(
         ([key, value]) => {
           const explicitFlag = input.envSecretFlags?.[key];
@@ -1164,24 +1336,149 @@ export class AppExecutor {
           };
         },
       );
-      if (envToStore.length > 0) {
-        this.store.setAppEnvVars(slug, envToStore);
-      }
 
-      const deployment = this.store.createDeployment({
-        slug,
-        action: "deploy_app",
-        actor,
-        actorTokenId,
-        sourceType: input.sourceType,
-        gitRepoUrl: validatedGitUrl,
-        gitBranch: safeBranch,
-        domain: safeDomain,
-        phaseDetail:
-          input.sourceType === "git"
-            ? "Queued GitHub clone and container build..."
-            : "Queued Locked Apartment container launch...",
-      });
+      let deployment: DeploymentRecord | null = null;
+      let mutatedAppRow = false;
+      let mutatedEnvVars = false;
+      try {
+        writeApartmentBlueprint(this.appsRoot, blueprint);
+
+        this.store.upsertApp({
+          slug,
+          name: input.name,
+          sourceType: input.sourceType,
+          image: blueprint.imageRef,
+          gitRepoUrl: validatedGitUrl,
+          gitBranch: safeBranch,
+          dockerfilePath: safeDockerfile,
+          domain: existing?.domain ?? null,
+          folderPath: appDir,
+          internalPort: initialPort,
+          probeHttp: input.probeHttp,
+          probePath: input.probePath,
+          status: input.sourceType === "git" ? "building" : "provisioning",
+          cpuLimit: input.cpuLimit,
+          memoryLimitMb: input.memoryLimitMb,
+          companions: blueprint.companions,
+          gitCredentialId:
+            input.sourceType === "git"
+              ? (explicitCredentialId ?? existing?.gitCredentialId ?? null)
+              : null,
+          runtimeOptions,
+        });
+        mutatedAppRow = true;
+
+        if (envToStore.length > 0) {
+          this.store.setAppEnvVars(slug, envToStore);
+          mutatedEnvVars = true;
+        }
+
+        deployment = this.store.createDeployment({
+          slug,
+          action: "deploy_app",
+          actor,
+          actorTokenId,
+          sourceType: input.sourceType,
+          gitRepoUrl: validatedGitUrl,
+          gitBranch: safeBranch,
+          domain: safeDomain,
+          phaseDetail:
+            input.sourceType === "git"
+              ? "Queued GitHub clone and container build..."
+              : "Queued Locked Apartment container launch...",
+        });
+
+        if (admissionHoldId && this.admissionController) {
+          this.admissionController.dispatchHold(admissionHoldId, deployment.id, {
+            committedInRegistry: true,
+            committedCpuMcpu: runtimeDelta.additionalCpuMcpu,
+            committedMemoryMb: runtimeDelta.additionalMemoryMb,
+          });
+        }
+      } catch (setupErr) {
+        if (deployment) {
+          const dispatchMessage =
+            setupErr instanceof Error
+              ? redactSecrets(setupErr.message)
+              : "Deployment blocked before launch.";
+          this.store.updateDeployment(deployment.id, {
+            status: "failed",
+            phaseDetail: "Deployment blocked before launch.",
+            error: dispatchMessage,
+            finishedAt: new Date().toISOString(),
+          });
+        }
+        // Roll back startup files safely — NEVER delete preserved files from a pre-existing directory,
+        // and re-render .env directly from the encrypted SQLite store without creating plaintext temp files.
+        try {
+          if (!appDirExistedBefore) {
+            fs.rmSync(appDir, { recursive: true, force: true });
+          } else {
+            if (prevCompose !== null) {
+              fs.writeFileSync(composePath, prevCompose, { encoding: "utf8", mode: 0o644 });
+            } else {
+              fs.rmSync(composePath, { force: true });
+            }
+            if (envExistedBefore && prevStoredEnv.length > 0) {
+              const restoredEnvContent = formatEnvFile(
+                Object.fromEntries(
+                  prevStoredEnv.map((entry) => [entry.key, entry.value]),
+                ),
+              );
+              fs.writeFileSync(envPath, restoredEnvContent, {
+                encoding: "utf8",
+                mode: 0o600,
+              });
+            } else if (!envExistedBefore) {
+              fs.rmSync(envPath, { force: true });
+            }
+            if (prevProbe !== null) {
+              fs.writeFileSync(probeConfigPath, prevProbe, { encoding: "utf8", mode: 0o644 });
+            } else {
+              fs.rmSync(probeConfigPath, { force: true });
+            }
+          }
+        } catch {
+          // Best-effort file rollback
+        }
+        if (mutatedAppRow) {
+          if (!existing || options?.deleteAppOnPreDispatchFailure) {
+            this.store.deleteApp(slug);
+          } else {
+            this.store.upsertApp({
+              slug: existing.slug,
+              name: existing.name,
+              sourceType: existing.sourceType,
+              image: existing.image,
+              gitRepoUrl: existing.gitRepoUrl,
+              gitBranch: existing.gitBranch,
+              dockerfilePath: existing.dockerfilePath,
+              domain: existing.domain,
+              folderPath: existing.folderPath,
+              internalPort: existing.internalPort,
+              probeHttp: existing.probeHttp,
+              probePath: existing.probePath,
+              status: existing.status,
+              cpuLimit: existing.cpuLimit,
+              memoryLimitMb: existing.memoryLimitMb,
+              companions: existing.companions,
+              gitCredentialId: existing.gitCredentialId,
+              runtimeOptions: existing.runtimeOptions,
+            });
+            if (mutatedEnvVars) {
+              for (const item of envToStore) {
+                if (!prevEnvKeys.has(item.key)) {
+                  this.store.deleteAppEnvVar(slug, item.key);
+                }
+              }
+              if (prevStoredEnv.length > 0) {
+                this.store.setAppEnvVars(slug, prevStoredEnv);
+              }
+            }
+          }
+        }
+        throw setupErr;
+      }
 
       const previousMode: "clear" | "preserve" | "save" = !existing
         ? "clear"
@@ -1224,6 +1521,12 @@ export class AppExecutor {
                       safeDockerfile === "auto",
                     timeoutSeconds: buildTimeoutSeconds,
                     previousMode,
+                    ...(admissionHoldId
+                      ? {
+                          memoryLimitMb: effectiveBuildMemoryMb,
+                          cpuLimit: input.cpuLimit,
+                        }
+                      : {}),
                     ...(Object.keys(buildArgs).length > 0 ? { buildArgs } : {}),
                   }),
               );
@@ -1374,6 +1677,11 @@ export class AppExecutor {
             riskLevel: "medium",
           });
 
+          this.admissionController?.settleAfterSuccess(
+            admissionHoldId,
+            `Settled deploy for "${slug}".`,
+          );
+
           return {
             app: running,
             deployment: succeededDeployment,
@@ -1426,6 +1734,11 @@ export class AppExecutor {
             summary: `Deploy failed for "${slug}": ${errMessage}`,
             riskLevel: "high",
           });
+          await this.admissionController?.releaseAfterFailure(admissionHoldId, {
+            slug,
+            existedBefore: existing !== null,
+            detail: `Deploy failed for "${slug}".`,
+          });
           throw err;
         } finally {
           releaseLock();
@@ -1474,7 +1787,22 @@ export class AppExecutor {
       };
     } finally {
       if (!backgroundStarted) {
-        releaseLock();
+        try {
+          if (options?.deleteAppOnPreDispatchFailure) {
+            this.store.deleteApp(slug);
+          }
+          if (admissionHoldId && this.admissionController) {
+            await this.admissionController.releaseAfterFailure(admissionHoldId, {
+              slug,
+              existedBefore: !options?.deleteAppOnPreDispatchFailure,
+              detail: "Released unstarted deploy hold before pipeline dispatch.",
+            });
+          }
+        } catch {
+          // Preserve original setup error and guarantee slug lock release below.
+        } finally {
+          releaseLock();
+        }
       }
     }
   }
@@ -1483,6 +1811,11 @@ export class AppExecutor {
     rawInput: DeployAppInput,
     actor: Actor,
     actorTokenId?: string | null,
+    options?: {
+      preAcquiredAdmissionHoldId?: string | null;
+      deleteAppOnPreDispatchFailure?: boolean;
+      buildMemoryLimitMb?: number | null;
+    },
   ): Promise<{
     app: AppRecord;
     deployment: DeploymentRecord;
@@ -1497,6 +1830,15 @@ export class AppExecutor {
           60) *
         1000,
       throwOnImmediateFailure: true,
+      ...(options?.preAcquiredAdmissionHoldId
+        ? { preAcquiredAdmissionHoldId: options.preAcquiredAdmissionHoldId }
+        : {}),
+      ...(options?.deleteAppOnPreDispatchFailure
+        ? { deleteAppOnPreDispatchFailure: true }
+        : {}),
+      ...(typeof options?.buildMemoryLimitMb === "number"
+        ? { buildMemoryLimitMb: options.buildMemoryLimitMb }
+        : {}),
     });
     if (!res.app) {
       throw new RuntimeBridgeError(
@@ -1532,6 +1874,7 @@ export class AppExecutor {
 
     const releaseLock = this.acquireSlugLock(slug);
     let backgroundStarted = false;
+    let admissionHoldId: string | null = null;
     try {
       let safeRepo: string | null = null;
       let gitCandidates: GitAuthCandidate[] = [{ id: null, token: null }];
@@ -1551,6 +1894,43 @@ export class AppExecutor {
         });
       }
 
+      const rebuildPreviewParent = existing.previewOfSlug
+        ? this.store.getApp(existing.previewOfSlug)
+        : null;
+      const effectiveRebuildMemoryMb = Math.max(
+        existing.memoryLimitMb,
+        rebuildPreviewParent?.memoryLimitMb ?? 0,
+      );
+
+      if (this.admissionController?.isEnforced()) {
+        const acquired = await this.admissionController.acquireAdmission({
+          slug,
+          action: "rebuild",
+          sourceType: existing.sourceType,
+          // During a Git rebuild the existing container stays running while the builder runs,
+          // so the builder's full CPU and RAM budgets are additive on top of committed runtime limits.
+          additionalCpuMcpu:
+            existing.sourceType === "git"
+              ? parseCpuLimitToMcpu(existing.cpuLimit)
+              : 0,
+          additionalMemoryMb:
+            existing.sourceType === "git" ? effectiveRebuildMemoryMb : 0,
+          diskRequirements: [
+            { role: "docker", peakGrowthMb: 512, peakInodes: 2_000 },
+            ...(existing.sourceType === "git"
+              ? [{ role: "tmp" as const, peakGrowthMb: 256, peakInodes: 1_500 }]
+              : []),
+          ],
+          requiresHeavyWork: existing.sourceType === "git",
+        });
+        admissionHoldId = acquired.hold?.id ?? null;
+      }
+
+      // A manual rebuild supersedes any stale delayed webhook capacity retry for this app.
+      if (actor !== "system") {
+        this.clearWebhookRetryState(slug);
+      }
+
       const deployment = this.store.createDeployment({
         slug,
         action: "rebuild_app",
@@ -1565,6 +1945,30 @@ export class AppExecutor {
             ? "Queued GitHub rebuild..."
             : "Queued container rebuild...",
       });
+
+      if (admissionHoldId && this.admissionController) {
+        try {
+          await this.admissionController.dispatchHoldWithPressureRecheck(
+            admissionHoldId,
+            deployment.id,
+            {
+              committedInRegistry: false,
+            },
+          );
+        } catch (dispatchErr) {
+          const dispatchMessage =
+            dispatchErr instanceof Error
+              ? redactSecrets(dispatchErr.message)
+              : "Capacity admission recheck blocked rebuild dispatch.";
+          this.store.updateDeployment(deployment.id, {
+            status: "failed",
+            phaseDetail: "Rebuild blocked before launch.",
+            error: dispatchMessage,
+            finishedAt: new Date().toISOString(),
+          });
+          throw dispatchErr;
+        }
+      }
 
       const targetBranch = options?.branchOverride ?? existing.gitBranch;
       const priorCommitSha = existing.lastCommitSha ?? null;
@@ -1616,6 +2020,12 @@ export class AppExecutor {
                       existing.runtimeOptions,
                     ),
                     previousMode,
+                    ...(admissionHoldId
+                      ? {
+                          memoryLimitMb: effectiveRebuildMemoryMb,
+                          cpuLimit: existing.cpuLimit,
+                        }
+                      : {}),
                     ...(Object.keys(buildArgs).length > 0 ? { buildArgs } : {}),
                   }),
               );
@@ -1728,6 +2138,10 @@ export class AppExecutor {
             summary: `Rebuilt and restarted app "${slug}"`,
             riskLevel: "medium",
           });
+          this.admissionController?.settleAfterSuccess(
+            admissionHoldId,
+            `Settled rebuild for "${slug}".`,
+          );
           return { app: updated, deployment: succeededDeployment };
         } catch (err) {
           const errLogs =
@@ -1813,6 +2227,11 @@ export class AppExecutor {
             summary: `Rebuild failed for "${slug}": ${errMessage}`,
             riskLevel: "high",
           });
+          await this.admissionController?.releaseAfterFailure(admissionHoldId, {
+            slug,
+            existedBefore: true,
+            detail: `Rebuild failed for "${slug}".`,
+          });
           throw err;
         } finally {
           releaseLock();
@@ -1859,7 +2278,19 @@ export class AppExecutor {
       };
     } finally {
       if (!backgroundStarted) {
-        releaseLock();
+        try {
+          if (admissionHoldId && this.admissionController) {
+            await this.admissionController.releaseAfterFailure(admissionHoldId, {
+              slug,
+              existedBefore: true,
+              detail: "Released unstarted rebuild hold before pipeline dispatch.",
+            });
+          }
+        } catch {
+          // Preserve original setup error and guarantee slug lock release below.
+        } finally {
+          releaseLock();
+        }
       }
     }
   }
@@ -2306,6 +2737,40 @@ export class AppExecutor {
         }
       }
 
+      let settingsHoldId: string | null = null;
+      if (this.admissionController?.isEnforced() && runtimeSpecChanged) {
+        const nextResolved = resolveWorkloadRequirements({
+          sourceType: current.sourceType,
+          template: nextRuntimeOptions.template,
+          cpuLimit: nextCpuLimit,
+          memoryLimitMb: nextMemoryLimitMb,
+          shmSizeMb: nextRuntimeOptions.shmSizeMb,
+          companions: nextCompanions,
+          gitBuildBounded: true,
+          diskRequirements: [],
+        });
+        const delta = computeUpdateDeltaRequirements(current, nextResolved, {
+          overlapDuringUpdate: false,
+        });
+        if (delta.additionalCpuMcpu > 0 || delta.additionalMemoryMb > 0) {
+          const acquired = await this.admissionController.acquireAdmission({
+            slug,
+            action: "settings_increase",
+            additionalCpuMcpu: delta.additionalCpuMcpu,
+            additionalMemoryMb: delta.additionalMemoryMb,
+            diskRequirements: [],
+            requiresHeavyWork: false,
+          });
+          settingsHoldId = acquired.hold?.id ?? null;
+          if (settingsHoldId) {
+            await this.admissionController.dispatchHoldWithPressureRecheck(
+              settingsHoldId,
+              null,
+            );
+          }
+        }
+      }
+
       let lifecycleApplied = false;
       let nextStatus = current.status;
       try {
@@ -2327,7 +2792,39 @@ export class AppExecutor {
             internalPort: nextInternalPort,
           });
         }
+
+        const envToStore: Array<{ key: string; value: string }> = [];
+        for (const [k, v] of Object.entries(blueprint.envVars)) {
+          if (currentEnv[k] !== v) {
+            envToStore.push({ key: k, value: v });
+          }
+        }
+        if (envToStore.length > 0) {
+          this.store.setAppEnvVars(slug, envToStore);
+        }
+
+        this.store.upsertApp({
+          slug,
+          name: nextName,
+          sourceType: current.sourceType,
+          image: blueprint.imageRef,
+          gitRepoUrl: current.gitRepoUrl,
+          gitBranch: nextGitBranch,
+          dockerfilePath: nextDockerfilePath,
+          domain: current.domain,
+          folderPath: current.folderPath,
+          internalPort: nextInternalPort,
+          probeHttp: nextProbeHttp,
+          probePath: nextProbePath,
+          status: nextStatus,
+          cpuLimit: nextCpuLimit,
+          memoryLimitMb: nextMemoryLimitMb,
+          companions: blueprint.companions,
+          gitCredentialId: nextGitCredentialId,
+          runtimeOptions: nextRuntimeOptions,
+        });
       } catch (err) {
+        let rollbackSucceeded = true;
         try {
           if (prevCompose !== null) {
             fs.writeFileSync(composePath, prevCompose, {
@@ -2351,41 +2848,30 @@ export class AppExecutor {
             await this.bridge.lifecycle(slug, "start");
           }
         } catch {
-          // Best-effort restore on failure
+          rollbackSucceeded = false;
+        }
+        try {
+          if (rollbackSucceeded) {
+            await this.admissionController?.releaseAfterFailure(settingsHoldId, {
+              slug,
+              existedBefore: true,
+              detail: `Released settings update hold for "${slug}" after failure and rollback.`,
+            });
+          } else {
+            this.admissionController?.markHoldUncertain(
+              settingsHoldId,
+              `Settings rollback failed for "${slug}"; retaining hold conservatively.`,
+            );
+          }
+        } catch {
+          // Preserve original update error.
         }
         throw err;
       }
-
-      const envToStore: Array<{ key: string; value: string }> = [];
-      for (const [k, v] of Object.entries(blueprint.envVars)) {
-        if (currentEnv[k] !== v) {
-          envToStore.push({ key: k, value: v });
-        }
-      }
-      if (envToStore.length > 0) {
-        this.store.setAppEnvVars(slug, envToStore);
-      }
-
-      this.store.upsertApp({
-        slug,
-        name: nextName,
-        sourceType: current.sourceType,
-        image: blueprint.imageRef,
-        gitRepoUrl: current.gitRepoUrl,
-        gitBranch: nextGitBranch,
-        dockerfilePath: nextDockerfilePath,
-        domain: current.domain,
-        folderPath: current.folderPath,
-        internalPort: nextInternalPort,
-        probeHttp: nextProbeHttp,
-        probePath: nextProbePath,
-        status: nextStatus,
-        cpuLimit: nextCpuLimit,
-        memoryLimitMb: nextMemoryLimitMb,
-        companions: blueprint.companions,
-        gitCredentialId: nextGitCredentialId,
-        runtimeOptions: nextRuntimeOptions,
-      });
+      this.admissionController?.settleAfterSuccess(
+        settingsHoldId,
+        `Settled settings update for "${slug}".`,
+      );
       if (nextStatus === "running") {
         this.onAppStarted?.(slug);
       }
@@ -2798,6 +3284,7 @@ export class AppExecutor {
       await this.bridge.removeWorkload(slug, { removeFiles });
       this.store.deleteApp(slug);
       this.pendingWebhookRebuilds.delete(slug);
+      this.clearWebhookRetryState(slug);
       this.store.recordAudit({
         actor,
         actorTokenId: actorTokenId ?? null,
@@ -2880,86 +3367,157 @@ export class AppExecutor {
 
     const previewName = `${parent.name} (${safeBranch} preview)`.slice(0, 100);
     const previewMemoryMb = Math.min(parent.memoryLimitMb, 512);
+    const previewBuildMemoryMb = Math.max(parent.memoryLimitMb, previewMemoryMb);
     const previewFolder = resolveScopedAppDir(this.appsRoot, previewSlug);
+    const previewTemplate =
+      parent.runtimeOptions.template &&
+      recipeMatchesTemplate(parent.runtimeOptions.template, parent)
+        ? parent.runtimeOptions.template
+        : undefined;
 
-    // Ensure the preview row exists with preview metadata before copying encrypted env vars
-    if (!existingPreview) {
-      this.store.upsertApp({
-        slug: previewSlug,
-        name: previewName,
+    // For a brand-new preview, enforce full-workload capacity admission BEFORE
+    // inserting the provisioning preview row or copying env vars, so a rejected
+    // preview leaves no orphan row and is charged its full CPU/RAM/disk footprint.
+    let preAcquiredPreviewHoldId: string | null = null;
+    if (!existingPreview && this.admissionController?.isEnforced()) {
+      const previewDiskRequirements = [
+        { role: "docker" as const, peakGrowthMb: 512, peakInodes: 2_000 },
+        { role: "app_data" as const, peakGrowthMb: 256, peakInodes: 500 },
+        { role: "tmp" as const, peakGrowthMb: 256, peakInodes: 1_500 },
+      ];
+      const resolvedPreview = resolveWorkloadRequirements({
         sourceType: "git",
-        image: null,
-        gitRepoUrl: parent.gitRepoUrl,
-        gitBranch: safeBranch,
-        dockerfilePath: parent.dockerfilePath,
-        domain,
-        folderPath: previewFolder,
-        internalPort: parent.internalPort,
-        probeHttp: parent.probeHttp,
-        probePath: parent.probePath,
-        status: "provisioning",
+        template: previewTemplate ?? null,
         cpuLimit: parent.cpuLimit,
         memoryLimitMb: previewMemoryMb,
+        shmSizeMb: parent.runtimeOptions.shmSizeMb,
         companions: parent.companions,
-        gitCredentialId: parent.gitCredentialId,
-        previewOfSlug: parent.slug,
-        previewBranch: safeBranch,
-        previewExpiresAt: expiresAt,
-        // Previews run with the same user, kept folders and limits as their parent app.
-        runtimeOptions: parent.runtimeOptions,
+        requiresHeavyWork: true,
+        gitBuildBounded: true,
+        diskRequirements: previewDiskRequirements,
       });
-    } else {
-      this.store.updatePreviewMetadata(previewSlug, {
-        previewOfSlug: parent.slug,
-        previewBranch: safeBranch,
-        previewExpiresAt: expiresAt,
+      const acquired = await this.admissionController.acquireAdmission({
+        slug: previewSlug,
+        action: "deploy",
+        sourceType: "git",
+        additionalCpuMcpu: resolvedPreview.totalCpuMcpu,
+        additionalMemoryMb: Math.max(
+          resolvedPreview.totalMemoryMb,
+          previewBuildMemoryMb + resolvedPreview.companionMemoryMb,
+        ),
+        diskRequirements: previewDiskRequirements,
+        requiresHeavyWork: true,
       });
+      preAcquiredPreviewHoldId = acquired.hold?.id ?? null;
     }
 
-    if (input.copyEnv !== false) {
-      const companionKeys = getCompanionCredentialKeys(parent.companions);
-      this.store.copyAppEnvVars(parent.slug, previewSlug, companionKeys);
-    }
+    let handedOffToDeploy = false;
+    let insertedNewPreview = false;
+    let deployed: Awaited<ReturnType<AppExecutor["deployApp"]>>;
+    try {
+      // Ensure the preview row exists with preview metadata before copying encrypted env vars
+      if (!existingPreview) {
+        this.store.upsertApp({
+          slug: previewSlug,
+          name: previewName,
+          sourceType: "git",
+          image: null,
+          gitRepoUrl: parent.gitRepoUrl,
+          gitBranch: safeBranch,
+          dockerfilePath: parent.dockerfilePath,
+          domain,
+          folderPath: previewFolder,
+          internalPort: parent.internalPort,
+          probeHttp: parent.probeHttp,
+          probePath: parent.probePath,
+          status: "provisioning",
+          cpuLimit: parent.cpuLimit,
+          memoryLimitMb: previewMemoryMb,
+          companions: parent.companions,
+          gitCredentialId: parent.gitCredentialId,
+          previewOfSlug: parent.slug,
+          previewBranch: safeBranch,
+          previewExpiresAt: expiresAt,
+          // Previews run with the same user, kept folders and limits as their parent app.
+          runtimeOptions: parent.runtimeOptions,
+        });
+        insertedNewPreview = true;
+      } else {
+        this.store.updatePreviewMetadata(previewSlug, {
+          previewOfSlug: parent.slug,
+          previewBranch: safeBranch,
+          previewExpiresAt: expiresAt,
+        });
+      }
 
-    const envVars: Record<string, string> = {};
-    const envSecretFlags: Record<string, boolean> = {};
-    if (input.env && input.env.length > 0) {
-      for (const item of input.env) {
-        const key = validateEnvKey(item.key);
-        envVars[key] = item.value;
-        if (typeof item.isSecret === "boolean") {
-          envSecretFlags[key] = item.isSecret;
+      if (input.copyEnv !== false) {
+        const companionKeys = getCompanionCredentialKeys(parent.companions);
+        this.store.copyAppEnvVars(parent.slug, previewSlug, companionKeys);
+      }
+
+      const envVars: Record<string, string> = {};
+      const envSecretFlags: Record<string, boolean> = {};
+      if (input.env && input.env.length > 0) {
+        for (const item of input.env) {
+          const key = validateEnvKey(item.key);
+          envVars[key] = item.value;
+          if (typeof item.isSecret === "boolean") {
+            envSecretFlags[key] = item.isSecret;
+          }
         }
       }
-    }
 
-    const deployed = await this.deployApp(
-      {
-        // Previews of a template app stay template apps (label, build window, pairing).
-        ...(parent.runtimeOptions.template &&
-        recipeMatchesTemplate(parent.runtimeOptions.template, parent)
-          ? { template: parent.runtimeOptions.template }
-          : {}),
-        slug: previewSlug,
-        name: previewName,
-        sourceType: "git",
-        gitRepoUrl: parent.gitRepoUrl,
-        gitBranch: safeBranch,
-        dockerfilePath: parent.dockerfilePath,
-        domain,
-        internalPort: parent.internalPort,
-        probeHttp: parent.probeHttp,
-        probePath: parent.probePath,
-        cpuLimit: parent.cpuLimit,
-        memoryLimitMb: previewMemoryMb,
-        companions: parent.companions,
-        gitCredentialId: parent.gitCredentialId,
-        envVars,
-        ...(Object.keys(envSecretFlags).length > 0 ? { envSecretFlags } : {}),
-      },
-      actor,
-      actorTokenId,
-    );
+      handedOffToDeploy = true;
+      deployed = await this.deployApp(
+        {
+          // Previews of a template app stay template apps (label, build window, pairing).
+          ...(previewTemplate ? { template: previewTemplate } : {}),
+          slug: previewSlug,
+          name: previewName,
+          sourceType: "git",
+          gitRepoUrl: parent.gitRepoUrl,
+          gitBranch: safeBranch,
+          dockerfilePath: parent.dockerfilePath,
+          domain,
+          internalPort: parent.internalPort,
+          probeHttp: parent.probeHttp,
+          probePath: parent.probePath,
+          cpuLimit: parent.cpuLimit,
+          memoryLimitMb: previewMemoryMb,
+          companions: parent.companions,
+          gitCredentialId: parent.gitCredentialId,
+          envVars,
+          ...(Object.keys(envSecretFlags).length > 0 ? { envSecretFlags } : {}),
+        },
+        actor,
+        actorTokenId,
+        {
+          ...(preAcquiredPreviewHoldId
+            ? {
+                preAcquiredAdmissionHoldId: preAcquiredPreviewHoldId,
+                deleteAppOnPreDispatchFailure: true,
+              }
+            : {}),
+          buildMemoryLimitMb: previewBuildMemoryMb,
+        },
+      );
+    } catch (err) {
+      if (!handedOffToDeploy) {
+        if (insertedNewPreview) {
+          this.store.deleteApp(previewSlug);
+        }
+        if (preAcquiredPreviewHoldId && this.admissionController) {
+          await this.admissionController
+            .releaseAfterFailure(preAcquiredPreviewHoldId, {
+              slug: previewSlug,
+              existedBefore: false,
+              detail: "Released unstarted preview hold before deploy dispatch.",
+            })
+            .catch(() => {});
+        }
+      }
+      throw err;
+    }
 
     const updatedApp =
       this.store.updatePreviewMetadata(previewSlug, {

@@ -1,9 +1,10 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   type ApprovalExecutionReview,
   type ApprovalRequest,
   type AuditEvent,
+  type FleetMemberProposalsResponse,
 } from "../api";
 import { formatFullTime, formatRelativeTime, formatTimeLeft } from "../format";
 import { ArrowRight, ShieldAlert } from "./Icons";
@@ -148,7 +149,184 @@ export function ApprovalsTab({
   const searchQueryRef = useRef("");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [remoteState, setRemoteState] =
+    useState<FleetMemberProposalsResponse | null>(null);
+  const [remoteError, setRemoteError] = useState<string | null>(null);
+  const [busyProposalIds, setBusyProposalIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [pauseBusy, setPauseBusy] = useState(false);
+  const [policyBusy, setPolicyBusy] = useState(false);
+  const [revokeBusy, setRevokeBusy] = useState(false);
+  const remotePollInFlightRef = useRef(false);
+  const [showRemotePolicy, setShowRemotePolicy] = useState(false);
+  const [policyAllowlistText, setPolicyAllowlistText] = useState("");
+  const [policyPassphrase, setPolicyPassphrase] = useState("");
+  const [policyTotp, setPolicyTotp] = useState("");
+  const [showRevokeHub, setShowRevokeHub] = useState(false);
+  const [revokePassphrase, setRevokePassphrase] = useState("");
+  const [revokeTotp, setRevokeTotp] = useState("");
   const humanizeAction = useHumanizedActions();
+
+  const loadRemoteProposals = useCallback(async (fresh = false) => {
+    if (remotePollInFlightRef.current && !fresh) return;
+    remotePollInFlightRef.current = true;
+    try {
+      const res = await api.listMemberProposals({ fresh });
+      setRemoteState(res);
+      setRemoteError(null);
+    } catch (err) {
+      setRemoteError(
+        err instanceof Error
+          ? err.message
+          : "Could not load remote restart requests.",
+      );
+    } finally {
+      remotePollInFlightRef.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadRemoteProposals(true);
+    const interval = window.setInterval(() => {
+      void loadRemoteProposals(false);
+    }, 10_000);
+    return () => {
+      window.clearInterval(interval);
+    };
+  }, [loadRemoteProposals]);
+
+  const awaitingRemote = useMemo(
+    () =>
+      (remoteState?.proposals ?? []).filter(
+        (p) => p.status === "awaiting_approval",
+      ),
+    [remoteState],
+  );
+
+  const handleRemoteDecision = async (operationId: string, approve: boolean) => {
+    setBusyProposalIds((prev) => {
+      const next = new Set(prev);
+      next.add(operationId);
+      return next;
+    });
+    setError(null);
+    setNotice(null);
+    try {
+      if (approve) {
+        const res = await api.approveMemberProposal(operationId);
+        if (res.proposal.status === "failed") {
+          setError(
+            `Approved remote restart for "${res.proposal.slug}", but the restart failed (${res.proposal.reasonCode}).`,
+          );
+        } else {
+          setNotice(
+            `Approved remote restart for "${res.proposal.slug}" (${res.proposal.status}).`,
+          );
+        }
+      } else {
+        await api.rejectMemberProposal(operationId);
+        setNotice("Remote restart request rejected. Cooldown timer updated.");
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Could not process remote restart request.",
+      );
+    } finally {
+      await loadRemoteProposals(true);
+      await onRefresh(searchQueryRef.current);
+      setBusyProposalIds((prev) => {
+        const next = new Set(prev);
+        next.delete(operationId);
+        return next;
+      });
+    }
+  };
+
+  const handlePauseRemoteProposals = async () => {
+    setPauseBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.updateMemberProposalPolicy({ allowRemoteProposals: false });
+      setNotice(
+        "Remote restart requests paused on this server. No remote request can start.",
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Could not pause remote requests.",
+      );
+    } finally {
+      await loadRemoteProposals(true);
+      setPauseBusy(false);
+    }
+  };
+
+  const handleSaveRemotePolicy = async (allowRemoteProposals: boolean) => {
+    if (!policyPassphrase) return;
+    setPolicyBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const allowedSlugs = policyAllowlistText
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      const res = await api.updateMemberProposalPolicy({
+        allowRemoteProposals,
+        allowedSlugs,
+        passphrase: policyPassphrase,
+        ...(policyTotp.trim() ? { totpCode: policyTotp.trim() } : {}),
+      });
+      setPolicyPassphrase("");
+      setPolicyTotp("");
+      setShowRemotePolicy(false);
+      setNotice(
+        res.policy.allowRemoteProposals
+          ? res.policy.allowedSlugs.length > 0
+            ? `Remote restart requests enabled for: ${res.policy.allowedSlugs.join(", ")}. Every request still requires your approval here.`
+            : "Remote restart requests enabled, but no apps are allowlisted yet (empty list blocks all remote restarts)."
+          : "Remote restart settings saved (currently paused).",
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Could not update remote restart settings.",
+      );
+    } finally {
+      await loadRemoteProposals(true);
+      setPolicyBusy(false);
+    }
+  };
+
+  const handleRevokeHubLink = async () => {
+    if (!revokePassphrase) return;
+    setRevokeBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.revokeMemberLink({
+        passphrase: revokePassphrase,
+        ...(revokeTotp.trim() ? { totpCode: revokeTotp.trim() } : {}),
+      });
+      setRevokePassphrase("");
+      setRevokeTotp("");
+      setShowRevokeHub(false);
+      setNotice("Hub link revoked locally. All pending remote requests cancelled.");
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not revoke hub link.",
+      );
+    } finally {
+      await loadRemoteProposals(true);
+      setRevokeBusy(false);
+    }
+  };
 
   const { pending, resolved } = useMemo(() => {
     const pendingItems: ApprovalRequest[] = [];
@@ -216,6 +394,273 @@ export function ApprovalsTab({
           {notice}
         </div>
       )}
+
+      {/* Remote restart requests error fallback */}
+      {remoteError && !remoteState && (
+        <section className="surface-panel p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
+          <p className="text-xs text-bad">
+            Could not load remote restart requests: {remoteError}
+          </p>
+          <button
+            type="button"
+            onClick={() => void loadRemoteProposals(true)}
+            className={buttonSecondary}
+          >
+            Retry
+          </button>
+        </section>
+      )}
+
+      {/* Remote restart requests from a verified hub (shown only when linked or present) */}
+      {remoteState &&
+        (remoteState.linkStatus === "active" ||
+          remoteState.proposals.length > 0) && (
+          <section className="surface-panel p-4 sm:p-6 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-[17px] font-semibold tracking-[-0.025em] text-fg">
+                  Remote restart requests
+                </h2>
+                <p className="mt-0.5 text-xs text-muted">
+                  Verified hub:{" "}
+                  <span className="font-mono text-fg-2">
+                    {remoteState.hubOrigin ?? "Disconnected"}
+                  </span>
+                  {" · "}
+                  Remote requests are{" "}
+                  <strong className="text-fg">
+                    {remoteState.policy.allowRemoteProposals
+                      ? "enabled"
+                      : "paused (off)"}
+                  </strong>
+                  .
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {remoteState.linkStatus === "active" && (
+                  <button
+                    type="button"
+                    disabled={policyBusy}
+                    onClick={() => {
+                      setPolicyAllowlistText(
+                        remoteState.policy.allowedSlugs.join(", "),
+                      );
+                      setShowRemotePolicy((prev) => !prev);
+                    }}
+                    className={buttonSecondary}
+                  >
+                    {remoteState.policy.allowRemoteProposals
+                      ? "Edit allowed apps"
+                      : "Enable remote requests"}
+                  </button>
+                )}
+                {remoteState.policy.allowRemoteProposals && (
+                  <button
+                    type="button"
+                    disabled={pauseBusy}
+                    onClick={() => void handlePauseRemoteProposals()}
+                    className={buttonSecondary}
+                  >
+                    {pauseBusy ? "Pausing…" : "Pause remote requests"}
+                  </button>
+                )}
+                {remoteState.linkStatus === "active" && (
+                  <button
+                    type="button"
+                    disabled={revokeBusy}
+                    onClick={() => setShowRevokeHub((prev) => !prev)}
+                    className="btn-press inline-flex items-center justify-center min-h-[34px] rounded-[7px] border border-bad-line bg-bad-soft px-3 py-1.5 text-xs font-semibold text-bad hover:bg-bad/20 cursor-pointer"
+                  >
+                    Revoke hub
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {showRemotePolicy && remoteState.linkStatus === "active" && (
+              <div className="rounded-[8px] border border-line bg-well p-3.5 space-y-2.5">
+                <p className="text-xs font-semibold text-fg">
+                  Configure remote restart requests (every request still requires your approval here)
+                </p>
+                <label className="block space-y-1 text-xs">
+                  <span className="text-muted">
+                    Allowed app short IDs (comma-separated; empty list blocks all remote restarts)
+                  </span>
+                  <input
+                    type="text"
+                    value={policyAllowlistText}
+                    onChange={(e) => setPolicyAllowlistText(e.target.value)}
+                    placeholder="shop, api"
+                    className="w-full rounded-[7px] border border-line bg-surface px-3 py-1.5 text-xs font-mono text-fg"
+                  />
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type="password"
+                    value={policyPassphrase}
+                    onChange={(e) => setPolicyPassphrase(e.target.value)}
+                    placeholder="Owner password"
+                    className="w-full rounded-[7px] border border-line bg-surface px-3 py-1.5 text-xs text-fg"
+                  />
+                  <input
+                    type="text"
+                    value={policyTotp}
+                    onChange={(e) => setPolicyTotp(e.target.value)}
+                    placeholder="2FA code (if enabled)"
+                    className="w-full rounded-[7px] border border-line bg-surface px-3 py-1.5 text-xs font-mono text-fg"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!policyPassphrase || policyBusy}
+                    onClick={() => void handleSaveRemotePolicy(true)}
+                    className={buttonPrimary}
+                  >
+                    {policyBusy
+                      ? "Saving…"
+                      : remoteState.policy.allowRemoteProposals
+                        ? "Save allowed apps"
+                        : "Enable remote requests"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowRemotePolicy(false)}
+                    className={buttonSecondary}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {remoteError && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-bad-line bg-bad-soft px-3 py-2 text-xs text-bad">
+                <span>Could not refresh remote requests: {remoteError}</span>
+                <button
+                  type="button"
+                  onClick={() => void loadRemoteProposals(true)}
+                  className={buttonSecondary}
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+
+            {showRevokeHub && (
+              <div className="rounded-[8px] border border-bad-line bg-bad-soft p-3.5 space-y-2.5">
+                <p className="text-xs font-semibold text-bad">
+                  Confirm local hub revocation (cancels all pending remote requests immediately)
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type="password"
+                    value={revokePassphrase}
+                    onChange={(e) => setRevokePassphrase(e.target.value)}
+                    placeholder="Owner password"
+                    className="w-full rounded-[7px] border border-line bg-well px-3 py-1.5 text-xs text-fg"
+                  />
+                  <input
+                    type="text"
+                    value={revokeTotp}
+                    onChange={(e) => setRevokeTotp(e.target.value)}
+                    placeholder="2FA code (if enabled)"
+                    className="w-full rounded-[7px] border border-line bg-well px-3 py-1.5 text-xs font-mono text-fg"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={!revokePassphrase || revokeBusy}
+                  onClick={() => void handleRevokeHubLink()}
+                  className="btn-press inline-flex items-center justify-center min-h-[32px] rounded-[7px] border border-bad-line bg-bad text-white px-3 py-1 text-xs font-semibold cursor-pointer disabled:opacity-40"
+                >
+                  {revokeBusy ? "Revoking…" : "Confirm revoke hub"}
+                </button>
+              </div>
+            )}
+
+            {awaitingRemote.length === 0 ? (
+              <p className="text-xs text-muted">
+                No remote restart requests waiting for your approval.
+              </p>
+            ) : (
+              <div className="space-y-3">
+                {awaitingRemote.map((p) => {
+                  const busy = busyProposalIds.has(p.operationId);
+                  return (
+                    <article
+                      key={`${p.pairingGeneration}:${p.operationId}`}
+                      className="rounded-[9px] border border-line bg-well p-4 space-y-3"
+                    >
+                      <div className="rounded-[7px] border border-warn-line bg-warn-soft px-3 py-2 text-xs text-warn flex items-start gap-2">
+                        <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />
+                        <span>
+                          Hub-claimed initiator{" "}
+                          <strong className="font-mono">
+                            {p.unverifiedInitiatorLabel}
+                          </strong>{" "}
+                          is <strong>unverified by this server</strong>. Confirm
+                          the target app and hub below before approving.
+                        </span>
+                      </div>
+
+                      <dl className="grid grid-cols-[max-content_1fr] gap-x-5 gap-y-1 text-xs">
+                        <dt className="text-muted">Action</dt>
+                        <dd className="font-medium text-fg">
+                          Restart app (only restart is allowed)
+                        </dd>
+                        <dt className="text-muted">Target app</dt>
+                        <dd className="font-mono text-fg">{p.slug}</dd>
+                        <dt className="text-muted">App revision</dt>
+                        <dd className="font-mono text-fg-2">
+                          {p.capturedAppRevision}
+                          {!p.appRevisionMatches && (
+                            <span className="ml-2 text-bad font-sans font-semibold">
+                              (App changed since request — blocked)
+                            </span>
+                          )}
+                        </dd>
+                        <dt className="text-muted">Verified hub</dt>
+                        <dd className="font-mono text-fg-2">{p.hubOrigin}</dd>
+                        <dt className="text-muted">Expires</dt>
+                        <dd className="text-fg-2">
+                          {formatTimeLeft(p.expiresAt)}
+                        </dd>
+                      </dl>
+
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={
+                            busy ||
+                            !remoteState.policy.allowRemoteProposals ||
+                            !p.appRevisionMatches
+                          }
+                          onClick={() =>
+                            void handleRemoteDecision(p.operationId, true)
+                          }
+                          className={buttonPrimary}
+                        >
+                          {busy ? "Confirming & restarting…" : "Approve & restart"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            void handleRemoteDecision(p.operationId, false)
+                          }
+                          className={buttonSecondary}
+                        >
+                          Reject
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
 
       {/* Pending requests */}
       {pending.length === 0 ? (

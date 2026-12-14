@@ -5,7 +5,10 @@ import { z } from "zod";
 import {
   type AppRecord,
   type ApprovalActionType,
+  FleetOperationIdSchema,
+  FleetServerIdSchema,
   type McpTokenRecord,
+  ProposedWorkloadInputSchema,
   type RegistryStore,
   type RiskLevel,
   type RuntimeBridge,
@@ -16,6 +19,7 @@ import {
   analyzePerformanceInsights,
   buildHostAdminDisabledError,
   canScopeMutate,
+  evaluateEffectiveFleetGrants,
   getAppTemplate,
   getBridgeHostAppsRoot,
   T3_CODE_CONNECT_REQUEST_COMMAND,
@@ -59,6 +63,7 @@ import {
   WriteHostFileInputSchema,
 } from "./executor.js";
 import { diagnoseApp, diagnoseServer } from "./mcp-diagnostics.js";
+import type { FleetService } from "./fleet-service.js";
 import type { NotificationService } from "./notifications.js";
 import {
   TelemetryCollector,
@@ -408,6 +413,41 @@ const TOOL_ANNOTATIONS: Record<string, McpToolAnnotations> = {
     readOnlyHint: false,
     destructiveHint: true,
     idempotentHint: false,
+    openWorldHint: false,
+  },
+  fleet_list_servers: {
+    title: "List Granted Fleet Servers",
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  fleet_get_server_capacity: {
+    title: "Get Granted Server Capacity",
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  fleet_recommend_placement: {
+    title: "Recommend Fleet Placement",
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  fleet_propose_restart_app: {
+    title: "Propose Remote App Restart",
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false,
+  },
+  fleet_get_proposal_status: {
+    title: "Get Remote Restart Proposal Status",
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
     openWorldHint: false,
   },
 };
@@ -1305,6 +1345,189 @@ export const MCP_TOOLS: McpToolDefinition[] = RAW_MCP_TOOLS.map((tool) => ({
     : {}),
 }));
 
+const RAW_FLEET_MCP_TOOLS: McpToolDefinition[] = [
+  {
+    name: "fleet_list_servers",
+    description:
+      "List only the servers explicitly granted to this AI pass via an active, expiring fleet grant. Servers with server_read access include bounded capacity summaries; app-only grants reveal only allowed app slugs with zero server totals.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "fleet_get_server_capacity",
+    description:
+      "Read bounded capacity, pressure, filesystem room, and baseline fit for one explicitly targeted serverId covered by an active server_read fleet grant.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        serverId: {
+          type: "string",
+          minLength: 4,
+          maxLength: 64,
+          description: "Explicit target serverId from fleet_list_servers.",
+        },
+      },
+      required: ["serverId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "fleet_recommend_placement",
+    description:
+      "Rank only servers covered by an active server_read fleet grant for a proposed app workload. Advisory only (reserves nothing) and excludes ungranted servers before counting or ranking.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        serverIds: {
+          type: "array",
+          items: { type: "string", minLength: 4, maxLength: 64 },
+          minItems: 1,
+          maxItems: 50,
+          description:
+            "Optional explicit subset of granted serverIds to evaluate.",
+        },
+        sourceType: {
+          type: "string",
+          enum: ["image", "git"],
+          description: "Workload source type ('image' or 'git'). Default 'image'.",
+        },
+        cpuLimit: {
+          type: "string",
+          description: "App CPU limit (e.g. '0.5', '1', '2'). Default '0.5'.",
+        },
+        memoryLimitMb: {
+          type: "integer",
+          minimum: 64,
+          maximum: 131072,
+          description: "App memory limit in MiB. Default 512.",
+        },
+        shmSizeMb: {
+          type: "integer",
+          minimum: 16,
+          maximum: 1024,
+          description: "Optional /dev/shm size in MiB (16-1024, must be <= memoryLimitMb).",
+        },
+        companions: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              type: { type: "string", enum: ["postgres", "redis"] },
+            },
+            required: ["type"],
+          },
+          description: "Optional companion databases (e.g. [{ type: 'postgres' }]).",
+        },
+        requiredArch: {
+          type: "string",
+          enum: ["amd64", "arm64"],
+          description: "Optional required CPU architecture.",
+        },
+        template: {
+          type: "string",
+          enum: ["t3-code"],
+          description: "Optional built-in preset template.",
+        },
+        requiresHeavyWork: {
+          type: "boolean",
+          description: "Whether the workload requires exclusive heavy work (e.g. build/restore).",
+        },
+        gitBuildBounded: {
+          type: "boolean",
+          description:
+            "Whether Git build peak resources are bounded. Default false.",
+        },
+        limitsUnknown: {
+          type: "boolean",
+          description: "Set true when limits are not yet known (forces Needs local review).",
+        },
+        diskRequirements: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              role: {
+                type: "string",
+                enum: ["docker", "app_data", "backup_staging", "tmp"],
+              },
+              peakGrowthMb: { type: "integer", minimum: 0 },
+              peakInodes: { type: "integer", minimum: 0 },
+            },
+            required: ["role", "peakGrowthMb"],
+            additionalProperties: false,
+          },
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+];
+
+export const FLEET_MCP_TOOLS: McpToolDefinition[] = RAW_FLEET_MCP_TOOLS.map(
+  (tool) => ({
+    ...tool,
+    ...(TOOL_ANNOTATIONS[tool.name]
+      ? { annotations: TOOL_ANNOTATIONS[tool.name] }
+      : {}),
+  }),
+);
+
+const RAW_FLEET_PROPOSAL_MCP_TOOLS: McpToolDefinition[] = [
+  {
+    name: "fleet_propose_restart_app",
+    description:
+      "Propose restarting one existing app on a specific paired server covered by an explicit (serverId, slug) fleet grant. Always requires local owner approval on the target server (never runs unattended).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        serverId: {
+          type: "string",
+          minLength: 4,
+          maxLength: 64,
+          description: "Explicit target serverId.",
+        },
+        slug: {
+          type: "string",
+          minLength: 1,
+          maxLength: 63,
+          description: "Explicit target app slug.",
+        },
+      },
+      required: ["serverId", "slug"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "fleet_get_proposal_status",
+    description:
+      "Check the redacted closed-enum status of a remote restart proposal covered by an active (serverId, slug) fleet grant.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        operationId: {
+          type: "string",
+          minLength: 20,
+          maxLength: 64,
+          description: "Proposal correlation ID (fop_...).",
+        },
+      },
+      required: ["operationId"],
+      additionalProperties: false,
+    },
+  },
+];
+
+export const FLEET_PROPOSAL_MCP_TOOLS: McpToolDefinition[] =
+  RAW_FLEET_PROPOSAL_MCP_TOOLS.map((tool) => ({
+    ...tool,
+    ...(TOOL_ANNOTATIONS[tool.name]
+      ? { annotations: TOOL_ANNOTATIONS[tool.name] }
+      : {}),
+  }));
+
 function jsonRpcResult(id: string | number | null, result: unknown) {
   return { jsonrpc: "2.0", id, result };
 }
@@ -1668,6 +1891,7 @@ export interface McpGatewayDeps {
   sessions?: McpSessionStore | undefined;
   notifier?: NotificationService | undefined;
   telemetryCollector?: TelemetryCollector | undefined;
+  fleetService?: FleetService | undefined;
 }
 
 function isPathWithinDir(candidatePath: string, baseDir: string): boolean {
@@ -1940,8 +2164,15 @@ export async function enforceMcpBoundary(
 }
 
 export function createMcpPostHandler(deps: McpGatewayDeps) {
-  const { store, bridge, executor, transportOptions, appsRoot, hostAppsRoot } =
-    deps;
+  const {
+    store,
+    bridge,
+    executor,
+    transportOptions,
+    appsRoot,
+    hostAppsRoot,
+    fleetService,
+  } = deps;
   const deployGraceMs = deps.mcpDeployGraceMs ?? DEFAULT_MCP_DEPLOY_GRACE_MS;
   const telemetryCollector =
     deps.telemetryCollector ?? new TelemetryCollector({ store, bridge });
@@ -2454,7 +2685,29 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
     }
 
     if (method === "tools/list") {
-      return c.json(jsonRpcResult(id, { tools: MCP_TOOLS }));
+      const tools = [...MCP_TOOLS];
+      if (fleetService) {
+        const fleetNowMs = fleetService.nowMs();
+        const fleetNowIso = new Date(fleetNowMs).toISOString();
+        const activeGrants = store.fleet.listActiveGrantsForToken(
+          token.id,
+          fleetNowIso,
+        );
+        const effective = evaluateEffectiveFleetGrants(activeGrants, fleetNowMs);
+        if (effective.hasServerRead) {
+          tools.push(...FLEET_MCP_TOOLS);
+        } else if (effective.hasAnyGrant) {
+          // App-only grant: only advertise fleet_list_servers (zero server metrics/placement tools)
+          const listOnly = FLEET_MCP_TOOLS.find(
+            (t) => t.name === "fleet_list_servers",
+          );
+          if (listOnly) tools.push(listOnly);
+        }
+        if (effective.restartTargetsByServer.size > 0) {
+          tools.push(...FLEET_PROPOSAL_MCP_TOOLS);
+        }
+      }
+      return c.json(jsonRpcResult(id, { tools }));
     }
 
     if (method === "resources/list") {
@@ -3851,6 +4104,229 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
             content: [{ type: "text", text: JSON.stringify(outcome) }],
             isError: approval.status === "failed",
           };
+          break;
+        }
+
+        case "fleet_list_servers": {
+          const inputCheck = z.strictObject({}).default({}).safeParse(params.arguments);
+          if (!inputCheck.success) {
+            callResult = toolErr("fleet_list_servers takes no arguments.");
+            break;
+          }
+          if (!fleetService) {
+            callResult = toolErr("No active fleet grant is attached to this AI pass.");
+            break;
+          }
+          const fleetNowMs = fleetService.nowMs();
+          const fleetNowIso = new Date(fleetNowMs).toISOString();
+          const activeGrants = store.fleet.listActiveGrantsForToken(
+            token.id,
+            fleetNowIso,
+          );
+          const result = fleetService.listServersForGrants(activeGrants, fleetNowMs);
+          if (result.matchedGrantIds.length > 0) {
+            store.fleet.touchGrantsUsed(result.matchedGrantIds, fleetNowIso);
+          }
+          callResult = toolOk({
+            generatedAt: result.generatedAt,
+            visibleServerCount: result.visibleServerCount,
+            servers: result.servers,
+          });
+          break;
+        }
+
+        case "fleet_get_server_capacity": {
+          const inputCheck = z
+            .strictObject({
+              serverId: FleetServerIdSchema,
+            })
+            .safeParse(args);
+          if (!inputCheck.success) {
+            callResult = toolErr(
+              "Explicit serverId is required for fleet_get_server_capacity.",
+            );
+            break;
+          }
+          if (!fleetService) {
+            callResult = toolErr(
+              "Server not found or not covered by an active server_read fleet grant.",
+            );
+            break;
+          }
+          const fleetNowMs = fleetService.nowMs();
+          const fleetNowIso = new Date(fleetNowMs).toISOString();
+          const activeGrants = store.fleet.listActiveGrantsForToken(
+            token.id,
+            fleetNowIso,
+          );
+          const result = fleetService.getServerCapacityForGrants(
+            activeGrants,
+            inputCheck.data.serverId,
+            fleetNowMs,
+          );
+          if (result.matchedGrantIds.length > 0) {
+            store.fleet.touchGrantsUsed(result.matchedGrantIds, fleetNowIso);
+          }
+          callResult = toolOk({
+            generatedAt: result.generatedAt,
+            server: result.server,
+          });
+          break;
+        }
+
+        case "fleet_recommend_placement": {
+          const normalizedArgs =
+            typeof args === "object" &&
+            args !== null &&
+            Array.isArray((args as { companions?: unknown }).companions)
+              ? {
+                  ...args,
+                  companions: (args as { companions: unknown[] }).companions.map(
+                    (entry) =>
+                      typeof entry === "string" ? { type: entry } : entry,
+                  ),
+                }
+              : args;
+          const RecommendArgsSchema = ProposedWorkloadInputSchema.extend({
+            serverIds: z
+              .array(FleetServerIdSchema)
+              .min(1)
+              .max(50)
+              .optional(),
+          }).strict();
+          const inputCheck = RecommendArgsSchema.safeParse(normalizedArgs);
+          if (!inputCheck.success) {
+            callResult = toolErr(
+              `Invalid fleet_recommend_placement arguments: ${inputCheck.error.issues[0]?.message ?? "invalid input"}`,
+            );
+            break;
+          }
+          if (!fleetService) {
+            callResult = toolErr(
+              "Placement recommendations require an active server_read fleet grant.",
+            );
+            break;
+          }
+          const fleetNowMs = fleetService.nowMs();
+          const fleetNowIso = new Date(fleetNowMs).toISOString();
+          const activeGrants = store.fleet.listActiveGrantsForToken(
+            token.id,
+            fleetNowIso,
+          );
+          const { serverIds, ...workload } = inputCheck.data;
+          const result = fleetService.recommendPlacementForGrants(
+            activeGrants,
+            workload,
+            serverIds,
+            fleetNowMs,
+          );
+          if (result.matchedGrantIds.length > 0) {
+            store.fleet.touchGrantsUsed(result.matchedGrantIds, fleetNowIso);
+          }
+          callResult = toolOk({
+            generatedAt: result.generatedAt,
+            evaluatedServerCount: result.evaluatedServerCount,
+            advisoryOnly: result.advisoryOnly,
+            workload: result.workload,
+            recommended: result.recommended,
+            fits: result.fits,
+            needsReview: result.needsReview,
+            excluded: result.excluded,
+            summary: result.summary,
+          });
+          break;
+        }
+
+        case "fleet_propose_restart_app": {
+          const inputCheck = z
+            .strictObject({
+              serverId: FleetServerIdSchema,
+              slug: z.string().trim().min(1).max(63),
+            })
+            .safeParse(args);
+          if (!inputCheck.success) {
+            callResult = toolErr(
+              "Explicit serverId and slug are required for fleet_propose_restart_app (no other action or parameters allowed).",
+            );
+            break;
+          }
+          if (!fleetService) {
+            callResult = toolErr(
+              "Target (serverId, slug) is not covered by an active app restart fleet grant.",
+            );
+            break;
+          }
+          const fleetNowMs = fleetService.nowMs();
+          const fleetNowIso = new Date(fleetNowMs).toISOString();
+          const activeGrants = store.fleet.listActiveGrantsForToken(
+            token.id,
+            fleetNowIso,
+          );
+          const proposal = fleetService.createRestartProposal({
+            serverId: inputCheck.data.serverId,
+            slug: inputCheck.data.slug,
+            initiatorKind: "ai_pass",
+            initiatorTokenId: token.id,
+            initiatorLabel: `AI pass: ${token.name}`,
+            grants: activeGrants,
+          });
+          const effective = evaluateEffectiveFleetGrants(
+            activeGrants,
+            fleetNowMs,
+          );
+          const touched =
+            effective.grantIdsByAppTarget.get(
+              `${proposal.serverId}\0${proposal.slug}`,
+            ) ?? [];
+          if (touched.length > 0) {
+            store.fleet.touchGrantsUsed(touched, fleetNowIso);
+          }
+          callResult = toolOk({
+            operationId: proposal.operationId,
+            serverId: proposal.serverId,
+            slug: proposal.slug,
+            action: proposal.action,
+            status: proposal.status,
+            reasonCode: proposal.reasonCode,
+            expiresAt: proposal.expiresAt,
+            requiresLocalApproval: true,
+          });
+          break;
+        }
+
+        case "fleet_get_proposal_status": {
+          const inputCheck = z
+            .strictObject({
+              operationId: FleetOperationIdSchema,
+            })
+            .safeParse(args);
+          if (!inputCheck.success) {
+            callResult = toolErr(
+              "Valid operationId (fop_...) is required for fleet_get_proposal_status.",
+            );
+            break;
+          }
+          if (!fleetService) {
+            callResult = toolErr(
+              "Proposal not found or not covered by an active fleet grant.",
+            );
+            break;
+          }
+          const fleetNowMs = fleetService.nowMs();
+          const fleetNowIso = new Date(fleetNowMs).toISOString();
+          const activeGrants = store.fleet.listActiveGrantsForToken(
+            token.id,
+            fleetNowIso,
+          );
+          const res = fleetService.getHubProposalForGrants(
+            activeGrants,
+            inputCheck.data.operationId,
+            fleetNowMs,
+          );
+          if (res.matchedGrantIds.length > 0) {
+            store.fleet.touchGrantsUsed(res.matchedGrantIds, fleetNowIso);
+          }
+          callResult = toolOk(res.proposal);
           break;
         }
 

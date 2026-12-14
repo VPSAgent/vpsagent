@@ -6,6 +6,263 @@ import {
 
 export { computeServerTimeOffsetMs, isMcpTokenActive, msUntilNextTokenExpiry };
 
+import type {
+  FleetOperationalState,
+  FleetServerArch,
+} from "./fleet-display";
+
+export interface FleetServerCounts {
+  appsTotal: number;
+  appsRunning: number;
+  appsStopped: number;
+  appsError: number;
+  appsProvisioningOrBuilding: number;
+  previewsActive: number;
+  companionsPostgres: number;
+  companionsRedis: number;
+}
+
+export interface FleetReasonDetail {
+  code: string;
+  severity: "exclude" | "review" | "warn";
+  message: string;
+  resource?: "ram" | "cpu" | "disk" | "inodes";
+  shortfall?: {
+    unit: "MiB" | "mCPU" | "inodes";
+    needed: number;
+    available: number;
+    deficit: number;
+  };
+}
+
+export interface FleetRoomSummary {
+  ramReserveMb: number;
+  ramRoomMb: number | null;
+  ramAfterMb: number | null;
+  cpuReserveMcpu: number;
+  liveFreeCpuMcpu: number | null;
+  cpuRoomMcpu: number | null;
+  cpuAfterMcpu: number | null;
+  minDiskRoomMb: number | null;
+  minDiskAfterMb: number | null;
+  minInodeRoom: number | null;
+}
+
+export interface FleetPlacementEvaluation {
+  serverId: string;
+  verdict: "fit" | "needs_local_review" | "excluded";
+  pressureTier: 0 | 1 | null;
+  bottleneckFraction: number | null;
+  limitingResource: "ram" | "cpu" | "disk" | "inodes" | null;
+  room: FleetRoomSummary;
+  reasons: FleetReasonDetail[];
+}
+
+export interface FleetServerOverviewEntry {
+  serverId: string;
+  label: string;
+  dashboardOrigin: string | null;
+  isLocal: boolean;
+  operationalState: FleetOperationalState;
+  placementPaused?: boolean;
+  quarantineReason: string | null;
+  arch: FleetServerArch;
+  lastContactAgeSeconds: number | null;
+  sampleAgeSeconds: number | null;
+  counts: FleetServerCounts | null;
+  snapshot: {
+    cpu: {
+      cores: number;
+      committedMcpu: number;
+      pendingMcpu: number;
+      avgUtilization1mPercent: number | null;
+    };
+    memory: {
+      totalMb: number;
+      availableMb: number | null;
+      committedMb: number;
+      pendingMb: number;
+    };
+    cpuWarmupComplete: boolean;
+    heavyWorkActive: boolean;
+  };
+  room: FleetRoomSummary;
+  baselineFit: FleetPlacementEvaluation;
+  pressureWarnings: string[];
+  pairingGeneration: number | null;
+}
+
+export interface FleetServersOverviewResponse {
+  hubEnabled: boolean;
+  hubServerId: string | null;
+  hubOrigin: string | null;
+  generatedAt: string;
+  servers: FleetServerOverviewEntry[];
+}
+
+export interface FleetInviteSafeRecord {
+  id: string;
+  hubServerId: string;
+  label: string;
+  dashboardOrigin: string;
+  memberServerId: string | null;
+  sasCode: string | null;
+  status: "open" | "pending_confirmation" | "consumed" | "expired" | "locked";
+  failedAttempts: number;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface FleetMemberLinkSafeRecord {
+  hubServerId: string;
+  hubOrigin: string;
+  hubPublicKey: string;
+  pairingGeneration: number;
+  status: "pending_confirmation" | "active" | "revoked" | "repair_required";
+  inviteId: string | null;
+  sasCode: string | null;
+  lastSeq: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface FleetStateEvent {
+  id: number;
+  serverId: string;
+  eventType: string;
+  detail: string;
+  createdAt: string;
+}
+
+export interface FleetStatusOverviewResponse {
+  hubEnabled: boolean;
+  hubServerId: string | null;
+  hubOrigin: string | null;
+  invites: FleetInviteSafeRecord[];
+  memberLink: FleetMemberLinkSafeRecord | null;
+  recentEvents: FleetStateEvent[];
+}
+
+export interface FleetRecommendRequest {
+  sourceType?: "image" | "git";
+  template?: "t3-code" | null;
+  cpuLimit?: string;
+  memoryLimitMb?: number;
+  companions?: Array<{ type: "postgres" | "redis" }>;
+  requiredArch?: "amd64" | "arm64" | null;
+  requiresHeavyWork?: boolean;
+  gitBuildBounded?: boolean;
+  diskRequirements?: Array<{
+    role: "docker" | "app_data" | "tmp" | "backup_staging";
+    peakGrowthMb: number;
+    peakInodes?: number;
+  }> | null;
+}
+
+export interface FleetRecommendResponse {
+  generatedAt: string;
+  shortlist: {
+    recommended: FleetPlacementEvaluation | null;
+    fits: FleetPlacementEvaluation[];
+    needsReview: FleetPlacementEvaluation[];
+    excluded: FleetPlacementEvaluation[];
+    all: FleetPlacementEvaluation[];
+    summary: string;
+  };
+  serverMeta: Record<
+    string,
+    {
+      label: string;
+      dashboardOrigin: string | null;
+      isLocal: boolean;
+      arch: FleetServerArch;
+      operationalState: FleetOperationalState;
+      lastContactAgeSeconds: number | null;
+    }
+  >;
+}
+
+export interface CapacityAdmissionStatusResponse {
+  enforced: boolean;
+  capacityRevision: number;
+  activeHolds: Array<{
+    id: string;
+    slug: string | null;
+    action: string;
+    status: string;
+  }>;
+}
+
+export interface FleetGrantAppTarget {
+  serverId: string;
+  slug: string;
+}
+
+export interface FleetGrantView {
+  id: string;
+  tokenId: string;
+  label: string;
+  serverReadIds: string[];
+  appTargets: FleetGrantAppTarget[];
+  createdAt: string;
+  expiresAt: string;
+  revokedAt: string | null;
+  lastUsedAt: string | null;
+  status: "active" | "expired" | "revoked";
+  effectiveExpiresAt?: string;
+  parentPassExpired?: boolean;
+  tokenName: string | null;
+  tokenPrefix: string | null;
+  tokenScope: string | null;
+  serverLabels: Record<string, string>;
+}
+
+export interface FleetMemberProposalView {
+  pairingGeneration: number;
+  operationId: string;
+  hubServerId: string;
+  hubOrigin: string;
+  action: "restart_app";
+  slug: string;
+  requestDigest: string;
+  capturedAppRevision: string;
+  currentAppRevision: string | null;
+  appRevisionMatches: boolean;
+  unverifiedInitiatorLabel: string;
+  initiatorVerifiedByThisServer: false;
+  status:
+    | "requested"
+    | "awaiting_approval"
+    | "running"
+    | "succeeded"
+    | "failed"
+    | "rejected"
+    | "expired"
+    | "cancelled"
+    | "unknown";
+  reasonCode: string;
+  claimedForExecution: boolean;
+  statusSyncedToHub: boolean;
+  createdAt: string;
+  expiresAt: string;
+  decidedAt: string | null;
+  executedAt: string | null;
+  updatedAt: string;
+}
+
+export interface FleetMemberProposalsResponse {
+  policy: {
+    allowRemoteProposals: boolean;
+    allowedSlugs: string[];
+  };
+  linkStatus: string | null;
+  hubOrigin: string | null;
+  hubServerId: string | null;
+  consecutiveRejections: number;
+  cooldownUntilMs: number;
+  proposals: FleetMemberProposalView[];
+}
+
 export interface SetupState {
   claimed: boolean;
   domain: string | null;
@@ -737,21 +994,28 @@ export class ApiHttpError extends Error {
 
 async function apiFetch<T>(
   url: string,
-  init?: RequestInit,
+  init?: RequestInit & { fresh?: boolean },
 ): Promise<T> {
   const method = (init?.method ?? "GET").toUpperCase();
+  const { fresh, ...fetchInit } = init ?? {};
   // Mutating/long-running requests (deploy, update, ...) and calls with a
   // caller-provided abort signal bypass dedup and the default timeout so slow
   // builds/updates never abort prematurely.
-  if (method !== "GET" || init?.signal != null) {
-    return performFetch<T>(url, init);
+  if (method !== "GET" || fetchInit.signal != null) {
+    return performFetch<T>(url, fetchInit);
+  }
+  if (fresh) {
+    return performFetch<T>(url, {
+      ...fetchInit,
+      signal: AbortSignal.timeout(DEFAULT_GET_TIMEOUT_MS),
+    });
   }
   const existing = inFlightGetRequests.get(url);
   if (existing) {
     return existing as Promise<T>;
   }
   const request = performFetch<T>(url, {
-    ...init,
+    ...fetchInit,
     signal: AbortSignal.timeout(DEFAULT_GET_TIMEOUT_MS),
   });
   inFlightGetRequests.set(url, request);
@@ -1373,12 +1637,12 @@ export const api = {
       `/api/audit${query ? `?query=${encodeURIComponent(query)}` : ""}`,
     ),
 
-  listTokens: () =>
+  listTokens: (options?: { fresh?: boolean }) =>
     apiFetch<{
       tokens: McpTokenRecord[];
       hostAdminEnabled?: boolean;
       serverNow?: string;
-    }>("/api/mcp/tokens"),
+    }>("/api/mcp/tokens", options?.fresh ? { cache: "no-store", fresh: true } : undefined),
   createToken: (
     name: string,
     scope: McpTokenScope,
@@ -1420,5 +1684,200 @@ export const api = {
         method: "POST",
         ...(source ? { body: JSON.stringify({ source }) } : {}),
       },
+    ),
+
+  // Local capacity admission control (PR 5, opt-in)
+  getAdmissionStatus: (options?: { fresh?: boolean }) =>
+    apiFetch<CapacityAdmissionStatusResponse>("/api/capacity/admission", {
+      cache: "no-store",
+      ...(options?.fresh ? { fresh: true } : {}),
+    }),
+  setAdmissionEnforced: (params: {
+    enforced: boolean;
+    passphrase: string;
+    totpCode?: string;
+  }) =>
+    apiFetch<{ enforced: boolean }>("/api/capacity/admission", {
+      method: "POST",
+      body: JSON.stringify(params),
+    }),
+
+  // Multi-VPS Fleet (PR 4: read-only Servers view, pairing, and placement advisor)
+  getFleetServers: (options?: { fresh?: boolean }) =>
+    apiFetch<FleetServersOverviewResponse>("/api/fleet/servers", {
+      cache: "no-store",
+      ...(options?.fresh ? { fresh: true } : {}),
+    }),
+  getFleetStatus: (options?: { fresh?: boolean }) =>
+    apiFetch<FleetStatusOverviewResponse>("/api/fleet/status", {
+      cache: "no-store",
+      ...(options?.fresh ? { fresh: true } : {}),
+    }),
+  recommendFleetPlacement: (payload: FleetRecommendRequest) =>
+    apiFetch<FleetRecommendResponse>("/api/fleet/recommend", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  enableFleetHub: (params: {
+    hubOrigin: string;
+    passphrase: string;
+    totpCode?: string;
+  }) =>
+    apiFetch<{ serverId: string; publicKeyB64: string; hubOrigin: string }>(
+      "/api/fleet/hub/enable",
+      {
+        method: "POST",
+        body: JSON.stringify(params),
+      },
+    ),
+  createFleetInvite: (params: {
+    label: string;
+    dashboardOrigin: string;
+    passphrase: string;
+    totpCode?: string;
+  }) =>
+    apiFetch<{
+      inviteId: string;
+      inviteCode: string;
+      hubOrigin: string;
+      hubPublicKey: string;
+      expiresAt: string;
+    }>("/api/fleet/invites", {
+      method: "POST",
+      body: JSON.stringify(params),
+    }),
+  confirmFleetInvite: (
+    inviteId: string,
+    params: { passphrase: string; totpCode?: string },
+  ) =>
+    apiFetch<{ member: { serverId: string; label: string } }>(
+      `/api/fleet/invites/${encodeURIComponent(inviteId)}/confirm`,
+      {
+        method: "POST",
+        body: JSON.stringify(params),
+      },
+    ),
+  updateFleetMember: (
+    serverId: string,
+    params: { label?: string; dashboardOrigin?: string },
+  ) =>
+    apiFetch<{ member: { serverId: string; label: string; dashboardOrigin: string } }>(
+      `/api/fleet/members/${encodeURIComponent(serverId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(params),
+      },
+    ),
+  pauseFleetMember: (serverId: string) =>
+    apiFetch<{ member: { serverId: string } }>(
+      `/api/fleet/members/${encodeURIComponent(serverId)}/pause`,
+      { method: "POST" },
+    ),
+  resumeFleetMember: (serverId: string) =>
+    apiFetch<{ member: { serverId: string } }>(
+      `/api/fleet/members/${encodeURIComponent(serverId)}/resume`,
+      { method: "POST" },
+    ),
+  revokeFleetMember: (
+    serverId: string,
+    params: { passphrase: string; totpCode?: string },
+  ) =>
+    apiFetch<{ member: { serverId: string } }>(
+      `/api/fleet/members/${encodeURIComponent(serverId)}/revoke`,
+      {
+        method: "POST",
+        body: JSON.stringify(params),
+      },
+    ),
+  pauseLocalPlacements: () =>
+    apiFetch<{ paused: true }>("/api/fleet/local/pause", { method: "POST" }),
+  resumeLocalPlacements: () =>
+    apiFetch<{ paused: false }>("/api/fleet/local/resume", { method: "POST" }),
+  pairMemberWithHub: (params: {
+    hubOrigin: string;
+    inviteId: string;
+    inviteCode: string;
+    passphrase: string;
+    totpCode?: string;
+  }) =>
+    apiFetch<{ sasCode: string; status: string }>("/api/fleet/member/pair", {
+      method: "POST",
+      body: JSON.stringify(params),
+    }),
+  confirmMemberPairing: (params: { passphrase: string; totpCode?: string }) =>
+    apiFetch<{ status: string; pairingGeneration: number }>(
+      "/api/fleet/member/confirm",
+      {
+        method: "POST",
+        body: JSON.stringify(params),
+      },
+    ),
+  rotateMemberKey: (params: { passphrase: string; totpCode?: string }) =>
+    apiFetch<{ status: string; pairingGeneration: number }>(
+      "/api/fleet/member/rotate-key",
+      {
+        method: "POST",
+        body: JSON.stringify(params),
+      },
+    ),
+  revokeMemberLink: (params: { passphrase: string; totpCode?: string }) =>
+    apiFetch<{ status: string }>("/api/fleet/member/revoke", {
+      method: "POST",
+      body: JSON.stringify(params),
+    }),
+  listFleetGrants: (options?: { fresh?: boolean }) =>
+    apiFetch<{ grants: FleetGrantView[] }>("/api/fleet/grants", {
+      cache: "no-store",
+      ...(options?.fresh ? { fresh: true } : {}),
+    }),
+  createFleetGrant: (params: {
+    tokenId: string;
+    label: string;
+    serverReadIds: string[];
+    appTargets: FleetGrantAppTarget[];
+    canProposeRestarts?: boolean;
+    expiresInHours: number;
+    passphrase: string;
+    totpCode?: string;
+  }) =>
+    apiFetch<{ grant: FleetGrantView }>("/api/fleet/grants", {
+      method: "POST",
+      body: JSON.stringify(params),
+    }),
+  revokeFleetGrant: (grantId: string) =>
+    apiFetch<{ grant: FleetGrantView }>(
+      `/api/fleet/grants/${encodeURIComponent(grantId)}/revoke`,
+      { method: "POST" },
+    ),
+  listMemberProposals: (options?: { fresh?: boolean }) =>
+    apiFetch<FleetMemberProposalsResponse>("/api/fleet/member/proposals", {
+      cache: "no-store",
+      ...(options?.fresh ? { fresh: true } : {}),
+    }),
+  updateMemberProposalPolicy: (params: {
+    allowRemoteProposals: boolean;
+    allowedSlugs?: string[];
+    passphrase?: string;
+    totpCode?: string;
+  }) =>
+    apiFetch<{
+      policy: { allowRemoteProposals: boolean; allowedSlugs: string[] };
+    }>("/api/fleet/member/proposal-policy", {
+      method: "POST",
+      body: JSON.stringify(params),
+    }),
+  approveMemberProposal: (operationId: string) =>
+    apiFetch<{ proposal: FleetMemberProposalView }>(
+      `/api/fleet/member/proposals/${encodeURIComponent(operationId)}/approve`,
+      { method: "POST" },
+    ),
+  rejectMemberProposal: (operationId: string) =>
+    apiFetch<{
+      proposal: FleetMemberProposalView;
+      consecutiveRejections: number;
+      cooldownUntilMs: number;
+    }>(
+      `/api/fleet/member/proposals/${encodeURIComponent(operationId)}/reject`,
+      { method: "POST" },
     ),
 };
