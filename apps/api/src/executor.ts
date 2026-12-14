@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import {
@@ -1228,51 +1229,60 @@ export class AppExecutor {
               previewParent?.memoryLimitMb ?? 0,
             );
 
-      const deployDiskRequirements = [
-        { role: "docker" as const, peakGrowthMb: 512, peakInodes: 2_000 },
-        { role: "app_data" as const, peakGrowthMb: 256, peakInodes: 500 },
-        ...(input.sourceType === "git"
-          ? [{ role: "tmp" as const, peakGrowthMb: 256, peakInodes: 1_500 }]
-          : []),
-      ];
-      const resolvedRuntime = resolveWorkloadRequirements({
-        sourceType: input.sourceType,
-        template: runtimeOptions.template,
-        cpuLimit: input.cpuLimit,
-        memoryLimitMb: input.memoryLimitMb,
-        shmSizeMb: runtimeOptions.shmSizeMb,
-        companions: blueprint.companions,
-        requiresHeavyWork: input.sourceType === "git",
-        gitBuildBounded: true,
-        diskRequirements: deployDiskRequirements,
-      });
-      const runtimeDelta =
-        existing && !options?.preAcquiredAdmissionHoldId
-          ? computeUpdateDeltaRequirements(existing, resolvedRuntime, {
-              overlapDuringUpdate: false,
-            })
-          : {
-              additionalCpuMcpu: resolvedRuntime.totalCpuMcpu,
-              additionalMemoryMb: resolvedRuntime.totalMemoryMb,
-            };
-
-      // Target-local capacity admission (PR 5, opt-in): acquire atomic reservation
-      // before writing the blueprint, mutating the app registry, or dispatching Docker work.
-      if (!admissionHoldId && this.admissionController?.isEnforced()) {
-        const buildExtraMemoryMb =
-          input.sourceType === "git"
-            ? Math.max(0, effectiveBuildMemoryMb - input.memoryLimitMb)
-            : 0;
-        const acquired = await this.admissionController.acquireAdmission({
-          slug,
-          action: "deploy",
+      const needsCapacityAdmission = Boolean(
+        admissionHoldId || this.admissionController?.isEnforced(),
+      );
+      let runtimeDelta = {
+        additionalCpuMcpu: 0,
+        additionalMemoryMb: 0,
+      };
+      if (needsCapacityAdmission) {
+        const deployDiskRequirements = [
+          { role: "docker" as const, peakGrowthMb: 512, peakInodes: 2_000 },
+          { role: "app_data" as const, peakGrowthMb: 256, peakInodes: 500 },
+          ...(input.sourceType === "git"
+            ? [{ role: "tmp" as const, peakGrowthMb: 256, peakInodes: 1_500 }]
+            : []),
+        ];
+        const resolvedRuntime = resolveWorkloadRequirements({
           sourceType: input.sourceType,
-          additionalCpuMcpu: runtimeDelta.additionalCpuMcpu,
-          additionalMemoryMb: runtimeDelta.additionalMemoryMb + buildExtraMemoryMb,
-          diskRequirements: deployDiskRequirements,
+          template: runtimeOptions.template,
+          cpuLimit: input.cpuLimit,
+          memoryLimitMb: input.memoryLimitMb,
+          shmSizeMb: runtimeOptions.shmSizeMb,
+          companions: blueprint.companions,
           requiresHeavyWork: input.sourceType === "git",
+          gitBuildBounded: true,
+          diskRequirements: deployDiskRequirements,
         });
-        admissionHoldId = acquired.hold?.id ?? null;
+        runtimeDelta =
+          existing && !options?.preAcquiredAdmissionHoldId
+            ? computeUpdateDeltaRequirements(existing, resolvedRuntime, {
+                overlapDuringUpdate: false,
+              })
+            : {
+                additionalCpuMcpu: resolvedRuntime.totalCpuMcpu,
+                additionalMemoryMb: resolvedRuntime.totalMemoryMb,
+              };
+
+        // Target-local capacity admission (PR 5, opt-in): acquire atomic reservation
+        // before writing the blueprint, mutating the app registry, or dispatching Docker work.
+        if (!admissionHoldId && this.admissionController?.isEnforced()) {
+          const buildExtraMemoryMb =
+            input.sourceType === "git"
+              ? Math.max(0, effectiveBuildMemoryMb - input.memoryLimitMb)
+              : 0;
+          const acquired = await this.admissionController.acquireAdmission({
+            slug,
+            action: "deploy",
+            sourceType: input.sourceType,
+            additionalCpuMcpu: runtimeDelta.additionalCpuMcpu,
+            additionalMemoryMb: runtimeDelta.additionalMemoryMb + buildExtraMemoryMb,
+            diskRequirements: deployDiskRequirements,
+            requiresHeavyWork: input.sourceType === "git",
+          });
+          admissionHoldId = acquired.hold?.id ?? null;
+        }
       }
 
       // Run live host pressure recheck BEFORE writing any files on disk, mutating the
@@ -1293,13 +1303,14 @@ export class AppExecutor {
       const prevProbe = fs.existsSync(probeConfigPath)
         ? fs.readFileSync(probeConfigPath, "utf8")
         : null;
-      // Never read .env plaintext into JS memory; preserve an existing .env on disk
-      // via a 0600 sibling copy while pre-launch mutations are in progress.
+      // Never read .env plaintext into JS memory, and never place a rollback copy
+      // inside appDir (where app-scoped file tools operate); use a 0600 temp file
+      // in os.tmpdir() and always remove it once setup finishes or rolls back.
       let envBackupPath: string | null = null;
       if (appDirExistedBefore && fs.existsSync(envPath)) {
         envBackupPath = path.join(
-          appDir,
-          `.env.rollback-${crypto.randomUUID().slice(0, 12)}`,
+          os.tmpdir(),
+          `vpsagent-env-rollback-${crypto.randomUUID().slice(0, 12)}`,
         );
         fs.copyFileSync(envPath, envBackupPath);
         fs.chmodSync(envBackupPath, 0o600);
@@ -1422,8 +1433,8 @@ export class AppExecutor {
               fs.rmSync(composePath, { force: true });
             }
             if (envBackupPath && fs.existsSync(envBackupPath)) {
-              fs.renameSync(envBackupPath, envPath);
-              envBackupPath = null;
+              fs.copyFileSync(envBackupPath, envPath);
+              fs.chmodSync(envPath, 0o600);
             } else {
               fs.rmSync(envPath, { force: true });
             }

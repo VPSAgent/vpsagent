@@ -564,17 +564,32 @@ export class BackupScheduler {
         }
 
         // Single-pass stream: S3 -> AES-256-GCM decrypt + SHA-256 -> .restore-<transfer> (~64 KB RAM)
-        const { plaintextSha256 } = await this.s3.getObjectStream(
-          target,
-          rp.objectKey,
-          (stream) =>
-            decryptStreamToFile({
-              source: stream,
-              destPath: transferPath,
-              key: encryptionKey,
-              aad: buildAad(slug, rp.id),
-            }),
-        );
+        // Refresh the unstarted hold periodically so slow downloads > 60s never expire mid-transfer,
+        // while a crashed API process still lets the unstarted hold expire cleanly within 60s.
+        const holdRefreshTimer =
+          holdId && this.admissionController
+            ? setInterval(() => {
+                this.admissionController?.refreshUnstartedHold(holdId!);
+              }, 20_000)
+            : null;
+        holdRefreshTimer?.unref?.();
+        let plaintextSha256: string;
+        try {
+          const downloaded = await this.s3.getObjectStream(
+            target,
+            rp.objectKey,
+            (stream) =>
+              decryptStreamToFile({
+                source: stream,
+                destPath: transferPath,
+                key: encryptionKey,
+                aad: buildAad(slug, rp.id),
+              }),
+          );
+          plaintextSha256 = downloaded.plaintextSha256;
+        } finally {
+          if (holdRefreshTimer) clearInterval(holdRefreshTimer);
+        }
         if (plaintextSha256 !== rp.plaintextSha256) {
           throw new Error(
             "Backup integrity check failed (checksum mismatch). Restore was cancelled before touching your app.",

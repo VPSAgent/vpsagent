@@ -515,6 +515,29 @@ export class AdmissionStore {
     });
   }
 
+  refreshUnstartedHoldExpiry(params: {
+    holdId: string;
+    ownerProcessId: string;
+    expiresAt: string;
+    nowIso?: string;
+  }): boolean {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    return this.runInImmediateTransaction(() => {
+      const res = this.stmt(
+        `UPDATE capacity_holds
+         SET expires_at = ?, updated_at = ?
+         WHERE id = ? AND status = 'held' AND owner_process_id = ? AND expires_at > ?`,
+      ).run(
+        params.expiresAt,
+        nowIso,
+        params.holdId,
+        params.ownerProcessId,
+        nowIso,
+      );
+      return Number(res.changes ?? 0) === 1;
+    });
+  }
+
   settleHold(
     holdId: string,
     detail?: string | null,

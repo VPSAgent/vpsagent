@@ -503,6 +503,36 @@ export class AdmissionController {
 
       const nowMs = this.nowFn();
       const nowIso = new Date(nowMs).toISOString();
+
+      // Auto-release any previously uncertain backup/restore holds that the host
+      // Runtime Bridge now confirms are no longer running, so completed background
+      // jobs never leave heavy work blocked after an API restart.
+      let effectiveExpectedRevision = expectedRevision;
+      if (Array.isArray(stats.activeHeavyJobs)) {
+        let clearedUncertain = false;
+        for (const hold of this.store.admission.listActiveHoldsReadOnly(nowIso)) {
+          if (
+            hold.status === "uncertain" &&
+            (hold.action === "backup" || hold.action === "restore")
+          ) {
+            const stillRunning = stats.activeHeavyJobs.some(
+              (job) => job.action === hold.action && job.slug === hold.slug,
+            );
+            if (!stillRunning) {
+              this.store.admission.releaseHold(
+                hold.id,
+                `Auto-released ${hold.action} hold: host Runtime Bridge confirmed job is no longer running.`,
+                nowIso,
+              );
+              clearedUncertain = true;
+            }
+          }
+        }
+        if (clearedUncertain) {
+          effectiveExpectedRevision = this.store.admission.getCapacityRevision();
+        }
+      }
+
       const expiresAt = new Date(nowMs + this.holdTtlMs).toISOString();
       const { diskByDevice, filesystems, missingCoverage } =
         resolveDiskByDevice(stats, plan.diskRequirements);
@@ -528,7 +558,7 @@ export class AdmissionController {
         slug: plan.slug,
         action: plan.action,
         planRevision,
-        expectedRevision,
+        expectedRevision: effectiveExpectedRevision,
         cpuMcpu: plan.additionalCpuMcpu,
         memoryMb: plan.additionalMemoryMb,
         diskByDevice,
@@ -667,6 +697,18 @@ export class AdmissionController {
         },
       );
     }
+  }
+
+  refreshUnstartedHold(holdId: string): boolean {
+    const nowMs = this.nowFn();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + this.holdTtlMs).toISOString();
+    return this.store.admission.refreshUnstartedHoldExpiry({
+      holdId,
+      ownerProcessId: this.processId,
+      expiresAt,
+      nowIso,
+    });
   }
 
   /**

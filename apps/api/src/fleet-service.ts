@@ -869,9 +869,19 @@ export class FleetService {
     // exhausted: drop malformed/unsigned floods immediately before JSON.parse or Ed25519
     // verification, while still allowing a bounded verification slot for paired members
     // sharing a NAT/proxy IP.
-    const unauthThrottled =
-      this.rateLimiter.isExceeded(unauthKey, 60, 60_000, nowMs) ||
-      this.rateLimiter.isExceeded(unauthGlobalKey, 600, 60_000, nowMs);
+    const unauthSourceThrottled = this.rateLimiter.isExceeded(
+      unauthKey,
+      60,
+      60_000,
+      nowMs,
+    );
+    const unauthGlobalThrottled = this.rateLimiter.isExceeded(
+      unauthGlobalKey,
+      600,
+      60_000,
+      nowMs,
+    );
+    const unauthThrottled = unauthSourceThrottled || unauthGlobalThrottled;
     if (
       unauthThrottled &&
       (!rawBodyText.includes('"memberServerId"') ||
@@ -956,18 +966,13 @@ export class FleetService {
       throw err;
     }
 
-    // 3. Bound pre-verification crypto work when under unauthenticated flood, then
-    // verify body digest & Ed25519 signature BEFORE charging shared or per-member quotas
-    // (Valid signed check-ins from paired members are never blocked by unauthenticated
-    // traffic sharing the same NAT/proxy IP.)
+    // 3. Bound pre-verification crypto work ONLY for throttled sources/global floods
+    // (never keyed by member.serverId before signature verification, so an external
+    // attacker spoofing a known memberServerId cannot exhaust that member's allowance).
     if (
-      unauthThrottled &&
-      (!this.rateLimiter.check(
-        `verify:report:${member.serverId}`,
-        Math.max(15, this.perMemberRatePerMin),
-        60_000,
-        nowMs,
-      ) ||
+      (unauthSourceThrottled &&
+        !this.rateLimiter.check(`verify:report:src:${sourceKey}`, 30, 60_000, nowMs)) ||
+      (unauthGlobalThrottled &&
         !this.rateLimiter.check("verify:report:global", 240, 60_000, nowMs))
     ) {
       throw new FleetServiceError(
