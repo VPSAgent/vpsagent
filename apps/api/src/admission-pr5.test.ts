@@ -899,12 +899,12 @@ describe("PR 5: Target-local admission, disk revision retry, heavy-work coordina
             internalPort: 9090,
             cpuLimit: "1",
             memoryLimitMb: 512,
-            env: { API_MODE: "new-unapplied" },
+            envVars: { API_MODE: "new-unapplied" },
           },
           "user",
           { preAcquiredAdmissionHoldId: holdRedeploy.hold!.id },
         ),
-      ).rejects.toMatchObject({ statusCode: 409 });
+      ).rejects.toMatchObject({ statusCode: 409, code: "host_pressure_high" });
       expect(store.getApp("live-app")?.image).toBe("nginx:1.25");
       expect(store.getApp("live-app")?.internalPort).toBe(8080);
       expect(store.getApp("live-app")?.status).toBe("running");

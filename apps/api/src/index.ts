@@ -131,11 +131,10 @@ function startServerFromEnv(): void {
   if (process.env.VPSAGENT_ALERT_POLL_MS !== "0") {
     healthAlerter.start();
   }
-  if (
-    process.env.VPSAGENT_TELEMETRY_POLL_MS !== "0" ||
-    admissionController.isEnforced()
-  ) {
+  if (process.env.VPSAGENT_TELEMETRY_POLL_MS !== "0") {
     telemetryCollector.start();
+  } else {
+    admissionController.ensureTelemetryRunningForEnforcement();
   }
   if (process.env.VPSAGENT_PREVIEW_SWEEP_MS !== "0") {
     previewSweeper.start();

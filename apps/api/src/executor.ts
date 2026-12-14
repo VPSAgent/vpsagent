@@ -1214,14 +1214,19 @@ export class AppExecutor {
         extractBuildArgsOr400(prospectivePublicBuildEnv, blueprint.companions);
       }
 
-      const previewParent = existing?.previewOfSlug
-        ? this.store.getApp(existing.previewOfSlug)
-        : null;
-      const effectiveBuildMemoryMb = Math.max(
-        input.memoryLimitMb,
-        options?.buildMemoryLimitMb ?? 0,
-        previewParent?.memoryLimitMb ?? 0,
-      );
+      const previewParent =
+        !options?.preAcquiredAdmissionHoldId && existing?.previewOfSlug
+          ? this.store.getApp(existing.previewOfSlug)
+          : null;
+      const effectiveBuildMemoryMb =
+        options?.preAcquiredAdmissionHoldId &&
+        typeof options?.buildMemoryLimitMb === "number"
+          ? Math.max(input.memoryLimitMb, options.buildMemoryLimitMb)
+          : Math.max(
+              input.memoryLimitMb,
+              options?.buildMemoryLimitMb ?? 0,
+              previewParent?.memoryLimitMb ?? 0,
+            );
 
       const deployDiskRequirements = [
         { role: "docker" as const, peakGrowthMb: 512, peakInodes: 2_000 },
@@ -1282,21 +1287,16 @@ export class AppExecutor {
       const composePath = path.join(appDir, "docker-compose.yml");
       const envPath = path.join(appDir, ".env");
       const probeConfigPath = path.join(appDir, "probe.json");
-      const needsPreDispatchRollback = Boolean(
-        admissionHoldId && this.admissionController,
-      );
-      const prevCompose =
-        needsPreDispatchRollback && fs.existsSync(composePath)
-          ? fs.readFileSync(composePath, "utf8")
-          : null;
-      const prevProbe =
-        needsPreDispatchRollback && fs.existsSync(probeConfigPath)
-          ? fs.readFileSync(probeConfigPath, "utf8")
-          : null;
+      const prevCompose = fs.existsSync(composePath)
+        ? fs.readFileSync(composePath, "utf8")
+        : null;
+      const prevProbe = fs.existsSync(probeConfigPath)
+        ? fs.readFileSync(probeConfigPath, "utf8")
+        : null;
       // Never read .env plaintext into JS memory; preserve an existing .env on disk
-      // via a 0600 sibling copy only while an admission dispatch rollback is possible.
+      // via a 0600 sibling copy while pre-launch mutations are in progress.
       let envBackupPath: string | null = null;
-      if (needsPreDispatchRollback && appDirExistedBefore && fs.existsSync(envPath)) {
+      if (appDirExistedBefore && fs.existsSync(envPath)) {
         envBackupPath = path.join(
           appDir,
           `.env.rollback-${crypto.randomUUID().slice(0, 12)}`,
@@ -1304,42 +1304,14 @@ export class AppExecutor {
         fs.copyFileSync(envPath, envBackupPath);
         fs.chmodSync(envBackupPath, 0o600);
       }
-      const prevStoredEnv =
-        needsPreDispatchRollback && existing
-          ? this.store.listAppEnvVars(slug).map((entry) => ({
-              key: entry.key,
-              value: existingEnv[entry.key] ?? "",
-              isSecret: entry.isSecret,
-            }))
-          : [];
+      const prevStoredEnv = existing
+        ? this.store.listAppEnvVars(slug).map((entry) => ({
+            key: entry.key,
+            value: existingEnv[entry.key] ?? "",
+            isSecret: entry.isSecret,
+          }))
+        : [];
       const prevEnvKeys = new Set(prevStoredEnv.map((entry) => entry.key));
-
-      writeApartmentBlueprint(this.appsRoot, blueprint);
-
-      this.store.upsertApp({
-        slug,
-        name: input.name,
-        sourceType: input.sourceType,
-        image: blueprint.imageRef,
-        gitRepoUrl: validatedGitUrl,
-        gitBranch: safeBranch,
-        dockerfilePath: safeDockerfile,
-        domain: existing?.domain ?? null,
-        folderPath: appDir,
-        internalPort: initialPort,
-        probeHttp: input.probeHttp,
-        probePath: input.probePath,
-        status: input.sourceType === "git" ? "building" : "provisioning",
-        cpuLimit: input.cpuLimit,
-        memoryLimitMb: input.memoryLimitMb,
-        companions: blueprint.companions,
-        gitCredentialId:
-          input.sourceType === "git"
-            ? (explicitCredentialId ?? existing?.gitCredentialId ?? null)
-            : null,
-        runtimeOptions,
-      });
-
       const envToStore = Object.entries(blueprint.envVars).map(
         ([key, value]) => {
           const explicitFlag = input.envSecretFlags?.[key];
@@ -1363,81 +1335,117 @@ export class AppExecutor {
           };
         },
       );
-      if (envToStore.length > 0) {
-        this.store.setAppEnvVars(slug, envToStore);
-      }
 
-      const deployment = this.store.createDeployment({
-        slug,
-        action: "deploy_app",
-        actor,
-        actorTokenId,
-        sourceType: input.sourceType,
-        gitRepoUrl: validatedGitUrl,
-        gitBranch: safeBranch,
-        domain: safeDomain,
-        phaseDetail:
-          input.sourceType === "git"
-            ? "Queued GitHub clone and container build..."
-            : "Queued Locked Apartment container launch...",
-      });
+      let deployment: DeploymentRecord | null = null;
+      let mutatedAppRow = false;
+      let mutatedEnvVars = false;
+      try {
+        writeApartmentBlueprint(this.appsRoot, blueprint);
 
-      if (admissionHoldId && this.admissionController) {
-        try {
+        this.store.upsertApp({
+          slug,
+          name: input.name,
+          sourceType: input.sourceType,
+          image: blueprint.imageRef,
+          gitRepoUrl: validatedGitUrl,
+          gitBranch: safeBranch,
+          dockerfilePath: safeDockerfile,
+          domain: existing?.domain ?? null,
+          folderPath: appDir,
+          internalPort: initialPort,
+          probeHttp: input.probeHttp,
+          probePath: input.probePath,
+          status: input.sourceType === "git" ? "building" : "provisioning",
+          cpuLimit: input.cpuLimit,
+          memoryLimitMb: input.memoryLimitMb,
+          companions: blueprint.companions,
+          gitCredentialId:
+            input.sourceType === "git"
+              ? (explicitCredentialId ?? existing?.gitCredentialId ?? null)
+              : null,
+          runtimeOptions,
+        });
+        mutatedAppRow = true;
+
+        if (envToStore.length > 0) {
+          this.store.setAppEnvVars(slug, envToStore);
+          mutatedEnvVars = true;
+        }
+
+        deployment = this.store.createDeployment({
+          slug,
+          action: "deploy_app",
+          actor,
+          actorTokenId,
+          sourceType: input.sourceType,
+          gitRepoUrl: validatedGitUrl,
+          gitBranch: safeBranch,
+          domain: safeDomain,
+          phaseDetail:
+            input.sourceType === "git"
+              ? "Queued GitHub clone and container build..."
+              : "Queued Locked Apartment container launch...",
+        });
+
+        if (admissionHoldId && this.admissionController) {
           this.admissionController.dispatchHold(admissionHoldId, deployment.id, {
             committedInRegistry: true,
             committedCpuMcpu: runtimeDelta.additionalCpuMcpu,
             committedMemoryMb: runtimeDelta.additionalMemoryMb,
           });
-          if (envBackupPath) {
-            fs.rmSync(envBackupPath, { force: true });
-            envBackupPath = null;
-          }
-        } catch (dispatchErr) {
+        }
+        if (envBackupPath) {
+          fs.rmSync(envBackupPath, { force: true });
+          envBackupPath = null;
+        }
+      } catch (setupErr) {
+        if (deployment) {
           const dispatchMessage =
-            dispatchErr instanceof Error
-              ? redactSecrets(dispatchErr.message)
-              : "Capacity admission blocked deployment dispatch.";
+            setupErr instanceof Error
+              ? redactSecrets(setupErr.message)
+              : "Deployment blocked before launch.";
           this.store.updateDeployment(deployment.id, {
             status: "failed",
             phaseDetail: "Deployment blocked before launch.",
             error: dispatchMessage,
             finishedAt: new Date().toISOString(),
           });
-          // Roll back startup files safely — NEVER delete preserved files from a pre-existing directory!
-          try {
-            if (!appDirExistedBefore) {
-              fs.rmSync(appDir, { recursive: true, force: true });
+        }
+        // Roll back startup files safely — NEVER delete preserved files from a pre-existing directory!
+        try {
+          if (!appDirExistedBefore) {
+            fs.rmSync(appDir, { recursive: true, force: true });
+          } else {
+            if (prevCompose !== null) {
+              fs.writeFileSync(composePath, prevCompose, { encoding: "utf8", mode: 0o644 });
             } else {
-              if (prevCompose !== null) {
-                fs.writeFileSync(composePath, prevCompose, { encoding: "utf8", mode: 0o644 });
-              } else {
-                fs.rmSync(composePath, { force: true });
-              }
-              if (envBackupPath && fs.existsSync(envBackupPath)) {
-                fs.renameSync(envBackupPath, envPath);
-                envBackupPath = null;
-              } else {
-                fs.rmSync(envPath, { force: true });
-              }
-              if (prevProbe !== null) {
-                fs.writeFileSync(probeConfigPath, prevProbe, { encoding: "utf8", mode: 0o644 });
-              } else {
-                fs.rmSync(probeConfigPath, { force: true });
-              }
+              fs.rmSync(composePath, { force: true });
             }
-          } catch {
-            // Best-effort file rollback
-          } finally {
-            if (envBackupPath) {
-              try {
-                fs.rmSync(envBackupPath, { force: true });
-              } catch {
-                // ignore cleanup failure
-              }
+            if (envBackupPath && fs.existsSync(envBackupPath)) {
+              fs.renameSync(envBackupPath, envPath);
               envBackupPath = null;
+            } else {
+              fs.rmSync(envPath, { force: true });
+            }
+            if (prevProbe !== null) {
+              fs.writeFileSync(probeConfigPath, prevProbe, { encoding: "utf8", mode: 0o644 });
+            } else {
+              fs.rmSync(probeConfigPath, { force: true });
             }
           }
+        } catch {
+          // Best-effort file rollback
+        } finally {
+          if (envBackupPath) {
+            try {
+              fs.rmSync(envBackupPath, { force: true });
+            } catch {
+              // ignore cleanup failure
+            }
+            envBackupPath = null;
+          }
+        }
+        if (mutatedAppRow) {
           if (!existing || options?.deleteAppOnPreDispatchFailure) {
             this.store.deleteApp(slug);
           } else {
@@ -1461,17 +1469,19 @@ export class AppExecutor {
               gitCredentialId: existing.gitCredentialId,
               runtimeOptions: existing.runtimeOptions,
             });
-            for (const item of envToStore) {
-              if (!prevEnvKeys.has(item.key)) {
-                this.store.deleteAppEnvVar(slug, item.key);
+            if (mutatedEnvVars) {
+              for (const item of envToStore) {
+                if (!prevEnvKeys.has(item.key)) {
+                  this.store.deleteAppEnvVar(slug, item.key);
+                }
+              }
+              if (prevStoredEnv.length > 0) {
+                this.store.setAppEnvVars(slug, prevStoredEnv);
               }
             }
-            if (prevStoredEnv.length > 0) {
-              this.store.setAppEnvVars(slug, prevStoredEnv);
-            }
           }
-          throw dispatchErr;
         }
+        throw setupErr;
       }
 
       const previousMode: "clear" | "preserve" | "save" = !existing
@@ -3262,6 +3272,7 @@ export class AppExecutor {
       await this.bridge.removeWorkload(slug, { removeFiles });
       this.store.deleteApp(slug);
       this.pendingWebhookRebuilds.delete(slug);
+      this.clearWebhookRetryState(slug);
       this.store.recordAudit({
         actor,
         actorTokenId: actorTokenId ?? null,

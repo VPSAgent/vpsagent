@@ -5127,12 +5127,13 @@ class RuntimeService:
             return self._has_buildx_cache
 
     def _build_resource_limits_supported(self) -> bool:
-        """Return True only when the active Docker build path enforces --memory/--cpu-quota.
+        """Return True when classic Docker builder (DOCKER_BUILDKIT=0) supports --memory/--cpu-quota.
 
         Buildx (DOCKER_BUILDKIT=1) accepts legacy --memory/--cpu-quota flags on the
         default docker driver for CLI compatibility but ignores them during builds.
-        Classic Docker builder (DOCKER_BUILDKIT=0, when Buildx is absent) enforces
-        those cgroup limits on build containers.
+        When bounded resource limits are requested for a Git build, we invoke Docker
+        with DOCKER_BUILDKIT=0 so the daemon's classic builder actually enforces the
+        cgroup memory and CPU quota limits even on standard Buildx installations.
         """
         with self._buildx_lock:
             cached = self._build_resource_limits_cache
@@ -5140,27 +5141,28 @@ class RuntimeService:
             return cached
 
         supported = False
-        if not self._host_has_buildx():
-            try:
-                proc = subprocess.run(
-                    [self.docker_bin, "build", "--help"],
-                    shell=False,
-                    env=_sanitized_subprocess_env(),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=10,
-                    check=False,
-                )
-                help_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-                supported = (
-                    proc.returncode == 0
-                    and "--memory" in help_out
-                    and "--cpu-quota" in help_out
-                )
-            except (OSError, subprocess.SubprocessError):
-                supported = False
+        try:
+            env = _sanitized_subprocess_env()
+            env["DOCKER_BUILDKIT"] = "0"
+            proc = subprocess.run(
+                [self.docker_bin, "build", "--help"],
+                shell=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+            help_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            supported = (
+                proc.returncode == 0
+                and "--memory" in help_out
+                and "--cpu-quota" in help_out
+            )
+        except (OSError, subprocess.SubprocessError):
+            supported = False
 
         with self._buildx_lock:
             if self._build_resource_limits_cache is None:
@@ -5174,6 +5176,7 @@ class RuntimeService:
         timeout: float = 120,
         check: bool = True,
         cwd: str | None = None,
+        force_classic_builder: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         is_build_cmd = bool(
             args
@@ -5185,11 +5188,15 @@ class RuntimeService:
                 )
             )
         )
-        extra_env = (
-            {"DOCKER_BUILDKIT": "1", "COMPOSE_DOCKER_CLI_BUILD": "1"}
-            if is_build_cmd and self._host_has_buildx()
-            else None
-        )
+        if is_build_cmd and force_classic_builder:
+            extra_env: dict[str, str] | None = {
+                "DOCKER_BUILDKIT": "0",
+                "COMPOSE_DOCKER_CLI_BUILD": "0",
+            }
+        elif is_build_cmd and self._host_has_buildx():
+            extra_env = {"DOCKER_BUILDKIT": "1", "COMPOSE_DOCKER_CLI_BUILD": "1"}
+        else:
+            extra_env = None
         return self._run_cmd(
             [self.docker_bin, *args],
             label="Docker",
@@ -6027,7 +6034,11 @@ class RuntimeService:
                     "--label",
                     f"vpsagent.slug={slug}",
                 ]
-                if self._build_resource_limits_supported():
+                use_bounded_classic_builder = (
+                    (build_memory_mb is not None or build_cpu_quota_us is not None)
+                    and self._build_resource_limits_supported()
+                )
+                if use_bounded_classic_builder:
                     if build_memory_mb is not None:
                         docker_build_cmd.extend(["--memory", f"{build_memory_mb}m"])
                     if build_cpu_quota_us is not None:
@@ -6058,6 +6069,7 @@ class RuntimeService:
                     docker_build_cmd,
                     timeout=remaining_s,
                     check=False,
+                    force_classic_builder=use_bounded_classic_builder,
                 )
                 combined = "\n".join(
                     p for p in (build_proc.stdout, build_proc.stderr) if p

@@ -1933,43 +1933,45 @@ export class FleetService {
           memberServerId: string;
         }
       | undefined;
-    const updatedLink = await this.withMemberExchangeLock(async () => {
-      const recovered = await this.recoverPendingMemberExchangeLocked();
-      recoveredPoll = recovered.recoveredPollProposal;
-      const { link, memberKey } = this.requireActiveMemberLinkAndKey();
-      const body = overridePayload
-        ? FleetMemberReportPayloadSchema.parse(overridePayload)
-        : this.buildOutboundReportPayload();
-      const nextSeq = link.lastSeq + 1;
-      const pending: FleetPendingMemberExchange = {
-        path: "/api/fleet/ingress/report",
-        operation: "report",
-        seq: nextSeq,
-        pairingGeneration: link.pairingGeneration,
-        hubServerId: link.hubServerId,
-        bootNonce: this.instanceBootNonce,
-        prevAckHash: sha256Base64Url(link.nextAckToken!),
-        bodyDigest: sha256Base64Url(canonicalJson(body)),
-        body,
-        createdAtMs: this.nowFn(),
-      };
-      const result = await this.transmitMemberExchangeOnceLocked({
-        link,
-        memberKey,
-        pending,
-        body,
-        errorCodeOnNon200: "report_delivery_failed",
+    try {
+      return await this.withMemberExchangeLock(async () => {
+        const recovered = await this.recoverPendingMemberExchangeLocked();
+        recoveredPoll = recovered.recoveredPollProposal;
+        const { link, memberKey } = this.requireActiveMemberLinkAndKey();
+        const body = overridePayload
+          ? FleetMemberReportPayloadSchema.parse(overridePayload)
+          : this.buildOutboundReportPayload();
+        const nextSeq = link.lastSeq + 1;
+        const pending: FleetPendingMemberExchange = {
+          path: "/api/fleet/ingress/report",
+          operation: "report",
+          seq: nextSeq,
+          pairingGeneration: link.pairingGeneration,
+          hubServerId: link.hubServerId,
+          bootNonce: this.instanceBootNonce,
+          prevAckHash: sha256Base64Url(link.nextAckToken!),
+          bodyDigest: sha256Base64Url(canonicalJson(body)),
+          body,
+          createdAtMs: this.nowFn(),
+        };
+        const result = await this.transmitMemberExchangeOnceLocked({
+          link,
+          memberKey,
+          pending,
+          body,
+          errorCodeOnNon200: "report_delivery_failed",
+        });
+        return result.updatedLink;
       });
-      return result.updatedLink;
-    });
-    if (recoveredPoll) {
-      await this.ingestProposalOnMember(
-        recoveredPoll.proposal,
-        recoveredPoll.link,
-        recoveredPoll.memberServerId,
-      ).catch(() => {});
+    } finally {
+      if (recoveredPoll) {
+        await this.ingestProposalOnMember(
+          recoveredPoll.proposal,
+          recoveredPoll.link,
+          recoveredPoll.memberServerId,
+        ).catch(() => {});
+      }
     }
-    return updatedLink;
   }
 
   /**
@@ -1988,81 +1990,83 @@ export class FleetService {
           memberServerId: string;
         }
       | undefined;
-    const rotated = await this.withMemberExchangeLock(async () => {
-      const recovered = await this.recoverPendingMemberExchangeLocked({
-        matchRotateKey: true,
-      });
-      recoveredPoll = recovered.recoveredPollProposal;
-      if (recovered.recoveredMatchingResponse) {
-        const body = recovered.recoveredMatchingResponse.pendingBody as {
-          newPublicKey: string;
-        };
-        return {
-          link: recovered.recoveredMatchingResponse.updatedLink,
-          newPublicKeyB64: body.newPublicKey,
-        };
-      }
+    try {
+      return await this.withMemberExchangeLock(async () => {
+        const recovered = await this.recoverPendingMemberExchangeLocked({
+          matchRotateKey: true,
+        });
+        recoveredPoll = recovered.recoveredPollProposal;
+        if (recovered.recoveredMatchingResponse) {
+          const body = recovered.recoveredMatchingResponse.pendingBody as {
+            newPublicKey: string;
+          };
+          return {
+            link: recovered.recoveredMatchingResponse.updatedLink,
+            newPublicKeyB64: body.newPublicKey,
+          };
+        }
 
-      const { link, memberKey } = this.requireActiveMemberLinkAndKey();
-      const nextPair = generateFleetKeypair();
-      const nextSeq = link.lastSeq + 1;
+        const { link, memberKey } = this.requireActiveMemberLinkAndKey();
+        const nextPair = generateFleetKeypair();
+        const nextSeq = link.lastSeq + 1;
 
-      // Stage the candidate keypair BEFORE sending so a lost reply can still promote it.
-      const ring = this.keyStore.read();
-      this.keyStore.write({
-        ...ring,
-        pendingMember: {
-          serverId: memberKey.serverId,
-          publicKeyB64: nextPair.publicKeyB64,
-          privateKeyB64: nextPair.privateKeyB64,
-        },
-      });
+        // Stage the candidate keypair BEFORE sending so a lost reply can still promote it.
+        const ring = this.keyStore.read();
+        this.keyStore.write({
+          ...ring,
+          pendingMember: {
+            serverId: memberKey.serverId,
+            publicKeyB64: nextPair.publicKeyB64,
+            privateKeyB64: nextPair.privateKeyB64,
+          },
+        });
 
-      const newKeyProofSignature = signKeyRotationProof(
-        {
-          hubServerId: link.hubServerId,
-          memberServerId: memberKey.serverId,
-          pairingGeneration: link.pairingGeneration,
-          seq: nextSeq,
-          oldPublicKey: memberKey.publicKeyB64,
+        const newKeyProofSignature = signKeyRotationProof(
+          {
+            hubServerId: link.hubServerId,
+            memberServerId: memberKey.serverId,
+            pairingGeneration: link.pairingGeneration,
+            seq: nextSeq,
+            oldPublicKey: memberKey.publicKeyB64,
+            newPublicKey: nextPair.publicKeyB64,
+          },
+          nextPair.privateKeyB64,
+        );
+        const body = {
           newPublicKey: nextPair.publicKeyB64,
-        },
-        nextPair.privateKeyB64,
-      );
-      const body = {
-        newPublicKey: nextPair.publicKeyB64,
-        newKeyProofSignature,
-      };
-      const pending: FleetPendingMemberExchange = {
-        path: "/api/fleet/ingress/rotate-key",
-        operation: "rotate_key",
-        seq: nextSeq,
-        pairingGeneration: link.pairingGeneration,
-        hubServerId: link.hubServerId,
-        bootNonce: this.instanceBootNonce,
-        prevAckHash: sha256Base64Url(link.nextAckToken!),
-        bodyDigest: sha256Base64Url(canonicalJson(body)),
-        body,
-        createdAtMs: this.nowFn(),
-      };
+          newKeyProofSignature,
+        };
+        const pending: FleetPendingMemberExchange = {
+          path: "/api/fleet/ingress/rotate-key",
+          operation: "rotate_key",
+          seq: nextSeq,
+          pairingGeneration: link.pairingGeneration,
+          hubServerId: link.hubServerId,
+          bootNonce: this.instanceBootNonce,
+          prevAckHash: sha256Base64Url(link.nextAckToken!),
+          bodyDigest: sha256Base64Url(canonicalJson(body)),
+          body,
+          createdAtMs: this.nowFn(),
+        };
 
-      const { updatedLink } = await this.transmitMemberExchangeOnceLocked({
-        link,
-        memberKey,
-        pending,
-        body,
-        errorCodeOnNon200: "key_rotation_failed",
+        const { updatedLink } = await this.transmitMemberExchangeOnceLocked({
+          link,
+          memberKey,
+          pending,
+          body,
+          errorCodeOnNon200: "key_rotation_failed",
+        });
+        return { link: updatedLink, newPublicKeyB64: nextPair.publicKeyB64 };
       });
-      return { link: updatedLink, newPublicKeyB64: nextPair.publicKeyB64 };
-    });
-    if (recoveredPoll) {
-      await this.ingestProposalOnMember(
-        recoveredPoll.proposal,
-        recoveredPoll.link,
-        recoveredPoll.memberServerId,
-      ).catch(() => {});
+    } finally {
+      if (recoveredPoll) {
+        await this.ingestProposalOnMember(
+          recoveredPoll.proposal,
+          recoveredPoll.link,
+          recoveredPoll.memberServerId,
+        ).catch(() => {});
+      }
     }
-    return rotated;
   }
 
   /**
@@ -3753,7 +3757,8 @@ export class FleetService {
           memberServerId: string;
         }
       | undefined;
-    const exchangeResult = await this.withMemberExchangeLock(async () => {
+    try {
+      return await this.withMemberExchangeLock(async () => {
       const recovered = await this.recoverPendingMemberExchangeLocked({
         ...(options?.matchConfirmOperationId
           ? { matchConfirmOperationId: options.matchConfirmOperationId }
@@ -3806,14 +3811,15 @@ export class FleetService {
       });
       return { responseBody: signedRes.body, link: updatedLink };
     });
-    if (recoveredPoll) {
-      await this.ingestProposalOnMember(
-        recoveredPoll.proposal,
-        recoveredPoll.link,
-        recoveredPoll.memberServerId,
-      ).catch(() => {});
+    } finally {
+      if (recoveredPoll) {
+        await this.ingestProposalOnMember(
+          recoveredPoll.proposal,
+          recoveredPoll.link,
+          recoveredPoll.memberServerId,
+        ).catch(() => {});
+      }
     }
-    return exchangeResult;
   }
 
   private async tryReportMemberProposalStatusToHub(params: {

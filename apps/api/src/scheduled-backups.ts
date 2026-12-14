@@ -356,6 +356,23 @@ export class BackupScheduler {
     const failedSlugs: string[] = [];
 
     try {
+      const persistedDeferred = this.store.getSetting<{
+        dateUtc?: unknown;
+        slugs?: unknown;
+      }>("scheduled_backup_deferred_slugs");
+      if (
+        !this.deferredSlugsForDay &&
+        persistedDeferred &&
+        persistedDeferred.dateUtc === todayUtc &&
+        Array.isArray(persistedDeferred.slugs)
+      ) {
+        this.deferredSlugsForDay = {
+          dateUtc: todayUtc,
+          slugs: new Set(
+            persistedDeferred.slugs.filter((s): s is string => typeof s === "string"),
+          ),
+        };
+      }
       const retryOnlySlugs =
         trigger === "scheduled" &&
         this.deferredSlugsForDay?.dateUtc === todayUtc &&
@@ -420,9 +437,14 @@ export class BackupScheduler {
       if (shouldDeferScheduledDay) {
         this.deferredRetryAtMs = this.nowFn().getTime() + 15 * 60_000;
         this.deferredSlugsForDay = { dateUtc: todayUtc, slugs: deferredSlugs };
+        this.store.setSetting("scheduled_backup_deferred_slugs", {
+          dateUtc: todayUtc,
+          slugs: Array.from(deferredSlugs),
+        });
       } else if (trigger === "scheduled") {
         this.deferredRetryAtMs = null;
         this.deferredSlugsForDay = null;
+        this.store.setSetting("scheduled_backup_deferred_slugs", null);
       }
 
       this.store.recordBackupRunStatus({

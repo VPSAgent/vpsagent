@@ -201,6 +201,7 @@ export class AdmissionController {
   private readonly processId: string;
   private readonly nowFn: () => number;
   private readonly holdTtlMs: number;
+  private startedTelemetryForAdmission = false;
 
   constructor(options: AdmissionControllerOptions) {
     this.store = options.store;
@@ -248,8 +249,23 @@ export class AdmissionController {
       // Keep the lightweight capacity sampler running whenever enforcement is enabled,
       // even if background telemetry polling was disabled via VPSAGENT_TELEMETRY_POLL_MS=0.
       this.telemetryCollector.start();
+      this.startedTelemetryForAdmission = true;
+    } else if (!enabled && this.startedTelemetryForAdmission) {
+      this.telemetryCollector?.stop();
+      this.startedTelemetryForAdmission = false;
     }
     return result;
+  }
+
+  ensureTelemetryRunningForEnforcement(): void {
+    if (
+      this.isEnforced() &&
+      this.telemetryCollector &&
+      !this.telemetryCollector.isRunning()
+    ) {
+      this.telemetryCollector.start();
+      this.startedTelemetryForAdmission = true;
+    }
   }
 
   markHoldUncertain(holdId: string | null | undefined, detail: string): void {
