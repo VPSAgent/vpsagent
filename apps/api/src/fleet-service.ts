@@ -247,14 +247,27 @@ export const pinnedHttpsFleetTransport: FleetHttpTransport = {
 class SlidingWindowRateLimiter {
   private readonly hits = new Map<string, number[]>();
 
-  check(key: string, maxHits: number, windowMs: number, nowMs: number): boolean {
+  isExceeded(
+    key: string,
+    maxHits: number,
+    windowMs: number,
+    nowMs: number,
+  ): boolean {
     const cutoff = nowMs - windowMs;
     const prev = this.hits.get(key);
     const active = prev ? prev.filter((t) => t > cutoff) : [];
-    if (active.length >= maxHits) {
+    if (active.length > 0) {
       this.hits.set(key, active);
-      return false;
+    } else if (prev) {
+      this.hits.delete(key);
     }
+    return active.length >= maxHits;
+  }
+
+  record(key: string, windowMs: number, nowMs: number): void {
+    const cutoff = nowMs - windowMs;
+    const prev = this.hits.get(key);
+    const active = prev ? prev.filter((t) => t > cutoff) : [];
     active.push(nowMs);
     this.hits.set(key, active);
     if (this.hits.size > 2000) {
@@ -262,6 +275,13 @@ class SlidingWindowRateLimiter {
         if (list.every((t) => t <= cutoff)) this.hits.delete(k);
       }
     }
+  }
+
+  check(key: string, maxHits: number, windowMs: number, nowMs: number): boolean {
+    if (this.isExceeded(key, maxHits, windowMs, nowMs)) {
+      return false;
+    }
+    this.record(key, windowMs, nowMs);
     return true;
   }
 }
@@ -783,16 +803,24 @@ export class FleetService {
    * Fast-path checks (4 KiB cap, rate limits, member lookup, status, generation, timestamps)
    * run BEFORE Ed25519 verification to protect hub CPU.
    */
-  handleMemberReportRaw(rawBodyText: string): {
+  handleMemberReportRaw(
+    rawBodyText: string,
+    sourceKey = "local",
+  ): {
     status: number;
     responseJson: string;
     member: FleetMemberRecord;
   } {
     const nowMs = this.nowFn();
     const nowIso = new Date(nowMs).toISOString();
+    const unauthKey = `unauth:report:${sourceKey}`;
+    const recordUnauthReject = () => {
+      this.rateLimiter.record(unauthKey, 60_000, nowMs);
+    };
 
     // 1. Pre-auth 4 KiB cap BEFORE JSON parsing
     if (Buffer.byteLength(rawBodyText, "utf8") > FLEET_MAX_REPORT_BYTES) {
+      recordUnauthReject();
       throw new FleetServiceError(
         413,
         "payload_too_large",
@@ -800,13 +828,14 @@ export class FleetService {
       );
     }
 
-    // 2. Global rate limit before parsing/crypto
-    if (!this.rateLimiter.check("global:report", this.globalRatePerMin, 60_000, nowMs)) {
+    // 2. Per-source unauthenticated failure throttle (isolated from legitimate
+    // authenticated members so unauthenticated floods cannot block fleet check-ins)
+    if (this.rateLimiter.isExceeded(unauthKey, 60, 60_000, nowMs)) {
       throw new FleetServiceError(
-        503,
-        "hub_busy",
-        "Hub report intake is temporarily busy; retry with backoff.",
-        15,
+        429,
+        "rate_limited",
+        "Too many invalid fleet report requests from this source.",
+        30,
       );
     }
 
@@ -816,11 +845,13 @@ export class FleetService {
     try {
       parsedJson = JSON.parse(rawBodyText);
     } catch {
+      recordUnauthReject();
       throw new FleetServiceError(400, "invalid_json", "Invalid JSON payload.");
     }
 
     const msgCheck = FleetSignedMessageSchema.safeParse(parsedJson);
     if (!msgCheck.success) {
+      recordUnauthReject();
       throw new FleetServiceError(400, "invalid_envelope", "Invalid signed message format.");
     }
     const { envelope, signature, body } = msgCheck.data;
@@ -831,11 +862,53 @@ export class FleetService {
       envelope.operation !== "report" ||
       envelope.hubServerId !== hub.serverId
     ) {
+      recordUnauthReject();
       throw new FleetServiceError(400, "invalid_envelope", "Envelope target or operation mismatch.");
     }
+
+    const member = this.store.fleet.getMember(envelope.memberServerId);
+    if (!member) {
+      recordUnauthReject();
+      throw new FleetServiceError(403, "unknown_member", "Unrecognized fleet member.");
+    }
+    if (member.status === "revoked") {
+      recordUnauthReject();
+      throw new FleetServiceError(403, "link_revoked", "Fleet link has been revoked.");
+    }
+    if (member.status === "quarantined") {
+      recordUnauthReject();
+      throw new FleetServiceError(
+        409,
+        "member_quarantined",
+        "Fleet link is quarantined pending owner verification and re-pairing.",
+      );
+    }
+    if (envelope.pairingGeneration !== member.pairingGeneration) {
+      recordUnauthReject();
+      throw new FleetServiceError(
+        403,
+        "generation_mismatch",
+        "Stale pairing generation; re-pairing required.",
+      );
+    }
+
+    this.assertFreshEnvelopeTimestamps(envelope, nowMs);
+
+    // 4. Verify body digest & Ed25519 signature BEFORE charging shared or per-member quotas
+    const computedDigest = sha256Base64Url(canonicalJson(body));
+    if (computedDigest !== envelope.bodyDigest) {
+      recordUnauthReject();
+      throw new FleetServiceError(400, "digest_mismatch", "Report body digest mismatch.");
+    }
+    if (!this.verifyMemberSignatureWithGrace(envelope, signature, member, nowMs)) {
+      recordUnauthReject();
+      throw new FleetServiceError(401, "invalid_signature", "Invalid Ed25519 signature.");
+    }
+
+    // 5. Authenticated per-member and global quotas (charged ONLY for cryptographically verified members)
     if (
       !this.rateLimiter.check(
-        `member:${envelope.memberServerId}`,
+        `member:${member.serverId}`,
         this.perMemberRatePerMin,
         60_000,
         nowMs,
@@ -848,38 +921,13 @@ export class FleetService {
         30,
       );
     }
-
-    const member = this.store.fleet.getMember(envelope.memberServerId);
-    if (!member) {
-      throw new FleetServiceError(403, "unknown_member", "Unrecognized fleet member.");
-    }
-    if (member.status === "revoked") {
-      throw new FleetServiceError(403, "link_revoked", "Fleet link has been revoked.");
-    }
-    if (member.status === "quarantined") {
+    if (!this.rateLimiter.check("global:report", this.globalRatePerMin, 60_000, nowMs)) {
       throw new FleetServiceError(
-        409,
-        "member_quarantined",
-        "Fleet link is quarantined pending owner verification and re-pairing.",
+        503,
+        "hub_busy",
+        "Hub report intake is temporarily busy; retry with backoff.",
+        15,
       );
-    }
-    if (envelope.pairingGeneration !== member.pairingGeneration) {
-      throw new FleetServiceError(
-        403,
-        "generation_mismatch",
-        "Stale pairing generation; re-pairing required.",
-      );
-    }
-
-    this.assertFreshEnvelopeTimestamps(envelope, nowMs);
-
-    // 4. Verify body digest & Ed25519 signature
-    const computedDigest = sha256Base64Url(canonicalJson(body));
-    if (computedDigest !== envelope.bodyDigest) {
-      throw new FleetServiceError(400, "digest_mismatch", "Report body digest mismatch.");
-    }
-    if (!this.verifyMemberSignatureWithGrace(envelope, signature, member, nowMs)) {
-      throw new FleetServiceError(401, "invalid_signature", "Invalid Ed25519 signature.");
     }
 
     // 5. Strict closed-enum payload validation (rejects ANY free text or extra keys)

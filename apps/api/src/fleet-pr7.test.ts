@@ -1034,6 +1034,30 @@ describe("PR 7: Member-opt-in, locally approved restart proposals and correlated
       expect(afterCrash?.status).toBe("unknown");
       expect(afterCrash?.claimedForExecution).toBe(true);
       expect(afterCrash?.statusSyncedToHub).toBe(false);
+      // Sync reconciled `unknown` status back to hub, freeing the per-app queue slot
+      await fx.memberFleet.reconcileMemberProposalStatuses();
+      expect(fx.hubFleet.getHubProposalForOwner(pCrash.operationId)?.status).toBe(
+        "unknown",
+      );
+
+      // 5. Concurrent check-in report + owner approval serialize cleanly with zero quarantine
+      const pConcurrent = fx.hubFleet.createRestartProposal({
+        serverId: fx.memberServerId,
+        slug: "shop",
+        initiatorKind: "owner",
+        initiatorLabel: "Hub owner",
+      });
+      await fx.memberFleet.pollNextProposalFromHub();
+      const [reportRes, approveRes] = await Promise.all([
+        fx.memberFleet.sendMemberReportNow(),
+        fx.memberFleet.approveMemberProposal(
+          pConcurrent.operationId,
+          fx.memberExecutor,
+        ),
+      ]);
+      expect(reportRes.status).toBe("active");
+      expect(approveRes.status).toBe("succeeded");
+      expect(fx.hubStore.fleet.getMember(fx.memberServerId)?.status).toBe("active");
     } finally {
       fx.cleanup();
     }

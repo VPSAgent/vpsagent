@@ -2475,7 +2475,12 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   app.post("/api/fleet/ingress/report", async (c) => {
     try {
       const rawText = await c.req.text();
-      const { status, responseJson } = fleetService.handleMemberReportRaw(rawText);
+      const sourceKey =
+        c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || "local";
+      const { status, responseJson } = fleetService.handleMemberReportRaw(
+        rawText,
+        sourceKey,
+      );
       return c.body(responseJson, status as ContentfulStatusCode, {
         "Content-Type": "application/json",
       });
@@ -2810,7 +2815,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       const stepUp = await requireStepUpOwnerAuth(c, body);
       if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
       const link = await fleetService.confirmPairingOnMember();
-      if (link.status === "active" && !options.fleetTransport) {
+      if (link.status === "active") {
         fleetService.startMemberReporter();
       }
       return c.json({ status: link.status, pairingGeneration: link.pairingGeneration });

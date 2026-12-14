@@ -863,6 +863,45 @@ describe("PR 3: Fleet identity, pairing, signed closed-enum reports, backup scru
       expect(postRotateReport.status).toBe("active");
       expect(postRotateReport.pairingGeneration).toBe(2);
       expect(hub.store.fleet.getMember(memberRecord.serverId)?.status).toBe("active");
+
+      // 4. Unauthenticated flood (including forged envelopes targeting the real memberServerId)
+      // must NEVER exhaust the authenticated global or per-member quotas for legitimate check-ins!
+      for (let i = 0; i < 80; i += 1) {
+        const res = await hub.app.request("https://hub.example.com/api/fleet/ingress/report", {
+          method: "POST",
+          headers: {
+            host: "hub.example.com",
+            "x-forwarded-proto": "https",
+            "x-forwarded-for": `198.51.100.${(i % 20) + 1}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            envelope: {
+              v: 1,
+              hubServerId: hub.keyStore.read().hub!.serverId,
+              memberServerId: memberRecord.serverId,
+              pairingGeneration: 2,
+              direction: "member_to_hub",
+              operation: "report",
+              seq: 999,
+              instanceBootNonce: "attacker-boot",
+              prevAckHash: "fake",
+              issuedAtMs: clockMs,
+              expiresAtMs: clockMs + 30_000,
+              bodyDigest: "fake",
+            },
+            signature: "invalid",
+            body: {},
+          }),
+        });
+        expect([400, 401, 429]).toContain(res.status);
+      }
+      clockMs += 30_000;
+      const legitAfterFlood = await memberSvc.sendMemberReportNow(
+        makeValidReport(clockMs),
+      );
+      expect(legitAfterFlood.status).toBe("active");
+      expect(hub.store.fleet.getMember(memberRecord.serverId)?.status).toBe("active");
     } finally {
       hub.store.close();
       member.store.close();
