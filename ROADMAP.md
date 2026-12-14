@@ -53,3 +53,13 @@ A clean, simple website with zero clutter — just 4 tabs:
 Finally, we made it effortless to install on any fresh $5 Ubuntu server and tested the whole thing:
 - [x] **One-command installer:** One copy-paste command installs everything and turns on automatic `https://` security for your dashboard and every app.
 - [x] **Real-world test run:** Launch a real app and a GitHub app with secret settings and a database using an AI pass, approve it in the dashboard, check the live website, and confirm every test passes.
+
+---
+
+## Proposed: Manage Several VPSs
+
+See which servers are healthy and where a new app fits, without giving one
+server control over the others. Start with a read-only overview and keep
+approvals, app data and recovery on each VPS.
+
+[Multi-VPS design and rollout plan](docs/07-multi-vps-design.md)
