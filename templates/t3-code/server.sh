@@ -72,5 +72,12 @@ if ! is_ready "$active" ||
   fi
 fi
 
+# T3's installer leaves a `t3` command in the home folder that is tied to one version and comes
+# first on PATH. Drop it so the image's `t3` command, which follows the active version, is used.
+home_cli="$HOME/.local/bin/t3"
+if [ -f "$home_cli" ] && head -c 4096 "$home_cli" | grep -qaF "$VERSIONS_DIR/"; then
+  rm -f "$home_cli"
+fi
+
 echo "[vpsagent] Starting T3 Code $active with in-app updates."
 exec "$VERSIONS_DIR/$active/t3" __service-launcher

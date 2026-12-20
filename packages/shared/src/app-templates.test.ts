@@ -250,6 +250,8 @@ describe("t3-code template definition", () => {
       path.join(TEMPLATE_DIR, "Dockerfile.dockerignore"),
       "utf8",
     );
+    // A version-pinned `t3` in the kept home folder would shadow the one that follows updates.
+    expect(server).toContain('home_cli="$HOME/.local/bin/t3"');
     // The first start must not depend on a download, or it misses the readiness check.
     expect(dockerfile).toContain("T3CODE_HOME=/opt/t3-code t3 --version");
     expect(server).toContain('IMAGE_VERSIONS_DIR="/opt/t3-code/runtime/versions"');
