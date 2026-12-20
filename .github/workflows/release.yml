@@ -22,6 +22,7 @@ jobs:
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       commit: ${{ steps.resolve.outputs.commit }}
+      tag_existed: ${{ steps.resolve.outputs.tag_existed }}
       prerelease: ${{ steps.resolve.outputs.prerelease }}
     steps:
       - name: Checkout repository
@@ -58,8 +59,10 @@ jobs:
           git fetch --force --tags origin
           if git rev-parse -q --verify "refs/tags/${TAG}^{commit}" >/dev/null 2>&1; then
             ARCHIVE_COMMIT="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+            TAG_EXISTED="true"
           else
             ARCHIVE_COMMIT="$(git rev-parse HEAD)"
+            TAG_EXISTED="false"
           fi
 
           IS_PRERELEASE="false"
@@ -69,6 +72,7 @@ jobs:
           {
             echo "tag=${TAG}"
             echo "commit=${ARCHIVE_COMMIT}"
+            echo "tag_existed=${TAG_EXISTED}"
             echo "prerelease=${IS_PRERELEASE}"
           } >> "$GITHUB_OUTPUT"
 
@@ -114,29 +118,48 @@ jobs:
             echo "CHECKSUMS=dist-release/SHA256SUMS"
           } >> "$GITHUB_ENV"
 
-      # The checks take minutes. If the tag was moved meanwhile, GitHub's own source
-      # download would no longer match the tested archive, so refuse to publish.
-      - name: Confirm the tag still points at the tested commit
+      # The checks take minutes. GitHub builds its own "Source code" download from the
+      # tag, so the tag must point at the tested commit before anything is published.
+      # A new tag is created here at the tested commit (never overwriting one), and an
+      # existing tag must still exist and still point at the tested commit.
+      - name: Pin the tag to the tested commit
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.resolve.outputs.tag }}
+          TAG_EXISTED: ${{ needs.resolve.outputs.tag_existed }}
           TESTED_COMMIT: ${{ needs.resolve.outputs.commit }}
         run: |
           set -euo pipefail
-          remote="$(git ls-remote --tags origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}")"
-          tag_object="$(awk -v ref="refs/tags/${TAG}" '$2 == ref { print $1 }' <<<"${remote}")"
-          if [[ -z "${tag_object}" ]]; then
-            echo "Tag ${TAG} does not exist yet; it will be created at ${TESTED_COMMIT}."
-            exit 0
+          tag_commit() {
+            local remote tag_object peeled
+            remote="$(git ls-remote --tags origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}")"
+            tag_object="$(awk -v ref="refs/tags/${TAG}" '$2 == ref { print $1 }' <<<"${remote}")"
+            # Annotated tags list their commit on a separate "^{}" line; lightweight tags
+            # point straight at the commit.
+            peeled="$(awk -v ref="refs/tags/${TAG}^{}" '$2 == ref { print $1 }' <<<"${remote}")"
+            echo "${peeled:-${tag_object}}"
+          }
+
+          if [[ "${TAG_EXISTED}" != "true" ]]; then
+            # Creating a ref fails if it already exists, so this never moves a tag.
+            if gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+                -f ref="refs/tags/${TAG}" -f sha="${TESTED_COMMIT}" >/dev/null; then
+              echo "Created tag ${TAG} at the tested commit ${TESTED_COMMIT}."
+            else
+              echo "Could not create tag ${TAG}; checking whether it already points at the tested commit."
+            fi
           fi
-          # Annotated tags list their commit on a separate "^{}" line; lightweight tags
-          # point straight at the commit.
-          current="$(awk -v ref="refs/tags/${TAG}^{}" '$2 == ref { print $1 }' <<<"${remote}")"
-          current="${current:-${tag_object}}"
-          if [[ "${current}" != "${TESTED_COMMIT}" ]]; then
-            echo "Error: tag ${TAG} now points at ${current}, but the checks ran on ${TESTED_COMMIT}. Nothing was published." >&2
+
+          current="$(tag_commit)"
+          if [[ -z "${current}" ]]; then
+            echo "Error: tag ${TAG} does not exist (it may have been deleted during the checks). Nothing was published." >&2
             exit 1
           fi
-          echo "Tag ${TAG} still points at the tested commit ${TESTED_COMMIT}."
+          if [[ "${current}" != "${TESTED_COMMIT}" ]]; then
+            echo "Error: tag ${TAG} points at ${current}, but the checks ran on ${TESTED_COMMIT}. Nothing was published." >&2
+            exit 1
+          fi
+          echo "Tag ${TAG} points at the tested commit ${TESTED_COMMIT}."
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
