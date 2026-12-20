@@ -32,6 +32,19 @@ export interface S3TransportOptions {
   timeoutMs?: number | undefined;
 }
 
+export class BackupIntegrityError extends Error {}
+
+/** Only the origin and base path participate in path-style S3 requests. */
+export function parseS3Endpoint(endpoint: string) {
+  let url: URL;
+  try {
+    url = new URL(endpoint.trim().replace(/\/+$/, ""));
+  } catch {
+    throw new Error("Invalid backup storage endpoint URL.");
+  }
+  return { url, basePath: url.pathname.replace(/\/+$/, "") };
+}
+
 /**
  * Single-pass AES-256-GCM envelope format (`VPB2`):
  *   [4B magic "VPB2"][12B random IV][ciphertext...][16B GCM auth tag]
@@ -215,7 +228,7 @@ async function decryptStream(
     transform(chunk: Buffer, _enc, cb) {
       totalIn += chunk.length;
       if (totalIn > maxBytes) {
-        cb(new Error("Backup object exceeds the 110 MB safety cap."));
+        cb(new BackupIntegrityError("Backup object exceeds the 110 MB safety cap."));
         return;
       }
       let data: Buffer = chunk;
@@ -227,7 +240,7 @@ async function decryptStream(
           return;
         }
         if (!headerBuf.subarray(0, ENVELOPE_MAGIC.length).equals(ENVELOPE_MAGIC)) {
-          cb(new Error("Encrypted backup format is invalid or corrupted."));
+          cb(new BackupIntegrityError("Encrypted backup format is invalid or corrupted."));
           return;
         }
         const iv = headerBuf.subarray(ENVELOPE_MAGIC.length, HEADER_BYTES);
@@ -256,7 +269,7 @@ async function decryptStream(
     },
     flush(cb) {
       if (!decipher || tailBuf.length !== AUTH_TAG_BYTES) {
-        cb(new Error("Encrypted backup format is invalid or corrupted."));
+        cb(new BackupIntegrityError("Encrypted backup format is invalid or corrupted."));
         return;
       }
       try {
@@ -270,7 +283,7 @@ async function decryptStream(
         cb();
       } catch {
         cb(
-          new Error(
+          new BackupIntegrityError(
             "Could not decrypt backup. The encryption key may have changed or the file was tampered with.",
           ),
         );
@@ -385,7 +398,7 @@ export function signAwsV4Request(params: {
 export class S3CompatibleClient {
   private readonly lookupFn?: HostLookupFn | undefined;
   private readonly allowPrivateNetworkForTest: boolean;
-  private readonly timeoutMs: number;
+  readonly timeoutMs: number;
 
   constructor(options?: S3TransportOptions) {
     this.lookupFn = options?.lookupFn;
@@ -402,27 +415,32 @@ export class S3CompatibleClient {
     payloadSha256: string;
     contentLength?: number | undefined;
     contentType?: string | undefined;
+    deadline?: number | undefined;
+    onUploadConnected?: (() => void) | undefined;
   }): Promise<{ req: http.ClientRequest; response: Promise<http.IncomingMessage> }> {
-    const cleanedEndpoint = params.config.endpoint.trim().replace(/\/+$/, "");
-    let parsedEndpoint: URL;
-    try {
-      parsedEndpoint = new URL(cleanedEndpoint);
-    } catch {
-      throw new Error("Invalid backup storage endpoint URL.");
-    }
+    const deadline = Math.min(params.deadline ?? Infinity, performance.now() + this.timeoutMs);
+    const { url: parsed, basePath } = parseS3Endpoint(params.config.endpoint);
     if (
-      parsedEndpoint.protocol !== "https:" &&
-      !(this.allowPrivateNetworkForTest && parsedEndpoint.protocol === "http:")
+      parsed.protocol !== "https:" &&
+      !(this.allowPrivateNetworkForTest && parsed.protocol === "http:")
     ) {
       throw new Error("Backup storage endpoint must use https://.");
     }
 
-    const resolved = await resolveAndValidateHttpTarget(cleanedEndpoint, {
-      allowPrivateNetwork: this.allowPrivateNetworkForTest,
-      ...(this.lookupFn ? { lookupFn: this.lookupFn } : {}),
-    });
-    const parsed = new URL(resolved.url);
-    const basePath = parsed.pathname.replace(/\/+$/, "");
+    // A late DNS result must never start a request after the caller has left.
+    let lookupTimer: NodeJS.Timeout | undefined;
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) throw new Error("Backup storage request timed out.");
+    const resolved = await Promise.race([
+      resolveAndValidateHttpTarget(parsed.href, {
+        allowPrivateNetwork: this.allowPrivateNetworkForTest,
+        ...(this.lookupFn ? { lookupFn: this.lookupFn } : {}),
+      }),
+      new Promise<never>((_, reject) => {
+        lookupTimer = setTimeout(() => reject(new Error("Backup storage hostname lookup timed out.")), Math.ceil(remaining));
+      }),
+    ]).finally(() => clearTimeout(lookupTimer));
+    if (performance.now() >= deadline) throw new Error("Backup storage request timed out.");
     const canonicalUri = `${basePath}${encodeObjectPath(params.config.bucket, params.objectKey)}`;
     const hostHeader = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
 
@@ -483,14 +501,21 @@ export class S3CompatibleClient {
       req.setTimeout(this.timeoutMs, () => {
         req.destroy(new Error("Backup storage request timed out."));
       });
-      // Socket timeouts reset on every byte. Bound the whole GET as well so
-      // a slow trickle cannot keep an app locked for an unbounded period.
-      if (params.method === "GET") {
-        const deadline = setTimeout(() => {
-          req.destroy(new Error("Backup storage download timed out."));
-        }, this.timeoutMs);
-        deadline.unref();
-        req.once("close", () => clearTimeout(deadline));
+      // Storage can receive Content-Length bytes and disconnect before a
+      // streamed PUT emits 'finish'. Only rule out writes before connection.
+      const connected = params.onUploadConnected;
+      if (connected) {
+        req.once("socket", (socket) => {
+          if (!socket.connecting) connected();
+          else socket.once(parsed.protocol === "https:" ? "secureConnect" : "connect", connected);
+        });
+      }
+      if (params.method === "GET" || params.method === "DELETE") {
+        const timer = setTimeout(() => {
+          req.destroy(new Error("Backup storage request timed out."));
+        }, Math.ceil(deadline - performance.now()));
+        timer.unref();
+        req.once("close", () => clearTimeout(timer));
       }
       req.on("error", (err) => {
         reject(new Error(redactSecrets(err.message)));
@@ -505,6 +530,7 @@ export class S3CompatibleClient {
     objectKey: string,
     body: Buffer,
     contentType = "application/octet-stream",
+    onUploadConnected?: () => void,
   ): Promise<void> {
     const { req, response } = await this.openSignedRequest({
       config,
@@ -513,6 +539,7 @@ export class S3CompatibleClient {
       payloadSha256: sha256Hex(body),
       contentLength: body.length,
       contentType,
+      onUploadConnected,
     });
     if (body.length > 0) req.write(body);
     req.end();
@@ -534,6 +561,7 @@ export class S3CompatibleClient {
     contentLength: number,
     payloadSha256: string,
     contentType = "application/octet-stream",
+    onUploadConnected?: () => void,
   ): Promise<void> {
     const { req, response } = await this.openSignedRequest({
       config,
@@ -542,6 +570,7 @@ export class S3CompatibleClient {
       payloadSha256,
       contentLength,
       contentType,
+      onUploadConnected,
     });
     const fileStream = fs.createReadStream(filePath);
     await Promise.all([
@@ -590,11 +619,12 @@ export class S3CompatibleClient {
     }
   }
 
-  async deleteObject(config: S3TargetConfig, objectKey: string): Promise<void> {
+  async deleteObject(config: S3TargetConfig, objectKey: string, deadline?: number): Promise<void> {
     const { req, response } = await this.openSignedRequest({
       config,
       method: "DELETE",
       objectKey,
+      deadline,
       payloadSha256: sha256Hex(""),
     });
     req.end();
@@ -619,9 +649,10 @@ export class S3CompatibleClient {
       .join("/");
     const probe = crypto.randomBytes(32);
     let probeError: Error | undefined;
+    let connected = false;
     try {
       // Storage may have committed the PUT even if its response never arrives.
-      await this.putObject(config, probeKey, probe);
+      await this.putObject(config, probeKey, probe, undefined, () => { connected = true; });
       await this.getObjectStream(config, probeKey, async (stream) => {
         let offset = 0;
         for await (const chunk of stream) {
@@ -635,6 +666,7 @@ export class S3CompatibleClient {
         }
       });
     } catch (err) {
+      if (!connected) throw err;
       probeError = err instanceof Error ? err : new Error("Storage test failed.");
     }
     try {

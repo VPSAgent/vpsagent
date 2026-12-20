@@ -58,6 +58,50 @@ describe("RegistryStore (SQLite WAL)", () => {
     expect(store.getApp("blog-api")).toBeNull();
   });
 
+  it("upgrades pre-verification backups without losing records on app deletion or restart", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-recovery-"));
+    const file = path.join(tmp, "registry.db");
+    try {
+      const legacy = new DatabaseSync(file, { enableForeignKeyConstraints: false });
+      legacy.exec(`
+        CREATE TABLE recovery_points (
+          id TEXT PRIMARY KEY, slug TEXT REFERENCES apps(slug) ON DELETE CASCADE,
+          object_key TEXT, size_bytes INTEGER, plaintext_sha256 TEXT,
+          includes_postgres INTEGER, trigger TEXT, created_at TEXT
+        );
+        CREATE INDEX idx_recovery_points_slug_created ON recovery_points (slug, created_at DESC);
+        INSERT INTO recovery_points VALUES ('rp_old', 'notes', 'old.vpb', 20, '${"a".repeat(64)}',
+          1, 'manual', '2026-06-02T00:00:00Z');
+      `);
+      legacy.close();
+      const upgraded = new RegistryStore(file);
+      try {
+        expect(upgraded.getRecoveryPoint("rp_old")).toMatchObject({
+          archived: false, checkResult: null, destinationId: null,
+        });
+        upgraded.upsertApp({
+          slug: "notes", name: "Notes", sourceType: "image", image: "nginx:alpine",
+          gitRepoUrl: null, gitBranch: null, dockerfilePath: "Dockerfile", domain: null,
+          folderPath: "/apps/notes", internalPort: 80, status: "running",
+          cpuLimit: "0.5", memoryLimitMb: 256, companions: [],
+        });
+        upgraded.deleteApp("notes");
+      } finally {
+        upgraded.close();
+      }
+      const reopened = new RegistryStore(file);
+      try {
+        expect(reopened.getRecoveryPoint("rp_old")).toMatchObject({
+          archived: true, objectKey: "old.vpb", includesPostgres: true, destinationId: null,
+        });
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("evicts the memoized secret scrub cache the moment an app is deleted", () => {
     store.upsertApp({
       slug: "scrub-me",

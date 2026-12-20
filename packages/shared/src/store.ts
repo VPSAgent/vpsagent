@@ -586,20 +586,6 @@ export class RegistryStore {
         updated_at TEXT NOT NULL
       );
 
-      CREATE TABLE IF NOT EXISTS recovery_points (
-        id TEXT PRIMARY KEY,
-        slug TEXT NOT NULL REFERENCES apps(slug) ON DELETE CASCADE,
-        object_key TEXT NOT NULL,
-        size_bytes INTEGER NOT NULL,
-        plaintext_sha256 TEXT NOT NULL,
-        includes_postgres INTEGER NOT NULL DEFAULT 0,
-        trigger TEXT NOT NULL CHECK (trigger IN ('scheduled', 'manual')),
-        created_at TEXT NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_recovery_points_slug_created
-        ON recovery_points (slug, created_at DESC);
-
       CREATE TABLE IF NOT EXISTS backup_runs (
         id TEXT PRIMARY KEY,
         trigger TEXT NOT NULL CHECK (trigger IN ('scheduled', 'manual')),
@@ -659,9 +645,7 @@ export class RegistryStore {
       CREATE INDEX IF NOT EXISTS idx_telemetry_collected_at
         ON telemetry_samples (collected_at DESC);
     `);
-    this.ensureColumn("recovery_points", "checked_at", "TEXT");
-    this.ensureColumn("recovery_points", "check_result", "TEXT");
-    this.ensureColumn("recovery_points", "destination_id", "TEXT");
+    this.migrateRecoveryPoints();
     this.ensureColumn("apps", "probe_http", "INTEGER NOT NULL DEFAULT 1");
     this.ensureColumn("apps", "probe_path", "TEXT NOT NULL DEFAULT '/'");
     this.ensureColumn("apps", "last_commit_sha", "TEXT");
@@ -804,6 +788,60 @@ export class RegistryStore {
         JSON.stringify({ completed: true }),
         new Date().toISOString(),
       );
+  }
+
+  private migrateRecoveryPoints(): void {
+    // Recovery points belong to the original slug, not the lifetime of a
+    // workload. Reusing a slug must not make old backups eligible for pruning.
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const hasCascade = this.db.prepare("PRAGMA foreign_key_list(recovery_points)").all()
+        .some((fk) => fk.table === "apps" && fk.from === "slug" && fk.on_delete === "CASCADE");
+      if (hasCascade) {
+        this.ensureColumn("recovery_points", "checked_at", "TEXT");
+        this.ensureColumn("recovery_points", "check_result", "TEXT");
+        this.ensureColumn("recovery_points", "destination_id", "TEXT");
+        this.db.exec("ALTER TABLE recovery_points RENAME TO previous_recovery_points;");
+      }
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS recovery_points (
+          id TEXT PRIMARY KEY,
+          slug TEXT NOT NULL,
+          object_key TEXT NOT NULL,
+          size_bytes INTEGER NOT NULL,
+          plaintext_sha256 TEXT NOT NULL,
+          includes_postgres INTEGER NOT NULL DEFAULT 0,
+          trigger TEXT NOT NULL CHECK (trigger IN ('scheduled', 'manual')),
+          created_at TEXT NOT NULL,
+          checked_at TEXT,
+          check_result TEXT,
+          destination_id TEXT,
+          archived INTEGER NOT NULL DEFAULT 0
+        );
+      `);
+      if (hasCascade) {
+        this.db.exec(`
+          INSERT INTO recovery_points (id, slug, object_key, size_bytes, plaintext_sha256,
+            includes_postgres, trigger, created_at, checked_at, check_result, destination_id)
+          SELECT id, slug, object_key, size_bytes, plaintext_sha256,
+            includes_postgres, trigger, created_at, checked_at, check_result, destination_id
+          FROM previous_recovery_points ORDER BY rowid;
+          DROP TABLE previous_recovery_points;
+        `);
+      }
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_recovery_points_slug_created
+          ON recovery_points (slug, created_at DESC);
+        CREATE TRIGGER IF NOT EXISTS archive_app_recovery_points AFTER DELETE ON apps
+        BEGIN
+          UPDATE recovery_points SET archived = 1 WHERE slug = OLD.slug;
+        END;
+        COMMIT;
+      `);
+    } catch (err) {
+      this.db.exec("ROLLBACK;");
+      throw err;
+    }
   }
 
   private migrateDeploymentActionConstraint(): void {
@@ -4060,6 +4098,7 @@ export class RegistryStore {
       checkedAt: row.checked_at,
       checkResult: row.check_result,
       destinationId: row.destination_id,
+      archived: Number(row.archived) === 1,
     });
   }
 
@@ -4162,9 +4201,10 @@ export class RegistryStore {
   ): RecoveryPointRecord {
     const row = this.stmt(
       `UPDATE recovery_points SET checked_at = ?, check_result = ?,
+         archived = CASE WHEN ? = 'verified' THEN 0 ELSE archived END,
          destination_id = COALESCE(destination_id, ?)
        WHERE id = ? AND (destination_id IS NULL OR destination_id = ?) RETURNING *`,
-    ).get(new Date().toISOString(), result, result === "verified" ? destinationId : null, id, destinationId);
+    ).get(new Date().toISOString(), result, result, result === "verified" ? destinationId : null, id, destinationId);
     if (!row) throw new Error("Recovery point not found.");
     return this.mapRecoveryPointRow(row);
   }
@@ -4174,14 +4214,17 @@ export class RegistryStore {
     limit?: number;
     destinationId?: string;
     includeUnassigned?: boolean;
+    excludeArchived?: boolean;
   }): RecoveryPointRecord[] {
     const safeLimit = Math.max(1, Math.min(100, Math.trunc(options?.limit ?? 30)));
     if (options?.slug && options.destinationId) {
       const rows = this.stmt(
         `SELECT * FROM recovery_points WHERE slug = ?
          AND (destination_id = ? OR (? = 1 AND destination_id IS NULL))
+         AND (? = 0 OR archived = 0)
          ORDER BY created_at DESC, rowid DESC LIMIT ?`,
-      ).all(validateAppSlug(options.slug), options.destinationId, options.includeUnassigned ? 1 : 0, safeLimit);
+      ).all(validateAppSlug(options.slug), options.destinationId, options.includeUnassigned ? 1 : 0,
+        options.excludeArchived ? 1 : 0, safeLimit);
       return rows.map((row) => this.mapRecoveryPointRow(row));
     }
     const rows = options?.slug

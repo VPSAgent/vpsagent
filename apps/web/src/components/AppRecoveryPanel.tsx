@@ -109,17 +109,22 @@ export function AppRecoveryPanel({
     ) {
       return;
     }
+    const signal = panelSignal.current;
     setRestoringId(rp.id);
     onError(null);
     onNotice(null);
     try {
       const { recoveryPoint } = await api.restoreAppRecoveryPoint(slug, rp.id);
+      if (signal?.aborted) return;
       setPoints((current) => current.map((p) => p.id === rp.id ? recoveryPoint : p));
       onNotice(
         `Restored "${slug}" to ${formatBackupTime(rp.createdAt)} and verified it is running.`,
       );
       await onRestored();
     } catch (err) {
+      if (signal?.aborted) return;
+      // A rejected restore may have updated the stored integrity check.
+      setRetry((n) => n + 1);
       onError(
         err instanceof Error ? err.message : "Could not restore recovery point.",
       );
@@ -199,8 +204,8 @@ export function AppRecoveryPanel({
         </p>
       ) : points.length === 0 ? (
         <p className="rounded-lg border border-line bg-canvas px-3.5 py-3 text-xs text-muted">
-          No recovery points saved for this app yet. Click{" "}
-          <strong className="text-fg">Save recovery point</strong> or wait for the next daily backup.
+          No recovery points in this bucket. Reconnect a previous bucket in Settings or click{" "}
+          <strong className="text-fg">Save recovery point</strong> to make a new backup.
         </p>
       ) : (
         <ul className="space-y-2">
@@ -240,6 +245,11 @@ export function AppRecoveryPanel({
                       </span>
                     ) : "Not checked yet"}
                   </p>
+                  {rp.archived && (
+                    <p className="text-muted">
+                      From a deleted app. A successful check or restore puts this backup back on the cleanup schedule.
+                    </p>
+                  )}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <button

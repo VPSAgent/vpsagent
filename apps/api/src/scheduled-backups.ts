@@ -20,14 +20,17 @@ import {
 import { AppBusyError, type AppExecutor } from "./executor.js";
 import type { NotificationService } from "./notifications.js";
 import {
+  BackupIntegrityError,
   S3CompatibleClient,
   type S3TargetConfig,
   decryptStreamToFile,
   encryptStreamToFile,
+  parseS3Endpoint,
   verifyBackupStream,
 } from "./s3-client.js";
 
 const MAX_ARCHIVE_BYTES = 100 * 1024 * 1024;
+const MAX_CLEANUP_MS = 10_000;
 const MAX_SLEEP_MS = 6 * 60 * 60_000; // Re-check at most every 6h to handle clock shifts
 
 export interface BackupSchedulerOptions {
@@ -48,14 +51,20 @@ function buildAad(slug: string, id: string): string {
   return `vpsagent-recovery-v1:${slug}:${id}`;
 }
 
+function storageLocation({ endpoint, bucket }: Pick<S3TargetConfig, "endpoint" | "bucket">) {
+  if (!endpoint) return ["", bucket];
+  const { url, basePath } = parseS3Endpoint(endpoint);
+  return [url.origin + basePath, bucket];
+}
+
 function cleanupQueueKey(target: S3TargetConfig, prefix: string, slug: string | null): string {
-  const location = JSON.stringify([target.endpoint, target.bucket, prefix, slug]);
+  const location = JSON.stringify([...storageLocation(target), prefix, slug]);
   return `backup_cleanup_${crypto.createHash("sha256").update(location).digest("hex")}`;
 }
 
 // The prefix is already part of each object key. Credentials can rotate.
-function storageId({ endpoint, bucket }: Pick<S3TargetConfig, "endpoint" | "bucket">): string {
-  return crypto.createHash("sha256").update(JSON.stringify([endpoint, bucket])).digest("hex");
+function storageId(target: Pick<S3TargetConfig, "endpoint" | "bucket">): string {
+  return crypto.createHash("sha256").update(JSON.stringify(storageLocation(target))).digest("hex");
 }
 
 function assertArchiveMatches(
@@ -67,7 +76,7 @@ function assertArchiveMatches(
     actual.plaintextBytes !== expected.sizeBytes ||
     actual.plaintextSha256 !== expected.plaintextSha256
   ) {
-    throw new Error("Backup integrity check failed (size or checksum mismatch).");
+    throw new BackupIntegrityError("Backup integrity check failed (size or checksum mismatch).");
   }
 }
 
@@ -245,12 +254,12 @@ export class BackupScheduler {
     this.store.setSetting(key, [...pending, objectKey]);
   }
 
-  private async retryCleanup(target: S3TargetConfig, key: string): Promise<void> {
+  private async retryCleanup(target: S3TargetConfig, key: string, deadline?: number): Promise<void> {
     // Limit each pass to one object. Rotate a blocked item so it cannot stall
     // the queue, and preserve any concurrent additions from connection tests.
     const next = this.store.getSetting<string[]>(key)?.[0];
-    if (!next) return;
-    const removed = await this.s3.deleteObject(target, next).then(() => true, () => false);
+    if (!next || (deadline !== undefined && performance.now() >= deadline)) return;
+    const removed = await this.s3.deleteObject(target, next, deadline).then(() => true, () => false);
     const pending = this.store.getSetting<string[]>(key) ?? [];
     if (pending[0] !== next) return;
     pending.shift();
@@ -354,6 +363,7 @@ export class BackupScheduler {
 
         // Even a lost PUT response can leave a stored copy. Only the unique
         // key generated above is eligible for cleanup on either failure.
+        let connected = false;
         let uploaded = false;
         try {
           await this.s3.putObjectFromFile(
@@ -362,15 +372,17 @@ export class BackupScheduler {
             tmpEncrypted,
             enc.ciphertextBytes,
             enc.ciphertextSha256,
+            undefined,
+            () => { connected = true; },
           );
           uploaded = true;
           await this.checkStoredArchive(point, target, encryptionKey);
         } catch {
-          const removed = await this.s3.deleteObject(target, objectKey)
-            .then(() => true, () => false);
-          if (!removed) this.queueCleanup(cleanupKey, objectKey);
+          const cleanupFailed = (connected || uploaded) && await this.s3.deleteObject(target, objectKey)
+            .then(() => false, () => true);
+          if (cleanupFailed) this.queueCleanup(cleanupKey, objectKey);
           const summary = `Could not ${uploaded ? "verify" : "upload"} the new backup for "${slug}". Previous backups were kept.${
-            removed ? "" : ` Storage cleanup failed for ${id}.`
+            cleanupFailed ? ` Storage cleanup failed for ${id}.` : ""
           }`;
           this.store.recordAudit({
             actor: trigger === "scheduled" ? "system" : "user",
@@ -397,15 +409,18 @@ export class BackupScheduler {
           riskLevel: "low",
         });
 
-        await this.retryCleanup(target, cleanupKey);
-        await this.retryCleanup(target, cleanupQueueKey(target, settings.prefix, null));
+        // Retries and retention share one deadline, including any in-flight delete.
+        const deadline = performance.now() + Math.min(MAX_CLEANUP_MS, this.s3.timeoutMs);
+        await this.retryCleanup(target, cleanupKey, deadline);
+        await this.retryCleanup(target, cleanupQueueKey(target, settings.prefix, null), deadline);
 
         // Prune oldest recovery points beyond retention limit
-        const existing = this.store.listRecoveryPoints({ slug, destinationId, limit: 100 });
+        const existing = this.store.listRecoveryPoints({ slug, destinationId, excludeArchived: true, limit: 100 });
         const previous = existing.filter((rp) => rp.id !== created.id);
         for (const old of previous.slice(settings.retentionCount - 1)) {
+          if (performance.now() >= deadline) break;
           try {
-            await this.s3.deleteObject(target, old.objectKey);
+            await this.s3.deleteObject(target, old.objectKey, deadline);
           } catch {
             this.store.recordAudit({
               actor: "system",
@@ -773,6 +788,11 @@ export class BackupScheduler {
             );
           }
           assertArchiveMatches(rp, downloaded);
+        } catch (err) {
+          if (err instanceof BackupIntegrityError) {
+            this.store.recordRecoveryPointCheck(rp.id, "failed", destinationId);
+          }
+          throw err;
         } finally {
           activeDownloadStream = null;
           if (holdRefreshTimer) clearInterval(holdRefreshTimer);

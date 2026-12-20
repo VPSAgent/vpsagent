@@ -90,15 +90,17 @@ In **Settings > Backups**, connect an S3-compatible bucket. Use **Test connectio
 
 For each new recovery point, VPSAgent downloads the encrypted upload once, decrypts it in memory and compares its size and SHA-256 checksum with the original. This requires read access and may incur download charges. Only a successful check counts as a new backup and allows older points to be removed. If verification fails, VPSAgent tries to remove just the new upload and keeps the previous points.
 
-Downloads have a two-minute limit even if data is still arriving. If the upload confirmation is lost, VPSAgent attempts to remove only the new file. Open **Activity** and select **Backups** to find backup cleanup failures. An expired point that could not be deleted stays on record for a later cleanup attempt. VPSAgent tracks unverified uploads separately and retries one deletion per verified backup for that app in the same storage location. A successful connection test or verified backup also retries one leftover test file.
+Downloads have a two-minute limit, including hostname lookup, even if data is still arriving. If the upload confirmation is lost, VPSAgent attempts to remove only the new file. If storage could not be reached before sending the upload, no cleanup is scheduled. Open **Activity** and select **Backups** to find backup cleanup failures. After a verified backup, cleanup has ten seconds in total. Expired points that could not be deleted stay on record for a later attempt. VPSAgent tracks unverified uploads separately and retries one deletion per verified backup for that app in the same storage location. A successful connection test or verified backup also retries one leftover test file.
 
 Recovery points and cleanup are separate for each storage endpoint and bucket. To see a previous bucket's points again, reconnect it in **Settings > Backups** with the original key. Switching storage does not move or delete backups. If a daily backup overlaps a check or deletion, VPSAgent retries the busy app in 15 minutes without repeating successful backups.
+
+**Deleting an app keeps its backup records and encrypted files in every bucket.** Storage charges may continue. To recover them, recreate the app with the same slug (its short ID), reconnect the original bucket and key, then open the app's **Settings**. Backups from a deleted app are protected from automatic cleanup until you successfully verify or restore them individually. Delete a recovery point separately to remove its stored file.
 
 Older versions did not record where a point was stored. These points remain visible across buckets and are excluded from automatic cleanup. Reconnect the original storage and click **Verify**. Only a successful content check (including the check during a restore) links that individual point to the selected destination. A failed check leaves it unassigned. Verify an unassigned point before deleting it.
 
 Click **Verify** next to an existing point to repeat the check without pausing your app or writing decrypted data to disk. Older points start as **Not checked yet**. A failed check doesn't delete the point: test your storage connection, confirm the original bucket and encryption key, then retry. Changing the key can make older points unreadable.
 
-**Verified** means the stored copy matched at the time shown. It is not a test of whether the database will import or the app will start. Restore checks the bytes again before it changes anything. These checks apply to encrypted recovery points, not the separate `.tar.gz` downloads.
+**Verified** means the stored copy matched at the time shown. It is not a test of whether the database will import or the app will start. Restore checks the bytes again before it changes anything. Damaged data updates the result to **Check failed**; an app startup failure does not. These checks apply to encrypted recovery points, not the separate `.tar.gz` downloads.
 
 ### Forgot Your Dashboard Password?
 

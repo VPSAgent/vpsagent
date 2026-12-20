@@ -776,7 +776,9 @@ export function AppsTab({
   };
 
   const handleDelete = async (targetSlug: string) => {
-    if (!window.confirm(`Delete app "${targetSlug}" and remove its files?`)) {
+    if (!window.confirm(
+      `Delete app "${targetSlug}" and remove its files?\n\nBackups in all buckets will stay in storage and may still cost money. To restore one, recreate "${targetSlug}" and reconnect the original bucket.`,
+    )) {
       return;
     }
     setBusySlug(targetSlug);

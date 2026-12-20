@@ -836,6 +836,7 @@ export interface RecoveryPointRecord {
   createdAt: string;
   checkedAt: string | null;
   checkResult: "verified" | "failed" | null;
+  archived: boolean;
 }
 
 export interface SystemUpdateStatus {
