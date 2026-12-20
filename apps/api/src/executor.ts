@@ -36,7 +36,7 @@ import {
   isGithubHttpsRepoUrl,
   normalizeAppRuntimeOptions,
   parseGithubRepoOwnerAndName,
-  T3_CODE_VERSION_FILE,
+  T3_CODE_VERSION_COMMAND,
   redactSecrets,
   resolveScopedAppDir,
   parseCpuLimitToMcpu,
@@ -427,6 +427,9 @@ function raceWithGrace<T>(
   });
 }
 
+/** Longest readiness wait the Runtime Bridge accepts; used for built-in templates. */
+const TEMPLATE_READINESS_TIMEOUT_SECONDS = 60;
+
 export class AppExecutor {
   readonly restartRecovery: RestartRecovery;
   private readonly store: RegistryStore;
@@ -528,7 +531,7 @@ export class AppExecutor {
   }
 
   /**
-   * For template apps, reads the tool version the image recorded at build time so a
+   * For template apps, asks the running container for its T3 Code version so a
    * finished deploy/rebuild says which T3 Code version is actually installed.
    * Returns "" for ordinary apps or when the version cannot be read.
    */
@@ -540,13 +543,11 @@ export class AppExecutor {
     try {
       const res = await this.bridge.execInApp({
         slug,
-        command: `cat ${T3_CODE_VERSION_FILE}`,
+        command: T3_CODE_VERSION_COMMAND,
         timeoutSeconds: 15,
       });
-      const version = res.stdout.trim().split("\n")[0]?.trim() ?? "";
-      if (res.exitCode !== 0 || !/^[0-9A-Za-z.+-]{1,64}$/.test(version)) {
-        return "";
-      }
+      const version = /\bv?(\d+\.\d+\.\d+[0-9A-Za-z.+-]{0,50})\s*$/.exec(res.stdout)?.[1];
+      if (res.exitCode !== 0 || !version) return "";
       return ` Installed T3 Code CLI version: ${version}.`;
     } catch {
       return "";
@@ -558,6 +559,16 @@ export class AppExecutor {
     return options?.template
       ? this.templateBuildTimeoutSeconds
       : this.buildTimeoutSeconds;
+  }
+
+  /**
+   * Template apps start slowly the first time and after an upgrade (T3 Code prepares its
+   * runtime and converts its database), so they get the longest wait the bridge allows.
+   */
+  private readinessTimeoutFor(options: AppRuntimeOptions | null | undefined): number {
+    return options?.template
+      ? Math.max(this.readinessTimeoutSeconds, TEMPLATE_READINESS_TIMEOUT_SECONDS)
+      : this.readinessTimeoutSeconds;
   }
 
   private isTransientWebhookCapacityError(err: unknown): boolean {
@@ -1632,7 +1643,7 @@ export class AppExecutor {
             internalPort: resolvedPort,
             probeHttp: input.probeHttp,
             probePath: input.probePath,
-            timeoutSeconds: this.readinessTimeoutSeconds,
+            timeoutSeconds: this.readinessTimeoutFor(runtimeOptions),
             pollIntervalMs: this.readinessPollIntervalMs,
           });
 
@@ -1826,7 +1837,7 @@ export class AppExecutor {
       actorTokenId: actorTokenId ?? null,
       waitMs:
         (Math.max(this.buildTimeoutSeconds, this.templateBuildTimeoutSeconds) +
-          this.readinessTimeoutSeconds +
+          Math.max(this.readinessTimeoutSeconds, TEMPLATE_READINESS_TIMEOUT_SECONDS) +
           60) *
         1000,
       throwOnImmediateFailure: true,
@@ -2100,7 +2111,7 @@ export class AppExecutor {
             internalPort: existing.internalPort,
             probeHttp: existing.probeHttp,
             probePath: existing.probePath,
-            timeoutSeconds: this.readinessTimeoutSeconds,
+            timeoutSeconds: this.readinessTimeoutFor(existing.runtimeOptions),
             pollIntervalMs: this.readinessPollIntervalMs,
           });
           if (!readiness.ready) {
@@ -2308,7 +2319,7 @@ export class AppExecutor {
       actorTokenId: actorTokenId ?? null,
       waitMs:
         (Math.max(this.buildTimeoutSeconds, this.templateBuildTimeoutSeconds) +
-          this.readinessTimeoutSeconds +
+          Math.max(this.readinessTimeoutSeconds, TEMPLATE_READINESS_TIMEOUT_SECONDS) +
           60) *
         1000,
       throwOnImmediateFailure: true,
@@ -2968,7 +2979,7 @@ export class AppExecutor {
               internalPort: current.internalPort,
               probeHttp: current.probeHttp,
               probePath: current.probePath,
-              timeoutSeconds: this.readinessTimeoutSeconds,
+              timeoutSeconds: this.readinessTimeoutFor(current.runtimeOptions),
               pollIntervalMs: this.readinessPollIntervalMs,
             });
             if (!readiness.ready) {
@@ -3072,7 +3083,7 @@ export class AppExecutor {
               internalPort: current.internalPort,
               probeHttp: current.probeHttp,
               probePath: current.probePath,
-              timeoutSeconds: this.readinessTimeoutSeconds,
+              timeoutSeconds: this.readinessTimeoutFor(current.runtimeOptions),
               pollIntervalMs: this.readinessPollIntervalMs,
             });
             if (!readiness.ready) {

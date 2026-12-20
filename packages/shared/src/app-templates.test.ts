@@ -228,14 +228,34 @@ describe("t3-code template definition", () => {
     expect(dockerfile).toContain("T3CODE_SERVER_BROWSER_SANDBOX=0");
     expect(dockerfile).toContain("--uid 1000 --gid 1000");
     expect(dockerfile).toMatch(/^USER 1000:1000$/m);
-    expect(dockerfile).toContain(
-      'CMD ["t3", "serve", "--host", "0.0.0.0", "--port", "3773", "--base-dir", "/home/dev/.t3"]',
-    );
+    expect(dockerfile).toContain('CMD ["t3-code-server"]');
     expect(dockerfile).not.toMatch(/^USER root/m);
     expect(dockerfile).not.toContain("docker.sock");
     // Must not rely on BuildKit-only flags so hosts without buildx still build it.
     expect(dockerfile).not.toContain("--chmod");
     expect(dockerfile).toContain("COPY templates/t3-code/entrypoint.sh");
+  });
+
+  it("starts T3 under its own updater so the T3 app can update it", () => {
+    // T3 reports "needs a manual update" for any server its launcher did not start.
+    const server = fs.readFileSync(path.join(TEMPLATE_DIR, "server.sh"), "utf8");
+    expect(server.startsWith("#!/bin/sh")).toBe(true);
+    expect(server).toMatch(/^exec .*__service-launcher$/m);
+    expect(server).not.toMatch(/^exec .*\bserve\b/m);
+
+    const dockerfile = fs.readFileSync(path.join(TEMPLATE_DIR, "Dockerfile"), "utf8");
+    const ignore = fs.readFileSync(
+      path.join(TEMPLATE_DIR, "Dockerfile.dockerignore"),
+      "utf8",
+    );
+    // The first start must not depend on a download, or it misses the readiness check.
+    expect(dockerfile).toContain("T3CODE_HOME=/opt/t3-code t3 --version");
+    expect(server).toContain("IMAGE_VERSIONS_DIR=/opt/t3-code/runtime/versions");
+    for (const script of ["entrypoint.sh", "server.sh", "t3.sh"]) {
+      expect(dockerfile).toContain(`COPY templates/t3-code/${script} `);
+      expect(ignore).toContain(`!templates/t3-code/${script}`);
+      expect(fs.readFileSync(path.join(TEMPLATE_DIR, script), "utf8")).not.toContain("\r\n");
+    }
   });
 
   it("seeds linked environments only on first boot", () => {

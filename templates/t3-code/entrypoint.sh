@@ -5,7 +5,7 @@
 set -eu
 
 HOME_DIR="${HOME:-/home/dev}"
-T3_BASE_DIR="${T3CODE_HOME:-$HOME_DIR/.t3}"
+T3_BASE_DIR=/home/dev/.t3
 SETTINGS_DIR="$T3_BASE_DIR/userdata"
 SETTINGS_FILE="$SETTINGS_DIR/settings.json"
 
