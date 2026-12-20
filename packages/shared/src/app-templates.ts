@@ -74,7 +74,7 @@ export const T3_CODE_TEMPLATE: AppTemplateDefinition = {
       "If status says T3 Connect starts on next start, call restart_app once and check again.",
     "2. Pairing (optional, for devices not signed in to that T3 account): pairing links contain a one-time credential, so never mint them with exec_in_app (VPSAgent redacts them anyway). Send the owner the pairingDashboardUrl from this response; they click \"Create pairing link\" there.",
     "3. For keys such as GH_TOKEN or provider API keys, call request_app_env and share the returned dashboard link. Never ask for secrets in chat.",
-    "4. Files in /home/dev (settings, downloaded tools, sign-ins) and /workspace (projects) are kept across restarts and rebuilds. To update T3 Code, call rebuild_app; the finished deployment reports the installed T3 version.",
+    "4. Files in /home/dev (settings, downloaded tools, sign-ins) and /workspace (projects) are kept across restarts and rebuilds. To update T3 Code, the owner clicks Update in their T3 Code app, or you call rebuild_app (which also refreshes the other tools and reports the installed T3 version).",
   ],
 };
 

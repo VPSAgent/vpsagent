@@ -1,3 +1,5 @@
 # Build context for templates/t3-code/Dockerfile: only the template folder is needed.
 *
 !templates/t3-code/entrypoint.sh
+!templates/t3-code/server.sh
+!templates/t3-code/t3.sh

@@ -8,7 +8,7 @@ FROM ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG NODE_MAJOR=24
-# Which T3 Code CLI channel to install (rebuild the app to pick up a newer one).
+# Which T3 Code CLI channel to install (later updates come from the T3 app or a rebuild).
 ARG T3_VERSION=nightly
 
 ENV LANG=C.UTF-8 \
@@ -71,7 +71,9 @@ RUN (userdel -r ubuntu 2>/dev/null || true) \
 
 # (plain COPY + chmod so it also builds on hosts without BuildKit)
 COPY templates/t3-code/entrypoint.sh /usr/local/bin/t3-code-entrypoint
-RUN chmod 0755 /usr/local/bin/t3-code-entrypoint
+COPY templates/t3-code/server.sh /usr/local/bin/t3-code-server
+COPY templates/t3-code/t3.sh /usr/local/bin/t3
+RUN chmod 0755 /usr/local/bin/t3-code-entrypoint /usr/local/bin/t3-code-server /usr/local/bin/t3
 
 # Tools agents install later (npm -g, pnpm, pip --user, uv tool) land in the kept home folder.
 ENV HOME=/home/dev \
@@ -86,4 +88,5 @@ WORKDIR /workspace
 EXPOSE 3773
 
 ENTRYPOINT ["/usr/local/bin/t3-code-entrypoint"]
-CMD ["t3", "serve", "--host", "0.0.0.0", "--port", "3773", "--base-dir", "/home/dev/.t3"]
+# Runs T3 under its own updater, so the T3 app can update this server (see server.sh).
+CMD ["t3-code-server"]
