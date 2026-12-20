@@ -19,6 +19,7 @@ import {
 
 function createMockS3Server() {
   const objects = new Map<string, Buffer>();
+  const pending = new Map<string, Promise<void>>();
   const faults = { truncateUpload: false, denyRead: false, denyDelete: false };
   const requests: Array<{ method: string; url: string; auth?: string }> = [];
   const server = http.createServer((req, res) => {
@@ -30,7 +31,8 @@ function createMockS3Server() {
     });
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
-    req.on("end", () => {
+    req.on("end", async () => {
+      await pending.get(key);
       const body = Buffer.concat(chunks);
       if (req.method === "PUT") {
         objects.set(key, faults.truncateUpload ? body.subarray(0, -1) : body);
@@ -67,6 +69,7 @@ function createMockS3Server() {
   return new Promise<{
     endpoint: string;
     objects: Map<string, Buffer>;
+    pending: Map<string, Promise<void>>;
     faults: typeof faults;
     requests: Array<{ method: string; url: string; auth?: string }>;
     close: () => Promise<void>;
@@ -77,6 +80,7 @@ function createMockS3Server() {
       resolve({
         endpoint: `http://127.0.0.1:${port}`,
         objects,
+        pending,
         faults,
         requests,
         close: () => new Promise<void>((r) => server.close(() => r())),
@@ -337,6 +341,43 @@ describe("Scheduled backups & one-click restore (Features 2 & 3)", () => {
       expect(s3Server.objects).toEqual(original);
       expect(store.listAuditEvents().some((e) => e.action === "backup.verification_failed")).toBe(true);
       expect(backupScheduler.isRunning()).toBe(false);
+    },
+  );
+
+  it.each(["verify", "delete"] as const)(
+    "retries only the busy app when a daily backup overlaps a %s request",
+    async (operation) => {
+      const { backupScheduler, s3Server, store } = await setupBackups();
+      let now = new Date("2026-06-01T03:00:00Z");
+      vi.spyOn(backupScheduler as unknown as { nowFn: () => Date }, "nowFn")
+        .mockImplementation(() => now);
+      store.upsertApp({ ...store.getApp("notes")!, slug: "other" });
+      const point = await backupScheduler.backupApp("notes", "manual");
+      let release!: () => void;
+      s3Server.pending.set(`/test-bucket/${point.objectKey}`, new Promise<void>((resolve) => {
+        release = resolve;
+      }));
+      const busy = operation === "verify"
+        ? backupScheduler.verifyRecoveryPoint("notes", point.id)
+        : backupScheduler.deleteRecoveryPoint("notes", point.id);
+      try {
+        await backupScheduler.tick();
+        expect(store.getBackupStorageSettings().lastScheduledDateUtc).toBeNull();
+        expect(store.getSetting("scheduled_backup_deferred_slugs")).toEqual({
+          dateUtc: "2026-06-01", slugs: ["notes"],
+        });
+        expect(store.listRecoveryPoints({ slug: "other" })).toHaveLength(1);
+      } finally {
+        release();
+        await busy;
+      }
+
+      now = new Date("2026-06-01T03:15:00Z");
+      expect(await backupScheduler.tick()).toMatchObject({ appsAttempted: 1, appsSucceeded: 1 });
+      expect(store.listRecoveryPoints({ slug: "notes" })[0]?.trigger).toBe("scheduled");
+      expect(store.listRecoveryPoints({ slug: "other" })).toHaveLength(1);
+      expect(store.getBackupStorageSettings().lastScheduledDateUtc).toBe("2026-06-01");
+      expect(await backupScheduler.tick()).toBeNull();
     },
   );
 

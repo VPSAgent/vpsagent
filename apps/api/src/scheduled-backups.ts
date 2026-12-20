@@ -17,7 +17,7 @@ import {
   type AdmissionController,
   CapacityAdmissionError,
 } from "./admission-controller.js";
-import type { AppExecutor } from "./executor.js";
+import { AppBusyError, type AppExecutor } from "./executor.js";
 import type { NotificationService } from "./notifications.js";
 import {
   S3CompatibleClient,
@@ -452,8 +452,9 @@ export class BackupScheduler {
         } catch (err) {
           failed += 1;
           if (
-            err instanceof CapacityAdmissionError &&
-            (err.statusCode === 409 || err.statusCode === 503)
+            err instanceof AppBusyError ||
+            (err instanceof CapacityAdmissionError &&
+              (err.statusCode === 409 || err.statusCode === 503))
           ) {
             deferredSlugs.add(app.slug);
           }
@@ -484,10 +485,8 @@ export class BackupScheduler {
         summary,
       })!;
 
-      // If a scheduled run hit transient capacity contention (e.g. another heavy
-      // build/backup was running), retry ONLY the deferred apps in 15 minutes so
-      // apps already backed up today are never duplicated and older recovery points
-      // are never pruned early.
+      // Retry only apps blocked by a busy app or server in 15 minutes. Repeating
+      // successful backups would prune older recovery points early.
       const shouldDeferScheduledDay =
         trigger === "scheduled" && deferredSlugs.size > 0;
       if (shouldDeferScheduledDay) {
