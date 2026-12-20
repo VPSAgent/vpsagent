@@ -36,10 +36,10 @@ function createFakeBridge(options?: {
     ...(options?.noPairingOp ? {} : pairingOp),
     async execInApp(input: { command: string }) {
       execCommands.push(input.command);
-      if (input.command.startsWith("cat /etc/vpsagent-t3-version")) {
+      if (input.command === "t3 --version") {
         return {
           exitCode: 0,
-          stdout: `${options?.version ?? "0.1.17-nightly.20261212.6120"}\n`,
+          stdout: `t3 v${options?.version ?? "0.1.17-nightly.20261212.6120"}\n`,
           stderr: "",
           durationMs: 1,
           truncated: false,

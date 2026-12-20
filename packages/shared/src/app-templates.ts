@@ -40,8 +40,8 @@ export const T3_CODE_PAIR_COMMAND = `t3 pair --base-dir ${T3_CODE_BASE_DIR}`;
 export const T3_CODE_CONNECT_REQUEST_COMMAND = `t3 connect --for <owner-t3-account-email> --json --base-dir ${T3_CODE_BASE_DIR}`;
 export const T3_CODE_CONNECT_REQUEST_STATUS_COMMAND = `t3 connect request status --base-dir ${T3_CODE_BASE_DIR}`;
 export const T3_CODE_CONNECT_STATUS_COMMAND = `t3 connect status --base-dir ${T3_CODE_BASE_DIR}`;
-/** File the template image writes at build time with the installed T3 Code CLI version. */
-export const T3_CODE_VERSION_FILE = "/etc/vpsagent-t3-version";
+/** Prints the version the server runs, which an in-app update can move past the image's. */
+export const T3_CODE_VERSION_COMMAND = "t3 --version";
 
 export const T3_CODE_TEMPLATE: AppTemplateDefinition = {
   id: "t3-code",
@@ -74,7 +74,7 @@ export const T3_CODE_TEMPLATE: AppTemplateDefinition = {
       "If status says T3 Connect starts on next start, call restart_app once and check again.",
     "2. Pairing (optional, for devices not signed in to that T3 account): pairing links contain a one-time credential, so never mint them with exec_in_app (VPSAgent redacts them anyway). Send the owner the pairingDashboardUrl from this response; they click \"Create pairing link\" there.",
     "3. For keys such as GH_TOKEN or provider API keys, call request_app_env and share the returned dashboard link. Never ask for secrets in chat.",
-    "4. Files in /home/dev (settings, downloaded tools, sign-ins) and /workspace (projects) are kept across restarts and rebuilds. To update T3 Code, the owner clicks Update in their T3 Code app, or you call rebuild_app (which also refreshes the other tools and reports the installed T3 version).",
+    "4. Files in /home/dev (settings, downloaded tools, sign-ins) and /workspace (projects) are kept across restarts and rebuilds. To update T3 Code, the owner clicks Update in their T3 Code app, or you call rebuild_app (which reports the installed T3 version).",
   ],
 };
 

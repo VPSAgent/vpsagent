@@ -36,7 +36,7 @@ import {
   isGithubHttpsRepoUrl,
   normalizeAppRuntimeOptions,
   parseGithubRepoOwnerAndName,
-  T3_CODE_VERSION_FILE,
+  T3_CODE_VERSION_COMMAND,
   redactSecrets,
   resolveScopedAppDir,
   parseCpuLimitToMcpu,
@@ -531,7 +531,7 @@ export class AppExecutor {
   }
 
   /**
-   * For template apps, reads the tool version the image recorded at build time so a
+   * For template apps, asks the running container for its T3 Code version so a
    * finished deploy/rebuild says which T3 Code version is actually installed.
    * Returns "" for ordinary apps or when the version cannot be read.
    */
@@ -543,13 +543,11 @@ export class AppExecutor {
     try {
       const res = await this.bridge.execInApp({
         slug,
-        command: `cat ${T3_CODE_VERSION_FILE}`,
+        command: T3_CODE_VERSION_COMMAND,
         timeoutSeconds: 15,
       });
-      const version = res.stdout.trim().split("\n")[0]?.trim() ?? "";
-      if (res.exitCode !== 0 || !/^[0-9A-Za-z.+-]{1,64}$/.test(version)) {
-        return "";
-      }
+      const version = /\bv?(\d+\.\d+\.\d+[0-9A-Za-z.+-]{0,50})\s*$/.exec(res.stdout)?.[1];
+      if (res.exitCode !== 0 || !version) return "";
       return ` Installed T3 Code CLI version: ${version}.`;
     } catch {
       return "";

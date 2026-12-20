@@ -34,7 +34,7 @@ Update VPSAgent first and make sure the new Runtime Bridge is running. Older bri
    You approve the new machine from a T3 Code app where you're already signed in. The agent checks with `t3 connect request status --base-dir /home/dev/.t3` and `t3 connect status --base-dir /home/dev/.t3`, and restarts the app once if T3 says Connect starts on the next start.
 2. **Pairing link (optional).** For a device that isn't signed in to your T3 account, open the app in the VPSAgent dashboard, go to the **Pairing** tab, and click **Create pairing link**. Only you see the link. It isn't saved, it expires after 5 to 60 minutes, and it's never sent to AI agents. (This needs the latest VPSAgent server helper; update the server first if the button says it's too old.)
 3. **Add keys safely.** For `GH_TOKEN` or provider API keys, the agent calls `request_app_env` and shares the dashboard link. Never paste secrets into chat.
-4. **Update T3 Code.** Click **Update** in your T3 Code app, the same as for any other machine. T3 backs up its database first and goes back to the old version if the new one doesn't start. `rebuild_app` also updates it, along with Node and the other tools. Each build checks npm for the newest release on the channel, and the finished deployment shows the installed version.
+4. **Update T3 Code.** Click **Update** in your T3 Code app, the same as for any other machine. T3 backs up its database first and goes back to the old version if the new one doesn't start. `rebuild_app` also updates it. Each build checks npm for the newest release on the channel, and the finished deployment shows the installed version.
 
 ## Good to know
 
