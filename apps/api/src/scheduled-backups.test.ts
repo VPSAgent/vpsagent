@@ -22,7 +22,7 @@ function createMockS3Server() {
   const pending = new Map<string, Promise<void>>();
   const faults = {
     truncateUpload: false, dropUploadResponse: false,
-    denyRead: false, denyDelete: false, protectedKey: "",
+    denyRead: false, denyDelete: false, protectedKey: "", deleteDelayMs: 0,
     download: "normal" as "normal" | "silent" | "trickle",
   };
   const requests: Array<{ method: string; url: string; auth?: string }> = [];
@@ -77,6 +77,7 @@ function createMockS3Server() {
           return;
         }
         objects.delete(key);
+        if (faults.deleteDelayMs) await new Promise((resolve) => setTimeout(resolve, faults.deleteDelayMs));
         res.writeHead(204);
         res.end();
       } else {
@@ -594,8 +595,8 @@ describe("Scheduled backups & one-click restore (Features 2 & 3)", () => {
     expect(s3Server.requests.some((r) => r.method === "DELETE")).toBe(false);
     store.updateBackupStorageSettings({ bucket: "test-bucket", retentionCount: 4 });
     for (let i = 0; i < 3; i++) await backupScheduler.backupApp("notes", "scheduled");
-    expect(s3Server.requests.filter((r) => r.method === "DELETE").map((r) => r.url)).toEqual([
-      "/test-bucket/new.vpb", "/test-bucket/probe.tmp", "/test-bucket/old.vpb",
+    expect(s3Server.requests.filter((r) => r.method === "DELETE").map((r) => r.url).sort()).toEqual([
+      "/test-bucket/new.vpb", "/test-bucket/old.vpb", "/test-bucket/probe.tmp",
     ]);
   });
 
@@ -669,6 +670,23 @@ describe("Scheduled backups & one-click restore (Features 2 & 3)", () => {
     const latest = await backupScheduler.backupApp("notes", "scheduled");
     expect(store.listRecoveryPoints()).toEqual([latest, protectedPoint]);
     expect(s3Server.objects.has(`/test-bucket/${oldest.objectKey}`)).toBe(false);
+  });
+
+  it("accepts slow delete confirmations within the overall budget for both retention and retries", async () => {
+    const { backupScheduler, store, s3Server } = await setupBackups(800);
+    store.updateBackupStorageSettings({ retentionCount: 1 });
+    await backupScheduler.backupApp("notes", "manual");
+    s3Server.faults.denyDelete = true;
+    await expect(backupScheduler.testConnection()).rejects.toThrow(/rejected delete/i);
+    const probe = s3Server.requests.at(-1)!.url;
+    s3Server.faults.denyDelete = false;
+    s3Server.faults.deleteDelayMs = 450;
+    const latest = await backupScheduler.backupApp("notes", "scheduled");
+    expect(store.listRecoveryPoints()).toEqual([latest]);
+    expect(s3Server.objects.size).toBe(1);
+    s3Server.faults.deleteDelayMs = 0;
+    await backupScheduler.backupApp("notes", "scheduled");
+    expect(s3Server.requests.filter((r) => r.method === "DELETE" && r.url === probe)).toHaveLength(2);
   });
 
   it("prunes expired backups on consecutive runs despite a stalled probe and a stalled backup", async () => {

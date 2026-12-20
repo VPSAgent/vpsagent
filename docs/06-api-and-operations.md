@@ -92,7 +92,7 @@ For each new recovery point, VPSAgent downloads the encrypted upload once, decry
 
 Downloads have a two-minute limit, including hostname lookup, even if data is still arriving. If the upload confirmation is lost, VPSAgent attempts to remove only the new file. If storage could not be reached before sending the upload, no cleanup is scheduled. Open **Activity** and select **Backups** to find backup cleanup failures.
 
-After a verified backup, cleanup has ten seconds in total. At most half goes to retrying one unverified upload for that app and one leftover connection test file in the same storage location. The rest is available for expired backups. Failed deletes stay on record and move behind other waiting backups. A successful connection test also retries one leftover test file.
+After a verified backup, cleanup has ten seconds in total. VPSAgent can remove two expired backups at a time while also retrying one unverified upload for that app and one leftover connection test file in the same storage location. A slow response can use the full remaining time without blocking the other requests. Failed deletes stay on record and move behind other waiting backups. A successful connection test also retries one leftover test file.
 
 Recovery points and cleanup are separate for each storage endpoint and bucket. To see a previous bucket's points again, reconnect it in **Settings > Backups** with the original key. Switching storage does not move or delete backups. If a daily backup overlaps a check or deletion, VPSAgent retries the busy app in 15 minutes without repeating successful backups.
 

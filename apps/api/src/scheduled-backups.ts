@@ -399,31 +399,38 @@ export class BackupScheduler {
           riskLevel: "low",
         });
 
-        // Each retry queue gets at most a quarter of the total budget. Leave
-        // room for at least two retention attempts even if both queues stall.
-        const budget = Math.min(MAX_CLEANUP_MS, this.s3.timeoutMs);
-        const deadline = performance.now() + budget;
-        const attemptDeadline = () => Math.min(deadline, performance.now() + budget / 4);
-        await this.retryCleanup(target, cleanupKey, attemptDeadline());
-        await this.retryCleanup(target, queueKey(settings.prefix, null), attemptDeadline());
-
-        for (const old of this.store.listExpiredRecoveryPoints(created, settings.retentionCount)) {
-          if (performance.now() >= deadline) break;
-          try {
-            await this.s3.deleteObject(target, old.objectKey, attemptDeadline());
-          } catch {
-            this.store.deferRecoveryPointCleanup(old.id);
-            this.store.recordAudit({
-              actor: "system",
-              action: "backup.cleanup_failed",
-              targetSlug: slug,
-              summary: `Could not remove expired recovery point ${old.id}. Will retry after the next verified backup.`,
-              riskLevel: "medium",
-            });
-            continue;
+        // Two consumers share the expired list so one slow delete cannot
+        // block the rest. All four operations share a single wall-clock limit.
+        const deadline = performance.now() + Math.min(MAX_CLEANUP_MS, this.s3.timeoutMs);
+        const expired = this.store.listExpiredRecoveryPoints(created, settings.retentionCount);
+        const prune = async () => {
+          while (performance.now() < deadline) {
+            const old = expired.shift();
+            if (!old) return;
+            try {
+              await this.s3.deleteObject(target, old.objectKey, deadline);
+            } catch {
+              this.store.deferRecoveryPointCleanup(old.id);
+              this.store.recordAudit({
+                actor: "system",
+                action: "backup.cleanup_failed",
+                targetSlug: slug,
+                summary: `Could not remove expired recovery point ${old.id}. Will retry after the next verified backup.`,
+                riskLevel: "medium",
+              });
+              continue;
+            }
+            this.store.deleteRecoveryPoint(old.id);
           }
-          this.store.deleteRecoveryPoint(old.id);
-        }
+        };
+        // Do not release the app lock while another delete is still in flight.
+        const results = await Promise.allSettled([
+          prune(), prune(),
+          this.retryCleanup(target, cleanupKey, deadline),
+          this.retryCleanup(target, queueKey(settings.prefix, null), deadline),
+        ]);
+        const failure = results.find((result) => result.status === "rejected");
+        if (failure) throw failure.reason;
 
         this.admissionController?.settleAfterSuccess(
           holdId,
