@@ -834,6 +834,8 @@ export interface RecoveryPointRecord {
   includesPostgres: boolean;
   trigger: "scheduled" | "manual";
   createdAt: string;
+  checkedAt: string | null;
+  checkResult: "verified" | "failed" | null;
 }
 
 export interface SystemUpdateStatus {
@@ -1582,6 +1584,11 @@ export const api = {
       method: "POST",
       body: "{}",
     }),
+  verifyAppRecoveryPoint: (slug: string, id: string) =>
+    apiFetch<{ verified: boolean; recoveryPoint: RecoveryPointRecord }>(
+      `/api/apps/${encodeURIComponent(slug)}/recovery-points/${encodeURIComponent(id)}/verify`,
+      { method: "POST", body: "{}" },
+    ),
   restoreAppRecoveryPoint: (slug: string, id: string) =>
     apiFetch<{ restored: true; recoveryPoint: RecoveryPointRecord }>(
       `/api/apps/${encodeURIComponent(slug)}/recovery-points/${encodeURIComponent(id)}/restore`,

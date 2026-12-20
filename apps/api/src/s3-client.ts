@@ -3,7 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
-import { Transform } from "node:stream";
+import { Transform, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import {
   type HostLookupFn,
@@ -180,18 +180,26 @@ export async function encryptStreamToFile(params: {
   }
 }
 
-/**
- * Streams a `VPB2` ciphertext readable directly into a decrypted file on disk
- * (~64 KB RAM), verifying the AES-256-GCM auth tag and returning the decrypted
- * plaintext SHA-256. Deletes `destPath` automatically if verification fails.
- */
-export async function decryptStreamToFile(params: {
+interface DecryptStreamOptions {
   source: NodeJS.ReadableStream;
-  destPath: string;
   key: Buffer;
   aad: string;
   maxCiphertextBytes?: number;
-}): Promise<{ plaintextSha256: string; plaintextBytes: number }> {
+}
+
+export function decryptStreamToFile(params: DecryptStreamOptions & { destPath: string }) {
+  return decryptStream(params, params.destPath);
+}
+
+/** Use the restore decoder, but never stage plaintext on disk during a check. */
+export function verifyBackupStream(params: DecryptStreamOptions) {
+  return decryptStream(params);
+}
+
+async function decryptStream(
+  params: DecryptStreamOptions,
+  destPath?: string,
+): Promise<{ plaintextSha256: string; plaintextBytes: number }> {
   if (params.key.length !== 32) {
     throw new Error("Backup encryption key must be 32 bytes.");
   }
@@ -270,12 +278,14 @@ export async function decryptStreamToFile(params: {
     },
   });
 
-  const out = fs.createWriteStream(params.destPath, { mode: 0o600 });
+  const out = destPath === undefined
+    ? new Writable({ write(_chunk, _enc, done) { done(); } })
+    : fs.createWriteStream(destPath, { mode: 0o600 });
   try {
     await pipeline(params.source, decryptTransform, out);
     return { plaintextSha256: plainHash.digest("hex"), plaintextBytes };
   } catch (err) {
-    fs.rmSync(params.destPath, { force: true });
+    if (destPath !== undefined) fs.rmSync(destPath, { force: true });
     throw err;
   }
 }
@@ -597,12 +607,33 @@ export class S3CompatibleClient {
     ]
       .filter(Boolean)
       .join("/");
-    await this.putObject(
-      config,
-      probeKey,
-      Buffer.from("vpsagent-backup-probe", "utf8"),
-      "text/plain",
-    );
-    await this.deleteObject(config, probeKey).catch(() => {});
+    const probe = crypto.randomBytes(32);
+    await this.putObject(config, probeKey, probe);
+    let readError: Error | undefined;
+    try {
+      await this.getObjectStream(config, probeKey, async (stream) => {
+        let offset = 0;
+        for await (const chunk of stream) {
+          if (!probe.subarray(offset, offset + chunk.length).equals(chunk)) {
+            throw new Error("Storage returned different data for the test upload.");
+          }
+          offset += chunk.length;
+        }
+        if (offset !== probe.length) {
+          throw new Error("Storage returned an incomplete test upload.");
+        }
+      });
+    } catch (err) {
+      readError = err instanceof Error ? err : new Error("Could not read the test upload.");
+    }
+    try {
+      await this.deleteObject(config, probeKey);
+    } catch (err) {
+      if (!readError) throw err;
+      throw new Error(`${readError.message} Could not delete the test upload either.`, {
+        cause: readError,
+      });
+    }
+    if (readError) throw readError;
   }
 }

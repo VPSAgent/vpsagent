@@ -4446,6 +4446,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           );
         }
       }
+      if (backupScheduler.isRunning()) {
+        return c.json({ error: "Wait for the current backup, check or restore to finish before changing storage." }, 409);
+      }
       const settings = store.updateBackupStorageSettings(input);
       backupScheduler.reschedule();
       store.recordAudit({
@@ -4534,6 +4537,20 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         },
         201,
       );
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.post("/api/apps/:slug/recovery-points/:id/verify", async (c) => {
+    const csrfBlocked = assertSameOriginPost(c);
+    if (csrfBlocked) return csrfBlocked;
+    const slug = c.req.param("slug");
+    if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
+    try {
+      const recoveryPoint = await backupScheduler.verifyRecoveryPoint(slug, c.req.param("id"));
+      return c.json({ verified: recoveryPoint.checkResult === "verified", recoveryPoint });
     } catch (err) {
       const { status, error } = handleError(err);
       return c.json({ error }, status);

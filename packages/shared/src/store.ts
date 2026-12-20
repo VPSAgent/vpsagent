@@ -659,6 +659,8 @@ export class RegistryStore {
       CREATE INDEX IF NOT EXISTS idx_telemetry_collected_at
         ON telemetry_samples (collected_at DESC);
     `);
+    this.ensureColumn("recovery_points", "checked_at", "TEXT");
+    this.ensureColumn("recovery_points", "check_result", "TEXT");
     this.ensureColumn("apps", "probe_http", "INTEGER NOT NULL DEFAULT 1");
     this.ensureColumn("apps", "probe_path", "TEXT NOT NULL DEFAULT '/'");
     this.ensureColumn("apps", "last_commit_sha", "TEXT");
@@ -4054,6 +4056,8 @@ export class RegistryStore {
       includesPostgres: Number(row.includes_postgres) === 1,
       trigger: row.trigger,
       createdAt: String(row.created_at),
+      checkedAt: row.checked_at,
+      checkResult: row.check_result,
     });
   }
 
@@ -4124,14 +4128,15 @@ export class RegistryStore {
     plaintextSha256: string;
     includesPostgres: boolean;
     trigger: BackupRunTrigger;
+    verified?: boolean;
   }): RecoveryPointRecord {
     const id =
       input.id ?? `rp_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const safeSlug = validateAppSlug(input.slug);
     const now = new Date().toISOString();
     this.stmt(
-      `INSERT INTO recovery_points (id, slug, object_key, size_bytes, plaintext_sha256, includes_postgres, trigger, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO recovery_points (id, slug, object_key, size_bytes, plaintext_sha256, includes_postgres, trigger, created_at, checked_at, check_result)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       safeSlug,
@@ -4141,17 +4146,21 @@ export class RegistryStore {
       input.includesPostgres ? 1 : 0,
       input.trigger,
       now,
+      input.verified ? now : null,
+      input.verified ? "verified" : null,
     );
-    return RecoveryPointRecordSchema.parse({
-      id,
-      slug: safeSlug,
-      objectKey: input.objectKey,
-      sizeBytes: input.sizeBytes,
-      plaintextSha256: input.plaintextSha256,
-      includesPostgres: input.includesPostgres,
-      trigger: input.trigger,
-      createdAt: now,
-    });
+    return this.getRecoveryPoint(id)!;
+  }
+
+  recordRecoveryPointCheck(
+    id: string,
+    result: NonNullable<RecoveryPointRecord["checkResult"]>,
+  ): RecoveryPointRecord {
+    const row = this.stmt(
+      "UPDATE recovery_points SET checked_at = ?, check_result = ? WHERE id = ? RETURNING *",
+    ).get(new Date().toISOString(), result, id);
+    if (!row) throw new Error("Recovery point not found.");
+    return this.mapRecoveryPointRow(row);
   }
 
   listRecoveryPoints(options?: {
@@ -4161,7 +4170,7 @@ export class RegistryStore {
     const safeLimit = Math.max(1, Math.min(100, Math.trunc(options?.limit ?? 30)));
     const rows = options?.slug
       ? (this.stmt(
-          "SELECT * FROM recovery_points WHERE slug = ? ORDER BY created_at DESC LIMIT ?",
+          "SELECT * FROM recovery_points WHERE slug = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
         ).all(validateAppSlug(options.slug), safeLimit) as Array<Record<string, unknown>>)
       : (this.stmt(
           "SELECT * FROM recovery_points ORDER BY created_at DESC LIMIT ?",

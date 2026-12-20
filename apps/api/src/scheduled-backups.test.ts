@@ -19,6 +19,7 @@ import {
 
 function createMockS3Server() {
   const objects = new Map<string, Buffer>();
+  const faults = { truncateUpload: false, denyRead: false, denyDelete: false };
   const requests: Array<{ method: string; url: string; auth?: string }> = [];
   const server = http.createServer((req, res) => {
     const key = req.url ?? "/";
@@ -32,12 +33,15 @@ function createMockS3Server() {
     req.on("end", () => {
       const body = Buffer.concat(chunks);
       if (req.method === "PUT") {
-        objects.set(key, body);
+        objects.set(key, faults.truncateUpload ? body.subarray(0, -1) : body);
         res.writeHead(200);
         res.end();
       } else if (req.method === "GET") {
         const hit = objects.get(key);
-        if (!hit) {
+        if (faults.denyRead) {
+          res.writeHead(403);
+          res.end("provider-only error details");
+        } else if (!hit) {
           res.writeHead(404);
           res.end();
         } else {
@@ -45,6 +49,11 @@ function createMockS3Server() {
           res.end(hit);
         }
       } else if (req.method === "DELETE") {
+        if (faults.denyDelete) {
+          res.writeHead(403);
+          res.end();
+          return;
+        }
         objects.delete(key);
         res.writeHead(204);
         res.end();
@@ -58,6 +67,7 @@ function createMockS3Server() {
   return new Promise<{
     endpoint: string;
     objects: Map<string, Buffer>;
+    faults: typeof faults;
     requests: Array<{ method: string; url: string; auth?: string }>;
     close: () => Promise<void>;
   }>((resolve) => {
@@ -67,6 +77,7 @@ function createMockS3Server() {
       resolve({
         endpoint: `http://127.0.0.1:${port}`,
         objects,
+        faults,
         requests,
         close: () => new Promise<void>((r) => server.close(() => r())),
       });
@@ -191,7 +202,7 @@ describe("Scheduled backups & one-click restore (Features 2 & 3)", () => {
     expect(headers["x-amz-date"]).toBe("20260601T030000Z");
   });
 
-  it("runs daily scheduled backups, encrypts before upload, prunes retention, and performs owner-only one-click restore", async () => {
+  async function setupBackups() {
     const s3Server = await createMockS3Server();
     cleanups.push(() => s3Server.close());
 
@@ -237,7 +248,6 @@ describe("Scheduled backups & one-click restore (Features 2 & 3)", () => {
       },
     } as unknown as RuntimeBridge;
 
-    let currentNow = new Date("2026-06-01T02:30:00.000Z");
     const s3Client = new S3CompatibleClient({
       allowPrivateNetworkForTest: true,
     });
@@ -255,9 +265,6 @@ describe("Scheduled backups & one-click restore (Features 2 & 3)", () => {
       backupScheduler.stop();
       healthAlerter.stop();
     });
-    // Override scheduler clock cleanly for deterministic daily trigger testing
-    (backupScheduler as unknown as { nowFn: () => Date }).nowFn = () => currentNow;
-
     store.upsertApp({
       slug: "notes",
       name: "Notes",
@@ -290,7 +297,129 @@ describe("Scheduled backups & one-click restore (Features 2 & 3)", () => {
       retentionCount: 2,
     });
 
-    // Test connection PUTs and DELETEs probe object
+    return {
+      app, sessions, backupScheduler, healthAlerter, store, s3Server,
+      bridge, tmp, archiveContent, restoredTransfers,
+    };
+  }
+
+  it("tests read access and cleans up the connection probe even if readback fails", async () => {
+    const { backupScheduler, s3Server } = await setupBackups();
+    s3Server.faults.denyRead = true;
+    await expect(backupScheduler.testConnection()).rejects.toThrow(/403/);
+    expect(s3Server.requests.map((r) => r.method)).toEqual(["PUT", "GET", "DELETE"]);
+    expect(s3Server.objects.size).toBe(0);
+    s3Server.faults.denyRead = false;
+    s3Server.faults.truncateUpload = true;
+    await expect(backupScheduler.testConnection()).rejects.toThrow(/incomplete/);
+    expect(s3Server.objects.size).toBe(0);
+    s3Server.faults.denyDelete = true;
+    await expect(backupScheduler.testConnection()).rejects.toThrow(/incomplete.*could not delete/i);
+    s3Server.faults.truncateUpload = false;
+    await expect(backupScheduler.testConnection()).rejects.toThrow(/rejected delete/);
+  });
+
+  it.each(["truncateUpload", "denyRead"] as const)(
+    "keeps the last good backup when storage accepts an upload but fails verification (%s)",
+    async (fault) => {
+      const { backupScheduler, s3Server, store } = await setupBackups();
+      store.updateBackupStorageSettings({ retentionCount: 1 });
+      const good = await backupScheduler.backupApp("notes", "manual");
+      expect(good.checkResult).toBe("verified");
+      expect(good.checkedAt).toBeTruthy();
+      const original = new Map(s3Server.objects);
+      s3Server.faults[fault] = true;
+      const run = await backupScheduler.runAllAppsBackup("scheduled");
+      expect(run).toMatchObject({ status: "failed", appsFailed: 1, appsSucceeded: 0 });
+      expect(run.summary).toMatch(/could not verify/i);
+      expect(run.summary).not.toContain("provider-only");
+      expect(store.listRecoveryPoints()).toEqual([good]);
+      expect(s3Server.objects).toEqual(original);
+      expect(store.listAuditEvents().some((e) => e.action === "backup.verification_failed")).toBe(true);
+      expect(backupScheduler.isRunning()).toBe(false);
+    },
+  );
+
+  it("retains the local record when deletion is denied and retries after a verified upload", async () => {
+    const { backupScheduler, s3Server, store } = await setupBackups();
+    store.updateBackupStorageSettings({ retentionCount: 1 });
+    const first = await backupScheduler.backupApp("notes", "manual");
+    s3Server.faults.denyDelete = true;
+    await backupScheduler.backupApp("notes", "scheduled");
+    await expect(backupScheduler.deleteRecoveryPoint("notes", first.id)).rejects.toThrow(/403/);
+    expect(store.getRecoveryPoint(first.id)).toEqual(first);
+    s3Server.faults.denyDelete = false;
+    const newest = await backupScheduler.backupApp("notes", "manual");
+    expect(store.listRecoveryPoints()).toEqual([newest]);
+    expect(s3Server.objects.size).toBe(1);
+  });
+
+  it("rechecks only the owner's chosen app, persists failures and allows retry without restore", async () => {
+    const { app, sessions, backupScheduler, s3Server, store, restoredTransfers, tmp } = await setupBackups();
+    const rp = await backupScheduler.backupApp("notes", "manual");
+    store.upsertApp({ ...store.getApp("notes")!, slug: "other" });
+    const headers = {
+      cookie: `vpsagent_session=${sessions.createSessionToken()}`,
+      "content-type": "application/json",
+      host: "vps.example.com",
+      origin: "https://vps.example.com",
+      "x-forwarded-proto": "https",
+    };
+    const verify = (slug: string, overrides = {}) => app.request(
+      `https://vps.example.com/api/apps/${slug}/recovery-points/${rp.id}/verify`,
+      { method: "POST", headers: { ...headers, ...overrides }, body: "{}" },
+    );
+    const before = s3Server.requests.length;
+    expect((await verify("notes", { cookie: "" })).status).toBe(401);
+    expect((await verify("notes", { origin: "https://other.example.com" })).status).toBe(403);
+    expect((await verify("other")).status).toBe(404);
+    expect(s3Server.requests).toHaveLength(before);
+
+    const key = `/test-bucket/${rp.objectKey}`;
+    const saved = s3Server.objects.get(key)!;
+    s3Server.objects.set(key, saved.subarray(0, -2));
+    expect(await (await verify("notes")).json()).toMatchObject({
+      verified: false, recoveryPoint: { checkResult: "failed" },
+    });
+    expect(store.getRecoveryPoint(rp.id)?.checkResult).toBe("failed");
+    s3Server.objects.set(key, saved);
+    expect(await (await verify("notes")).json()).toMatchObject({
+      verified: true, recoveryPoint: { checkResult: "verified" },
+    });
+    expect(store.getRecoveryPoint(rp.id)?.checkResult).toBe("verified");
+    expect(s3Server.requests.slice(before).map((r) => r.method)).toEqual(["GET", "GET"]);
+    expect(restoredTransfers).toEqual([]);
+    expect(fs.readdirSync(tmp).filter((f) => f.startsWith(".restore-"))).toEqual([]);
+  });
+
+  it("checks legacy points against their recorded size and checksum even with valid encryption", async () => {
+    const { backupScheduler, store, s3Server, archiveContent } = await setupBackups();
+    const { encryptionKey } = store.getBackupStorageSecrets();
+    for (const wrong of ["size", "hash"]) {
+      const legacy = store.createRecoveryPoint({
+        slug: "notes", objectKey: `legacy-${wrong}.vpb`, trigger: "manual", includesPostgres: false,
+        sizeBytes: archiveContent.length + (wrong === "size" ? 1 : 0),
+        plaintextSha256: wrong === "hash" ? "0".repeat(64) : crypto.createHash("sha256").update(archiveContent).digest("hex"),
+      });
+      expect(legacy).toMatchObject({ checkedAt: null, checkResult: null });
+      s3Server.objects.set(`/test-bucket/${legacy.objectKey}`, encryptBackupBlob(
+        archiveContent, encryptionKey!, `vpsagent-recovery-v1:notes:${legacy.id}`,
+      ));
+      const checking = backupScheduler.verifyRecoveryPoint("notes", legacy.id);
+      await expect(backupScheduler.deleteRecoveryPoint("notes", legacy.id)).rejects.toThrow(/already running/);
+      expect((await checking).checkResult).toBe("failed");
+      await expect(backupScheduler.restoreRecoveryPoint("notes", legacy.id)).rejects.toThrow(/mismatch/);
+    }
+  });
+
+  it("runs daily scheduled backups, encrypts before upload, prunes retention, and performs owner-only one-click restore", async () => {
+    const {
+      app, sessions, backupScheduler, healthAlerter, store, s3Server,
+      bridge, tmp, archiveContent, restoredTransfers,
+    } = await setupBackups();
+    let currentNow = new Date("2026-06-01T02:30:00.000Z");
+    (backupScheduler as unknown as { nowFn: () => Date }).nowFn = () => currentNow;
+
     await backupScheduler.testConnection();
     expect(s3Server.requests.some((r) => r.method === "PUT" && r.auth?.startsWith("AWS4-HMAC-SHA256"))).toBe(true);
     expect(s3Server.requests.some((r) => r.method === "DELETE")).toBe(true);

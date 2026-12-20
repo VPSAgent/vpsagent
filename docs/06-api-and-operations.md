@@ -84,6 +84,16 @@ For safety, host-level administration (`run_host_command`, `write_file`, `delete
 
 > **Security Note:** Downloadable backups intentionally **exclude** `/var/lib/vpsagent/.env` and per-app `.env` files so encryption keys and secrets never travel in archive downloads. If you plan to migrate to a brand-new server, store an offline copy of `/var/lib/vpsagent/.env` separately.
 
+### Verified recovery points
+
+In **Settings > Backups**, connect an S3-compatible bucket. Use **Test connection** to check that VPSAgent can write, read and delete a small test file. Choose the daily hour (UTC) and how many recovery points to keep per app. You can also save a point from the app's **Settings** tab.
+
+For each new recovery point, VPSAgent downloads the encrypted upload once, decrypts it in memory and compares its size and SHA-256 checksum with the original. This requires read access and may incur download charges. Only a successful check counts as a new backup and allows older points to be removed. If verification fails, VPSAgent tries to remove just the new upload and keeps the previous points. Check **Approvals & History** for failed cleanup. An expired point that could not be deleted stays on record for a later cleanup attempt.
+
+Click **Verify** next to an existing point to repeat the check without pausing your app or writing decrypted data to disk. Older points start as **Not checked yet**. A failed check doesn't delete the point: test your storage connection, confirm the original bucket and encryption key, then retry. Changing the key can make older points unreadable.
+
+**Verified** means the stored copy matched at the time shown. It is not a test of whether the database will import or the app will start. Restore checks the bytes again before it changes anything. These checks apply to encrypted recovery points, not the separate `.tar.gz` downloads.
+
 ### Forgot Your Dashboard Password?
 
 SSH into your server and run:
@@ -177,6 +187,10 @@ All `/api/*` endpoints (except `/api/health`, `/api/auth/session`, `/api/setup/c
 | | `POST` / `DELETE /api/apps/:slug/webhook` | Enable/rotate or disable GitHub push auto-deploy webhook |
 | | `POST /api/webhooks/github/:slug` | Public HMAC-SHA256 verified GitHub push webhook receiver |
 | | `POST /api/apps/:slug/backup` | Download single-app `.tar.gz` backup (excludes `.env` secrets) |
+| | `GET` / `POST /api/apps/:slug/recovery-points` | List recovery points and last checks, or save and verify a new point |
+| | `POST /api/apps/:slug/recovery-points/:id/verify` | Owner-only check. A completed check returns `{ verified, recoveryPoint }`; check `verified`, not just HTTP status |
+| | `POST /api/apps/:slug/recovery-points/:id/restore` | Recheck and restore the selected point |
+| | `DELETE /api/apps/:slug/recovery-points/:id` | Remove the stored point and its local record |
 | | `GET /api/apps/:slug/logs` | Read redacted container logs |
 | | `GET /api/apps/:slug/inspect` | Inspect container health & Locked Apartment status |
 | | `PUT /api/apps/:slug/domain` | Connect or remove custom domain |

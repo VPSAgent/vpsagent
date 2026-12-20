@@ -1,8 +1,16 @@
 import { useEffect, useState } from "react";
 import { Loader2, RotateCcw } from "./Icons";
 import { api, type RecoveryPointRecord } from "../api";
-import { formatFullTime, formatRelativeTime } from "../format";
 import { buttonPrimary, buttonSecondary } from "./PageHeader";
+
+const backupTime = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
+
+function formatBackupTime(iso: string) {
+  return backupTime.format(new Date(iso));
+}
 
 interface AppRecoveryPanelProps {
   slug: string;
@@ -22,13 +30,18 @@ export function AppRecoveryPanel({
   const [points, setPoints] = useState<RecoveryPointRecord[]>([]);
   const [configured, setConfigured] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
   const [creating, setCreating] = useState(false);
+  const [checkingId, setCheckingId] = useState<string | null>(null);
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const busy = creating || checkingId !== null || restoringId !== null || deletingId !== null;
 
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
+    setLoadFailed(false);
     void api
       .listAppRecoveryPoints(slug, controller.signal)
       .then((res) => {
@@ -36,12 +49,14 @@ export function AppRecoveryPanel({
         setPoints(res.recoveryPoints);
         setConfigured(res.storageConfigured);
       })
-      .catch(() => {})
+      .catch(() => {
+        if (!controller.signal.aborted) setLoadFailed(true);
+      })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [slug]);
+  }, [slug, retry]);
 
   const handleCreate = async () => {
     setCreating(true);
@@ -51,7 +66,7 @@ export function AppRecoveryPanel({
       const res = await api.createAppRecoveryPoint(slug);
       setPoints(res.recoveryPoints);
       onNotice(
-        `Saved encrypted recovery point for "${slug}" (${Math.max(1, Math.round(res.recoveryPoint.sizeBytes / 1024))} KB).`,
+        `Saved and verified an encrypted recovery point for "${slug}" (${Math.max(1, Math.round(res.recoveryPoint.sizeBytes / 1024))} KB).`,
       );
     } catch (err) {
       onError(
@@ -62,10 +77,29 @@ export function AppRecoveryPanel({
     }
   };
 
+  const handleVerify = async (rp: RecoveryPointRecord) => {
+    setCheckingId(rp.id);
+    onError(null);
+    onNotice(null);
+    try {
+      const { verified, recoveryPoint } = await api.verifyAppRecoveryPoint(slug, rp.id);
+      setPoints((current) => current.map((p) => p.id === rp.id ? recoveryPoint : p));
+      if (verified) {
+        onNotice(`Verified the backup for "${slug}" from ${formatBackupTime(rp.createdAt)}. No files were restored.`);
+      } else {
+        onError(`Could not verify this backup for "${slug}". Test the storage connection and check the original passphrase before retrying.`);
+      }
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Could not check recovery point.");
+    } finally {
+      setCheckingId(null);
+    }
+  };
+
   const handleRestore = async (rp: RecoveryPointRecord) => {
     if (
       !window.confirm(
-        `Restore "${slug}" to the backup from ${formatFullTime(rp.createdAt)}?\n\nThe app will pause briefly while its files${rp.includesPostgres ? " and Postgres database" : ""} are restored. If anything fails, VPSAgent automatically puts the current version back.`,
+        `Restore "${slug}" to the backup from ${formatBackupTime(rp.createdAt)}?\n\nThe app will pause briefly while its files${rp.includesPostgres ? " and Postgres database" : ""} are restored. If anything fails, VPSAgent automatically puts the current version back.`,
       )
     ) {
       return;
@@ -76,7 +110,7 @@ export function AppRecoveryPanel({
     try {
       await api.restoreAppRecoveryPoint(slug, rp.id);
       onNotice(
-        `Restored "${slug}" to ${formatFullTime(rp.createdAt)} and verified it is running.`,
+        `Restored "${slug}" to ${formatBackupTime(rp.createdAt)} and verified it is running.`,
       );
       await onRestored();
     } catch (err) {
@@ -91,7 +125,7 @@ export function AppRecoveryPanel({
   const handleDelete = async (rp: RecoveryPointRecord) => {
     if (
       !window.confirm(
-        `Delete the recovery point from ${formatFullTime(rp.createdAt)}? This removes the encrypted backup from external storage.`,
+        `Delete the recovery point from ${formatBackupTime(rp.createdAt)}? This removes the encrypted backup from external storage.`,
       )
     ) {
       return;
@@ -119,15 +153,14 @@ export function AppRecoveryPanel({
             Recovery points &amp; one-click restore
           </h2>
           <p className="text-xs text-muted mt-0.5">
-            Restore this app&rsquo;s files and Postgres database to an earlier encrypted snapshot without touching the terminal. If anything fails, VPSAgent automatically puts the current version back.
+            Verify downloads and checks the encrypted backup without stopping your app. Restore replaces the app&rsquo;s files and any included Postgres database.
           </p>
         </div>
         {configured && (
           <button
             type="button"
             disabled={
-              creating ||
-              restoringId !== null ||
+              busy ||
               appStatus === "building" ||
               appStatus === "provisioning"
             }
@@ -146,6 +179,13 @@ export function AppRecoveryPanel({
 
       {loading ? (
         <p className="text-xs text-muted">Loading recovery points...</p>
+      ) : loadFailed ? (
+        <div className="flex items-center gap-3 text-xs text-muted" role="alert">
+          Could not load recovery points.
+          <button type="button" className={buttonSecondary} onClick={() => setRetry((n) => n + 1)}>
+            Retry
+          </button>
+        </div>
       ) : !configured ? (
         <p className="rounded-lg border border-line bg-canvas px-3.5 py-3 text-xs text-muted">
           Connect encrypted external storage in{" "}
@@ -165,6 +205,7 @@ export function AppRecoveryPanel({
                 : `${Math.max(1, Math.round(rp.sizeBytes / 1024))} KB`;
             const isRestoring = restoringId === rp.id;
             const isDeleting = deletingId === rp.id;
+            const isChecking = checkingId === rp.id;
             return (
               <li
                 key={rp.id}
@@ -173,7 +214,7 @@ export function AppRecoveryPanel({
                 <div className="min-w-0 space-y-0.5">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-medium text-fg tabular-nums">
-                      {formatFullTime(rp.createdAt)}
+                      {formatBackupTime(rp.createdAt)}
                     </span>
                     <span className="rounded bg-surface-2 px-1.5 py-0.5 text-[10px] text-muted">
                       {rp.trigger === "scheduled" ? "Daily backup" : "Manual"}
@@ -184,14 +225,28 @@ export function AppRecoveryPanel({
                       </span>
                     )}
                   </div>
-                  <p className="text-[11px] text-subtle tabular-nums">
-                    {sizeLabel} &middot; {formatRelativeTime(rp.createdAt)}
+                  <p className="text-xs text-muted tabular-nums" aria-live="polite">
+                    {sizeLabel} &middot;{" "}
+                    {rp.checkedAt && rp.checkResult ? (
+                      <span className={rp.checkResult === "verified" ? "text-ok" : "text-bad"}>
+                        {rp.checkResult === "verified" ? "Verified" : "Check failed"}{" "}
+                        {formatBackupTime(rp.checkedAt)}
+                      </span>
+                    ) : "Not checked yet"}
                   </p>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    disabled={restoringId !== null || isDeleting}
+                    disabled={busy}
+                    onClick={() => void handleVerify(rp)}
+                    className={buttonSecondary}
+                  >
+                    {isChecking ? "Checking..." : "Verify"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
                     onClick={() => void handleRestore(rp)}
                     className={buttonSecondary}
                   >
@@ -204,7 +259,7 @@ export function AppRecoveryPanel({
                   </button>
                   <button
                     type="button"
-                    disabled={restoringId !== null || isDeleting}
+                    disabled={busy}
                     onClick={() => void handleDelete(rp)}
                     className="rounded-lg px-2 py-1.5 text-xs text-muted hover:text-bad cursor-pointer disabled:opacity-50"
                   >

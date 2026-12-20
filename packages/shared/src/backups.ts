@@ -81,6 +81,8 @@ export const RecoveryPointRecordSchema = z.object({
   includesPostgres: z.boolean(),
   trigger: BackupRunTriggerSchema,
   createdAt: z.string(),
+  checkedAt: z.string().nullable(),
+  checkResult: z.enum(["verified", "failed"]).nullable(),
 });
 export type RecoveryPointRecord = z.infer<typeof RecoveryPointRecordSchema>;
 

@@ -3048,6 +3048,7 @@ export function AppsTab({
                           }
                         >
                           <AppRecoveryPanel
+                            key={app.slug}
                             slug={app.slug}
                             appStatus={app.status}
                             onError={setError}
