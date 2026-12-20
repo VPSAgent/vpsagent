@@ -529,6 +529,24 @@ describe("Scheduled backups & one-click restore (Features 2 & 3)", () => {
     expect(store.getRecoveryPoint(original.id)).toMatchObject({ archived: false, checkResult: "verified" });
   });
 
+  it("keeps a verified archive protected if the recreated app rejects the restore", async () => {
+    const { backupScheduler, store, s3Server, bridge } = await setupBackups();
+    store.updateBackupStorageSettings({ retentionCount: 1 });
+    const app = store.getApp("notes")!;
+    const original = await backupScheduler.backupApp("notes", "manual");
+    store.deleteApp("notes");
+    store.upsertApp({ ...app, companions: [] });
+    vi.spyOn(bridge, "restoreRecoveryPoint").mockRejectedValueOnce(new Error("Postgres missing"));
+    await expect(backupScheduler.restoreRecoveryPoint("notes", original.id)).rejects.toThrow(/Postgres missing/);
+    expect(store.getRecoveryPoint(original.id)).toMatchObject({
+      archived: true, checkResult: "verified", destinationId: original.destinationId,
+    });
+    await backupScheduler.backupApp("notes", "scheduled");
+    expect(store.getRecoveryPoint(original.id)?.archived).toBe(true);
+    expect(s3Server.objects.has(`/test-bucket/${original.objectKey}`)).toBe(true);
+    expect((await backupScheduler.verifyRecoveryPoint("notes", original.id)).archived).toBe(false);
+  });
+
   it("shares destination identity for equivalent origins but not distinct routing paths", async () => {
     const { backupScheduler, store, s3Server } = await setupBackups();
     const saved = store.createRecoveryPoint({
@@ -594,17 +612,45 @@ describe("Scheduled backups & one-click restore (Features 2 & 3)", () => {
     expect(s3Server.objects.has(`/test-bucket/${oldest.objectKey}`)).toBe(false);
   });
 
-  it("bounds stalled retention deletes as a group and retries the backlog next time", async () => {
+  it("prunes expired backups on consecutive runs despite a stalled probe and a stalled backup", async () => {
+    const { backupScheduler, store, s3Server } = await setupBackups(800);
+    const stuck = await backupScheduler.backupApp("notes", "manual");
+    await backupScheduler.backupApp("notes", "manual");
+    s3Server.faults.denyDelete = true;
+    await expect(backupScheduler.testConnection()).rejects.toThrow(/rejected delete/i);
+    const probe = s3Server.requests.at(-1)!.url;
+    s3Server.faults.denyDelete = false;
+    s3Server.pending.set(probe, new Promise<void>(() => {}));
+    s3Server.pending.set(`/test-bucket/${stuck.objectKey}`, new Promise<void>(() => {}));
+    store.updateBackupStorageSettings({ retentionCount: 1 });
+    for (let run = 0; run < 2; run++) {
+      const latest = await backupScheduler.backupApp("notes", "scheduled");
+      expect(store.listRecoveryPoints()).toEqual([latest, stuck]);
+      expect(s3Server.objects.size).toBe(3);
+    }
+    s3Server.pending.clear();
+    const latest = await backupScheduler.backupApp("notes", "scheduled");
+    expect(store.listRecoveryPoints()).toEqual([latest]);
+    expect(s3Server.objects.size).toBe(1);
+  });
+
+  it("bounds stalled retention deletes as a group and rotates past them next time", async () => {
     const { backupScheduler, store, s3Server } = await setupBackups(400);
-    store.updateBackupStorageSettings({ retentionCount: 3 });
-    for (let i = 0; i < 3; i++) {
+    store.updateBackupStorageSettings({ retentionCount: 7 });
+    for (let i = 0; i < 7; i++) {
       const point = await backupScheduler.backupApp("notes", "manual");
       s3Server.pending.set(`/test-bucket/${point.objectKey}`, new Promise<void>(() => {}));
     }
     store.updateBackupStorageSettings({ retentionCount: 1 });
     await backupScheduler.backupApp("notes", "scheduled");
-    expect(s3Server.requests.filter((r) => r.method === "DELETE")).toHaveLength(1);
-    expect(store.listRecoveryPoints()).toHaveLength(4);
+    const attempted = s3Server.requests.filter((r) => r.method === "DELETE").map((r) => r.url);
+    expect(attempted.length).toBeGreaterThan(0);
+    expect(attempted.length).toBeLessThan(7);
+    expect(store.listRecoveryPoints()).toHaveLength(8);
+    const before = s3Server.requests.length;
+    await backupScheduler.backupApp("notes", "scheduled");
+    const next = s3Server.requests.slice(before).find((r) => r.method === "DELETE")!;
+    expect(attempted).not.toContain(next.url);
     s3Server.pending.clear();
     const latest = await backupScheduler.backupApp("notes", "scheduled");
     expect(store.listRecoveryPoints()).toEqual([latest]);

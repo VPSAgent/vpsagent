@@ -829,6 +829,7 @@ export class RegistryStore {
           DROP TABLE previous_recovery_points;
         `);
       }
+      this.ensureColumn("recovery_points", "cleanup_attempted_at", "TEXT");
       this.db.exec(`
         CREATE INDEX IF NOT EXISTS idx_recovery_points_slug_created
           ON recovery_points (slug, created_at DESC);
@@ -4201,12 +4202,39 @@ export class RegistryStore {
   ): RecoveryPointRecord {
     const row = this.stmt(
       `UPDATE recovery_points SET checked_at = ?, check_result = ?,
-         archived = CASE WHEN ? = 'verified' THEN 0 ELSE archived END,
          destination_id = COALESCE(destination_id, ?)
        WHERE id = ? AND (destination_id IS NULL OR destination_id = ?) RETURNING *`,
-    ).get(new Date().toISOString(), result, result, result === "verified" ? destinationId : null, id, destinationId);
+    ).get(new Date().toISOString(), result, result === "verified" ? destinationId : null, id, destinationId);
     if (!row) throw new Error("Recovery point not found.");
     return this.mapRecoveryPointRow(row);
+  }
+
+  resumeRecoveryPointRetention(id: string, destinationId: string): RecoveryPointRecord {
+    const row = this.stmt(
+      `UPDATE recovery_points SET archived = 0
+       WHERE id = ? AND destination_id = ? AND check_result = 'verified' RETURNING *`,
+    ).get(id, destinationId);
+    if (!row) throw new Error("Recovery point not found.");
+    return this.mapRecoveryPointRow(row);
+  }
+
+  listExpiredRecoveryPoints(created: RecoveryPointRecord, retentionCount: number): RecoveryPointRecord[] {
+    // Choose what to keep by creation time only. Among expired points, move
+    // failed deletes behind waiting work, even across scheduler restarts.
+    const rows = this.stmt(`
+      SELECT * FROM (
+        SELECT * FROM recovery_points
+        WHERE slug = ? AND destination_id = ? AND archived = 0 AND id != ?
+        ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?
+      )
+      ORDER BY COALESCE(cleanup_attempted_at, created_at), id LIMIT 100
+    `).all(created.slug, created.destinationId, created.id, Math.max(0, retentionCount - 1));
+    return rows.map((row) => this.mapRecoveryPointRow(row));
+  }
+
+  deferRecoveryPointCleanup(id: string): void {
+    this.stmt("UPDATE recovery_points SET cleanup_attempted_at = ? WHERE id = ?")
+      .run(new Date().toISOString(), id);
   }
 
   listRecoveryPoints(options?: {
@@ -4214,17 +4242,14 @@ export class RegistryStore {
     limit?: number;
     destinationId?: string;
     includeUnassigned?: boolean;
-    excludeArchived?: boolean;
   }): RecoveryPointRecord[] {
     const safeLimit = Math.max(1, Math.min(100, Math.trunc(options?.limit ?? 30)));
     if (options?.slug && options.destinationId) {
       const rows = this.stmt(
         `SELECT * FROM recovery_points WHERE slug = ?
          AND (destination_id = ? OR (? = 1 AND destination_id IS NULL))
-         AND (? = 0 OR archived = 0)
          ORDER BY created_at DESC, rowid DESC LIMIT ?`,
-      ).all(validateAppSlug(options.slug), options.destinationId, options.includeUnassigned ? 1 : 0,
-        options.excludeArchived ? 1 : 0, safeLimit);
+      ).all(validateAppSlug(options.slug), options.destinationId, options.includeUnassigned ? 1 : 0, safeLimit);
       return rows.map((row) => this.mapRecoveryPointRow(row));
     }
     const rows = options?.slug

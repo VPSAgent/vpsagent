@@ -409,19 +409,20 @@ export class BackupScheduler {
           riskLevel: "low",
         });
 
-        // Retries and retention share one deadline, including any in-flight delete.
-        const deadline = performance.now() + Math.min(MAX_CLEANUP_MS, this.s3.timeoutMs);
-        await this.retryCleanup(target, cleanupKey, deadline);
-        await this.retryCleanup(target, cleanupQueueKey(target, settings.prefix, null), deadline);
+        // Each retry queue gets at most a quarter of the total budget. Leave
+        // room for at least two retention attempts even if both queues stall.
+        const budget = Math.min(MAX_CLEANUP_MS, this.s3.timeoutMs);
+        const deadline = performance.now() + budget;
+        const attemptDeadline = () => Math.min(deadline, performance.now() + budget / 4);
+        await this.retryCleanup(target, cleanupKey, attemptDeadline());
+        await this.retryCleanup(target, cleanupQueueKey(target, settings.prefix, null), attemptDeadline());
 
-        // Prune oldest recovery points beyond retention limit
-        const existing = this.store.listRecoveryPoints({ slug, destinationId, excludeArchived: true, limit: 100 });
-        const previous = existing.filter((rp) => rp.id !== created.id);
-        for (const old of previous.slice(settings.retentionCount - 1)) {
+        for (const old of this.store.listExpiredRecoveryPoints(created, settings.retentionCount)) {
           if (performance.now() >= deadline) break;
           try {
-            await this.s3.deleteObject(target, old.objectKey, deadline);
+            await this.s3.deleteObject(target, old.objectKey, attemptDeadline());
           } catch {
+            this.store.deferRecoveryPointCleanup(old.id);
             this.store.recordAudit({
               actor: "system",
               action: "backup.cleanup_failed",
@@ -680,7 +681,9 @@ export class BackupScheduler {
         summary: `${verified ? "Verified" : "Could not verify"} recovery point ${rp.id} for "${slug}".`,
         riskLevel: verified ? "low" : "medium",
       });
-      return checked;
+      return verified && checked.archived
+        ? this.store.resumeRecoveryPointRetention(rp.id, destinationId)
+        : checked;
     });
   }
 
@@ -834,7 +837,11 @@ export class BackupScheduler {
           holdId,
           `Settled restore hold for "${slug}".`,
         );
-        return { restored: true, recoveryPoint: checked };
+        // Valid bytes alone do not mean the recreated app accepted the archive.
+        const recoveryPoint = checked.archived
+          ? this.store.resumeRecoveryPointRetention(rp.id, destinationId)
+          : checked;
+        return { restored: true, recoveryPoint };
       } catch (err) {
         const isPostDispatchTimeout =
           restoreDispatchedToBridge &&
