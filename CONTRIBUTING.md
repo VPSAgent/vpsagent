@@ -30,6 +30,24 @@ This runs:
 - `pnpm typecheck`
 - `pnpm test`
 
+The Runtime Bridge and installer tests are separate:
+
+```bash
+python3 -m unittest discover -s bootstrap -p "test_*.py"
+```
+
+The test suite assumes Linux (Unix sockets, file permissions, symlinks and a `python3` command), so some tests fail on Windows. That is expected; GitHub runs everything on Linux for you.
+
+## Automatic Checks (CI)
+
+GitHub runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on Ubuntu for every pull request and every push to `main`:
+
+- `pnpm install --frozen-lockfile`, then `pnpm verify` (build, typecheck and the JavaScript tests)
+- the Python Runtime Bridge and installer tests
+- [ShellCheck](https://www.shellcheck.net) on `bootstrap/install.sh` and `templates/t3-code/*.sh`
+
+The **All checks passed** job only succeeds when every check above passes. The release workflow runs the same checks on the exact commit being released and publishes nothing if any of them fail.
+
 ## Branch & Pull Request Workflow
 
 1. Create a feature branch from `main` using `<type>/<short-kebab-description>` (e.g., `feat/backup-retention`, `fix/caddy-reload`).

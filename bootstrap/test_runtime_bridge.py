@@ -695,10 +695,17 @@ sys.exit(0)
 
         app_dir = os.path.join(self.apps_root, "db-app")
         os.makedirs(app_dir, exist_ok=True)
-        chown_calls: list[tuple[str, int, int]] = []
+        chown_calls: list[tuple[tuple[int, int], int, int]] = []
 
-        def fake_chown(p: str, uid: int, gid: int) -> None:
-            chown_calls.append((p, uid, gid))
+        def _dir_identity(st: os.stat_result) -> tuple[int, int]:
+            return (st.st_dev, st.st_ino)
+
+        def fake_chown(p: str | int, uid: int, gid: int, *, dir_fd: int | None = None, follow_symlinks: bool = True) -> None:
+            # On Linux the bridge chowns through open directory descriptors (os.fwalk), so
+            # `p` can be a descriptor instead of a path. Record which directory was targeted
+            # either way, so the assertions below hold on both code paths.
+            st = os.fstat(p) if isinstance(p, int) else os.stat(p, dir_fd=dir_fd, follow_symlinks=False)
+            chown_calls.append((_dir_identity(st), uid, gid))
 
         with mock.patch.object(os, "geteuid", return_value=0), mock.patch.object(
             os, "chown", side_effect=fake_chown
@@ -709,8 +716,8 @@ sys.exit(0)
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(app_dir, "data")).st_mode), 0o755)
         self.assertEqual(stat.S_IMODE(os.stat(pg_dir).st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(os.stat(redis_dir).st_mode), 0o700)
-        self.assertIn((pg_dir, 70, 70), chown_calls)
-        self.assertIn((redis_dir, 999, 999), chown_calls)
+        self.assertIn((_dir_identity(os.stat(pg_dir)), 70, 70), chown_calls)
+        self.assertIn((_dir_identity(os.stat(redis_dir)), 999, 999), chown_calls)
 
     def test_pinned_git_connect_proxy_enforces_host_and_public_ip(self) -> None:
         import socket as sock_mod

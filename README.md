@@ -8,6 +8,7 @@
 
 <br/>
 
+[![CI](https://img.shields.io/github/actions/workflow/status/VPSAgent/vpsagent/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/VPSAgent/vpsagent/actions/workflows/ci.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-111111?style=flat-square)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/VPSAgent/vpsagent?include_prereleases&style=flat-square&color=111111&label=Release)](https://github.com/VPSAgent/vpsagent/releases)
 [![Ubuntu LTS](https://img.shields.io/badge/Ubuntu-22.04%20%7C%2024.04%20LTS-111111?style=flat-square)](docs/01-getting-started.md)
