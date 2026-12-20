@@ -36,7 +36,7 @@ function createFakeBridge(options?: {
     ...(options?.noPairingOp ? {} : pairingOp),
     async execInApp(input: { command: string }) {
       execCommands.push(input.command);
-      if (input.command === "t3 --version") {
+      if (input.command === "/usr/local/bin/t3 --version") {
         return {
           exitCode: 0,
           stdout: `t3 v${options?.version ?? "0.1.17-nightly.20261212.6120"}\n`,

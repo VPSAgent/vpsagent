@@ -40,8 +40,8 @@ export const T3_CODE_PAIR_COMMAND = `t3 pair --base-dir ${T3_CODE_BASE_DIR}`;
 export const T3_CODE_CONNECT_REQUEST_COMMAND = `t3 connect --for <owner-t3-account-email> --json --base-dir ${T3_CODE_BASE_DIR}`;
 export const T3_CODE_CONNECT_REQUEST_STATUS_COMMAND = `t3 connect request status --base-dir ${T3_CODE_BASE_DIR}`;
 export const T3_CODE_CONNECT_STATUS_COMMAND = `t3 connect status --base-dir ${T3_CODE_BASE_DIR}`;
-/** Prints the version the server runs, which an in-app update can move past the image's. */
-export const T3_CODE_VERSION_COMMAND = "t3 --version";
+/** Prints the version the server runs. The full path skips a `t3` the user keeps in their home. */
+export const T3_CODE_VERSION_COMMAND = "/usr/local/bin/t3 --version";
 
 export const T3_CODE_TEMPLATE: AppTemplateDefinition = {
   id: "t3-code",

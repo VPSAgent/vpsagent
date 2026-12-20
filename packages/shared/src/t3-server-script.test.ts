@@ -79,6 +79,14 @@ describe.skipIf(!canRun)("t3-code server.sh", () => {
     );
   });
 
+  it("selects the image's version, not a newer staged one, when the state file is missing", () => {
+    setImage(IMAGE);
+    install("home/.t3", NEWER);
+    setDatabase(90);
+    expect(start()).toContain(`ran ${IMAGE} `);
+    expect(getState()).toEqual({ protocol: 4, activeVersion: IMAGE });
+  });
+
   it("hands a rebuild's version to the launcher as an update, not a newer staged one", () => {
     setImage(IMAGE);
     install("home/.t3", OLD);
@@ -112,10 +120,9 @@ describe.skipIf(!canRun)("t3-code server.sh", () => {
 
   it("follows a VPSAgent rollback only when the older version can open the database", () => {
     setImage(NEWER);
-    install("home/.t3", NEWER);
+    start();
     setDatabase(100);
     setState({ protocol: 4, activeVersion: NEWER });
-    start();
 
     setImage(OLD, 99);
     expect(start()).toContain("cannot open the database");
@@ -126,13 +133,17 @@ describe.skipIf(!canRun)("t3-code server.sh", () => {
     expect(getState()).toEqual({ protocol: 4, activeVersion: OLD });
   });
 
-  it("keeps an update made from the T3 app across restarts", () => {
+  it("keeps an update made from the T3 app across restarts, rebuilds and rollbacks", () => {
     setImage(IMAGE);
     start();
     install("home/.t3", NEWER);
     setState({ protocol: 4, activeVersion: NEWER });
-    expect(start()).toContain(`ran ${NEWER} `);
-    expect(getState().activeVersion).toBe(NEWER);
+    // A restart, a rebuild that ships the same version, then a rollback to the first image.
+    for (const version of [IMAGE, NEWER, IMAGE]) {
+      setImage(version);
+      expect(start()).toContain(`ran ${NEWER} `);
+      expect(getState().activeVersion).toBe(NEWER);
+    }
   });
 
   it("removes T3's version-pinned t3 command but never an edited one", () => {

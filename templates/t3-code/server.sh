@@ -101,8 +101,13 @@ if ! is_ready "$active"; then
   if [ -n "$active" ]; then
     select_image_version
   else
-    # Without a state file, the launcher selects the only installed version and records it.
+    # Without a state file, the launcher selects the newest installed version and records it.
+    # Name the image's version if there are others, unless only a newer one can open the database.
     rm -f "$STATE_FILE"
+    set -- "$VERSIONS_DIR"/*
+    if [ "$#" -gt 1 ] && image_fits_database; then
+      (umask 077 && printf '{"protocol":4,"activeVersion":"%s"}\n' "$image_version" > "$STATE_FILE")
+    fi
     active="$image_version"
   fi
   echo "$image_version" > "$ORIGIN_FILE"
@@ -110,7 +115,7 @@ elif [ "$(state .update.status)" = pending ]; then
   # An interrupted update belongs to the launcher, which finishes it or rolls it back.
   log "Finishing an interrupted T3 Code update."
 elif [ "$image_version" = "$active" ]; then
-  echo "$image_version" > "$ORIGIN_FILE"
+  : # Nothing to switch. Leave the origin alone: the T3 app may have installed this version first.
 elif is_newer "$image_version" "$active"; then
   # A rebuild brought a newer version. Hand it to the launcher as an update, so a version that
   # does not start is undone, database included. One that already failed is not tried again.
