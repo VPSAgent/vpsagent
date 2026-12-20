@@ -48,6 +48,11 @@ function buildAad(slug: string, id: string): string {
   return `vpsagent-recovery-v1:${slug}:${id}`;
 }
 
+function cleanupQueueKey(target: S3TargetConfig, prefix: string, slug: string | null): string {
+  const location = JSON.stringify([target.endpoint, target.bucket, prefix, slug]);
+  return `backup_cleanup_${crypto.createHash("sha256").update(location).digest("hex")}`;
+}
+
 function assertArchiveMatches(
   expected: Pick<RecoveryPointRecord, "sizeBytes" | "plaintextSha256">,
   actual: { plaintextBytes: number; plaintextSha256: string },
@@ -215,6 +220,24 @@ export class BackupScheduler {
     };
   }
 
+  private queueCleanup(key: string, objectKey: string): void {
+    const pending = this.store.getSetting<string[]>(key) ?? [];
+    this.store.setSetting(key, [...pending, objectKey]);
+  }
+
+  private async retryCleanup(target: S3TargetConfig, key: string): Promise<void> {
+    // Limit each pass to one object. Rotate a blocked item so it cannot stall
+    // the queue, and preserve any concurrent additions from connection tests.
+    const next = this.store.getSetting<string[]>(key)?.[0];
+    if (!next) return;
+    const removed = await this.s3.deleteObject(target, next).then(() => true, () => false);
+    const pending = this.store.getSetting<string[]>(key) ?? [];
+    if (pending[0] !== next) return;
+    pending.shift();
+    if (!removed) pending.push(next);
+    this.store.setSetting(key, pending);
+  }
+
   async testConnection(
     override?: Partial<UpdateBackupStorageInput>,
   ): Promise<{ ok: true }> {
@@ -234,10 +257,10 @@ export class BackupScheduler {
         "External backup storage is not fully configured. Add your endpoint, bucket, and access keys in Settings → Backups.",
       );
     }
-    await this.s3.testConnection(
-      { endpoint, region, bucket, accessKeyId, secretAccessKey: resolvedSecret },
-      prefix,
-    );
+    const target = { endpoint, region, bucket, accessKeyId, secretAccessKey: resolvedSecret };
+    const probeQueue = cleanupQueueKey(target, prefix, null);
+    await this.s3.testConnection(target, prefix, (key) => this.queueCleanup(probeQueue, key));
+    await this.retryCleanup(target, probeQueue);
     return { ok: true };
   }
 
@@ -298,15 +321,6 @@ export class BackupScheduler {
           maxPlaintextBytes: MAX_ARCHIVE_BYTES,
         });
 
-        // Stream temp file directly to S3 with precomputed SigV4 hash (~64 KB RAM)
-        await this.s3.putObjectFromFile(
-          target,
-          objectKey,
-          tmpEncrypted,
-          enc.ciphertextBytes,
-          enc.ciphertextSha256,
-        );
-
         const point = {
           id,
           slug,
@@ -316,24 +330,31 @@ export class BackupScheduler {
         };
         // Keep unverified uploads out of retention and never retry a deletion
         // against a different storage location after a settings change.
-        const location = JSON.stringify([target.endpoint, target.bucket, settings.prefix, slug]);
-        const cleanupKey = `backup_cleanup_${crypto.createHash("sha256").update(location).digest("hex")}`;
-        const pending = this.store.getSetting<string[]>(cleanupKey) ?? [];
+        const cleanupKey = cleanupQueueKey(target, settings.prefix, slug);
 
-        // A successful PUT does not prove the stored copy can be read back.
-        // Never let an unchecked upload displace a previous recovery point.
+        // Even a lost PUT response can leave a stored copy. Only the unique
+        // key generated above is eligible for cleanup on either failure.
+        let uploaded = false;
         try {
+          await this.s3.putObjectFromFile(
+            target,
+            objectKey,
+            tmpEncrypted,
+            enc.ciphertextBytes,
+            enc.ciphertextSha256,
+          );
+          uploaded = true;
           await this.checkStoredArchive(point, target, encryptionKey);
         } catch {
           const removed = await this.s3.deleteObject(target, objectKey)
             .then(() => true, () => false);
-          if (!removed) this.store.setSetting(cleanupKey, [...pending, objectKey]);
-          const summary = `Could not verify the new backup for "${slug}". Previous backups were kept.${
+          if (!removed) this.queueCleanup(cleanupKey, objectKey);
+          const summary = `Could not ${uploaded ? "verify" : "upload"} the new backup for "${slug}". Previous backups were kept.${
             removed ? "" : ` Storage cleanup failed for ${id}.`
           }`;
           this.store.recordAudit({
             actor: trigger === "scheduled" ? "system" : "user",
-            action: "backup.verification_failed",
+            action: uploaded ? "backup.verification_failed" : "backup.upload_failed",
             targetSlug: slug,
             summary,
             riskLevel: "medium",
@@ -356,17 +377,8 @@ export class BackupScheduler {
           riskLevel: "low",
         });
 
-        // Bound the extra storage work per backup. Rotate a blocked object
-        // behind the others so one persistent failure cannot stall the queue.
-        if (pending.length > 0) {
-          const [next, ...remaining] = pending;
-          try {
-            await this.s3.deleteObject(target, next!);
-          } catch {
-            remaining.push(next!);
-          }
-          this.store.setSetting(cleanupKey, remaining);
-        }
+        await this.retryCleanup(target, cleanupKey);
+        await this.retryCleanup(target, cleanupQueueKey(target, settings.prefix, null));
 
         // Prune oldest recovery points beyond retention limit
         const existing = this.store.listRecoveryPoints({ slug, limit: 100 });
@@ -382,7 +394,7 @@ export class BackupScheduler {
               summary: `Could not remove expired recovery point ${old.id}. Will retry after the next verified backup.`,
               riskLevel: "medium",
             });
-            break;
+            continue;
           }
           this.store.deleteRecoveryPoint(old.id);
         }

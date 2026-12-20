@@ -483,6 +483,15 @@ export class S3CompatibleClient {
       req.setTimeout(this.timeoutMs, () => {
         req.destroy(new Error("Backup storage request timed out."));
       });
+      // Socket timeouts reset on every byte. Bound the whole GET as well so
+      // a slow trickle cannot keep an app locked for an unbounded period.
+      if (params.method === "GET") {
+        const deadline = setTimeout(() => {
+          req.destroy(new Error("Backup storage download timed out."));
+        }, this.timeoutMs);
+        deadline.unref();
+        req.once("close", () => clearTimeout(deadline));
+      }
       req.on("error", (err) => {
         reject(new Error(redactSecrets(err.message)));
       });
@@ -600,6 +609,7 @@ export class S3CompatibleClient {
   async testConnection(
     config: S3TargetConfig,
     prefix: string,
+    onCleanupFailure?: (probeKey: string) => void,
   ): Promise<void> {
     const probeKey = [
       prefix.replace(/^\/+|\/+$/g, ""),
@@ -608,9 +618,10 @@ export class S3CompatibleClient {
       .filter(Boolean)
       .join("/");
     const probe = crypto.randomBytes(32);
-    await this.putObject(config, probeKey, probe);
-    let readError: Error | undefined;
+    let probeError: Error | undefined;
     try {
+      // Storage may have committed the PUT even if its response never arrives.
+      await this.putObject(config, probeKey, probe);
       await this.getObjectStream(config, probeKey, async (stream) => {
         let offset = 0;
         for await (const chunk of stream) {
@@ -624,16 +635,18 @@ export class S3CompatibleClient {
         }
       });
     } catch (err) {
-      readError = err instanceof Error ? err : new Error("Could not read the test upload.");
+      probeError = err instanceof Error ? err : new Error("Storage test failed.");
     }
     try {
       await this.deleteObject(config, probeKey);
     } catch (err) {
-      if (!readError) throw err;
-      throw new Error(`${readError.message} Could not delete the test upload either.`, {
-        cause: readError,
+      onCleanupFailure?.(probeKey);
+      if (!probeError) throw err;
+      const reason = err instanceof Error ? redactSecrets(err.message) : "Cleanup failed.";
+      throw new Error(`${redactSecrets(probeError.message)} Could not delete the test upload: ${reason}`, {
+        cause: probeError,
       });
     }
-    if (readError) throw readError;
+    if (probeError) throw probeError;
   }
 }

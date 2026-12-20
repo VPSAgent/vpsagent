@@ -90,7 +90,9 @@ In **Settings > Backups**, connect an S3-compatible bucket. Use **Test connectio
 
 For each new recovery point, VPSAgent downloads the encrypted upload once, decrypts it in memory and compares its size and SHA-256 checksum with the original. This requires read access and may incur download charges. Only a successful check counts as a new backup and allows older points to be removed. If verification fails, VPSAgent tries to remove just the new upload and keeps the previous points.
 
-Open **Activity** and select **Backups** to find cleanup failures. An expired point that could not be deleted stays on record for a later cleanup attempt. If deleting an unverified upload fails, VPSAgent keeps it separate from recovery points and retries one such deletion per verified backup for that app in the same storage location.
+Downloads have a two-minute limit even if data is still arriving. If the upload confirmation is lost, VPSAgent attempts to remove only the new file. Open **Activity** and select **Backups** to find backup cleanup failures. An expired point that could not be deleted stays on record for a later cleanup attempt. VPSAgent tracks unverified uploads separately and retries one deletion per verified backup for that app in the same storage location. A successful connection test or verified backup also retries one leftover test file.
+
+The storage endpoint and bucket cannot change while recovery points exist. This prevents cleanup from deleting against the wrong bucket. You can still update credentials and the daily schedule. If a daily backup overlaps a check or deletion, VPSAgent retries the busy app in 15 minutes without repeating successful backups.
 
 Click **Verify** next to an existing point to repeat the check without pausing your app or writing decrypted data to disk. Older points start as **Not checked yet**. A failed check doesn't delete the point: test your storage connection, confirm the original bucket and encryption key, then retry. Changing the key can make older points unreadable.
 

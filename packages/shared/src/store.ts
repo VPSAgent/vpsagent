@@ -3944,6 +3944,16 @@ export class RegistryStore {
       input.region !== undefined ? input.region.trim() || "auto" : current.region;
     const nextBucket =
       input.bucket !== undefined ? input.bucket.trim() : current.bucket;
+    // Stored object keys are relative to this destination. A successful DELETE
+    // in a different bucket would tell us nothing about the original object.
+    if (
+      (nextEndpoint !== current.endpoint || nextBucket !== current.bucket) &&
+      this.stmt("SELECT 1 FROM recovery_points LIMIT 1").get()
+    ) {
+      throw new Error(
+        "Cannot change the storage endpoint or bucket while recovery points exist. Keep the original destination to manage those backups.",
+      );
+    }
     const nextPrefix =
       input.prefix !== undefined
         ? input.prefix.trim().replace(/^\/+|\/+$/g, "")
