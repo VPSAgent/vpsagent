@@ -16,3 +16,8 @@
 - Avoid heavy engineering jargon; if you must use a technical term, explain it in ~5 words.
 - Keep updates short and clear: what changed, why it matters, and what the user should click or approve next.
 - Make sensible engineering defaults yourself instead of asking low-level technical questions.
+
+## Running Checks
+- **Full check:** `pnpm verify` (build, typecheck, tests). If `pnpm` is not on your PATH, run the three steps through Corepack: `corepack pnpm -r --if-present build`, then the same with `typecheck`, then `test`.
+- **Runtime Bridge and installer tests** are separate and not part of `pnpm verify`: `python3 -m unittest discover -s bootstrap -p "test_*.py"`.
+- **Tests need Linux** (Unix sockets, file permissions, symlinks, `python3`). On Windows, expect failures in `packages/shared`, `apps/api` and `bootstrap`; report them plainly instead of claiming a pass.
