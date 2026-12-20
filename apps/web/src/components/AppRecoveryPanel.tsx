@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Loader2, RotateCcw } from "./Icons";
 import { api, type RecoveryPointRecord } from "../api";
 import { buttonPrimary, buttonSecondary } from "./PageHeader";
@@ -34,12 +34,14 @@ export function AppRecoveryPanel({
   const [retry, setRetry] = useState(0);
   const [creating, setCreating] = useState(false);
   const [checkingId, setCheckingId] = useState<string | null>(null);
+  const panelSignal = useRef<AbortSignal | null>(null);
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const busy = creating || checkingId !== null || restoringId !== null || deletingId !== null;
 
   useEffect(() => {
     const controller = new AbortController();
+    panelSignal.current = controller.signal;
     setLoading(true);
     setLoadFailed(false);
     void api
@@ -78,11 +80,13 @@ export function AppRecoveryPanel({
   };
 
   const handleVerify = async (rp: RecoveryPointRecord) => {
+    const signal = panelSignal.current;
     setCheckingId(rp.id);
     onError(null);
     onNotice(null);
     try {
       const { verified, recoveryPoint } = await api.verifyAppRecoveryPoint(slug, rp.id);
+      if (signal?.aborted) return;
       setPoints((current) => current.map((p) => p.id === rp.id ? recoveryPoint : p));
       if (verified) {
         onNotice(`Verified the backup for "${slug}" from ${formatBackupTime(rp.createdAt)}. No files were restored.`);
@@ -90,6 +94,7 @@ export function AppRecoveryPanel({
         onError(`Could not verify this backup for "${slug}". Test the storage connection and check the original passphrase before retrying.`);
       }
     } catch (err) {
+      if (signal?.aborted) return;
       onError(err instanceof Error ? err.message : "Could not check recovery point.");
     } finally {
       setCheckingId(null);

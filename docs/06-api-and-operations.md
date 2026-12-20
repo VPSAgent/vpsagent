@@ -88,7 +88,9 @@ For safety, host-level administration (`run_host_command`, `write_file`, `delete
 
 In **Settings > Backups**, connect an S3-compatible bucket. Use **Test connection** to check that VPSAgent can write, read and delete a small test file. Choose the daily hour (UTC) and how many recovery points to keep per app. You can also save a point from the app's **Settings** tab.
 
-For each new recovery point, VPSAgent downloads the encrypted upload once, decrypts it in memory and compares its size and SHA-256 checksum with the original. This requires read access and may incur download charges. Only a successful check counts as a new backup and allows older points to be removed. If verification fails, VPSAgent tries to remove just the new upload and keeps the previous points. Check **Approvals & History** for failed cleanup. An expired point that could not be deleted stays on record for a later cleanup attempt.
+For each new recovery point, VPSAgent downloads the encrypted upload once, decrypts it in memory and compares its size and SHA-256 checksum with the original. This requires read access and may incur download charges. Only a successful check counts as a new backup and allows older points to be removed. If verification fails, VPSAgent tries to remove just the new upload and keeps the previous points.
+
+Open **Activity** and select **Backups** to find cleanup failures. An expired point that could not be deleted stays on record for a later cleanup attempt. If deleting an unverified upload fails, VPSAgent keeps it separate from recovery points and retries one such deletion per verified backup for that app in the same storage location.
 
 Click **Verify** next to an existing point to repeat the check without pausing your app or writing decrypted data to disk. Older points start as **Not checked yet**. A failed check doesn't delete the point: test your storage connection, confirm the original bucket and encryption key, then retry. Changing the key can make older points unreadable.
 

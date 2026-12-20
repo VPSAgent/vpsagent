@@ -381,6 +381,26 @@ describe("Scheduled backups & one-click restore (Features 2 & 3)", () => {
     },
   );
 
+  it("retries unverified upload cleanup only against its original storage location", async () => {
+    const { backupScheduler, s3Server, store } = await setupBackups();
+    const good = await backupScheduler.backupApp("notes", "manual");
+    s3Server.faults.denyRead = s3Server.faults.denyDelete = true;
+    await expect(backupScheduler.backupApp("notes", "manual")).rejects.toThrow(/cleanup failed/i);
+    expect(store.listRecoveryPoints()).toEqual([good]);
+    const orphan = s3Server.requests.at(-1)!.url;
+    expect(s3Server.objects.has(orphan)).toBe(true);
+
+    s3Server.faults.denyRead = s3Server.faults.denyDelete = false;
+    store.updateBackupStorageSettings({ prefix: "different" });
+    await backupScheduler.backupApp("notes", "scheduled");
+    expect(s3Server.objects.has(orphan)).toBe(true);
+    store.updateBackupStorageSettings({ prefix: "vpsagent" });
+    await backupScheduler.backupApp("notes", "scheduled");
+    expect(s3Server.objects.has(orphan)).toBe(false);
+    await backupScheduler.backupApp("notes", "scheduled");
+    expect(s3Server.requests.filter((r) => r.method === "DELETE" && r.url === orphan)).toHaveLength(2);
+  });
+
   it("retains the local record when deletion is denied and retries after a verified upload", async () => {
     const { backupScheduler, s3Server, store } = await setupBackups();
     store.updateBackupStorageSettings({ retentionCount: 1 });

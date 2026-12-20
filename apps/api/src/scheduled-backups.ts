@@ -314,6 +314,11 @@ export class BackupScheduler {
           sizeBytes: enc.plaintextBytes,
           plaintextSha256: enc.plaintextSha256,
         };
+        // Keep unverified uploads out of retention and never retry a deletion
+        // against a different storage location after a settings change.
+        const location = JSON.stringify([target.endpoint, target.bucket, settings.prefix, slug]);
+        const cleanupKey = `backup_cleanup_${crypto.createHash("sha256").update(location).digest("hex")}`;
+        const pending = this.store.getSetting<string[]>(cleanupKey) ?? [];
 
         // A successful PUT does not prove the stored copy can be read back.
         // Never let an unchecked upload displace a previous recovery point.
@@ -322,6 +327,7 @@ export class BackupScheduler {
         } catch {
           const removed = await this.s3.deleteObject(target, objectKey)
             .then(() => true, () => false);
+          if (!removed) this.store.setSetting(cleanupKey, [...pending, objectKey]);
           const summary = `Could not verify the new backup for "${slug}". Previous backups were kept.${
             removed ? "" : ` Storage cleanup failed for ${id}.`
           }`;
@@ -349,6 +355,18 @@ export class BackupScheduler {
           summary: `Created and verified encrypted ${trigger} recovery point for "${slug}" (${Math.max(1, Math.round(enc.plaintextBytes / 1024))} KB)`,
           riskLevel: "low",
         });
+
+        // Bound the extra storage work per backup. Rotate a blocked object
+        // behind the others so one persistent failure cannot stall the queue.
+        if (pending.length > 0) {
+          const [next, ...remaining] = pending;
+          try {
+            await this.s3.deleteObject(target, next!);
+          } catch {
+            remaining.push(next!);
+          }
+          this.store.setSetting(cleanupKey, remaining);
+        }
 
         // Prune oldest recovery points beyond retention limit
         const existing = this.store.listRecoveryPoints({ slug, limit: 100 });
