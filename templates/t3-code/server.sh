@@ -14,6 +14,7 @@ T3CODE_PORT="${T3CODE_PORT:-3773}"
 export T3CODE_HOME T3CODE_HOST T3CODE_PORT
 
 IMAGE_CLI="${T3_IMAGE_CLI:-/usr/bin/t3}"
+IMAGE_VERSIONS_DIR="/opt/t3-code/runtime/versions"
 VERSIONS_DIR="$T3CODE_HOME/runtime/versions"
 STATE_FILE="$T3CODE_HOME/runtime/service-state.json"
 image_version="$(cat "${T3_IMAGE_VERSION_FILE:-/etc/vpsagent-t3-version}")"
@@ -21,6 +22,21 @@ image_version="$(cat "${T3_IMAGE_VERSION_FILE:-/etc/vpsagent-t3-version}")"
 is_ready() {
   [ -n "$1" ] && [ -x "$VERSIONS_DIR/$1/t3" ] &&
     [ "$(cat "$VERSIONS_DIR/$1/.install-complete" 2>/dev/null)" = "$1" ]
+}
+
+# Puts the image's T3 version into the kept home folder: copied from the image, or downloaded
+# by the npm package (any command does that) if the image does not carry it.
+prepare_image_version() {
+  is_ready "$image_version" && return 0
+  staging="$VERSIONS_DIR/.vpsagent-staging"
+  if [ -d "$IMAGE_VERSIONS_DIR/$image_version" ] &&
+    mkdir -p "$VERSIONS_DIR" && rm -rf "$staging" "$VERSIONS_DIR/$image_version" &&
+    cp -R "$IMAGE_VERSIONS_DIR/$image_version" "$staging" &&
+    mv "$staging" "$VERSIONS_DIR/$image_version"; then
+    is_ready "$image_version" && return 0
+  fi
+  rm -rf "$staging"
+  "$IMAGE_CLI" --version >/dev/null && is_ready "$image_version"
 }
 
 # True when version $1 is newer than $2 (nightlies compare by date, then build number).
@@ -44,8 +60,7 @@ update_status="$(jq -r '.update.status // empty' "$STATE_FILE" 2>/dev/null || tr
 # update interrupted half-way belongs to the launcher, which finishes it or rolls it back.
 if ! is_ready "$active" ||
   { [ "$update_status" != "pending" ] && is_newer "$image_version" "$active"; }; then
-  # Any command makes the npm package download its matching runtime into the home folder.
-  if "$IMAGE_CLI" --version >/dev/null && is_ready "$image_version"; then
+  if prepare_image_version; then
     # Without a selection, the launcher picks the newest installed runtime and records it.
     rm -f "$STATE_FILE"
     active="$image_version"

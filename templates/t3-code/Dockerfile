@@ -63,6 +63,11 @@ RUN T3_RESOLVED="$(node -e 'process.stdout.write(String(require("/tmp/t3-release
  && rm -f /tmp/t3-release.json \
  && echo "[vpsagent] Installed T3 Code CLI version: $T3_RESOLVED"
 
+# Keep T3's program files in the image too. Otherwise the first start downloads them and can
+# miss the readiness check. server.sh copies them into the kept home folder when needed.
+RUN T3CODE_HOME=/opt/t3-code t3 --version \
+ && chmod -R a+rX /opt/t3-code
+
 # Ubuntu 24.04 ships a default "ubuntu" user on uid 1000; replace it with "dev".
 RUN (userdel -r ubuntu 2>/dev/null || true) \
  && groupadd --gid 1000 dev \

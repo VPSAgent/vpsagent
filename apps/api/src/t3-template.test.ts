@@ -19,6 +19,7 @@ function createFakeBridge(options?: {
 }) {
   const buildCalls: RuntimeBuildGitInput[] = [];
   const execCommands: string[] = [];
+  const readinessTimeouts: Array<number | undefined> = [];
   const pairCalls: Array<{ slug: string; ttlMinutes: number }> = [];
   const pairingOp = {
     // The dedicated, owner-only bridge operation (POST /v1/apps/t3-pair).
@@ -79,7 +80,8 @@ function createFakeBridge(options?: {
     async lifecycle(slug: string, action: string) {
       return { slug, status: action === "stop" ? "stopped" : "running" };
     },
-    async waitForReadiness(slug: string) {
+    async waitForReadiness(slug: string, options: { timeoutSeconds?: number }) {
+      readinessTimeouts.push(options.timeoutSeconds);
       return {
         ready: true,
         slug,
@@ -110,7 +112,7 @@ function createFakeBridge(options?: {
       return Object.fromEntries(slugs.map((s) => [s, "running" as const]));
     },
   } as unknown as RuntimeBridge;
-  return { bridge, buildCalls, execCommands, pairCalls };
+  return { bridge, buildCalls, execCommands, pairCalls, readinessTimeouts };
 }
 
 function makeExecutor(
@@ -199,7 +201,7 @@ describe("built-in t3-code template", () => {
     const store = new RegistryStore(":memory:", {
       encryptionSecret: "t3-template-test-secret-32-bytes",
     });
-    const { bridge, buildCalls } = createFakeBridge();
+    const { bridge, buildCalls, readinessTimeouts } = createFakeBridge();
     const executor = makeExecutor(tmp, store, bridge);
     try {
       const res = await executor.deployApp(
@@ -207,6 +209,8 @@ describe("built-in t3-code template", () => {
         "agent",
       );
       expect(res.app.status).toBe("running");
+      // T3's first start is slow, so templates wait longer than the executor's normal limit.
+      expect(readinessTimeouts).toEqual([60]);
       expect(res.app.domain).toBeNull();
       expect(res.deployment.phaseDetail).toContain(
         "Installed T3 Code CLI version: 0.1.17-nightly.20261212.6120",
