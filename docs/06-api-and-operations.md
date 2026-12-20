@@ -92,7 +92,9 @@ For each new recovery point, VPSAgent downloads the encrypted upload once, decry
 
 Downloads have a two-minute limit even if data is still arriving. If the upload confirmation is lost, VPSAgent attempts to remove only the new file. Open **Activity** and select **Backups** to find backup cleanup failures. An expired point that could not be deleted stays on record for a later cleanup attempt. VPSAgent tracks unverified uploads separately and retries one deletion per verified backup for that app in the same storage location. A successful connection test or verified backup also retries one leftover test file.
 
-The storage endpoint and bucket cannot change while recovery points exist. This prevents cleanup from deleting against the wrong bucket. You can still update credentials and the daily schedule. If a daily backup overlaps a check or deletion, VPSAgent retries the busy app in 15 minutes without repeating successful backups.
+Recovery points and cleanup are separate for each storage endpoint and bucket. To see a previous bucket's points again, reconnect it in **Settings > Backups** with the original key. Switching storage does not move or delete backups. If a daily backup overlaps a check or deletion, VPSAgent retries the busy app in 15 minutes without repeating successful backups.
+
+Older versions did not record where a point was stored. These points remain visible across buckets and are excluded from automatic cleanup. Reconnect the original storage and click **Verify**. Only a successful content check (including the check during a restore) links that individual point to the selected destination. A failed check leaves it unassigned. Verify an unassigned point before deleting it.
 
 Click **Verify** next to an existing point to repeat the check without pausing your app or writing decrypted data to disk. Older points start as **Not checked yet**. A failed check doesn't delete the point: test your storage connection, confirm the original bucket and encryption key, then retry. Changing the key can make older points unreadable.
 

@@ -461,17 +461,58 @@ describe("Scheduled backups & one-click restore (Features 2 & 3)", () => {
     expect(s3Server.requests.filter((r) => r.method === "DELETE" && r.url === orphan)).toHaveLength(2);
   });
 
-  it("prevents switching buckets or endpoints while recovery points depend on them", async () => {
+  it("keeps retention, verification, restore and deletion scoped to the original destination", async () => {
     const { backupScheduler, s3Server, store } = await setupBackups();
+    store.updateBackupStorageSettings({ retentionCount: 1 });
     const original = await backupScheduler.backupApp("notes", "manual");
-    expect(() => store.updateBackupStorageSettings({ bucket: "second" })).toThrow(/cannot change/i);
-    expect(() => store.updateBackupStorageSettings({ endpoint: "https://second.example.com" })).toThrow(/cannot change/i);
-    expect(store.getBackupStorageSettings()).toMatchObject({
-      endpoint: s3Server.endpoint, bucket: "test-bucket",
-    });
+    store.updateBackupStorageSettings({ bucket: "second" });
+    const second = await backupScheduler.backupApp("notes", "scheduled");
+    expect(backupScheduler.listAppRecoveryPoints("notes")).toEqual([second]);
+    expect(store.getRecoveryPoint(original.id)).toEqual(original);
+    const before = s3Server.requests.length;
+    await expect(backupScheduler.verifyRecoveryPoint("notes", original.id)).rejects.toThrow(/different endpoint/i);
+    await expect(backupScheduler.restoreRecoveryPoint("notes", original.id)).rejects.toThrow(/different endpoint/i);
+    await expect(backupScheduler.deleteRecoveryPoint("notes", original.id)).rejects.toThrow(/different endpoint/i);
+    store.updateBackupStorageSettings({ endpoint: "https://second.example.com" });
+    await expect(backupScheduler.deleteRecoveryPoint("notes", second.id)).rejects.toThrow(/different endpoint/i);
+    expect(s3Server.requests).toHaveLength(before);
+
+    store.updateBackupStorageSettings({ endpoint: s3Server.endpoint, bucket: "test-bucket" });
+    expect(backupScheduler.listAppRecoveryPoints("notes")).toEqual([original]);
+    await backupScheduler.restoreRecoveryPoint("notes", original.id);
     await backupScheduler.deleteRecoveryPoint("notes", original.id);
-    expect(s3Server.objects.size).toBe(0);
-    expect(store.updateBackupStorageSettings({ bucket: "second" }).bucket).toBe("second");
+    expect(s3Server.objects.has(`/second/${second.objectKey}`)).toBe(true);
+  });
+
+  it("lets owners reconnect legacy points only after checking the selected archive", async () => {
+    const { backupScheduler, s3Server, store, archiveContent } = await setupBackups();
+    const { encryptionKey } = store.getBackupStorageSecrets();
+    const makeLegacy = (objectKey: string) => store.createRecoveryPoint({
+      slug: "notes", objectKey, trigger: "manual", includesPostgres: false,
+      sizeBytes: archiveContent.length,
+      plaintextSha256: crypto.createHash("sha256").update(archiveContent).digest("hex"),
+    });
+    const first = makeLegacy("first.vpb");
+    const other = makeLegacy("other.vpb");
+    s3Server.objects.set(`/test-bucket/${first.objectKey}`, encryptBackupBlob(
+      archiveContent, encryptionKey!, `vpsagent-recovery-v1:notes:${first.id}`,
+    ));
+
+    store.updateBackupStorageSettings({ bucket: "second", retentionCount: 1 });
+    await backupScheduler.backupApp("notes", "scheduled");
+    const failed = await backupScheduler.verifyRecoveryPoint("notes", first.id);
+    expect(failed).toMatchObject({ checkResult: "failed", destinationId: null });
+    await expect(backupScheduler.deleteRecoveryPoint("notes", first.id)).rejects.toThrow(/verify/i);
+    expect(s3Server.requests.some((r) => r.method === "DELETE")).toBe(false);
+
+    store.updateBackupStorageSettings({ bucket: "test-bucket" });
+    const checked = await backupScheduler.verifyRecoveryPoint("notes", first.id);
+    expect(checked.checkResult).toBe("verified");
+    expect(checked.destinationId).toBeTruthy();
+    expect(store.getRecoveryPoint(other.id)).toEqual(other);
+    await backupScheduler.restoreRecoveryPoint("notes", first.id);
+    store.updateBackupStorageSettings({ bucket: "second" });
+    await expect(backupScheduler.deleteRecoveryPoint("notes", first.id)).rejects.toThrow(/different endpoint/i);
   });
 
   it("continues pruning other expired points when one object is protected", async () => {

@@ -113,7 +113,8 @@ export function AppRecoveryPanel({
     onError(null);
     onNotice(null);
     try {
-      await api.restoreAppRecoveryPoint(slug, rp.id);
+      const { recoveryPoint } = await api.restoreAppRecoveryPoint(slug, rp.id);
+      setPoints((current) => current.map((p) => p.id === rp.id ? recoveryPoint : p));
       onNotice(
         `Restored "${slug}" to ${formatBackupTime(rp.createdAt)} and verified it is running.`,
       );
@@ -158,7 +159,7 @@ export function AppRecoveryPanel({
             Recovery points &amp; one-click restore
           </h2>
           <p className="text-xs text-muted mt-0.5">
-            Verify downloads and checks the encrypted backup without stopping your app. Restore replaces the app&rsquo;s files and any included Postgres database.
+            Verify checks the encrypted backup without stopping your app. Restore replaces files and any included Postgres database. To find backups in another bucket, reconnect it in Settings &gt; Backups.
           </p>
         </div>
         {configured && (

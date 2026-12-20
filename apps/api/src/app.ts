@@ -4513,7 +4513,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
     const settings = store.getBackupStorageSettings();
     return c.json({
-      recoveryPoints: store.listRecoveryPoints({ slug, limit: 30 }),
+      recoveryPoints: backupScheduler.listAppRecoveryPoints(slug),
       storageConfigured: Boolean(
         settings.endpoint &&
           settings.bucket &&
@@ -4533,7 +4533,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       return c.json(
         {
           recoveryPoint,
-          recoveryPoints: store.listRecoveryPoints({ slug, limit: 30 }),
+          recoveryPoints: backupScheduler.listAppRecoveryPoints(slug),
         },
         201,
       );
@@ -4580,7 +4580,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       await backupScheduler.deleteRecoveryPoint(slug, id);
       return c.json({
         ok: true,
-        recoveryPoints: store.listRecoveryPoints({ slug, limit: 30 }),
+        recoveryPoints: backupScheduler.listAppRecoveryPoints(slug),
       });
     } catch (err) {
       const { status, error } = handleError(err);

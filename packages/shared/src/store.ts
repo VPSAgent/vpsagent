@@ -661,6 +661,7 @@ export class RegistryStore {
     `);
     this.ensureColumn("recovery_points", "checked_at", "TEXT");
     this.ensureColumn("recovery_points", "check_result", "TEXT");
+    this.ensureColumn("recovery_points", "destination_id", "TEXT");
     this.ensureColumn("apps", "probe_http", "INTEGER NOT NULL DEFAULT 1");
     this.ensureColumn("apps", "probe_path", "TEXT NOT NULL DEFAULT '/'");
     this.ensureColumn("apps", "last_commit_sha", "TEXT");
@@ -3944,16 +3945,6 @@ export class RegistryStore {
       input.region !== undefined ? input.region.trim() || "auto" : current.region;
     const nextBucket =
       input.bucket !== undefined ? input.bucket.trim() : current.bucket;
-    // Stored object keys are relative to this destination. A successful DELETE
-    // in a different bucket would tell us nothing about the original object.
-    if (
-      (nextEndpoint !== current.endpoint || nextBucket !== current.bucket) &&
-      this.stmt("SELECT 1 FROM recovery_points LIMIT 1").get()
-    ) {
-      throw new Error(
-        "Cannot change the storage endpoint or bucket while recovery points exist. Keep the original destination to manage those backups.",
-      );
-    }
     const nextPrefix =
       input.prefix !== undefined
         ? input.prefix.trim().replace(/^\/+|\/+$/g, "")
@@ -4068,6 +4059,7 @@ export class RegistryStore {
       createdAt: String(row.created_at),
       checkedAt: row.checked_at,
       checkResult: row.check_result,
+      destinationId: row.destination_id,
     });
   }
 
@@ -4138,15 +4130,15 @@ export class RegistryStore {
     plaintextSha256: string;
     includesPostgres: boolean;
     trigger: BackupRunTrigger;
-    verified?: boolean;
+    verifiedDestinationId?: string;
   }): RecoveryPointRecord {
     const id =
       input.id ?? `rp_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const safeSlug = validateAppSlug(input.slug);
     const now = new Date().toISOString();
     this.stmt(
-      `INSERT INTO recovery_points (id, slug, object_key, size_bytes, plaintext_sha256, includes_postgres, trigger, created_at, checked_at, check_result)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO recovery_points (id, slug, object_key, size_bytes, plaintext_sha256, includes_postgres, trigger, created_at, checked_at, check_result, destination_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       safeSlug,
@@ -4156,8 +4148,9 @@ export class RegistryStore {
       input.includesPostgres ? 1 : 0,
       input.trigger,
       now,
-      input.verified ? now : null,
-      input.verified ? "verified" : null,
+      input.verifiedDestinationId ? now : null,
+      input.verifiedDestinationId ? "verified" : null,
+      input.verifiedDestinationId ?? null,
     );
     return this.getRecoveryPoint(id)!;
   }
@@ -4165,10 +4158,13 @@ export class RegistryStore {
   recordRecoveryPointCheck(
     id: string,
     result: NonNullable<RecoveryPointRecord["checkResult"]>,
+    destinationId: string,
   ): RecoveryPointRecord {
     const row = this.stmt(
-      "UPDATE recovery_points SET checked_at = ?, check_result = ? WHERE id = ? RETURNING *",
-    ).get(new Date().toISOString(), result, id);
+      `UPDATE recovery_points SET checked_at = ?, check_result = ?,
+         destination_id = COALESCE(destination_id, ?)
+       WHERE id = ? AND (destination_id IS NULL OR destination_id = ?) RETURNING *`,
+    ).get(new Date().toISOString(), result, result === "verified" ? destinationId : null, id, destinationId);
     if (!row) throw new Error("Recovery point not found.");
     return this.mapRecoveryPointRow(row);
   }
@@ -4176,8 +4172,18 @@ export class RegistryStore {
   listRecoveryPoints(options?: {
     slug?: string;
     limit?: number;
+    destinationId?: string;
+    includeUnassigned?: boolean;
   }): RecoveryPointRecord[] {
     const safeLimit = Math.max(1, Math.min(100, Math.trunc(options?.limit ?? 30)));
+    if (options?.slug && options.destinationId) {
+      const rows = this.stmt(
+        `SELECT * FROM recovery_points WHERE slug = ?
+         AND (destination_id = ? OR (? = 1 AND destination_id IS NULL))
+         ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+      ).all(validateAppSlug(options.slug), options.destinationId, options.includeUnassigned ? 1 : 0, safeLimit);
+      return rows.map((row) => this.mapRecoveryPointRow(row));
+    }
     const rows = options?.slug
       ? (this.stmt(
           "SELECT * FROM recovery_points WHERE slug = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
