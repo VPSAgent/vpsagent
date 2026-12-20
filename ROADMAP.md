@@ -49,7 +49,7 @@ We built a lot in four weeks. Before adding more, make sure nothing already buil
   - **Why:** A backup that cannot be read is worse than none, because you believe you are safe.
   - **Done when:** The pull request is merged and released.
 
-- [ ] **2. Automatic checks on every change, and a lock on the main copy.** *(Small.)* GitHub runs all of the roughly 350 tests by itself every time the code changes, refuses a change that fails, and will not publish a release that fails.
+- [ ] **2. Automatic checks on every change, and a lock on the main copy.** *(Small. Automatic checks in review as [pull request #37](https://github.com/VPSAgent/vpsagent/pull/37); the lock on the main copy is a GitHub setting the owner switches on after it merges.)* GitHub runs all of the roughly 350 tests by itself every time the code changes, refuses a change that fails, and will not publish a release that fails.
   - **Why:** Today the tests only run when a person or an AI remembers to run them, and the full set only passes on Linux. Nothing on GitHub stops a change from going straight into the main copy, and the main copy is what the one-line installer downloads. One bad change could reach servers with full control.
   - **Done when:** A change with a failing test cannot be merged. Nobody can change the main copy directly. A release cannot be published with failing tests. The handyman's own 106 tests run every time too.
 
