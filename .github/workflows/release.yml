@@ -114,6 +114,30 @@ jobs:
             echo "CHECKSUMS=dist-release/SHA256SUMS"
           } >> "$GITHUB_ENV"
 
+      # The checks take minutes. If the tag was moved meanwhile, GitHub's own source
+      # download would no longer match the tested archive, so refuse to publish.
+      - name: Confirm the tag still points at the tested commit
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          TESTED_COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          remote="$(git ls-remote --tags origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}")"
+          tag_object="$(awk -v ref="refs/tags/${TAG}" '$2 == ref { print $1 }' <<<"${remote}")"
+          if [[ -z "${tag_object}" ]]; then
+            echo "Tag ${TAG} does not exist yet; it will be created at ${TESTED_COMMIT}."
+            exit 0
+          fi
+          # Annotated tags list their commit on a separate "^{}" line; lightweight tags
+          # point straight at the commit.
+          current="$(awk -v ref="refs/tags/${TAG}^{}" '$2 == ref { print $1 }' <<<"${remote}")"
+          current="${current:-${tag_object}}"
+          if [[ "${current}" != "${TESTED_COMMIT}" ]]; then
+            echo "Error: tag ${TAG} now points at ${current}, but the checks ran on ${TESTED_COMMIT}. Nothing was published." >&2
+            exit 1
+          fi
+          echo "Tag ${TAG} still points at the tested commit ${TESTED_COMMIT}."
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:

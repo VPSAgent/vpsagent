@@ -20,9 +20,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  # Only pull requests cancel older runs; every commit on main and every
-  # release keeps its own result.
+  # Pull requests share one group per PR, so a new push cancels the older run.
+  # Everything else (pushes to main, releases) gets its own group, so no
+  # commit is ever cancelled or dropped from the queue.
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
