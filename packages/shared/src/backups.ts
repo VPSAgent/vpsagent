@@ -1,4 +1,29 @@
+import crypto from "node:crypto";
 import { z } from "zod";
+
+/** Only the origin and base path participate in path-style S3 requests. */
+export function parseS3Endpoint(endpoint: string) {
+  let url: URL;
+  try {
+    url = new URL(endpoint.trim().replace(/\/+$/, ""));
+  } catch {
+    throw new Error("Invalid backup storage endpoint URL.");
+  }
+  const basePath = url.pathname.replace(/\/+$/, "");
+  return { url, basePath, canonical: url.origin + basePath };
+}
+
+// Keep the original key format so pre-normalization records can be matched
+// using the endpoint spelling saved by the previous version.
+export function backupStorageKeys(endpoint: string, bucket: string) {
+  const hash = (parts: (string | null)[]) =>
+    crypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+  return {
+    destinationId: hash([endpoint, bucket]),
+    cleanupKey: (prefix: string, slug: string | null) =>
+      `backup_cleanup_${hash([endpoint, bucket, prefix, slug])}`,
+  };
+}
 
 export const BACKUP_BUCKET_REGEX = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
 export const BACKUP_PREFIX_REGEX = /^[a-zA-Z0-9._/-]{0,120}$/;

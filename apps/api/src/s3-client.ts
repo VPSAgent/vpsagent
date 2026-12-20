@@ -7,6 +7,7 @@ import { Transform, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import {
   type HostLookupFn,
+  parseS3Endpoint,
   redactSecrets,
   resolveAndValidateHttpTarget,
 } from "@vpsagent/shared";
@@ -33,17 +34,6 @@ export interface S3TransportOptions {
 }
 
 export class BackupIntegrityError extends Error {}
-
-/** Only the origin and base path participate in path-style S3 requests. */
-export function parseS3Endpoint(endpoint: string) {
-  let url: URL;
-  try {
-    url = new URL(endpoint.trim().replace(/\/+$/, ""));
-  } catch {
-    throw new Error("Invalid backup storage endpoint URL.");
-  }
-  return { url, basePath: url.pathname.replace(/\/+$/, "") };
-}
 
 /**
  * Single-pass AES-256-GCM envelope format (`VPB2`):

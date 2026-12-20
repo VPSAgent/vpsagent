@@ -12,6 +12,8 @@ import {
   type RecoveryPointRecord,
   RecoveryPointRecordSchema,
   type UpdateBackupStorageInput,
+  backupStorageKeys,
+  parseS3Endpoint,
 } from "./backups.js";
 import { AdmissionStore } from "./admission-store.js";
 import { FleetStore } from "./fleet-store.js";
@@ -830,6 +832,7 @@ export class RegistryStore {
         `);
       }
       this.ensureColumn("recovery_points", "cleanup_attempted_at", "TEXT");
+      this.migrateBackupStorageKeys(this.readStoredBackupStorage());
       this.db.exec(`
         CREATE INDEX IF NOT EXISTS idx_recovery_points_slug_created
           ON recovery_points (slug, created_at DESC);
@@ -3931,6 +3934,38 @@ export class RegistryStore {
     };
   }
 
+  private migrateBackupStorageKeys({ endpoint, bucket, prefix }: Pick<BackupStorageSettings, "endpoint" | "bucket" | "prefix">): void {
+    if (!endpoint || !bucket || !URL.canParse(endpoint)) return;
+    const { url, basePath, canonical } = parseS3Endpoint(endpoint);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return;
+    const aliases = new Set([endpoint]);
+    if (!url.port) {
+      const port = url.protocol === "https:" ? 443 : 80;
+      aliases.add(`${url.origin}:${port}${basePath}`);
+    }
+    aliases.delete(canonical);
+    if (!aliases.size) return;
+
+    const current = backupStorageKeys(canonical, bucket);
+    const slugs = this.stmt("SELECT slug FROM apps UNION SELECT slug FROM recovery_points").all();
+    // A null slug is the connection-test queue. Only move exact old keys;
+    // never infer the destination from an object name or a successful read.
+    for (const alias of aliases) {
+      const old = backupStorageKeys(alias, bucket);
+      this.stmt("UPDATE recovery_points SET destination_id = ? WHERE destination_id = ?")
+        .run(current.destinationId, old.destinationId);
+      for (const slug of [null, ...slugs.map((row) => String(row.slug))]) {
+        const from = old.cleanupKey(prefix, slug);
+        const pending = this.getSetting<string[]>(from);
+        if (!pending?.length) continue;
+        const to = current.cleanupKey(prefix, slug);
+        const existing = this.getSetting<string[]>(to) ?? [];
+        this.setSetting(to, [...new Set([...existing, ...pending])]);
+        this.stmt("DELETE FROM system_settings WHERE key = ?").run(from);
+      }
+    }
+  }
+
   getBackupStorageSettings(): BackupStorageSettings {
     const stored = this.readStoredBackupStorage();
     return BackupStorageSettingsSchema.parse({
@@ -4034,6 +4069,19 @@ export class RegistryStore {
         ? Boolean(input.enabled && configured)
         : Boolean(current.enabled && configured);
 
+    // Owners can reconnect a previously inactive bucket after upgrading.
+    // Reconcile both spellings before replacing the saved endpoint.
+    if (nextEndpoint !== current.endpoint || nextBucket !== current.bucket || nextPrefix !== current.prefix) {
+      this.db.exec("BEGIN IMMEDIATE;");
+      try {
+        this.migrateBackupStorageKeys(current);
+        this.migrateBackupStorageKeys({ endpoint: nextEndpoint, bucket: nextBucket, prefix: nextPrefix });
+        this.db.exec("COMMIT;");
+      } catch (err) {
+        this.db.exec("ROLLBACK;");
+        throw err;
+      }
+    }
     this.setSetting("backup_storage_v1", {
       enabled: nextEnabled,
       endpoint: nextEndpoint,

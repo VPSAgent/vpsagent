@@ -226,16 +226,29 @@ describe("Scheduled backups & one-click restore (Features 2 & 3)", () => {
     expect(headers["x-amz-date"]).toBe("20260601T030000Z");
   });
 
-  async function setupBackups(timeoutMs?: number, lookupFn?: HostLookupFn) {
+  async function setupBackups(
+    timeoutMs?: number,
+    lookupFn?: HostLookupFn,
+    seedBeforeUpgrade?: (store: RegistryStore, endpoint: string) => void,
+  ) {
     const s3Server = await createMockS3Server();
     cleanups.push(() => s3Server.close());
 
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-backups-"));
     cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
-    const store = new RegistryStore(":memory:", {
-      encryptionSecret: "backup-test-encryption-secret",
-    });
+    const endpoint = lookupFn ? s3Server.endpoint.replace("127.0.0.1", "storage.example.com") : s3Server.endpoint;
+    const dbPath = seedBeforeUpgrade ? path.join(tmp, "registry.db") : ":memory:";
+    const options = { encryptionSecret: crypto.randomUUID() };
+    if (seedBeforeUpgrade) {
+      const previous = new RegistryStore(dbPath, options);
+      try {
+        seedBeforeUpgrade(previous, endpoint);
+      } finally {
+        previous.close();
+      }
+    }
+    const store = new RegistryStore(dbPath, options);
     store.updateSetupState({ claimed: true });
     cleanups.push(() => store.close());
 
@@ -313,7 +326,7 @@ describe("Scheduled backups & one-click restore (Features 2 & 3)", () => {
     // Save storage config directly (local HTTP endpoint for test)
     store.updateBackupStorageSettings({
       enabled: true,
-      endpoint: lookupFn ? s3Server.endpoint.replace("127.0.0.1", "storage.example.com") : s3Server.endpoint,
+      endpoint,
       region: "auto",
       bucket: "test-bucket",
       prefix: "vpsagent",
@@ -547,6 +560,45 @@ describe("Scheduled backups & one-click restore (Features 2 & 3)", () => {
     expect((await backupScheduler.verifyRecoveryPoint("notes", original.id)).archived).toBe(false);
   });
 
+  it("recovers records and queued deletes saved before endpoint normalization", async () => {
+    const hash = (...parts: (string | null)[]) =>
+      crypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+    const content = Buffer.from("archive before upgrade");
+    const { backupScheduler, store, s3Server } = await setupBackups(
+      undefined, async () => [{ address: "127.0.0.1", family: 4 }],
+      (previous, endpoint) => {
+        const raw = endpoint.replace("storage.example.com", "Storage.Example.COM");
+        previous.updateBackupStorageSettings({ endpoint: raw, bucket: "test-bucket", prefix: "vpsagent" });
+        previous.createRecoveryPoint({
+          id: "rp_saved", slug: "notes", objectKey: "saved.vpb", trigger: "manual",
+          plaintextSha256: crypto.createHash("sha256").update(content).digest("hex"),
+          sizeBytes: content.length, includesPostgres: false,
+          verifiedDestinationId: hash(raw, "test-bucket"),
+        });
+        const queue = (url: string, slug: string | null) =>
+          `backup_cleanup_${hash(url, "test-bucket", "vpsagent", slug)}`;
+        previous.setSetting(queue(raw, "notes"), ["old.vpb"]);
+        previous.setSetting(queue(endpoint, "notes"), ["new.vpb"]);
+        previous.setSetting(queue(raw, null), ["probe.tmp"]);
+        previous.setSetting(queue(`${raw}/other`, "notes"), ["unrelated.vpb"]);
+      },
+    );
+    const { encryptionKey } = store.getBackupStorageSecrets();
+    s3Server.objects.set("/test-bucket/saved.vpb", encryptBackupBlob(
+      content, encryptionKey!, "vpsagent-recovery-v1:notes:rp_saved",
+    ));
+    expect(backupScheduler.listAppRecoveryPoints("notes").map((p) => p.id)).toEqual(["rp_saved"]);
+    expect((await backupScheduler.verifyRecoveryPoint("notes", "rp_saved")).checkResult).toBe("verified");
+    store.updateBackupStorageSettings({ bucket: "second" });
+    await backupScheduler.backupApp("notes", "scheduled");
+    expect(s3Server.requests.some((r) => r.method === "DELETE")).toBe(false);
+    store.updateBackupStorageSettings({ bucket: "test-bucket", retentionCount: 4 });
+    for (let i = 0; i < 3; i++) await backupScheduler.backupApp("notes", "scheduled");
+    expect(s3Server.requests.filter((r) => r.method === "DELETE").map((r) => r.url)).toEqual([
+      "/test-bucket/new.vpb", "/test-bucket/probe.tmp", "/test-bucket/old.vpb",
+    ]);
+  });
+
   it("shares destination identity for equivalent origins but not distinct routing paths", async () => {
     const { backupScheduler, store, s3Server } = await setupBackups();
     const saved = store.createRecoveryPoint({
@@ -559,6 +611,13 @@ describe("Scheduled backups & one-click restore (Features 2 & 3)", () => {
     expect(backupScheduler.listAppRecoveryPoints("notes")).toEqual([saved]);
     store.updateBackupStorageSettings({ endpoint: "https://storage.example.com:8443" });
     expect(backupScheduler.listAppRecoveryPoints("notes")).toEqual([]);
+    const explicitPort = store.createRecoveryPoint({
+      ...saved, id: "rp_explicit", objectKey: "explicit.vpb",
+      verifiedDestinationId: crypto.createHash("sha256")
+        .update(JSON.stringify(["https://storage.example.com:443/archive", "test-bucket"])).digest("hex"),
+    });
+    store.updateBackupStorageSettings({ endpoint: "https://storage.example.com/archive" });
+    expect(backupScheduler.listAppRecoveryPoints("notes").map((p) => p.id)).toEqual([explicitPort.id]);
     store.updateBackupStorageSettings({ endpoint: `${s3Server.endpoint}/s3`, retentionCount: 1 });
     const point = await backupScheduler.backupApp("notes", "manual");
     store.updateBackupStorageSettings({ endpoint: `${s3Server.endpoint}/S3` });

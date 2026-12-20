@@ -10,6 +10,8 @@ import {
   type RegistryStore,
   type RuntimeBridge,
   type UpdateBackupStorageInput,
+  backupStorageKeys,
+  parseS3Endpoint,
   redactSecrets,
   validateAppSlug,
 } from "@vpsagent/shared";
@@ -25,7 +27,6 @@ import {
   type S3TargetConfig,
   decryptStreamToFile,
   encryptStreamToFile,
-  parseS3Endpoint,
   verifyBackupStream,
 } from "./s3-client.js";
 
@@ -51,20 +52,8 @@ function buildAad(slug: string, id: string): string {
   return `vpsagent-recovery-v1:${slug}:${id}`;
 }
 
-function storageLocation({ endpoint, bucket }: Pick<S3TargetConfig, "endpoint" | "bucket">) {
-  if (!endpoint) return ["", bucket];
-  const { url, basePath } = parseS3Endpoint(endpoint);
-  return [url.origin + basePath, bucket];
-}
-
-function cleanupQueueKey(target: S3TargetConfig, prefix: string, slug: string | null): string {
-  const location = JSON.stringify([...storageLocation(target), prefix, slug]);
-  return `backup_cleanup_${crypto.createHash("sha256").update(location).digest("hex")}`;
-}
-
-// The prefix is already part of each object key. Credentials can rotate.
-function storageId(target: Pick<S3TargetConfig, "endpoint" | "bucket">): string {
-  return crypto.createHash("sha256").update(JSON.stringify(storageLocation(target))).digest("hex");
+function storageKeys({ endpoint, bucket }: Pick<S3TargetConfig, "endpoint" | "bucket">) {
+  return backupStorageKeys(endpoint ? parseS3Endpoint(endpoint).canonical : "", bucket);
 }
 
 function assertArchiveMatches(
@@ -206,7 +195,7 @@ export class BackupScheduler {
   listAppRecoveryPoints(slug: string): RecoveryPointRecord[] {
     return this.store.listRecoveryPoints({
       slug,
-      destinationId: storageId(this.store.getBackupStorageSettings()),
+      destinationId: storageKeys(this.store.getBackupStorageSettings()).destinationId,
       includeUnassigned: true,
       limit: 100,
     });
@@ -231,7 +220,7 @@ export class BackupScheduler {
         "External backup storage is not configured yet. Configure it in Settings → Backups first.",
       );
     }
-    const destinationId = storageId(settings);
+    const { destinationId } = storageKeys(settings);
     if (point?.destinationId && point.destinationId !== destinationId) {
       throw new Error("Cannot use this recovery point with a different endpoint or bucket. Reconnect its original storage in Settings.");
     }
@@ -287,7 +276,7 @@ export class BackupScheduler {
       );
     }
     const target = { endpoint, region, bucket, accessKeyId, secretAccessKey: resolvedSecret };
-    const probeQueue = cleanupQueueKey(target, prefix, null);
+    const probeQueue = storageKeys(target).cleanupKey(prefix, null);
     await this.s3.testConnection(target, prefix, (key) => this.queueCleanup(probeQueue, key));
     await this.retryCleanup(target, probeQueue);
     return { ok: true };
@@ -359,7 +348,8 @@ export class BackupScheduler {
         };
         // Keep unverified uploads out of retention and never retry a deletion
         // against a different storage location after a settings change.
-        const cleanupKey = cleanupQueueKey(target, settings.prefix, slug);
+        const { cleanupKey: queueKey } = storageKeys(target);
+        const cleanupKey = queueKey(settings.prefix, slug);
 
         // Even a lost PUT response can leave a stored copy. Only the unique
         // key generated above is eligible for cleanup on either failure.
@@ -415,7 +405,7 @@ export class BackupScheduler {
         const deadline = performance.now() + budget;
         const attemptDeadline = () => Math.min(deadline, performance.now() + budget / 4);
         await this.retryCleanup(target, cleanupKey, attemptDeadline());
-        await this.retryCleanup(target, cleanupQueueKey(target, settings.prefix, null), attemptDeadline());
+        await this.retryCleanup(target, queueKey(settings.prefix, null), attemptDeadline());
 
         for (const old of this.store.listExpiredRecoveryPoints(created, settings.retentionCount)) {
           if (performance.now() >= deadline) break;
