@@ -430,6 +430,16 @@ function raceWithGrace<T>(
 /** Longest readiness wait the Runtime Bridge accepts; used for built-in templates. */
 const TEMPLATE_READINESS_TIMEOUT_SECONDS = 60;
 
+export class AppBusyError extends RuntimeBridgeError {
+  constructor(slug: string) {
+    super(
+      409,
+      `Another operation is already running for app "${slug}". Please wait a moment and try again.`,
+    );
+    this.name = "AppBusyError";
+  }
+}
+
 export class AppExecutor {
   readonly restartRecovery: RestartRecovery;
   private readonly store: RegistryStore;
@@ -637,10 +647,7 @@ export class AppExecutor {
 
   private acquireSlugLock(slug: string): () => void {
     if (this.activeSlugs.has(slug)) {
-      throw new RuntimeBridgeError(
-        409,
-        `Another operation is already running for app "${slug}". Please wait a moment and try again.`,
-      );
+      throw new AppBusyError(slug);
     }
     this.activeSlugs.add(slug);
     let released = false;

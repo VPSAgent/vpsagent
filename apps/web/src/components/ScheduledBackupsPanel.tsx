@@ -116,7 +116,7 @@ export function ScheduledBackupsPanel({
           : {}),
       });
       onNotice(
-        "Connection verified! VPSAgent can write and clean up encrypted backups in your bucket.",
+        "Connection verified. VPSAgent can write, read and delete files in your bucket.",
       );
     } catch (err) {
       onError(
@@ -169,7 +169,7 @@ export function ScheduledBackupsPanel({
           </span>
         </div>
         <p className="text-xs text-muted mt-1">
-          Automatically back up every app and its Postgres database once a day to Cloudflare R2, AWS S3, Backblaze B2, or any S3-compatible bucket. Backups are encrypted on your server before upload and enable one-click restore on each app&rsquo;s Settings tab.
+          Back up each app and its Postgres database daily to S3-compatible storage. VPSAgent encrypts every backup, then downloads it once to verify it before removing older copies. Your storage provider may charge for downloads.
         </p>
       </div>
 
@@ -299,7 +299,7 @@ export function ScheduledBackupsPanel({
           className="field-input w-full rounded-lg px-3 py-2 text-sm"
         />
         <span className="mt-1 block text-[11px] text-subtle">
-          Backups are encrypted with AES-256-GCM before leaving your VPS. Changing the key only affects new backups.
+          Keep the current key to verify and restore older backups. Changing it can make them unreadable.
         </span>
       </label>
 

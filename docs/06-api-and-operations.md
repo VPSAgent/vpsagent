@@ -84,6 +84,28 @@ For safety, host-level administration (`run_host_command`, `write_file`, `delete
 
 > **Security Note:** Downloadable backups intentionally **exclude** `/var/lib/vpsagent/.env` and per-app `.env` files so encryption keys and secrets never travel in archive downloads. If you plan to migrate to a brand-new server, store an offline copy of `/var/lib/vpsagent/.env` separately.
 
+### Verified recovery points
+
+In **Settings > Backups**, connect an S3-compatible bucket. Use **Test connection** to check that VPSAgent can write, read and delete a small test file. Choose the daily hour (UTC) and how many recovery points to keep per app. You can also save a point from the app's **Settings** tab.
+
+For each new recovery point, VPSAgent downloads the encrypted upload once, decrypts it in memory and compares its size and SHA-256 checksum with the original. This requires read access and may incur download charges. Only a successful check counts as a new backup and allows older points to be removed. If verification fails, VPSAgent tries to remove just the new upload and keeps the previous points.
+
+Downloads have a two-minute limit, including hostname lookup, even if data is still arriving. If the upload confirmation is lost, VPSAgent attempts to remove only the new file. If storage could not be reached before sending the upload, no cleanup is scheduled. Open **Activity** and select **Backups** to find backup cleanup failures.
+
+After a verified backup, cleanup has ten seconds in total. VPSAgent can remove two expired backups at a time while also retrying one unverified upload for that app and one leftover connection test file in the same storage location. A slow response can use the full remaining time without blocking the other requests. Failed deletes stay on record and move behind other waiting backups. A successful connection test also retries one leftover test file.
+
+Recovery points and cleanup are separate for each storage endpoint and bucket. To see a previous bucket's points again, reconnect it in **Settings > Backups** with the original key. Switching storage does not move or delete backups. If a daily backup overlaps a check or deletion, VPSAgent retries the busy app in 15 minutes without repeating successful backups.
+
+On upgrade, VPSAgent matches older records and pending cleanup to the saved storage address, including hostname capitalization and the default HTTPS port (`:443`). If a previously disconnected bucket's backups are missing, save its original address exactly as you used it, with the same bucket and prefix. Once reconnected, equivalent spellings work. Different paths and nondefault ports stay separate.
+
+**Deleting an app keeps its backup records and encrypted files in every bucket.** Storage charges may continue. To recover them, recreate the app with the same slug (its short ID), reconnect the original bucket and key, then open the app's **Settings**. An archived backup stays protected from automatic cleanup until **Verify** succeeds or **Restore** finishes successfully. If the app rejects a restore, the backup stays protected even if its contents passed the check. Delete a recovery point separately to remove its stored file.
+
+Older versions did not record where a point was stored. These points remain visible across buckets and are excluded from automatic cleanup. Reconnect the original storage and click **Verify**. Only a successful content check (including the check during a restore) links that individual point to the selected destination. A failed check leaves it unassigned. Verify an unassigned point before deleting it.
+
+Click **Verify** next to an existing point to repeat the check without pausing your app or writing decrypted data to disk. Older points start as **Not checked yet**. A failed check doesn't delete the point: test your storage connection, confirm the original bucket and encryption key, then retry. Changing the key can make older points unreadable.
+
+**Verified** means the stored copy matched at the time shown. It is not a test of whether the database will import or the app will start. Restore checks the bytes again before it changes anything. Damaged data updates the result to **Check failed**; an app startup failure does not. These checks apply to encrypted recovery points, not the separate `.tar.gz` downloads.
+
 ### Forgot Your Dashboard Password?
 
 SSH into your server and run:
@@ -177,6 +199,10 @@ All `/api/*` endpoints (except `/api/health`, `/api/auth/session`, `/api/setup/c
 | | `POST` / `DELETE /api/apps/:slug/webhook` | Enable/rotate or disable GitHub push auto-deploy webhook |
 | | `POST /api/webhooks/github/:slug` | Public HMAC-SHA256 verified GitHub push webhook receiver |
 | | `POST /api/apps/:slug/backup` | Download single-app `.tar.gz` backup (excludes `.env` secrets) |
+| | `GET` / `POST /api/apps/:slug/recovery-points` | List recovery points and last checks, or save and verify a new point |
+| | `POST /api/apps/:slug/recovery-points/:id/verify` | Owner-only check. A completed check returns `{ verified, recoveryPoint }`; check `verified`, not just HTTP status |
+| | `POST /api/apps/:slug/recovery-points/:id/restore` | Recheck and restore the selected point |
+| | `DELETE /api/apps/:slug/recovery-points/:id` | Remove the stored point and its local record |
 | | `GET /api/apps/:slug/logs` | Read redacted container logs |
 | | `GET /api/apps/:slug/inspect` | Inspect container health & Locked Apartment status |
 | | `PUT /api/apps/:slug/domain` | Connect or remove custom domain |

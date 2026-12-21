@@ -12,6 +12,8 @@ import {
   type RecoveryPointRecord,
   RecoveryPointRecordSchema,
   type UpdateBackupStorageInput,
+  backupStorageKeys,
+  parseS3Endpoint,
 } from "./backups.js";
 import { AdmissionStore } from "./admission-store.js";
 import { FleetStore } from "./fleet-store.js";
@@ -586,20 +588,6 @@ export class RegistryStore {
         updated_at TEXT NOT NULL
       );
 
-      CREATE TABLE IF NOT EXISTS recovery_points (
-        id TEXT PRIMARY KEY,
-        slug TEXT NOT NULL REFERENCES apps(slug) ON DELETE CASCADE,
-        object_key TEXT NOT NULL,
-        size_bytes INTEGER NOT NULL,
-        plaintext_sha256 TEXT NOT NULL,
-        includes_postgres INTEGER NOT NULL DEFAULT 0,
-        trigger TEXT NOT NULL CHECK (trigger IN ('scheduled', 'manual')),
-        created_at TEXT NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_recovery_points_slug_created
-        ON recovery_points (slug, created_at DESC);
-
       CREATE TABLE IF NOT EXISTS backup_runs (
         id TEXT PRIMARY KEY,
         trigger TEXT NOT NULL CHECK (trigger IN ('scheduled', 'manual')),
@@ -659,6 +647,7 @@ export class RegistryStore {
       CREATE INDEX IF NOT EXISTS idx_telemetry_collected_at
         ON telemetry_samples (collected_at DESC);
     `);
+    this.migrateRecoveryPoints();
     this.ensureColumn("apps", "probe_http", "INTEGER NOT NULL DEFAULT 1");
     this.ensureColumn("apps", "probe_path", "TEXT NOT NULL DEFAULT '/'");
     this.ensureColumn("apps", "last_commit_sha", "TEXT");
@@ -801,6 +790,62 @@ export class RegistryStore {
         JSON.stringify({ completed: true }),
         new Date().toISOString(),
       );
+  }
+
+  private migrateRecoveryPoints(): void {
+    // Recovery points belong to the original slug, not the lifetime of a
+    // workload. Reusing a slug must not make old backups eligible for pruning.
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const hasCascade = this.db.prepare("PRAGMA foreign_key_list(recovery_points)").all()
+        .some((fk) => fk.table === "apps" && fk.from === "slug" && fk.on_delete === "CASCADE");
+      if (hasCascade) {
+        this.ensureColumn("recovery_points", "checked_at", "TEXT");
+        this.ensureColumn("recovery_points", "check_result", "TEXT");
+        this.ensureColumn("recovery_points", "destination_id", "TEXT");
+        this.db.exec("ALTER TABLE recovery_points RENAME TO previous_recovery_points;");
+      }
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS recovery_points (
+          id TEXT PRIMARY KEY,
+          slug TEXT NOT NULL,
+          object_key TEXT NOT NULL,
+          size_bytes INTEGER NOT NULL,
+          plaintext_sha256 TEXT NOT NULL,
+          includes_postgres INTEGER NOT NULL DEFAULT 0,
+          trigger TEXT NOT NULL CHECK (trigger IN ('scheduled', 'manual')),
+          created_at TEXT NOT NULL,
+          checked_at TEXT,
+          check_result TEXT,
+          destination_id TEXT,
+          archived INTEGER NOT NULL DEFAULT 0
+        );
+      `);
+      if (hasCascade) {
+        this.db.exec(`
+          INSERT INTO recovery_points (id, slug, object_key, size_bytes, plaintext_sha256,
+            includes_postgres, trigger, created_at, checked_at, check_result, destination_id)
+          SELECT id, slug, object_key, size_bytes, plaintext_sha256,
+            includes_postgres, trigger, created_at, checked_at, check_result, destination_id
+          FROM previous_recovery_points ORDER BY rowid;
+          DROP TABLE previous_recovery_points;
+        `);
+      }
+      this.ensureColumn("recovery_points", "cleanup_attempted_at", "TEXT");
+      this.migrateBackupStorageKeys(this.readStoredBackupStorage());
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_recovery_points_slug_created
+          ON recovery_points (slug, created_at DESC);
+        CREATE TRIGGER IF NOT EXISTS archive_app_recovery_points AFTER DELETE ON apps
+        BEGIN
+          UPDATE recovery_points SET archived = 1 WHERE slug = OLD.slug;
+        END;
+        COMMIT;
+      `);
+    } catch (err) {
+      this.db.exec("ROLLBACK;");
+      throw err;
+    }
   }
 
   private migrateDeploymentActionConstraint(): void {
@@ -3889,6 +3934,38 @@ export class RegistryStore {
     };
   }
 
+  private migrateBackupStorageKeys({ endpoint, bucket, prefix }: Pick<BackupStorageSettings, "endpoint" | "bucket" | "prefix">): void {
+    if (!endpoint || !bucket || !URL.canParse(endpoint)) return;
+    const { url, basePath, canonical } = parseS3Endpoint(endpoint);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return;
+    const aliases = new Set([endpoint]);
+    if (!url.port) {
+      const port = url.protocol === "https:" ? 443 : 80;
+      aliases.add(`${url.origin}:${port}${basePath}`);
+    }
+    aliases.delete(canonical);
+    if (!aliases.size) return;
+
+    const current = backupStorageKeys(canonical, bucket);
+    const slugs = this.stmt("SELECT slug FROM apps UNION SELECT slug FROM recovery_points").all();
+    // A null slug is the connection-test queue. Only move exact old keys;
+    // never infer the destination from an object name or a successful read.
+    for (const alias of aliases) {
+      const old = backupStorageKeys(alias, bucket);
+      this.stmt("UPDATE recovery_points SET destination_id = ? WHERE destination_id = ?")
+        .run(current.destinationId, old.destinationId);
+      for (const slug of [null, ...slugs.map((row) => String(row.slug))]) {
+        const from = old.cleanupKey(prefix, slug);
+        const pending = this.getSetting<string[]>(from);
+        if (!pending?.length) continue;
+        const to = current.cleanupKey(prefix, slug);
+        const existing = this.getSetting<string[]>(to) ?? [];
+        this.setSetting(to, [...new Set([...existing, ...pending])]);
+        this.stmt("DELETE FROM system_settings WHERE key = ?").run(from);
+      }
+    }
+  }
+
   getBackupStorageSettings(): BackupStorageSettings {
     const stored = this.readStoredBackupStorage();
     return BackupStorageSettingsSchema.parse({
@@ -3992,6 +4069,19 @@ export class RegistryStore {
         ? Boolean(input.enabled && configured)
         : Boolean(current.enabled && configured);
 
+    // Owners can reconnect a previously inactive bucket after upgrading.
+    // Reconcile both spellings before replacing the saved endpoint.
+    if (nextEndpoint !== current.endpoint || nextBucket !== current.bucket || nextPrefix !== current.prefix) {
+      this.db.exec("BEGIN IMMEDIATE;");
+      try {
+        this.migrateBackupStorageKeys(current);
+        this.migrateBackupStorageKeys({ endpoint: nextEndpoint, bucket: nextBucket, prefix: nextPrefix });
+        this.db.exec("COMMIT;");
+      } catch (err) {
+        this.db.exec("ROLLBACK;");
+        throw err;
+      }
+    }
     this.setSetting("backup_storage_v1", {
       enabled: nextEnabled,
       endpoint: nextEndpoint,
@@ -4054,6 +4144,10 @@ export class RegistryStore {
       includesPostgres: Number(row.includes_postgres) === 1,
       trigger: row.trigger,
       createdAt: String(row.created_at),
+      checkedAt: row.checked_at,
+      checkResult: row.check_result,
+      destinationId: row.destination_id,
+      archived: Number(row.archived) === 1,
     });
   }
 
@@ -4124,14 +4218,15 @@ export class RegistryStore {
     plaintextSha256: string;
     includesPostgres: boolean;
     trigger: BackupRunTrigger;
+    verifiedDestinationId?: string;
   }): RecoveryPointRecord {
     const id =
       input.id ?? `rp_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const safeSlug = validateAppSlug(input.slug);
     const now = new Date().toISOString();
     this.stmt(
-      `INSERT INTO recovery_points (id, slug, object_key, size_bytes, plaintext_sha256, includes_postgres, trigger, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO recovery_points (id, slug, object_key, size_bytes, plaintext_sha256, includes_postgres, trigger, created_at, checked_at, check_result, destination_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       safeSlug,
@@ -4141,27 +4236,73 @@ export class RegistryStore {
       input.includesPostgres ? 1 : 0,
       input.trigger,
       now,
+      input.verifiedDestinationId ? now : null,
+      input.verifiedDestinationId ? "verified" : null,
+      input.verifiedDestinationId ?? null,
     );
-    return RecoveryPointRecordSchema.parse({
-      id,
-      slug: safeSlug,
-      objectKey: input.objectKey,
-      sizeBytes: input.sizeBytes,
-      plaintextSha256: input.plaintextSha256,
-      includesPostgres: input.includesPostgres,
-      trigger: input.trigger,
-      createdAt: now,
-    });
+    return this.getRecoveryPoint(id)!;
+  }
+
+  recordRecoveryPointCheck(
+    id: string,
+    result: NonNullable<RecoveryPointRecord["checkResult"]>,
+    destinationId: string,
+  ): RecoveryPointRecord {
+    const row = this.stmt(
+      `UPDATE recovery_points SET checked_at = ?, check_result = ?,
+         destination_id = COALESCE(destination_id, ?)
+       WHERE id = ? AND (destination_id IS NULL OR destination_id = ?) RETURNING *`,
+    ).get(new Date().toISOString(), result, result === "verified" ? destinationId : null, id, destinationId);
+    if (!row) throw new Error("Recovery point not found.");
+    return this.mapRecoveryPointRow(row);
+  }
+
+  resumeRecoveryPointRetention(id: string, destinationId: string): RecoveryPointRecord {
+    const row = this.stmt(
+      `UPDATE recovery_points SET archived = 0
+       WHERE id = ? AND destination_id = ? AND check_result = 'verified' RETURNING *`,
+    ).get(id, destinationId);
+    if (!row) throw new Error("Recovery point not found.");
+    return this.mapRecoveryPointRow(row);
+  }
+
+  listExpiredRecoveryPoints(created: RecoveryPointRecord, retentionCount: number): RecoveryPointRecord[] {
+    // Choose what to keep by creation time only. Among expired points, move
+    // failed deletes behind waiting work, even across scheduler restarts.
+    const rows = this.stmt(`
+      SELECT * FROM (
+        SELECT * FROM recovery_points
+        WHERE slug = ? AND destination_id = ? AND archived = 0 AND id != ?
+        ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?
+      )
+      ORDER BY COALESCE(cleanup_attempted_at, created_at), id LIMIT 100
+    `).all(created.slug, created.destinationId, created.id, Math.max(0, retentionCount - 1));
+    return rows.map((row) => this.mapRecoveryPointRow(row));
+  }
+
+  deferRecoveryPointCleanup(id: string): void {
+    this.stmt("UPDATE recovery_points SET cleanup_attempted_at = ? WHERE id = ?")
+      .run(new Date().toISOString(), id);
   }
 
   listRecoveryPoints(options?: {
     slug?: string;
     limit?: number;
+    destinationId?: string;
+    includeUnassigned?: boolean;
   }): RecoveryPointRecord[] {
     const safeLimit = Math.max(1, Math.min(100, Math.trunc(options?.limit ?? 30)));
+    if (options?.slug && options.destinationId) {
+      const rows = this.stmt(
+        `SELECT * FROM recovery_points WHERE slug = ?
+         AND (destination_id = ? OR (? = 1 AND destination_id IS NULL))
+         ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+      ).all(validateAppSlug(options.slug), options.destinationId, options.includeUnassigned ? 1 : 0, safeLimit);
+      return rows.map((row) => this.mapRecoveryPointRow(row));
+    }
     const rows = options?.slug
       ? (this.stmt(
-          "SELECT * FROM recovery_points WHERE slug = ? ORDER BY created_at DESC LIMIT ?",
+          "SELECT * FROM recovery_points WHERE slug = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
         ).all(validateAppSlug(options.slug), safeLimit) as Array<Record<string, unknown>>)
       : (this.stmt(
           "SELECT * FROM recovery_points ORDER BY created_at DESC LIMIT ?",

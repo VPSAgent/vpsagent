@@ -10,6 +10,8 @@ import {
   type RegistryStore,
   type RuntimeBridge,
   type UpdateBackupStorageInput,
+  backupStorageKeys,
+  parseS3Endpoint,
   redactSecrets,
   validateAppSlug,
 } from "@vpsagent/shared";
@@ -17,16 +19,19 @@ import {
   type AdmissionController,
   CapacityAdmissionError,
 } from "./admission-controller.js";
-import type { AppExecutor } from "./executor.js";
+import { AppBusyError, type AppExecutor } from "./executor.js";
 import type { NotificationService } from "./notifications.js";
 import {
+  BackupIntegrityError,
   S3CompatibleClient,
   type S3TargetConfig,
   decryptStreamToFile,
   encryptStreamToFile,
+  verifyBackupStream,
 } from "./s3-client.js";
 
 const MAX_ARCHIVE_BYTES = 100 * 1024 * 1024;
+const MAX_CLEANUP_MS = 10_000;
 const MAX_SLEEP_MS = 6 * 60 * 60_000; // Re-check at most every 6h to handle clock shifts
 
 export interface BackupSchedulerOptions {
@@ -45,6 +50,23 @@ export interface BackupSchedulerOptions {
 
 function buildAad(slug: string, id: string): string {
   return `vpsagent-recovery-v1:${slug}:${id}`;
+}
+
+function storageKeys({ endpoint, bucket }: Pick<S3TargetConfig, "endpoint" | "bucket">) {
+  return backupStorageKeys(endpoint ? parseS3Endpoint(endpoint).canonical : "", bucket);
+}
+
+function assertArchiveMatches(
+  expected: Pick<RecoveryPointRecord, "sizeBytes" | "plaintextSha256">,
+  actual: { plaintextBytes: number; plaintextSha256: string },
+): void {
+  if (
+    actual.plaintextBytes === 0 ||
+    actual.plaintextBytes !== expected.sizeBytes ||
+    actual.plaintextSha256 !== expected.plaintextSha256
+  ) {
+    throw new BackupIntegrityError("Backup integrity check failed (size or checksum mismatch).");
+  }
 }
 
 function buildObjectKey(prefix: string, slug: string, id: string, now: Date): string {
@@ -170,10 +192,20 @@ export class BackupScheduler {
     }
   }
 
-  private getConfiguredTarget(): {
+  listAppRecoveryPoints(slug: string): RecoveryPointRecord[] {
+    return this.store.listRecoveryPoints({
+      slug,
+      destinationId: storageKeys(this.store.getBackupStorageSettings()).destinationId,
+      includeUnassigned: true,
+      limit: 100,
+    });
+  }
+
+  private getConfiguredTarget(point?: RecoveryPointRecord): {
     settings: ReturnType<RegistryStore["getBackupStorageSettings"]>;
     target: S3TargetConfig;
     encryptionKey: Buffer;
+    destinationId: string;
   } {
     const { settings, secretAccessKey, encryptionKey } =
       this.store.getBackupStorageSecrets();
@@ -188,7 +220,12 @@ export class BackupScheduler {
         "External backup storage is not configured yet. Configure it in Settings → Backups first.",
       );
     }
+    const { destinationId } = storageKeys(settings);
+    if (point?.destinationId && point.destinationId !== destinationId) {
+      throw new Error("Cannot use this recovery point with a different endpoint or bucket. Reconnect its original storage in Settings.");
+    }
     return {
+      destinationId,
       settings,
       target: {
         endpoint: settings.endpoint,
@@ -199,6 +236,24 @@ export class BackupScheduler {
       },
       encryptionKey,
     };
+  }
+
+  private queueCleanup(key: string, objectKey: string): void {
+    const pending = this.store.getSetting<string[]>(key) ?? [];
+    this.store.setSetting(key, [...pending, objectKey]);
+  }
+
+  private async retryCleanup(target: S3TargetConfig, key: string, deadline?: number): Promise<void> {
+    // Limit each pass to one object. Rotate a blocked item so it cannot stall
+    // the queue, and preserve any concurrent additions from connection tests.
+    const next = this.store.getSetting<string[]>(key)?.[0];
+    if (!next || (deadline !== undefined && performance.now() >= deadline)) return;
+    const removed = await this.s3.deleteObject(target, next, deadline).then(() => true, () => false);
+    const pending = this.store.getSetting<string[]>(key) ?? [];
+    if (pending[0] !== next) return;
+    pending.shift();
+    if (!removed) pending.push(next);
+    this.store.setSetting(key, pending);
   }
 
   async testConnection(
@@ -220,10 +275,10 @@ export class BackupScheduler {
         "External backup storage is not fully configured. Add your endpoint, bucket, and access keys in Settings → Backups.",
       );
     }
-    await this.s3.testConnection(
-      { endpoint, region, bucket, accessKeyId, secretAccessKey: resolvedSecret },
-      prefix,
-    );
+    const target = { endpoint, region, bucket, accessKeyId, secretAccessKey: resolvedSecret };
+    const probeQueue = storageKeys(target).cleanupKey(prefix, null);
+    await this.s3.testConnection(target, prefix, (key) => this.queueCleanup(probeQueue, key));
+    await this.retryCleanup(target, probeQueue);
     return { ok: true };
   }
 
@@ -245,7 +300,7 @@ export class BackupScheduler {
       );
     }
 
-    const { settings, target, encryptionKey } = this.getConfiguredTarget();
+    const { settings, target, encryptionKey, destinationId } = this.getConfiguredTarget();
 
     return this.executor.runExclusiveForApp(slug, async () => {
       this.activeOpsCount += 1;
@@ -284,39 +339,98 @@ export class BackupScheduler {
           maxPlaintextBytes: MAX_ARCHIVE_BYTES,
         });
 
-        // Stream temp file directly to S3 with precomputed SigV4 hash (~64 KB RAM)
-        await this.s3.putObjectFromFile(
-          target,
-          objectKey,
-          tmpEncrypted,
-          enc.ciphertextBytes,
-          enc.ciphertextSha256,
-        );
-
-        const created = this.store.createRecoveryPoint({
+        const point = {
           id,
           slug,
           objectKey,
           sizeBytes: enc.plaintextBytes,
           plaintextSha256: enc.plaintextSha256,
+        };
+        // Keep unverified uploads out of retention and never retry a deletion
+        // against a different storage location after a settings change.
+        const { cleanupKey: queueKey } = storageKeys(target);
+        const cleanupKey = queueKey(settings.prefix, slug);
+
+        // Even a lost PUT response can leave a stored copy. Only the unique
+        // key generated above is eligible for cleanup on either failure.
+        let connected = false;
+        let uploaded = false;
+        try {
+          await this.s3.putObjectFromFile(
+            target,
+            objectKey,
+            tmpEncrypted,
+            enc.ciphertextBytes,
+            enc.ciphertextSha256,
+            undefined,
+            () => { connected = true; },
+          );
+          uploaded = true;
+          await this.checkStoredArchive(point, target, encryptionKey);
+        } catch {
+          const cleanupFailed = (connected || uploaded) && await this.s3.deleteObject(target, objectKey)
+            .then(() => false, () => true);
+          if (cleanupFailed) this.queueCleanup(cleanupKey, objectKey);
+          const summary = `Could not ${uploaded ? "verify" : "upload"} the new backup for "${slug}". Previous backups were kept.${
+            cleanupFailed ? ` Storage cleanup failed for ${id}.` : ""
+          }`;
+          this.store.recordAudit({
+            actor: trigger === "scheduled" ? "system" : "user",
+            action: uploaded ? "backup.verification_failed" : "backup.upload_failed",
+            targetSlug: slug,
+            summary,
+            riskLevel: "medium",
+          });
+          throw new Error(summary);
+        }
+
+        const created = this.store.createRecoveryPoint({
+          ...point,
           includesPostgres: app.companions.some((c) => c.type === "postgres"),
           trigger,
+          verifiedDestinationId: destinationId,
         });
 
         this.store.recordAudit({
           actor: trigger === "scheduled" ? "system" : "user",
           action: "backup.recovery_point_created",
           targetSlug: slug,
-          summary: `Created encrypted ${trigger} recovery point for "${slug}" (${Math.max(1, Math.round(enc.plaintextBytes / 1024))} KB)`,
+          summary: `Created and verified encrypted ${trigger} recovery point for "${slug}" (${Math.max(1, Math.round(enc.plaintextBytes / 1024))} KB)`,
           riskLevel: "low",
         });
 
-        // Prune oldest recovery points beyond retention limit
-        const existing = this.store.listRecoveryPoints({ slug, limit: 100 });
-        for (const old of existing.slice(settings.retentionCount)) {
-          await this.s3.deleteObject(target, old.objectKey).catch(() => {});
-          this.store.deleteRecoveryPoint(old.id);
-        }
+        // Two consumers share the expired list so one slow delete cannot
+        // block the rest. All four operations share a single wall-clock limit.
+        const deadline = performance.now() + Math.min(MAX_CLEANUP_MS, this.s3.timeoutMs);
+        const expired = this.store.listExpiredRecoveryPoints(created, settings.retentionCount);
+        const prune = async () => {
+          while (performance.now() < deadline) {
+            const old = expired.shift();
+            if (!old) return;
+            try {
+              await this.s3.deleteObject(target, old.objectKey, deadline);
+            } catch {
+              this.store.deferRecoveryPointCleanup(old.id);
+              this.store.recordAudit({
+                actor: "system",
+                action: "backup.cleanup_failed",
+                targetSlug: slug,
+                summary: `Could not remove expired recovery point ${old.id}. Will retry after the next verified backup.`,
+                riskLevel: "medium",
+              });
+              continue;
+            }
+            this.store.deleteRecoveryPoint(old.id);
+          }
+        };
+        // Do not release the app lock while another delete is still in flight.
+        const results = await Promise.allSettled([
+          prune(), prune(),
+          this.retryCleanup(target, cleanupKey, deadline),
+          this.retryCleanup(target, queueKey(settings.prefix, null), deadline),
+        ]);
+        const failure = results.find((result) => result.status === "rejected");
+        if (failure) throw failure.reason;
 
         this.admissionController?.settleAfterSuccess(
           holdId,
@@ -401,8 +515,9 @@ export class BackupScheduler {
         } catch (err) {
           failed += 1;
           if (
-            err instanceof CapacityAdmissionError &&
-            (err.statusCode === 409 || err.statusCode === 503)
+            err instanceof AppBusyError ||
+            (err instanceof CapacityAdmissionError &&
+              (err.statusCode === 409 || err.statusCode === 503))
           ) {
             deferredSlugs.add(app.slug);
           }
@@ -433,10 +548,8 @@ export class BackupScheduler {
         summary,
       })!;
 
-      // If a scheduled run hit transient capacity contention (e.g. another heavy
-      // build/backup was running), retry ONLY the deferred apps in 15 minutes so
-      // apps already backed up today are never duplicated and older recovery points
-      // are never pruned early.
+      // Retry only apps blocked by a busy app or server in 15 minutes. Repeating
+      // successful backups would prune older recovery points early.
       const shouldDeferScheduledDay =
         trigger === "scheduled" && deferredSlugs.size > 0;
       if (shouldDeferScheduledDay) {
@@ -518,6 +631,59 @@ export class BackupScheduler {
     return this.runAllAppsBackup("scheduled");
   }
 
+  private async checkStoredArchive(
+    point: Pick<RecoveryPointRecord, "slug" | "id" | "objectKey" | "sizeBytes" | "plaintextSha256">,
+    target: S3TargetConfig,
+    encryptionKey: Buffer,
+  ): Promise<void> {
+    const downloaded = await this.s3.getObjectStream(target, point.objectKey, (source) =>
+      verifyBackupStream({
+        source,
+        key: encryptionKey,
+        aad: buildAad(point.slug, point.id),
+      }),
+    );
+    assertArchiveMatches(point, downloaded);
+  }
+
+  async verifyRecoveryPoint(
+    slugRaw: string,
+    recoveryPointId: string,
+  ): Promise<RecoveryPointRecord> {
+    const slug = validateAppSlug(slugRaw);
+    return this.executor.runExclusiveForApp(slug, async () => {
+      const rp = this.store.getRecoveryPoint(recoveryPointId);
+      if (!rp || rp.slug !== slug) {
+        throw new Error("Recovery point not found for this app.");
+      }
+      const { target, encryptionKey, destinationId } = this.getConfiguredTarget(rp);
+      this.activeOpsCount += 1;
+      let verified = false;
+      try {
+        await this.checkStoredArchive(rp, target, encryptionKey);
+        verified = true;
+      } catch {
+        // Unavailable storage and damaged files both mean we cannot verify.
+        // Do not publish provider errors or delete anything on a recheck.
+      } finally {
+        this.activeOpsCount -= 1;
+      }
+      const checked = this.store.recordRecoveryPointCheck(
+        rp.id, verified ? "verified" : "failed", destinationId,
+      );
+      this.store.recordAudit({
+        actor: "user",
+        action: verified ? "backup.recovery_point_verified" : "backup.verification_failed",
+        targetSlug: slug,
+        summary: `${verified ? "Verified" : "Could not verify"} recovery point ${rp.id} for "${slug}".`,
+        riskLevel: verified ? "low" : "medium",
+      });
+      return verified && checked.archived
+        ? this.store.resumeRecoveryPointRetention(rp.id, destinationId)
+        : checked;
+    });
+  }
+
   async restoreRecoveryPoint(
     slugRaw: string,
     recoveryPointId: string,
@@ -536,7 +702,7 @@ export class BackupScheduler {
       throw new Error("Recovery point not found for this app.");
     }
 
-    const { target, encryptionKey } = this.getConfiguredTarget();
+    const { target, encryptionKey, destinationId } = this.getConfiguredTarget(rp);
 
     return this.executor.runExclusiveForApp(slug, async () => {
       this.activeOpsCount += 1;
@@ -597,7 +763,6 @@ export class BackupScheduler {
               }, 20_000)
             : null;
         holdRefreshTimer?.unref?.();
-        let plaintextSha256: string;
         try {
           const downloaded = await this.s3.getObjectStream(
             target,
@@ -622,17 +787,17 @@ export class BackupScheduler {
               "Restore reservation could not be renewed; download cancelled.",
             );
           }
-          plaintextSha256 = downloaded.plaintextSha256;
+          assertArchiveMatches(rp, downloaded);
+        } catch (err) {
+          if (err instanceof BackupIntegrityError) {
+            this.store.recordRecoveryPointCheck(rp.id, "failed", destinationId);
+          }
+          throw err;
         } finally {
           activeDownloadStream = null;
           if (holdRefreshTimer) clearInterval(holdRefreshTimer);
         }
-        if (plaintextSha256 !== rp.plaintextSha256) {
-          throw new Error(
-            "Backup integrity check failed (checksum mismatch). Restore was cancelled before touching your app.",
-          );
-        }
-
+        const checked = this.store.recordRecoveryPointCheck(rp.id, "verified", destinationId);
         // Mark restore hold dispatched right before invoking the host Runtime Bridge,
         // so a crash during S3 download leaves an unstarted hold that expires cleanly.
         if (holdId && this.admissionController) {
@@ -669,7 +834,11 @@ export class BackupScheduler {
           holdId,
           `Settled restore hold for "${slug}".`,
         );
-        return { restored: true, recoveryPoint: rp };
+        // Valid bytes alone do not mean the recreated app accepted the archive.
+        const recoveryPoint = checked.archived
+          ? this.store.resumeRecoveryPointRetention(rp.id, destinationId)
+          : checked;
+        return { restored: true, recoveryPoint };
       } catch (err) {
         const isPostDispatchTimeout =
           restoreDispatchedToBridge &&
@@ -703,37 +872,24 @@ export class BackupScheduler {
     recoveryPointId: string,
   ): Promise<void> {
     const slug = validateAppSlug(slugRaw);
-    const rp = this.store.getRecoveryPoint(recoveryPointId);
-    if (!rp || rp.slug !== slug) {
-      throw new Error("Recovery point not found for this app.");
-    }
-    const { settings, secretAccessKey } = this.store.getBackupStorageSecrets();
-    if (
-      settings.endpoint &&
-      settings.bucket &&
-      settings.accessKeyId &&
-      secretAccessKey
-    ) {
-      await this.s3
-        .deleteObject(
-          {
-            endpoint: settings.endpoint,
-            region: settings.region,
-            bucket: settings.bucket,
-            accessKeyId: settings.accessKeyId,
-            secretAccessKey,
-          },
-          rp.objectKey,
-        )
-        .catch(() => {});
-    }
-    this.store.deleteRecoveryPoint(rp.id);
-    this.store.recordAudit({
-      actor: "user",
-      action: "backup.recovery_point_deleted",
-      targetSlug: slug,
-      summary: `Deleted recovery point ${rp.id} for "${slug}"`,
-      riskLevel: "medium",
+    return this.executor.runExclusiveForApp(slug, async () => {
+      const rp = this.store.getRecoveryPoint(recoveryPointId);
+      if (!rp || rp.slug !== slug) {
+        throw new Error("Recovery point not found for this app.");
+      }
+      if (!rp.destinationId) {
+        throw new Error("Verify this recovery point in its original bucket before deleting it.");
+      }
+      const { target } = this.getConfiguredTarget(rp);
+      await this.s3.deleteObject(target, rp.objectKey);
+      this.store.deleteRecoveryPoint(rp.id);
+      this.store.recordAudit({
+        actor: "user",
+        action: "backup.recovery_point_deleted",
+        targetSlug: slug,
+        summary: `Deleted recovery point ${rp.id} for "${slug}"`,
+        riskLevel: "medium",
+      });
     });
   }
 }
