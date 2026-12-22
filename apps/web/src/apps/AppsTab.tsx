@@ -1,16 +1,30 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AppRecord, GitCredentialRecord, InspectResult } from "../api";
+import { EmptyState } from "../components/EmptyState";
 import { ArrowRight } from "../components/Icons";
-import { Notice } from "../components/Notice";
 import { PageHeader, buttonPrimary, buttonSecondary } from "../components/PageHeader";
-import type { Route } from "../server/routes";
+import { useMessages } from "../components/useMessages";
+import { ALL_SERVERS, formatRoute, type Route } from "../server/routes";
 import { ActionGate, useServerScope } from "../server/ServerScope";
-import { AppDetail } from "./AppDetail";
+import { useServers } from "../server/ServersProvider";
 import { AppList, type AppFilter } from "./AppList";
-import { CreateAppForm } from "./CreateAppForm";
 import { TrackedDeploymentPanel } from "./TrackedDeploymentPanel";
 import { useAppActions } from "./useAppActions";
 import { useTrackedDeployment } from "./useTrackedDeployment";
+
+const AppDetail = lazy(() => import("./AppDetail").then((m) => ({ default: m.AppDetail })));
+const CreateAppForm = lazy(() =>
+  import("./CreateAppForm").then((m) => ({ default: m.CreateAppForm })),
+);
+
+function AppsSkeleton() {
+  return (
+    <div aria-busy="true" aria-label="Loading" className="space-y-4">
+      <div className="h-10 w-full max-w-[380px] rounded-[8px] skeleton-bar" />
+      <div className="h-52 rounded-[12px] skeleton-bar" />
+    </div>
+  );
+}
 
 interface AppsTabProps {
   route: Route;
@@ -19,9 +33,12 @@ interface AppsTabProps {
   appsLoaded: boolean;
   /** True while the first list is loading. */
   loading: boolean;
-  hostname?: string;
   appsBaseDomain: string | null;
-  gitCredentials: GitCredentialRecord[];
+  git: {
+    credentials: GitCredentialRecord[];
+    loaded: boolean;
+    refresh: () => Promise<void>;
+  };
   onRefresh: () => Promise<void>;
   onInspectSync: (inspect: InspectResult) => void;
   onAppUpdated: (app: AppRecord) => void;
@@ -32,16 +49,15 @@ export function AppsTab({
   apps,
   appsLoaded,
   loading,
-  hostname,
   appsBaseDomain,
-  gitCredentials,
+  git,
   onRefresh,
   onInspectSync,
   onAppUpdated,
 }: AppsTabProps) {
-  const { nav, reachable } = useServerScope();
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const { server, nav, reachable } = useServerScope();
+  const { several } = useServers();
+  const { setError, setNotice, view } = useMessages();
   const [filter, setFilter] = useState<AppFilter>({ query: "", status: "All" });
 
   const openSlug = route.app?.slug ?? null;
@@ -61,13 +77,13 @@ export function AppsTab({
     onFinished: (deployment, missingEnvKeys) => {
       const { slug, domain } = deployment;
       if (deployment.status !== "succeeded") {
-        setError(deployment.error || `Deployment failed for ${slug}.`);
+        setError(deployment.error || `${slug} could not be started.`);
         return;
       }
       setNotice(
         domain
           ? `${slug} is live at https://${domain}`
-          : `${slug} finished deploying and is running safely.`,
+          : `${slug} is running.`,
       );
       const view = viewRef.current;
       if (missingEnvKeys.length > 0 && (view === "" || view === slug)) {
@@ -121,6 +137,9 @@ export function AppsTab({
 
   const closeForm = useCallback(() => nav.go("apps"), [nav]);
   const formOpen = route.newApp === true;
+  // Once opened the form stays, so nothing typed is lost by looking at something else.
+  const [formUsed, setFormUsed] = useState(formOpen);
+  if (formOpen && !formUsed) setFormUsed(true);
 
   const renderBody = () => {
     if (openApp) {
@@ -130,7 +149,7 @@ export function AppsTab({
           app={openApp}
           section={route.app?.section ?? "deployments"}
           appsBaseDomain={appsBaseDomain}
-          gitCredentials={gitCredentials}
+          gitCredentials={git.credentials}
           actions={actions}
           tracked={tracked?.slug === openApp.slug ? tracked : null}
           onInspectSync={onInspectSync}
@@ -142,46 +161,40 @@ export function AppsTab({
     }
     if (openSlug && appsLoaded && checkedSlug === openSlug) {
       return (
-        <div className="surface-panel px-6 py-12 text-center space-y-3">
-          <p className="text-[16px] font-semibold text-fg">App not found</p>
-          <p className="text-[13px] text-muted">
-            There is no app called “{openSlug}” on this server. It may have been deleted.
-          </p>
-          <button type="button" onClick={closeForm} className={buttonSecondary}>
-            Show all apps
-          </button>
-        </div>
+        <EmptyState
+          title="App not found"
+          actions={
+            <button type="button" onClick={closeForm} className={buttonSecondary}>
+              Show all apps
+            </button>
+          }
+        >
+          There is no app called “{openSlug}” on {several ? server.name : "this server"}. It may
+          have been deleted.
+        </EmptyState>
       );
     }
     if (openSlug || !appsLoaded) {
       if (!loading && !appsLoaded) return null;
-      return (
-        <div aria-busy="true" aria-label="Loading apps" className="space-y-4">
-          <div className="h-10 w-full max-w-[380px] rounded-[7px] skeleton-bar" />
-          <div className="h-52 rounded-[12px] skeleton-bar" />
-        </div>
-      );
+      return <AppsSkeleton />;
     }
     if (apps.length === 0) {
       return (
-        <div className="surface-panel px-6 py-12 text-center space-y-3">
-          <p className="text-[16px] font-semibold text-fg">No apps yet</p>
-          <p className="text-[13px] text-muted max-w-md mx-auto">
-            Deploy a GitHub repo or Docker image yourself, or create an access
-            key so your AI agent can deploy for you.
-          </p>
-          {!formOpen && (
+        <EmptyState
+          title="No apps yet"
+          actions={
             <ActionGate>
-              <button
-                type="button"
-                onClick={nav.newApp}
-                className={`${buttonPrimary} mt-1`}
-              >
-                Deploy your first app
+              <button type="button" onClick={nav.newApp} className={buttonPrimary}>
+                Launch your first app
               </button>
+              <a href="#access" className={buttonSecondary}>
+                Connect your AI
+              </a>
             </ActionGate>
-          )}
-        </div>
+          }
+        >
+          Launch one yourself, or connect your AI and ask it to do it.
+        </EmptyState>
       );
     }
     return <AppList apps={apps} filter={filter} onFilterChange={setFilter} />;
@@ -189,57 +202,71 @@ export function AppsTab({
 
   return (
     <div className="space-y-5">
-      {!openSlug && (
+      {view}
+      {formOpen && several && (
+        <p className="surface-panel flex max-w-[860px] flex-wrap items-center justify-between gap-x-4 gap-y-1 border-info-line bg-info-soft px-4 py-2 text-[14px] text-fg-2 sm:sticky sm:top-3 sm:z-10 sm:bg-[#1c2331]">
+          <span className="min-w-0 break-words">
+            This app will run on{" "}
+            <strong className="font-semibold text-fg">{server.name}</strong>
+          </span>
+          <a
+            href={formatRoute({ scope: ALL_SERVERS, page: "apps", newApp: true })}
+            className="link inline-flex min-h-[40px] items-center"
+          >
+            Choose another server
+          </a>
+        </p>
+      )}
+      {!openSlug && !formOpen && (
         <PageHeader
-          title={hostname ? `Apps on ${hostname}` : "Apps"}
           description={
-            appsLoaded ? `${runningCount} of ${apps.length} running` : undefined
+            appsLoaded && apps.length > 0
+              ? `${runningCount} of ${apps.length} running`
+              : undefined
           }
           actions={
-            <div className="flex items-center gap-3">
+            appsLoaded &&
+            apps.length > 0 && (
               <button
                 type="button"
                 onClick={() => nav.go("monitor")}
-                className="btn-press inline-flex items-center gap-1.5 text-[13px] text-muted hover:text-fg cursor-pointer"
+                className="btn-press inline-flex min-h-[40px] items-center gap-1.5 text-[14px] text-muted hover:text-fg cursor-pointer"
               >
-                <span>View usage</span>
+                What they use
                 <ArrowRight className="h-4 w-4" />
               </button>
-              {formOpen && (
-                <button type="button" onClick={closeForm} className={buttonSecondary}>
-                  Cancel
-                </button>
-              )}
-            </div>
+            )
           }
         />
       )}
 
-      <Notice tone="bad">{error}</Notice>
-      <Notice tone="plain">{notice}</Notice>
       {tracked && (
         <TrackedDeploymentPanel deployment={tracked} onDismiss={() => track(null)} />
       )}
+      <Suspense fallback={<AppsSkeleton />}>
+      {formUsed && (
       <CreateAppForm
         open={formOpen}
         apps={apps}
         appsBaseDomain={appsBaseDomain}
-        gitCredentials={gitCredentials}
+        git={git}
         onClose={closeForm}
         onLaunched={(deployment) => {
           if (viewRef.current === "") nav.go("apps");
           if (deployment) track(deployment);
           setNotice(
             deployment
-              ? `Deployment started for ${deployment.slug}. Watching build progress live.`
-              : "App deployed.",
+              ? `${deployment.slug} is being built. You can follow it here.`
+              : "The app is running.",
           );
           void onRefresh();
         }}
         setError={setError}
         setNotice={setNotice}
       />
-      {renderBody()}
+      )}
+      {!formOpen && renderBody()}
+      </Suspense>
     </div>
   );
 }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { buttonPrimary, buttonSecondary } from "./PageHeader";
 import {
   Check,
   CheckCircle2,
@@ -149,7 +150,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
           {twoFactorChallenge ? (
             <form onSubmit={handleVerifyTwoFactor} className="space-y-4">
               <div>
-                <label className="block text-xs font-medium text-muted mb-1.5">
+                <label className="field-label">
                   Authenticator or recovery code
                 </label>
                 <input
@@ -163,7 +164,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                   autoFocus
                   className="field-input w-full rounded-lg px-3.5 py-2.5 text-sm font-mono tracking-wider"
                 />
-                <p className="mt-1.5 text-[11px] text-muted">
+                <p className="mt-1.5 text-[12px] text-muted">
                   Open your authenticator app and enter the 6-digit code, or use a one-time backup recovery code.
                 </p>
               </div>
@@ -173,7 +174,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
               <button
                 type="submit"
                 disabled={busy}
-                className="btn-press w-full rounded-lg bg-primary px-4 py-2.5 text-sm font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
+                className={`${buttonPrimary} w-full`}
               >
                 {busy ? "Verifying..." : "Verify & sign in"}
               </button>
@@ -186,7 +187,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                   setTwoFactorCode("");
                   setError(null);
                 }}
-                className="w-full rounded-lg border border-line px-4 py-2 text-xs font-medium text-muted hover:text-fg hover:border-line-strong cursor-pointer"
+                className="w-full rounded-lg border border-line px-4 py-2 text-[13px] font-medium text-muted hover:text-fg hover:border-line-strong cursor-pointer"
               >
                 Back to password
               </button>
@@ -194,7 +195,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
           ) : (
             <form onSubmit={handleLogin} className="space-y-4">
               <div>
-                <label className="block text-xs font-medium text-muted mb-1.5">
+                <label className="field-label">
                   Owner password
                 </label>
                 <input
@@ -213,7 +214,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
               <button
                 type="submit"
                 disabled={busy}
-                className="btn-press w-full rounded-lg bg-primary px-4 py-2.5 text-sm font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
+                className={`${buttonPrimary} w-full`}
               >
                 {busy ? "Signing in..." : "Sign in"}
               </button>
@@ -302,12 +303,12 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
           <Logo markSize={48} textClassName="text-[32px]" className="gap-3.5" />
           <div>
             <h1 className="text-base font-medium text-fg">Set up your server</h1>
-            <p className="text-xs text-muted">Two quick steps to secure it.</p>
+            <p className="text-[13px] text-muted">Two quick steps to secure it.</p>
           </div>
         </div>
         <div className="grid grid-cols-2 gap-2.5 mb-6">
           <div
-            className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium ${
+            className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-[13px] font-medium ${
               step === 1
                 ? "border-line-strong bg-fill text-fg"
                 : "border-line bg-well text-muted"
@@ -321,7 +322,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
             <span>1. Set login password</span>
           </div>
           <div
-            className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium ${
+            className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-[13px] font-medium ${
               step === 2
                 ? "border-line-strong bg-fill text-fg"
                 : "border-line bg-well text-subtle"
@@ -334,7 +335,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
         {step === 1 ? (
           <form onSubmit={handleClaim} className="space-y-4">
             <div>
-              <label className="block text-xs font-medium text-muted mb-1.5">
+              <label className="field-label">
                 Private setup code
               </label>
               <input
@@ -348,7 +349,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-muted mb-1.5">
+              <label className="field-label">
                 Choose your dashboard password
               </label>
               <input
@@ -362,7 +363,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-muted mb-1.5">
+              <label className="field-label">
                 Confirm password
               </label>
               <input
@@ -380,7 +381,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
             <button
               type="submit"
               disabled={busy}
-              className="btn-press w-full rounded-lg bg-primary px-4 py-2.5 text-sm font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
+              className={`${buttonPrimary} w-full`}
             >
               {busy ? "Claiming server..." : "Save password & continue"}
             </button>
@@ -400,7 +401,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                   setAccessMode("domain");
                   setError(null);
                 }}
-                className={`btn-press inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-2 text-xs font-medium cursor-pointer ${
+                className={`btn-press inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-2 text-[13px] font-medium cursor-pointer ${
                   accessMode === "domain"
                     ? "bg-fill text-fg"
                     : "text-muted hover:text-fg"
@@ -416,7 +417,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                   setAccessMode("tailscale");
                   setError(null);
                 }}
-                className={`btn-press inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-2 text-xs font-medium cursor-pointer ${
+                className={`btn-press inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-2 text-[13px] font-medium cursor-pointer ${
                   accessMode === "tailscale"
                     ? "bg-fill text-fg"
                     : "text-muted hover:text-fg"
@@ -446,7 +447,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                 </p>
 
                 <div>
-                  <label className="block text-xs font-medium text-muted mb-1.5">
+                  <label className="field-label">
                     Dashboard domain name
                   </label>
                   <input
@@ -459,7 +460,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-muted mb-1.5">
+                  <label className="field-label">
                     Email for security certificate notices (optional)
                   </label>
                   <input
@@ -478,7 +479,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                     type="button"
                     disabled={busy}
                     onClick={() => handleDomainSave(false)}
-                    className="btn-press flex-1 rounded-lg bg-primary px-4 py-2.5 text-sm font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
+                    className={`${buttonPrimary} flex-1`}
                   >
                     {busy ? "Saving..." : "Connect domain & finish"}
                   </button>
@@ -486,7 +487,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                     type="button"
                     disabled={busy}
                     onClick={() => handleDomainSave(true)}
-                    className="btn-press rounded-lg border border-line-strong bg-surface px-4 py-2.5 text-sm font-medium text-muted hover:text-fg hover:bg-surface-2 cursor-pointer"
+                    className={buttonSecondary}
                   >
                     Skip for now
                   </button>
@@ -502,17 +503,17 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                 </p>
 
                 {tsLoading && !tsStatus ? (
-                  <div className="surface-well rounded-lg px-4 py-3 text-xs text-muted flex items-center gap-2">
+                  <div className="surface-well rounded-lg px-4 py-3 text-[13px] text-muted flex items-center gap-2">
                     <Loader2 className="h-3.5 w-3.5 animate-spin text-muted" />
                     Checking Tailscale on this server...
                   </div>
                 ) : !tsBridgeSupported ? (
-                  <div className="surface-well rounded-lg px-4 py-3 text-xs text-muted">
+                  <div className="surface-well rounded-lg px-4 py-3 text-[13px] text-muted">
                     {tsStatus?.detail ||
                       "Re-run the installer with --tailscale or skip for now to enable Tailscale in Settings."}
                   </div>
                 ) : tsStatus?.serveEnabled && tsStatus.serveUrl ? (
-                  <div className="rounded-lg border border-line bg-surface-2 px-4 py-3 text-xs text-fg-2 space-y-1.5">
+                  <div className="rounded-lg border border-line bg-surface-2 px-4 py-3 text-[13px] text-fg-2 space-y-1.5">
                     <p className="font-medium text-ok">
                       Tailscale private HTTPS is active
                     </p>
@@ -526,7 +527,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                     )}
                   </div>
                 ) : tsStatus?.connected ? (
-                  <div className="surface-well rounded-lg p-4 space-y-2.5 text-xs">
+                  <div className="surface-well rounded-lg p-4 space-y-2.5 text-[13px]">
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-medium text-ok">
                         Tailscale connected
@@ -585,16 +586,16 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                               <div className="font-medium text-warn">
                                 {effect.label}
                               </div>
-                              <div className="font-mono text-[11px] text-warn break-all">
+                              <div className="font-mono text-[12px] text-warn break-all">
                                 {effect.routes}
                               </div>
-                              <div className="text-[11px] text-warn">
+                              <div className="text-[12px] text-warn">
                                 {effect.explanation}
                               </div>
                             </li>
                           ))}
                         </ul>
-                        <p className="text-[11px] text-warn">
+                        <p className="text-[12px] text-warn">
                           Setup leaves your existing port 443 routes untouched.
                           Move those services and click Refresh, or continue to
                           the dashboard and confirm the exact changes in Settings
@@ -604,7 +605,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                     )}
                   </div>
                 ) : tsStatus?.installed ? (
-                  <div className="surface-well rounded-lg p-4 space-y-3 text-xs">
+                  <div className="surface-well rounded-lg p-4 space-y-3 text-[13px]">
                     <p className="text-fg-2">
                       Tailscale is installed on this server. Sign in to connect
                       it to your tailnet, then turn on private HTTPS.
@@ -614,7 +615,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                         href={tsLoginUrl}
                         target="_blank"
                         rel="noreferrer"
-                        className="btn-press inline-flex items-center gap-1.5 rounded-lg border border-line-strong px-3 py-2 font-medium text-fg hover:bg-fill"
+                        className={buttonSecondary}
                       >
                         <span>Open Tailscale sign-in</span>
                         <ExternalLink className="h-3.5 w-3.5" />
@@ -625,7 +626,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                         type="button"
                         disabled={busy}
                         onClick={() => void handleTailscaleConnect()}
-                        className="btn-press rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
+                        className={buttonPrimary}
                       >
                         {busy ? "Starting..." : "Sign in to Tailscale"}
                       </button>
@@ -633,7 +634,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                         type="button"
                         disabled={tsLoading}
                         onClick={() => void refreshTailscaleStatus()}
-                        className="btn-press inline-flex items-center gap-1 rounded-lg border border-line-strong bg-surface px-3 py-1.5 text-xs font-medium text-fg-2 hover:text-fg cursor-pointer"
+                        className={buttonSecondary}
                       >
                         <RefreshCw
                           className={`h-3 w-3 ${tsLoading ? "animate-spin" : ""}`}
@@ -643,20 +644,20 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                     </div>
                   </div>
                 ) : (
-                  <div className="surface-well rounded-lg p-4 space-y-3 text-xs">
+                  <div className="surface-well rounded-lg p-4 space-y-3 text-[13px]">
                     <p className="text-fg-2">
                       Tailscale isn&apos;t installed on this server yet. Run
                       this command on your server, or skip for now and enable it
                       anytime in Settings:
                     </p>
                     <div className="flex items-center gap-2">
-                      <code className="flex-1 overflow-x-auto rounded-md bg-canvas border border-line px-3 py-2 font-mono text-[11px] text-fg-2">
+                      <code className="flex-1 overflow-x-auto rounded-md bg-canvas border border-line px-3 py-2 font-mono text-[12px] text-fg-2">
                         {TAILSCALE_INSTALL_CMD}
                       </code>
                       <button
                         type="button"
                         onClick={() => void copy("tailscale", TAILSCALE_INSTALL_CMD)}
-                        className="btn-press inline-flex items-center gap-1 rounded-md border border-line-strong bg-surface px-2.5 py-2 text-xs font-medium text-fg hover:bg-surface-2 cursor-pointer shrink-0"
+                        className={`${buttonSecondary} shrink-0`}
                       >
                         {copiedId ? (
                           <Check className="h-3.5 w-3.5 text-ok" />
@@ -670,7 +671,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                       type="button"
                       disabled={tsLoading}
                       onClick={() => void refreshTailscaleStatus()}
-                      className="btn-press inline-flex items-center gap-1.5 rounded-lg border border-line-strong bg-surface px-3 py-1.5 text-xs font-medium text-fg-2 hover:text-fg cursor-pointer"
+                      className={buttonSecondary}
                     >
                       <RefreshCw
                         className={`h-3 w-3 ${tsLoading ? "animate-spin" : ""}`}
@@ -688,7 +689,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                       type="button"
                       disabled={busy}
                       onClick={() => void onAuthenticated()}
-                      className="btn-press flex-1 rounded-lg bg-primary px-4 py-2.5 text-sm font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
+                      className={`${buttonPrimary} flex-1`}
                     >
                       Continue to dashboard
                     </button>
@@ -697,7 +698,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                       type="button"
                       disabled={busy}
                       onClick={() => handleDomainSave(true)}
-                      className="btn-press flex-1 rounded-lg bg-primary px-4 py-2.5 text-sm font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
+                      className={`${buttonPrimary} flex-1`}
                     >
                       Continue to dashboard
                     </button>
@@ -707,7 +708,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                         type="button"
                         disabled={busy}
                         onClick={() => void handleEnableTailscaleAndFinish()}
-                        className="btn-press flex-1 rounded-lg bg-primary px-4 py-2.5 text-sm font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
+                        className={`${buttonPrimary} flex-1`}
                       >
                         {busy ? "Enabling..." : "Enable private HTTPS & finish"}
                       </button>
@@ -715,7 +716,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                         type="button"
                         disabled={busy}
                         onClick={() => handleDomainSave(true)}
-                        className="btn-press rounded-lg border border-line-strong bg-surface px-4 py-2.5 text-sm font-medium text-muted hover:text-fg hover:bg-surface-2 cursor-pointer"
+                        className={buttonSecondary}
                       >
                         Skip for now
                       </button>
@@ -725,7 +726,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                       type="button"
                       disabled={busy}
                       onClick={() => handleDomainSave(true)}
-                      className="btn-press flex-1 rounded-lg border border-line-strong bg-surface px-4 py-2.5 text-sm font-medium text-muted hover:text-fg hover:bg-surface-2 cursor-pointer"
+                      className={`${buttonSecondary} flex-1`}
                     >
                       Skip for now
                     </button>

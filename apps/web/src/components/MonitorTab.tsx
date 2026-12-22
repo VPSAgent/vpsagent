@@ -102,7 +102,7 @@ const DualMiniChart = memo(function DualMiniChart({
 
   if (!hasData) {
     return (
-      <div className="mt-3 flex h-[96px] items-center justify-center rounded-[8px] border border-dashed border-line bg-well text-xs text-muted">
+      <div className="mt-3 flex h-[96px] items-center justify-center rounded-[8px] border border-dashed border-line bg-well text-[13px] text-muted">
         No throughput samples recorded yet.
       </div>
     );
@@ -187,8 +187,8 @@ function InsightBanner({
                 <span
                   className={
                     isHigh
-                      ? "rounded-[5px] bg-bad/20 px-2 py-0.5 text-[11px] font-semibold text-bad uppercase tracking-wide"
-                      : "rounded-[5px] bg-[#383024] px-2 py-0.5 text-[11px] font-medium text-warn uppercase tracking-wide"
+                      ? "rounded-[5px] bg-bad/20 px-2 py-0.5 text-[12px] font-semibold text-bad uppercase tracking-wide"
+                      : "rounded-[5px] bg-[#383024] px-2 py-0.5 text-[12px] font-medium text-warn uppercase tracking-wide"
                   }
                 >
                   {isHigh ? "Bottleneck" : "Watch"}
@@ -390,7 +390,7 @@ export function MonitorTab() {
         <p className="text-sm font-medium text-fg">
           Couldn’t load performance data.
         </p>
-        <p className="text-xs text-muted">
+        <p className="text-[13px] text-muted">
           {error ?? "Check that VPSAgent is running, then try again."}
         </p>
         <button
@@ -419,7 +419,7 @@ export function MonitorTab() {
       {error && (
         <div
           role="alert"
-          className="rounded-[10px] border border-warn-line bg-warn-soft px-4 py-3 text-xs text-warn"
+          className="rounded-[10px] border border-warn-line bg-warn-soft px-4 py-3 text-[13px] text-warn"
         >
           Couldn’t refresh live metrics: {error}
         </div>
@@ -486,7 +486,7 @@ export function MonitorTab() {
         {/* App & Container Usage */}
         <section className="surface-panel overflow-hidden">
           <div className="flex items-center justify-between gap-3 px-4 sm:px-6 min-h-[64px]">
-            <h2 className="text-[17px] font-semibold tracking-[-0.025em] text-fg">
+            <h2 className="section-title">
               App usage
             </h2>
             <select
@@ -538,7 +538,7 @@ export function MonitorTab() {
                         <span className="truncate text-[14px] font-medium text-fg">
                           {c.appSlug ?? c.name}
                         </span>
-                        <span className="shrink-0 rounded-[4px] bg-surface-2 px-1.5 py-0.5 text-[11px] text-muted">
+                        <span className="shrink-0 rounded-[4px] bg-surface-2 px-1.5 py-0.5 text-[12px] text-muted">
                           {ROLE_LABELS[c.role]}
                         </span>
                       </span>
@@ -594,7 +594,7 @@ export function MonitorTab() {
         <div className="grid gap-5 min-w-0">
           <section className="surface-panel p-5 sm:p-6">
             <div className="flex items-center justify-between gap-2">
-              <h2 className="text-[17px] font-semibold tracking-[-0.025em] text-fg">
+              <h2 className="section-title">
                 {ioView === "network" ? "Network traffic" : "Disk activity"}
               </h2>
               <div className="inline-flex rounded-[7px] border border-line bg-well p-0.5">
@@ -661,7 +661,7 @@ export function MonitorTab() {
           </section>
 
           <section className="surface-panel p-5 sm:p-6">
-            <h2 className="text-[17px] font-semibold tracking-[-0.025em] text-fg mb-2">
+            <h2 className="section-title mb-2">
               Server health
             </h2>
             <div className="divide-y divide-line text-[14px]">
@@ -740,7 +740,7 @@ export function MonitorTab() {
       {/* Busiest System Processes */}
       <section className="surface-panel overflow-hidden">
         <div className="flex items-center justify-between gap-3 px-4 sm:px-6 min-h-[64px]">
-          <h2 className="text-[17px] font-semibold tracking-[-0.025em] text-fg">
+          <h2 className="section-title">
             Busiest system processes
           </h2>
           <span className="text-[12px] text-muted tabular-nums">

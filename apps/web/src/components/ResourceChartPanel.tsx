@@ -238,12 +238,12 @@ export const ResourceChartPanel = memo(function ResourceChartPanel({
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 min-h-[64px] py-3">
         <div className="flex items-center gap-2.5">
-          <h2 className="text-[17px] font-semibold tracking-[-0.025em] text-fg">
+          <h2 className="section-title">
             <span className="hidden sm:inline">Server resources</span>
             <span className="sm:hidden">Resources</span>
           </h2>
           {rangeLoading && (
-            <span className="text-xs text-muted">Loading…</span>
+            <span className="text-[13px] text-muted">Loading…</span>
           )}
         </div>
 

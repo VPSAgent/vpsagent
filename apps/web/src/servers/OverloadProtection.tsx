@@ -1,37 +1,40 @@
 import { useEffect, useState } from "react";
 import type { CapacityAdmissionStatusResponse } from "../api";
-import { Notice } from "../components/Notice";
-import { buttonPrimary, buttonSecondary } from "../components/PageHeader";
+import { buttonSecondary } from "../components/PageHeader";
 import { errorMessage } from "../errors";
-import { useMainApi } from "../server/ServersProvider";
+import { useServerScope } from "../server/ServerScope";
+import type { PaneProps } from "../settings/types";
 import { Badge } from "./Badge";
 import { useOwnerCheck } from "./useOwnerCheck";
 
-/** Keeps two heavy jobs from overloading the main server at the same time. */
-export function OverloadProtection({ serverName }: { serverName: string | null }) {
-  const api = useMainApi();
+/** Keeps two heavy jobs from overloading this server at the same time. */
+export function OverloadProtection({ setError, setNotice }: PaneProps) {
+  const { api, reachable } = useServerScope();
   const owner = useOwnerCheck();
   const [status, setStatus] = useState<CapacityAdmissionStatusResponse | null>(null);
+  const [changing, setChanging] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
 
+  const loaded = status !== null;
   useEffect(() => {
+    if (!reachable || loaded) return;
     let cancelled = false;
-    void api
+    api
       .getAdmissionStatus()
       .then((res) => {
         if (!cancelled) setStatus(res);
       })
-      .catch(() => {});
+      .catch(() => {
+        // Older servers do not have this setting.
+      });
     return () => {
       cancelled = true;
     };
-  }, [api]);
+  }, [api, reachable, loaded]);
 
   if (!status) return null;
 
-  const toggle = async () => {
+  const save = async () => {
     const enforced = !status.enforced;
     setBusy(true);
     setError(null);
@@ -39,12 +42,11 @@ export function OverloadProtection({ serverName }: { serverName: string | null }
     try {
       await api.setAdmissionEnforced({ enforced, ...owner.proof });
       owner.clear();
-      setNotice(
-        enforced
-          ? "Overload protection is on. This server checks free memory, processor and disk before starting new work."
-          : "Overload protection is off. New deploys and backups are not held back.",
-      );
+      setChanging(false);
       setStatus(await api.getAdmissionStatus({ fresh: true }));
+      setNotice(
+        enforced ? "Overload protection is on." : "Overload protection is off.",
+      );
     } catch (err) {
       setError(errorMessage(err, "Could not change overload protection."));
     } finally {
@@ -53,41 +55,47 @@ export function OverloadProtection({ serverName }: { serverName: string | null }
   };
 
   return (
-    <section className="surface-panel p-5 space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <section className="surface-panel space-y-4 p-5 sm:p-6">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1 basis-64">
-          <h3 className="text-sm font-semibold text-fg">
-            Overload protection{serverName ? ` on ${serverName}` : ""}
-          </h3>
-          <p className="text-xs text-muted mt-0.5">
-            When on, this server sets room aside before launching apps, rebuilds or
-            backups, so two heavy jobs cannot overload it at once.
+          <h2 className="section-title">Overload protection</h2>
+          <p className="mt-1 text-[14px] text-muted">
+            Checks for free room before launching, rebuilding or backing up an app, so two heavy
+            jobs cannot slow this server down together.
           </p>
         </div>
         <Badge tone={status.enforced ? "ok" : "muted"} label={status.enforced ? "On" : "Off"} />
       </div>
-      <Notice tone="ok" size="sm">{notice}</Notice>
-      <Notice tone="bad" size="sm">{error}</Notice>
-      {owner.fields}
-      <div className="flex flex-wrap items-center gap-3">
-        <button
-          type="button"
-          disabled={busy || !owner.ready}
-          onClick={() => void toggle()}
-          className={status.enforced ? buttonSecondary : buttonPrimary}
+      {changing ? (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void save();
+          }}
+          className="space-y-4"
         >
-          {busy
-            ? "Updating…"
-            : status.enforced
-              ? "Turn off overload protection"
-              : "Turn on overload protection"}
+          {owner.fields}
+          <div className="flex flex-wrap gap-2.5">
+            <button type="submit" disabled={busy || !owner.ready} className={buttonSecondary}>
+              {busy ? "Saving…" : status.enforced ? "Turn off now" : "Turn on now"}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                owner.clear();
+                setChanging(false);
+              }}
+              className={buttonSecondary}
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
+      ) : (
+        <button type="button" onClick={() => setChanging(true)} className={buttonSecondary}>
+          {status.enforced ? "Turn off" : "Turn on"}
         </button>
-        {status.activeHolds.length > 0 && (
-          <span className="text-xs text-muted">
-            Jobs with room set aside: {status.activeHolds.length}
-          </span>
-        )}
-      </div>
+      )}
     </section>
   );
 }

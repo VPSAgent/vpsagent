@@ -156,13 +156,13 @@ export function AppRecoveryPanel({
   };
 
   return (
-    <section className="surface-panel rounded-xl p-5 space-y-4">
+    <section className="surface-panel p-5 sm:p-6 space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h2 className="text-sm font-medium text-fg">
+          <h2 className="section-title">
             Recovery points &amp; one-click restore
           </h2>
-          <p className="text-xs text-muted mt-0.5">
+          <p className="text-[13px] text-muted mt-0.5">
             Verify checks the encrypted backup without stopping your app. Restore replaces files and any included Postgres database. To find backups in another bucket, reconnect it in Settings &gt; Backups.
           </p>
         </div>
@@ -188,21 +188,21 @@ export function AppRecoveryPanel({
       </div>
 
       {loading ? (
-        <p className="text-xs text-muted">Loading recovery points...</p>
+        <p className="text-[13px] text-muted">Loading recovery points...</p>
       ) : loadFailed ? (
-        <div className="flex items-center gap-3 text-xs text-muted" role="alert">
+        <div className="flex items-center gap-3 text-[13px] text-muted" role="alert">
           Could not load recovery points.
           <button type="button" className={buttonSecondary} onClick={() => setRetry((n) => n + 1)}>
             Retry
           </button>
         </div>
       ) : !configured ? (
-        <p className="rounded-lg border border-line bg-canvas px-3.5 py-3 text-xs text-muted">
+        <p className="rounded-lg border border-line bg-canvas px-3.5 py-3 text-[13px] text-muted">
           Connect encrypted external storage in{" "}
           <strong className="text-fg">Settings → Backups</strong> to enable automatic daily backups and one-click restore.
         </p>
       ) : points.length === 0 ? (
-        <p className="rounded-lg border border-line bg-canvas px-3.5 py-3 text-xs text-muted">
+        <p className="rounded-lg border border-line bg-canvas px-3.5 py-3 text-[13px] text-muted">
           No recovery points in this bucket. Reconnect a previous bucket in Settings or click{" "}
           <strong className="text-fg">Save recovery point</strong> to make a new backup.
         </p>
@@ -219,23 +219,23 @@ export function AppRecoveryPanel({
             return (
               <li
                 key={rp.id}
-                className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-canvas px-3.5 py-2.5 text-xs"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-canvas px-3.5 py-2.5 text-[13px]"
               >
                 <div className="min-w-0 space-y-0.5">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-medium text-fg tabular-nums">
                       {formatBackupTime(rp.createdAt)}
                     </span>
-                    <span className="rounded bg-surface-2 px-1.5 py-0.5 text-[10px] text-muted">
+                    <span className="rounded bg-surface-2 px-1.5 py-0.5 text-[12px] text-muted">
                       {rp.trigger === "scheduled" ? "Daily backup" : "Manual"}
                     </span>
                     {rp.includesPostgres && (
-                      <span className="rounded bg-ok-soft px-1.5 py-0.5 text-[10px] text-ok">
+                      <span className="rounded bg-ok-soft px-1.5 py-0.5 text-[12px] text-ok">
                         Includes Postgres
                       </span>
                     )}
                   </div>
-                  <p className="text-xs text-muted tabular-nums" aria-live="polite">
+                  <p className="text-[13px] text-muted tabular-nums" aria-live="polite">
                     {sizeLabel} &middot;{" "}
                     {rp.checkedAt && rp.checkResult ? (
                       <span className={rp.checkResult === "verified" ? "text-ok" : "text-bad"}>
@@ -276,7 +276,7 @@ export function AppRecoveryPanel({
                     type="button"
                     disabled={busy}
                     onClick={() => void handleDelete(rp)}
-                    className="rounded-lg px-2 py-1.5 text-xs text-muted hover:text-bad cursor-pointer disabled:opacity-50"
+                    className="rounded-lg px-2 py-1.5 text-[13px] text-muted hover:text-bad cursor-pointer disabled:opacity-50"
                   >
                     {isDeleting ? "Removing..." : "Delete"}
                   </button>

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { buttonDanger } from "../components/PageHeader";
 import { ApiHttpError, type RestartStatus } from "../api";
 import { useConfirm } from "../components/ConfirmDialog";
 import { Check, Loader2 } from "../components/Icons";
@@ -115,7 +116,7 @@ export function RestartServerCard({
     const ok = await confirm({
       title: `Restart ${hostname || "the entire VPS"} in 10 seconds?`,
       message:
-        "All apps, the dashboard and MCP will disconnect. Running jobs may be interrupted.",
+        "All apps, the dashboard and the AI connection stop for a moment. Running jobs may be interrupted.",
       confirmLabel: "Restart now",
       danger: true,
     });
@@ -181,25 +182,25 @@ export function RestartServerCard({
     <section className="surface-panel p-5 sm:p-6 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="min-w-0 flex-auto sm:basis-72">
-          <h2 className="text-[17px] font-semibold tracking-[-0.025em] text-fg">
+          <h2 className="section-title">
             Restart server
           </h2>
           <p className="mt-1 text-[13px] text-muted" role="status">
             {restartPolling
-              ? "Restarting your VPS. This page will reconnect automatically and verify your apps."
-              : `The entire VPS will restart. All apps${server.isMain ? ", the dashboard and MCP" : ""} will be offline temporarily.`}
+              ? "Restarting your server. This page will reconnect automatically and verify your apps."
+              : `The whole server restarts. All its apps${server.isMain ? ", this dashboard and the AI connection" : ""} are offline for a few minutes.`}
           </p>
           {!hostAdminEnabled && (
             <p className="mt-2 text-[13px] text-muted">
               {server.isMain
-                  ? "Host administration is off. See Access keys for setup instructions."
+                  ? "Restarting from here is switched off. Under Access keys, “How to allow Full admin” shows how to switch it on."
                   : "Restarting from here is switched off. It can only be switched on over SSH on that server."}
             </p>
           )}
         </div>
         <button
           type="button"
-          className="btn-press rounded-lg border border-bad-line px-3.5 py-2 text-sm font-medium text-bad enabled:cursor-pointer enabled:hover:bg-bad-soft disabled:opacity-50"
+          className={buttonDanger}
           disabled={!hostAdminEnabled || restartState !== "idle" || restartPolling}
           onClick={() => void handleRestartVps()}
         >
@@ -207,7 +208,7 @@ export function RestartServerCard({
             ? "Scheduling…"
             : restartPolling
               ? "Restarting…"
-              : "Restart VPS"}
+              : "Restart server"}
         </button>
       </div>
       {restartStatus && (
@@ -288,28 +289,28 @@ function RestartProgress({
   return (
     <div className="rounded-lg border border-line bg-canvas p-4 space-y-3" aria-live="polite">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-xs font-medium text-fg">
+        <p className="text-[13px] font-medium text-fg">
           {isActive
-            ? "Restarting your VPS…"
+            ? "Restarting your server…"
             : status.phase === "recovered"
               ? durationSec
-                ? `Your VPS successfully restarted in ${durationSec} seconds.`
-                : "Your VPS restarted and recovered."
+                ? `Your server successfully restarted in ${durationSec} seconds.`
+                : "Your server restarted and recovered."
               : status.phase === "incomplete"
-                ? "Your VPS is back online, but some apps still need attention."
+                ? "Your server is back online, but some apps still need attention."
                 : "Restart recovery did not confirm a new server boot."}
         </p>
         {!isActive && (
           <button
             type="button"
             onClick={onDismiss}
-            className="text-xs text-muted hover:text-fg cursor-pointer"
+            className="text-[13px] text-muted hover:text-fg cursor-pointer"
           >
             Dismiss
           </button>
         )}
       </div>
-      <ul className="space-y-1.5 text-xs">
+      <ul className="space-y-1.5 text-[13px]">
         {steps.map((step) => (
           <li key={step.label} className="flex items-center gap-2">
             {step.done ? (
@@ -339,7 +340,7 @@ function RestartProgress({
             return (
               <span
                 key={a.slug}
-                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-mono ${tone}`}
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[12px] font-mono ${tone}`}
               >
                 {a.slug}: {a.status}
               </span>

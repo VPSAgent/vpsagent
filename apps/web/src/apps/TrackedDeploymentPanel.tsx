@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { buttonGhost } from "../components/PageHeader";
 import type { DeploymentRecord } from "../api";
 import { Loader2 } from "../components/Icons";
 import { deploymentToneClass, isDeploymentActive } from "./deployment-status";
@@ -17,9 +18,9 @@ export function TrackedDeploymentPanel({
   );
 
   return (
-    <div className="surface-panel rounded-xl p-5 space-y-3">
+    <div className="surface-panel p-5 sm:p-6 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2.5 text-xs">
+        <div className="flex flex-wrap items-center gap-2.5 text-[13px]">
           {isDeploymentActive(deployment.status) ? (
             <Loader2 className="h-4 w-4 animate-spin text-warn" />
           ) : null}
@@ -30,7 +31,7 @@ export function TrackedDeploymentPanel({
             </code>
           </span>
           <span
-            className={`font-medium capitalize ${deploymentToneClass(deployment.status)}`}
+            className={`font-medium first-letter:uppercase ${deploymentToneClass(deployment.status)}`}
           >
             {deployment.status}
           </span>
@@ -50,22 +51,22 @@ export function TrackedDeploymentPanel({
           <button
             type="button"
             onClick={onDismiss}
-            className="btn-press text-xs text-muted hover:text-fg cursor-pointer"
+            className={buttonGhost}
           >
             Dismiss
           </button>
         )}
       </div>
       {deployment.phaseDetail && (
-        <p className="text-xs text-fg-2">
+        <p className="text-[13px] text-fg-2">
           {deployment.phaseDetail}
         </p>
       )}
       {deployment.error && (
-        <p className="text-xs text-bad">{deployment.error}</p>
+        <p className="text-[13px] text-bad">{deployment.error}</p>
       )}
       {deployment.buildLogs.length > 0 && (
-        <pre className="surface-well max-h-48 overflow-auto rounded-lg p-3 text-xs font-mono text-fg-2 whitespace-pre-wrap">
+        <pre className="surface-well max-h-48 overflow-auto rounded-lg p-3 text-[13px] font-mono text-fg-2 whitespace-pre-wrap">
           {buildLogsText}
         </pre>
       )}

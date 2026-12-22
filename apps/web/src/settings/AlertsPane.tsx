@@ -4,10 +4,13 @@ import { Loader2 } from "../components/Icons";
 import { buttonPrimary, buttonSecondary } from "../components/PageHeader";
 import { errorMessage } from "../errors";
 import { useApi } from "../server/ServerScope";
+import { useServers } from "../server/ServersProvider";
 import type { PaneProps } from "./types";
+import { formatFullTime } from "../format";
 
 export function AlertsPane({ setError, setNotice }: PaneProps) {
   const api = useApi();
+  const { several } = useServers();
   const [alertSettings, setAlertSettings] =
     useState<NotificationSettings | null>(null);
   const [alertEnabled, setAlertEnabled] = useState(false);
@@ -124,24 +127,26 @@ export function AlertsPane({ setError, setNotice }: PaneProps) {
   return (
     <form
       onSubmit={(e) => void handleSaveAlerts(e)}
-      className="surface-panel rounded-xl p-6 space-y-5"
+      className="surface-panel p-5 sm:p-6 space-y-5"
     >
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h2 className="text-sm font-medium text-fg">
-            Instant alerts
+          <h2 className="section-title">
+            Alerts
           </h2>
-          <p className="text-xs text-muted mt-1">
-            Get notified immediately when an AI pass asks for your approval, an app goes offline, or a build fails.
+          <p className="text-[13px] text-muted mt-1">
+            {several
+              ? "Get a message when your AI asks for approval, an app goes down or a build fails. Alerts from all your servers arrive here."
+              : "Get a message when your AI asks for approval, an app goes down or a build fails."}
           </p>
         </div>
-        <label className="inline-flex items-center gap-2 text-xs font-medium text-fg cursor-pointer">
+        <label className="inline-flex items-center gap-2 text-[13px] font-medium text-fg cursor-pointer">
           <input
             type="checkbox"
             checked={alertEnabled && alertChannel !== "none"}
             disabled={alertChannel === "none"}
             onChange={(e) => setAlertEnabled(e.target.checked)}
-            className="rounded border-line-strong bg-canvas accent-fg"
+            className="tick"
           />
           Enable alerts
         </label>
@@ -149,7 +154,7 @@ export function AlertsPane({ setError, setNotice }: PaneProps) {
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div>
-          <label className="block text-xs font-medium text-muted mb-1.5">
+          <label className="field-label">
             Alert channel
           </label>
           <select
@@ -172,7 +177,7 @@ export function AlertsPane({ setError, setNotice }: PaneProps) {
         </div>
 
         {savedTargetMatchesChannel && alertSettings?.targetHint && (
-          <div className="surface-well rounded-lg px-3.5 py-2.5 flex items-center justify-between text-xs">
+          <div className="surface-well rounded-lg px-3.5 py-2.5 flex items-center justify-between text-[13px]">
             <span className="text-muted">Saved target:</span>
             <code className="font-mono text-fg">
               {alertSettings.targetHint}
@@ -184,7 +189,7 @@ export function AlertsPane({ setError, setNotice }: PaneProps) {
       {alertChannel === "telegram" ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
-            <label className="block text-xs font-medium text-muted mb-1.5">
+            <label className="field-label">
               Telegram bot token (from @BotFather)
             </label>
             <input
@@ -201,7 +206,7 @@ export function AlertsPane({ setError, setNotice }: PaneProps) {
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-muted mb-1.5">
+            <label className="field-label">
               Telegram chat ID
             </label>
             <input
@@ -215,7 +220,7 @@ export function AlertsPane({ setError, setNotice }: PaneProps) {
         </div>
       ) : alertChannel !== "none" ? (
         <div>
-          <label className="block text-xs font-medium text-muted mb-1.5">
+          <label className="field-label">
             {alertChannel === "discord"
               ? "Discord webhook URL"
               : alertChannel === "slack"
@@ -238,44 +243,44 @@ export function AlertsPane({ setError, setNotice }: PaneProps) {
             }
             className="field-input w-full rounded-lg px-3.5 py-2 text-sm font-mono"
           />
-          <p className="mt-1.5 text-[11px] text-subtle">
-            Encrypted at rest. Payloads automatically scrub secrets before leaving your server.
+          <p className="mt-1.5 text-[12px] text-subtle">
+            Stored locked. Passwords and keys are removed from every message.
           </p>
         </div>
       ) : null}
 
       {alertChannel !== "none" && (
         <div className="space-y-2 pt-1">
-          <p className="text-xs font-medium text-muted">
+          <p className="text-[13px] font-medium text-muted">
             Send an alert when:
           </p>
           <div className="flex flex-wrap gap-5">
-            <label className="inline-flex items-center gap-2 text-xs text-fg-2 cursor-pointer">
+            <label className="inline-flex items-center gap-2 text-[13px] text-fg-2 cursor-pointer">
               <input
                 type="checkbox"
                 checked={notifyOnApproval}
                 onChange={(e) => setNotifyOnApproval(e.target.checked)}
-                className="rounded border-line-strong bg-canvas accent-fg"
+                className="tick"
               />
               AI asks for approval
             </label>
-            <label className="inline-flex items-center gap-2 text-xs text-fg-2 cursor-pointer">
+            <label className="inline-flex items-center gap-2 text-[13px] text-fg-2 cursor-pointer">
               <input
                 type="checkbox"
                 checked={notifyOnAppDown}
                 onChange={(e) => setNotifyOnAppDown(e.target.checked)}
-                className="rounded border-line-strong bg-canvas accent-fg"
+                className="tick"
               />
               An app goes offline or recovers
             </label>
-            <label className="inline-flex items-center gap-2 text-xs text-fg-2 cursor-pointer">
+            <label className="inline-flex items-center gap-2 text-[13px] text-fg-2 cursor-pointer">
               <input
                 type="checkbox"
                 checked={notifyOnDeployFailure}
                 onChange={(e) =>
                   setNotifyOnDeployFailure(e.target.checked)
                 }
-                className="rounded border-line-strong bg-canvas accent-fg"
+                className="tick"
               />
               A build or rollback fails
             </label>
@@ -284,11 +289,11 @@ export function AlertsPane({ setError, setNotice }: PaneProps) {
       )}
 
       {(alertSettings?.lastSentAt || alertSettings?.lastError) && (
-        <div className="surface-well rounded-lg px-3.5 py-2.5 text-xs space-y-1">
+        <div className="surface-well rounded-lg px-3.5 py-2.5 text-[13px] space-y-1">
           {alertSettings.lastSentAt && (
             <p className="text-fg-2">
               Last alert sent:{" "}
-              {new Date(alertSettings.lastSentAt).toLocaleString()}
+              {formatFullTime(alertSettings.lastSentAt)}
             </p>
           )}
           {alertSettings.lastError && (
@@ -303,7 +308,7 @@ export function AlertsPane({ setError, setNotice }: PaneProps) {
         {savedTargetMatchesChannel && alertChannel !== "none" && (
           <>
             {hasUnsavedAlertChanges && (
-              <span className="text-xs text-muted mr-auto">
+              <span className="text-[13px] text-muted mr-auto">
                 Save changes first to test this destination.
               </span>
             )}

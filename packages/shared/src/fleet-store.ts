@@ -108,6 +108,13 @@ export interface FleetStateEventRecord {
   createdAt: string;
 }
 
+export const ALREADY_CONNECTED_MESSAGE =
+  "This server is already connected. Disconnect it on the main server first, then join again.";
+
+/** A server in this state may not be replaced by one that joins with the same id. */
+export const isConnectedStatus = (status: FleetMemberStatus): boolean =>
+  status === "active" || status === "paused";
+
 /**
  * Bounded, additive SQLite storage for multi-VPS fleet state (hub & member).
  *
@@ -445,6 +452,10 @@ export class FleetStore {
       }
 
       const existing = this.getMember(invite.memberServerId);
+      // Checked again here: another invite may have connected this server in the meantime.
+      if (existing && isConnectedStatus(existing.status)) {
+        throw new Error(ALREADY_CONNECTED_MESSAGE);
+      }
       const addsNonRevokedMember = !existing || existing.status === "revoked";
       if (addsNonRevokedMember && this.countNonRevokedMembers() >= maxMembers) {
         throw new Error(`Fleet member limit reached (${maxMembers}).`);
@@ -765,6 +776,34 @@ export class FleetStore {
         JSON.stringify(params.report),
         params.report.collectedAtMs,
         params.receivedAtMs,
+        params.nowIso,
+        params.serverId,
+      );
+      this.clearMemberGenesisTokensLocked(params.serverId);
+      return this.getMember(params.serverId)!;
+    });
+  }
+
+  /** Moves the acknowledgement chain on for a message that carries no report. */
+  commitMemberExchange(params: {
+    serverId: string;
+    seq: number;
+    bootNonce: string;
+    nextExpectedAckHash: string;
+    lastAckCache: FleetLastAckCache;
+    nowIso: string;
+  }): FleetMemberRecord {
+    return this.runInImmediateTransaction(() => {
+      this.stmt(
+        `UPDATE fleet_members
+         SET last_seq = ?, last_boot_nonce = ?, expected_ack_hash = ?,
+             last_ack_cache_json = ?, updated_at = ?
+         WHERE server_id = ?`,
+      ).run(
+        params.seq,
+        params.bootNonce,
+        params.nextExpectedAckHash,
+        JSON.stringify(params.lastAckCache),
         params.nowIso,
         params.serverId,
       );

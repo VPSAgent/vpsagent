@@ -3,13 +3,13 @@ import {
   MAIN_SERVER_ID,
   type McpTokenRecord,
   type PassServerAccess,
+  RELAY_MAX_SYNCED_PASSES,
   type RegistryStore,
 } from "@vpsagent/shared";
 import type { RelayHub } from "./relay-hub.js";
 
 export const MAIN_SERVER_NAME = "Main server";
 const SYNC_TIMEOUT_MS = 15_000;
-const MAX_SYNCED_PASSES = 1_000;
 
 export function passCovers(access: PassServerAccess, serverId: string): boolean {
   if (typeof access !== "string") return access.includes(serverId);
@@ -46,6 +46,9 @@ export function checkNewPassCoverage(
   input: { serverAccess: PassServerAccess; allowedSlugs: string[] },
 ): string | null {
   const { serverAccess } = input;
+  if (store.countActiveMcpTokens() >= RELAY_MAX_SYNCED_PASSES) {
+    return `You have ${RELAY_MAX_SYNCED_PASSES} active AI passes, which is the most possible. Revoke some you no longer use first.`;
+  }
   if (typeof serverAccess !== "string") {
     if (serverAccess.length === 0) return "Choose at least one server for this pass.";
     const known = coveredServers(store, input);
@@ -82,13 +85,13 @@ export class PassSync {
     }
   }
 
-  /** True once the server has confirmed the list. */
+  /** True once the server has confirmed the list. Never sends a partial one: it would revoke the rest. */
   async push(serverId: string): Promise<boolean> {
     const activePassIds = this.store
       .listActiveMcpTokens()
       .filter((token) => passCovers(token.serverAccess, serverId))
-      .slice(0, MAX_SYNCED_PASSES)
       .map((token) => token.id);
+    if (activePassIds.length > RELAY_MAX_SYNCED_PASSES) return false;
     const outcome = await this.hub.send(
       serverId,
       { kind: "sync-passes", activePassIds },

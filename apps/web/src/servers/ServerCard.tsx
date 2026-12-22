@@ -1,149 +1,110 @@
+import type { ReactNode } from "react";
 import type { FleetServerOverviewEntry } from "../api";
-import { Layers } from "../components/Icons";
-import { buttonGhost, buttonSecondary } from "../components/PageHeader";
-import {
-  formatLastContactAge,
-  formatMbRoom,
-  formatMcpuRoom,
-  getPressureBadges,
-  getServerHealthBadge,
-} from "../fleet-display";
+import type { AppCount } from "../all/app-counts";
+import { formatLastContactAge } from "../fleet-display";
+import { formatRoute } from "../server/routes";
 import type { DashboardServer } from "../server/server-list";
 import { Badge } from "./Badge";
-import { OpenServerLink } from "./OpenServerLink";
+import { describeServer, isOlder } from "./server-facts";
+import { ServerMeters } from "./ServerMeters";
 
+function describeApps(apps: AppCount | null, old: boolean): string {
+  if (!apps) return "Apps not known";
+  if (apps.total === 0) return "No apps";
+  const total = `${apps.total} ${apps.total === 1 ? "app" : "apps"}`;
+  if (old) return total;
+  return apps.running === apps.total
+    ? `${total} running`
+    : `${apps.running} of ${total} running`;
+}
+
+/** One server at a glance. `children` are its buttons. */
 export function ServerCard({
   entry,
   server,
-  several,
-  selected,
-  onToggleDetails,
+  apps,
+  newestVersion,
+  compact = false,
+  children,
 }: {
   entry: FleetServerOverviewEntry;
-  server: DashboardServer | null;
-  several: boolean;
-  selected: boolean;
-  onToggleDetails: () => void;
+  server: DashboardServer;
+  apps: AppCount | null;
+  /** Null when the version is not of interest here. */
+  newestVersion: string | null;
+  /** Leaves out the details that only matter when managing servers. */
+  compact?: boolean;
+  children?: ReactNode;
 }) {
-  const health = getServerHealthBadge(entry);
+  const facts = describeServer(entry, server.connection);
+  const watchOnly = server.connection === "watch-only";
+  const away = facts.state.tone === "bad";
+  const canUpdate =
+    server.connection === "connected" && isOlder(server.appVersion, newestVersion);
+  const name = <span className="truncate">{server.name}</span>;
 
   return (
-    <article
-      className={`surface-panel p-4 transition-colors ${
-        selected ? "border-ram" : "hover:border-line-strong"
-      }`}
-    >
-      <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <Layers className="h-4 w-4 text-muted shrink-0" />
-            <h3 className="text-[15px] font-semibold text-fg truncate">{entry.label}</h3>
-            <Badge tone={health.tone} label={health.label} />
-            {several && entry.isLocal && <Badge tone="muted" label="Main server" />}
-            {server?.connection === "watch-only" && <Badge tone="muted" label="Watch only" />}
-            <span className="rounded-[5px] border border-line bg-well px-1.5 py-0.5 font-mono text-[11px] text-muted">
-              {entry.arch}
-            </span>
-            {getPressureBadges(entry.pressureWarnings).map((badge) => (
-              <Badge key={badge.label} tone={badge.tone} label={badge.label} />
-            ))}
-          </div>
-          <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted">
-            <span>Last contact: {formatLastContactAge(entry.lastContactAgeSeconds)}</span>
-            {entry.sampleAgeSeconds !== null && (
-              <span>Measured: {formatLastContactAge(entry.sampleAgeSeconds)}</span>
+    <article className="surface-panel flex min-w-0 flex-col gap-4 p-4 sm:p-5">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h3 className="flex text-[17px] font-semibold tracking-[-0.02em] text-fg">
+            {watchOnly ? (
+              name
+            ) : (
+              <a
+                href={formatRoute({ scope: server.id, page: "overview" })}
+                className="flex min-w-0 hover:underline underline-offset-4 decoration-line-strong"
+              >
+                {name}
+              </a>
             )}
-            <span>Apps: {entry.counts ? entry.counts.appsTotal : "—"}</span>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {several && server && <OpenServerLink server={server} className={buttonSecondary} />}
-          <button
-            type="button"
-            aria-expanded={selected}
-            onClick={onToggleDetails}
-            className={buttonGhost}
-          >
-            {selected ? "Hide details" : "Details"}
-          </button>
-        </div>
-      </div>
-
-      <div className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-3">
-        <div className="surface-well rounded-[8px] p-3">
-          <p className="text-[11px] font-medium uppercase tracking-wide text-subtle">
-            Current availability
+          </h3>
+          <p className="mt-0.5 text-[13px] text-muted">
+            {describeApps(apps ?? totalOnly(entry), away || watchOnly)}
+            {!compact && server.appVersion && ` · Version ${server.appVersion}`}
           </p>
-          <div className="mt-2 grid grid-cols-3 gap-2 text-xs">
-            <div>
-              <span className="text-muted block">RAM free</span>
-              <span className="font-medium text-fg tabular-nums">
-                {formatMbRoom(entry.snapshot.memory.availableMb)}
-              </span>
-            </div>
-            <div>
-              <span className="text-muted block">CPU usage</span>
-              <span className="font-medium text-fg tabular-nums">
-                {entry.snapshot.cpu.avgUtilization1mPercent !== null
-                  ? `${entry.snapshot.cpu.avgUtilization1mPercent}%`
-                  : "—"}
-              </span>
-            </div>
-            <div>
-              <span className="text-muted block">Cores</span>
-              <span className="font-medium text-fg tabular-nums">
-                {entry.operationalState === "metrics_unavailable"
-                  ? "—"
-                  : entry.snapshot.cpu.cores}
-              </span>
-            </div>
-          </div>
         </div>
-
-        <div className="surface-well rounded-[8px] p-3">
-          <div className="flex items-center justify-between gap-2">
-            <p className="text-[11px] font-medium uppercase tracking-wide text-subtle">
-              Room for new apps (after a safety margin)
-            </p>
-            <span
-              className={`text-[11px] font-medium ${
-                entry.baselineFit.verdict === "fit"
-                  ? "text-ok"
-                  : entry.baselineFit.verdict === "needs_local_review"
-                    ? "text-warn"
-                    : "text-muted"
-              }`}
-            >
-              {entry.baselineFit.verdict === "fit"
-                ? "Ready for default app"
-                : entry.baselineFit.verdict === "needs_local_review"
-                  ? "Check that server"
-                  : "Not now"}
-            </span>
-          </div>
-          <div className="mt-2 grid grid-cols-3 gap-2 text-xs">
-            <div>
-              <span className="text-muted block">RAM room</span>
-              <span className="font-medium text-ram tabular-nums">
-                {formatMbRoom(entry.room.ramRoomMb)}
-              </span>
-            </div>
-            <div>
-              <span className="text-muted block">CPU room</span>
-              <span className="font-medium text-cpu tabular-nums">
-                {formatMcpuRoom(entry.room.cpuRoomMcpu)}
-              </span>
-            </div>
-            <div>
-              <span className="text-muted block">Disk room</span>
-              <span className="font-medium text-disk tabular-nums">
-                {formatMbRoom(entry.room.minDiskRoomMb)}
-              </span>
-            </div>
-          </div>
-        </div>
+        <Badge tone={facts.state.tone} label={facts.state.label} />
       </div>
+
+      <ServerMeters facts={facts} old={away} />
+
+      {away && (
+        <p className="text-[13px] text-muted">
+          Last contact {formatLastContactAge(entry.lastContactAgeSeconds).toLowerCase()}. Its
+          apps may still be running.
+        </p>
+      )}
+      {!compact && facts.problems.length > 0 && (
+        <p className="text-[13px] text-warn">{facts.problems.join(" ")}</p>
+      )}
+      {!compact && facts.paused && (
+        <p className="text-[13px] text-fg-2">
+          New apps are paused. Running apps are not affected.
+        </p>
+      )}
+      {!compact && watchOnly && (
+        <p className="text-[13px] text-fg-2">
+          You can only see its health here. To manage it too, open its own dashboard and turn on
+          “Let the main server manage this server”.
+        </p>
+      )}
+      {canUpdate && (
+        <p className="text-[13px] text-fg-2">
+          An older version than {newestVersion}.{" "}
+          <a
+            href={formatRoute({ scope: server.id, page: "keys", settings: "updates" })}
+            className="link font-medium"
+          >
+            Update this server
+          </a>
+        </p>
+      )}
+      {children && <div className="mt-auto grid grid-cols-2 gap-2 pt-1 sm:flex sm:flex-wrap">{children}</div>}
     </article>
   );
 }
+
+/** Watch-only servers report how many apps they have, not how they are. */
+const totalOnly = (entry: FleetServerOverviewEntry): AppCount | null =>
+  entry.counts ? { total: entry.counts.appsTotal, running: 0 } : null;

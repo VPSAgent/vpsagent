@@ -1,21 +1,43 @@
-import { Suspense, useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { ConfirmProvider } from "../components/ConfirmDialog";
+import { ErrorBoundary } from "../components/ErrorBoundary";
+import { useAllApps, useAllApprovals, usePendingApprovals } from "../data/AllServersProvider";
 import { useSession } from "../data/SessionProvider";
-import { MAIN_SERVER_ID, isServerPage } from "../server/routes";
-import { useRoute } from "../server/router";
+import { navigate, useRoute } from "../server/router";
+import {
+  ALL_SERVERS,
+  MAIN_SERVER_ID,
+  formatRoute,
+  isServerPage,
+  settleRoute,
+  type Route,
+} from "../server/routes";
+import { MAIN_SERVER_NAME, type DashboardServer } from "../server/server-list";
 import { useServers } from "../server/ServersProvider";
-import type { DashboardServer } from "../server/server-list";
 import { ManagedServerBanner } from "./ManagedServer";
 import { PageFallback } from "./PageFallback";
-import { AccessTab, PAGES, PAGE_ORDER, ServersTab } from "./pages";
-import { ServersNotLoaded, UnknownServer, WatchOnlyServer } from "./ServerStatus";
+import {
+  AccessPage,
+  AddServerPage,
+  AllApprovalsPage,
+  AllAppsPage,
+  ChooseActivityPage,
+  ChooseServerPage,
+  HomePage,
+  JoinMainServerPage,
+  ServersPage,
+  SharedSettingsPage,
+  pageTitle,
+} from "./pages";
+import { BrokenPage, ServersNotLoaded, UnknownServer, WatchOnlyServer } from "./ServerStatus";
 import { ServerWorkspace } from "./ServerWorkspace";
 import { MobileMenu, QuickNav, Sidebar, type ServerSummary } from "./Sidebar";
-import { RefreshButton, TopBar } from "./TopBar";
+import { NewAppLink, RefreshButton, TopBar, type MenuButtonProps } from "./TopBar";
 
 /** Used until the list of servers is loaded, so the main server's pages open at once. */
 const MAIN_SERVER: DashboardServer = {
   id: MAIN_SERVER_ID,
-  name: "Main server",
+  name: MAIN_SERVER_NAME,
   isMain: true,
   connection: "connected",
   managed: true,
@@ -25,40 +47,80 @@ const MAIN_SERVER: DashboardServer = {
   dashboardOrigin: null,
 };
 
+/** The page to show, moved to where it lives now. Also corrects the address bar. */
+function useSettledRoute(): Route {
+  const raw = useRoute();
+  const { several, overview } = useServers();
+  const route = useMemo(
+    () =>
+      settleRoute(
+        raw ?? { scope: several ? ALL_SERVERS : MAIN_SERVER_ID, page: "overview" },
+        several,
+      ),
+    [raw, several],
+  );
+  const known = overview !== null;
+  useEffect(() => {
+    if (known) navigate(route, { replace: true });
+  }, [known, route]);
+  return route;
+}
+
 /** The signed-in dashboard: navigation around the pages of one server or of all. */
 export function Dashboard() {
-  const route = useRoute();
+  const route = useSettledRoute();
   const { session, keys } = useSession();
   const { servers, several, loading, error, refresh } = useServers();
+  const pendingEverywhere = usePendingApprovals();
   const [menuOpen, setMenuOpen] = useState(false);
   const [summary, setSummary] = useState<ServerSummary | null>(null);
   const openMenu = useCallback(() => setMenuOpen(true), []);
 
-  // Pages about all servers keep the last server, so its links and data stay around.
-  const onServerPage = isServerPage(route.page);
-  const [serverId, setServerId] = useState(onServerPage ? route.scope : MAIN_SERVER_ID);
-  if (onServerPage && route.scope !== serverId) setServerId(route.scope);
-  const currentId = onServerPage ? route.scope : serverId;
+  // The last opened server stays loaded, so going back to it is instant.
+  const onServerPage = route.scope !== ALL_SERVERS && isServerPage(route.page);
+  const [lastServerId, setLastServerId] = useState<string | null>(
+    onServerPage ? route.scope : null,
+  );
+  if (onServerPage && route.scope !== lastServerId) setLastServerId(route.scope);
+  const serverId = onServerPage
+    ? route.scope
+    : (lastServerId ?? (several ? null : MAIN_SERVER_ID));
   const server =
-    servers.find((s) => s.id === currentId) ??
-    (currentId === MAIN_SERVER_ID ? MAIN_SERVER : null);
+    servers.find((s) => s.id === serverId) ??
+    (serverId === MAIN_SERVER_ID ? MAIN_SERVER : null);
 
   // On the main server its overview brings the number of active keys along.
   const { loaded: keysLoaded, refresh: refreshKeys } = keys;
-  const needsKeyCount = !keysLoaded && currentId !== MAIN_SERVER_ID;
+  const needsKeyCount = !keysLoaded && serverId !== MAIN_SERVER_ID;
   useEffect(() => {
     if (needsKeyCount) refreshKeys().catch(() => {});
   }, [needsKeyCount, refreshKeys]);
 
+  const address = formatRoute(route);
+  const title = pageTitle(route);
+  const pageServer = onServerPage && several ? server : null;
+  useEffect(() => {
+    document.title = `${title}${pageServer ? ` · ${pageServer.name}` : ""} · VPSAgent`;
+  }, [title, pageServer]);
+
+  const currentSummary = summary?.serverId === serverId ? summary : null;
+  const pendingApprovals = several
+    ? pendingEverywhere
+    : (currentSummary?.pendingApprovals ?? 0);
   const nav = {
     route,
     servers,
     several,
-    server,
-    serverId: currentId,
-    summary: summary?.serverId === currentId ? summary : null,
+    server: onServerPage ? server : null,
+    summary: onServerPage || !several ? currentSummary : null,
+    pendingApprovals,
   };
-  const quickNav = <QuickNav {...nav} pages={PAGE_ORDER} />;
+  const menu: MenuButtonProps = {
+    open: menuOpen,
+    onOpen: openMenu,
+    marked: pendingApprovals > 0,
+  };
+  const quickNav = <QuickNav {...nav} />;
   const canOpen = server !== null && server.connection !== "watch-only";
 
   const renderWithoutServer = () => {
@@ -72,49 +134,66 @@ export function Dashboard() {
   };
 
   return (
-    <div className="min-h-screen bg-canvas text-fg lg:grid lg:grid-cols-[224px_minmax(0,1fr)]">
+    <div className="min-h-screen bg-canvas text-fg lg:grid lg:grid-cols-[232px_minmax(0,1fr)]">
+      <a href="#main-content" className="skip-link" onClick={skipToContent}>
+        Skip to the page
+      </a>
       <Sidebar {...nav} />
       <div className="lg:col-start-2 min-w-0">
         <div
-          className="mx-auto w-full max-w-[1496px] pb-12"
+          className="mx-auto w-full max-w-[1496px] pb-16"
           style={{ paddingInline: "var(--gutter)" }}
         >
           {session.managedBy && <ManagedServerBanner origin={session.managedBy.origin} />}
           {canOpen && (
-            <ServerWorkspace
+            <ErrorBoundary
               key={server.id}
-              server={server}
-              route={route}
-              visible={onServerPage}
-              onSummary={setSummary}
-              menuOpen={menuOpen}
-              onOpenMenu={openMenu}
-              quickNav={quickNav}
-            />
+              resetKey={address}
+              fallback={
+                onServerPage && (
+                  <>
+                    <TopBar title={title} server={pageServer} menu={menu} />
+                    {quickNav}
+                    <main id="main-content" tabIndex={-1} className="pt-6 outline-none">
+                      <BrokenPage server={pageServer} />
+                    </main>
+                  </>
+                )
+              }
+            >
+              <ServerWorkspace
+                server={server}
+                route={route}
+                visible={onServerPage}
+                onSummary={setSummary}
+                menu={menu}
+                quickNav={quickNav}
+              />
+            </ErrorBoundary>
           )}
           {(!onServerPage || !canOpen) && (
             <>
               <TopBar
-                title={PAGES[route.page].label}
-                server={onServerPage && several ? server : null}
-                menuOpen={menuOpen}
-                onOpenMenu={openMenu}
+                title={title}
+                server={pageServer}
+                allServers={several && !onServerPage}
+                menu={menu}
               >
-                {route.page === "access" && (
-                  <RefreshKeysButton refresh={keys.refresh} />
-                )}
+                {!onServerPage && <AllPagesActions route={route} />}
               </TopBar>
               {quickNav}
-              <main className="min-w-0 pt-6">
-                <Suspense fallback={<PageFallback />}>
-                  {onServerPage ? (
-                    renderWithoutServer()
-                  ) : route.page === "servers" ? (
-                    <ServersTab />
-                  ) : (
-                    <AccessTab />
-                  )}
-                </Suspense>
+              <main id="main-content" tabIndex={-1} className="min-w-0 pt-6 outline-none">
+                <ErrorBoundary resetKey={address} fallback={<BrokenPage />}>
+                  <Suspense fallback={<PageFallback />}>
+                    {onServerPage ? (
+                      renderWithoutServer()
+                    ) : (
+                      <ConfirmProvider>
+                        <AllPages route={route} />
+                      </ConfirmProvider>
+                    )}
+                  </Suspense>
+                </ErrorBoundary>
               </main>
             </>
           )}
@@ -125,17 +204,62 @@ export function Dashboard() {
   );
 }
 
-function RefreshKeysButton({ refresh }: { refresh: () => Promise<void> }) {
+/** The address after `#` is the page itself, so jumping has to be done by hand. */
+function skipToContent(e: React.MouseEvent) {
+  e.preventDefault();
+  document.getElementById("main-content")?.focus();
+}
+
+/** Pages that are not about one server. */
+function AllPages({ route }: { route: Route }) {
+  switch (route.page) {
+    case "overview":
+      return <HomePage />;
+    case "apps":
+      return route.newApp ? <ChooseServerPage /> : <AllAppsPage />;
+    case "approvals":
+      return <AllApprovalsPage />;
+    case "activity":
+      return <ChooseActivityPage />;
+    case "keys":
+      return <SharedSettingsPage section={route.settings} />;
+    case "servers":
+      if (route.serversView === "add") return <AddServerPage />;
+      return route.serversView === "join" ? <JoinMainServerPage /> : <ServersPage />;
+    default:
+      return <AccessPage />;
+  }
+}
+
+function AllPagesActions({ route }: { route: Route }) {
+  const { refresh: refreshServers } = useServers();
+  const { refresh: refreshApps } = useAllApps(false);
+  const { refresh: refreshApprovals } = useAllApprovals();
+  const { keys } = useSession();
   const [busy, setBusy] = useState(false);
+
+  const loaders: Partial<Record<Route["page"], Array<() => Promise<void>>>> = {
+    overview: [refreshServers, refreshApps, refreshApprovals],
+    apps: [refreshServers, refreshApps],
+    approvals: [refreshServers, refreshApprovals],
+    servers: [refreshServers],
+    access: [keys.refresh],
+  };
+  const load = route.newApp || route.serversView ? undefined : loaders[route.page];
   return (
-    <RefreshButton
-      loading={busy}
-      onClick={() => {
-        setBusy(true);
-        void refresh()
-          .catch(() => {})
-          .finally(() => setBusy(false));
-      }}
-    />
+    <>
+      {load && (
+        <RefreshButton
+          loading={busy}
+          onClick={() => {
+            setBusy(true);
+            void Promise.allSettled(load.map((task) => task())).finally(() => setBusy(false));
+          }}
+        />
+      )}
+      {(route.page === "overview" || route.page === "apps") && !route.newApp && (
+        <NewAppLink scope={ALL_SERVERS} />
+      )}
+    </>
   );
 }

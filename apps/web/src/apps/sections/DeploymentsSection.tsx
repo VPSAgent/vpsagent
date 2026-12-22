@@ -13,6 +13,12 @@ const STATUS_RANK: Record<DeploymentRecord["status"], number> = {
   failed: 2,
 };
 
+const ACTION_LABELS: Record<string, string> = {
+  deploy_app: "New version",
+  rebuild_app: "Rebuild",
+  rollback_app: "Back to an earlier version",
+};
+
 export function DeploymentsSection({
   app,
   deployments,
@@ -36,11 +42,11 @@ export function DeploymentsSection({
       {latest && (
         <section className="surface-panel overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 px-5 min-h-[58px]">
-            <h3 className="text-[16px] font-semibold tracking-[-0.02em] text-fg">
+            <h3 className="section-title">
               Last deployment
             </h3>
             <span
-              className={`text-[13px] font-medium capitalize ${deploymentToneClass(latest.status)}`}
+              className={`text-[13px] font-medium first-letter:uppercase ${deploymentToneClass(latest.status)}`}
             >
               {latest.status} &middot;{" "}
               {formatRelativeTime(latest.createdAt)}
@@ -84,35 +90,34 @@ export function DeploymentsSection({
         </section>
       )}
       <div className="flex items-center justify-between">
-        <span className="text-xs text-muted">
-          Recent builds &amp; deployments (secrets are
-          automatically scrubbed)
+        <span className="text-[13px] text-muted">
+          Earlier versions. Passwords and keys are removed from these logs.
         </span>
         <button
           type="button"
           onClick={onReload}
-          className="btn-press text-xs font-medium link cursor-pointer"
+          className="link min-h-[40px] shrink-0 text-[14px] font-medium cursor-pointer"
         >
           Refresh
         </button>
       </div>
       {deployments.length === 0 ? (
-        <p className="text-xs text-subtle">
-          No tracked deployments yet.
+        <p className="text-[13px] text-subtle">
+          No versions yet.
         </p>
       ) : (
         <div className="divide-y divide-line border-t border-line">
           {deployments.map((dep) => (
             <div key={dep.id} className="cv-auto py-3.5 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[13px]">
                 <div className="flex flex-wrap items-center gap-2">
                   <span
-                    className={`font-medium capitalize ${deploymentToneClass(dep.status)}`}
+                    className={`font-medium first-letter:uppercase ${deploymentToneClass(dep.status)}`}
                   >
                     {dep.status}
                   </span>
-                  <span className="font-mono text-fg-2">
-                    {dep.action}
+                  <span className="text-fg-2">
+                    {ACTION_LABELS[dep.action] ?? dep.action}
                   </span>
                   {dep.detectedRuntime && (
                     <span className="text-muted">
@@ -131,17 +136,17 @@ export function DeploymentsSection({
                 </span>
               </div>
               {dep.phaseDetail && (
-                <p className="text-xs text-muted">
+                <p className="text-[13px] text-muted">
                   {dep.phaseDetail}
                 </p>
               )}
               {dep.error && (
-                <p className="text-xs text-bad">
+                <p className="text-[13px] text-bad">
                   {dep.error}
                 </p>
               )}
               {dep.buildLogs.length > 0 && (
-                <pre className="max-h-40 overflow-auto rounded-lg border border-line bg-canvas p-3 text-[11px] font-mono text-fg-2 whitespace-pre-wrap">
+                <pre className="max-h-40 overflow-auto rounded-lg border border-line bg-canvas p-3 text-[12px] font-mono text-fg-2 whitespace-pre-wrap">
                   {dep.buildLogs.join("\n")}
                 </pre>
               )}

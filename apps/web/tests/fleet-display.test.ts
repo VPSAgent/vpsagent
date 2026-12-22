@@ -2,32 +2,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   formatLastContactAge,
-  formatMbRoom,
-  formatMcpuRoom,
-  getPressureBadges,
-  getServerHealthBadge,
   getVerifiedOpenServerUrl,
   matchesDisconnectConfirmation,
-  sortFleetServersProblemsFirst,
-  type FleetServerDisplayItem,
 } from "../src/fleet-display.ts";
-
-function makeDisplayServer(
-  overrides: Partial<FleetServerDisplayItem>,
-): FleetServerDisplayItem {
-  return {
-    serverId: "srv_default",
-    label: "Default Server",
-    dashboardOrigin: "https://default.example.com",
-    isLocal: false,
-    operationalState: "active",
-    quarantineReason: null,
-    arch: "amd64",
-    lastContactAgeSeconds: 10,
-    pressureWarnings: [],
-    ...overrides,
-  };
-}
 
 describe("server display & safety helpers", () => {
   it("validates exact https:// origins for Open server links and blocks unsafe URLs", () => {
@@ -52,96 +29,11 @@ describe("server display & safety helpers", () => {
     assert.equal(getVerifiedOpenServerUrl(null), null);
   });
 
-  it("sorts problem servers first and never marks missing/stale/offline/quarantined servers healthy", () => {
-    const healthy = makeDisplayServer({
-      serverId: "srv_healthy",
-      label: "Alpha Healthy",
-      operationalState: "active",
-    });
-    const warned = makeDisplayServer({
-      serverId: "srv_warn",
-      label: "Beta Swap",
-      operationalState: "active",
-      pressureWarnings: ["swap_warning", "cpu_steal_warning"],
-    });
-    const paused = makeDisplayServer({
-      serverId: "srv_paused",
-      label: "Gamma Paused",
-      operationalState: "paused",
-    });
-    const rebooting = makeDisplayServer({
-      serverId: "srv_reboot",
-      label: "Delta Rebooting",
-      operationalState: "rebooting",
-    });
-    const missing = makeDisplayServer({
-      serverId: "srv_missing",
-      label: "Epsilon Missing",
-      operationalState: "metrics_unavailable",
-    });
-    const stale = makeDisplayServer({
-      serverId: "srv_stale",
-      label: "Zeta Stale",
-      operationalState: "stale",
-    });
-    const offline = makeDisplayServer({
-      serverId: "srv_offline",
-      label: "Eta Offline",
-      operationalState: "offline",
-    });
-    const quarantined = makeDisplayServer({
-      serverId: "srv_quarantined",
-      label: "Theta Clone",
-      operationalState: "quarantined",
-    });
-
-    const sorted = sortFleetServersProblemsFirst([
-      healthy,
-      paused,
-      warned,
-      stale,
-      quarantined,
-      missing,
-      rebooting,
-      offline,
-    ]);
-    assert.deepEqual(
-      sorted.map((s) => s.serverId),
-      [
-        "srv_quarantined",
-        "srv_offline",
-        "srv_stale",
-        "srv_missing",
-        "srv_reboot",
-        "srv_paused",
-        "srv_warn",
-        "srv_healthy",
-      ],
-    );
-
-    assert.equal(getServerHealthBadge(quarantined).tone, "bad");
-    assert.equal(getServerHealthBadge(offline).tone, "bad");
-    assert.equal(getServerHealthBadge(stale).tone, "warn");
-    assert.equal(getServerHealthBadge(missing).tone, "warn");
-    assert.equal(getServerHealthBadge(warned).tone, "warn");
-    assert.equal(getServerHealthBadge(healthy).tone, "ok");
-
-    // Missing data renders as "—", never 0
-    assert.equal(formatMbRoom(null), "—");
-    assert.equal(formatMcpuRoom(null), "—");
-    assert.equal(formatLastContactAge(null), "No check-in yet");
-    assert.equal(formatLastContactAge(120), "2m ago");
-    assert.equal(formatMbRoom(790), "790 MiB");
-    assert.equal(formatMbRoom(2048), "2 GiB");
-    assert.equal(formatMcpuRoom(1300), "1.3 CPU");
-
-    assert.deepEqual(
-      getPressureBadges(["swap_warning", "swap_warning", "cpu_steal_warning"]),
-      [
-        { label: "Using disk swap", tone: "warn" },
-        { label: "Host CPU throttling", tone: "warn" },
-      ],
-    );
+  it("says how long ago the last contact was", () => {
+    assert.equal(formatLastContactAge(null), "Never");
+    assert.equal(formatLastContactAge(2), "just now");
+    assert.equal(formatLastContactAge(120), "2 min ago");
+    assert.equal(formatLastContactAge(200_000), "2 days ago");
   });
 
   it("requires exact disconnect confirmation", () => {

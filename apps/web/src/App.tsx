@@ -1,9 +1,11 @@
 import { Suspense, useCallback, useEffect, useState, type ReactNode } from "react";
+import { buttonPrimary } from "./components/PageHeader";
 import type { SessionInfo } from "./api";
 import { Logo } from "./brand/Logo";
+import { AllServersProvider } from "./data/AllServersProvider";
 import { SessionProvider } from "./data/SessionProvider";
 import { errorMessage } from "./errors";
-import { ServersProvider, useMainApi } from "./server/ServersProvider";
+import { ServersProvider, useMainApi, useServers } from "./server/ServersProvider";
 import { Dashboard } from "./shell/Dashboard";
 import { ManagedServerPage } from "./shell/ManagedServer";
 import { SetupAndAuth } from "./shell/pages";
@@ -15,6 +17,16 @@ function CenteredCard({ children }: { children: ReactNode }) {
         {children}
       </div>
     </div>
+  );
+}
+
+/** On the first visit, one short wait instead of a page that changes under your hands. */
+function WhenServersKnown({ children }: { children: ReactNode }) {
+  if (!useServers().firstVisit) return children;
+  return (
+    <CenteredCard>
+      <p className="text-sm text-muted">Loading…</p>
+    </CenteredCard>
   );
 }
 
@@ -48,11 +60,11 @@ export function App() {
           <>
             <Logo className="mb-2" />
             <p className="text-sm font-medium text-fg">Can’t reach this server</p>
-            <p className="text-xs text-muted">{error}</p>
+            <p className="text-[13px] text-muted">{error}</p>
             <button
               type="button"
               onClick={() => void loadSession()}
-              className="btn-press inline-flex items-center gap-1.5 rounded-[7px] bg-primary px-4 py-2 text-xs font-semibold text-on-primary hover:bg-primary-hover cursor-pointer"
+              className={buttonPrimary}
             >
               Try again
             </button>
@@ -89,7 +101,11 @@ export function App() {
   return (
     <SessionProvider session={session} onSession={setSession} onReload={loadSession}>
       <ServersProvider>
-        <Dashboard />
+        <AllServersProvider>
+          <WhenServersKnown>
+            <Dashboard />
+          </WhenServersKnown>
+        </AllServersProvider>
       </ServersProvider>
     </SessionProvider>
   );

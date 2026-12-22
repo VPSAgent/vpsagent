@@ -67,6 +67,14 @@ login and, where possible, private Tailscale access. These limits remain:
 An existing VPSAgent server joins by pasting the same `vpsjoin_` code into its
 own dashboard (password + 2FA required there, with the trade-off spelled out).
 
+A join is refused when the server id already belongs to a connected or paused
+server: disconnect that one first. If it belongs to a disconnected or blocked
+(quarantined) server, the waiting invite in `GET /api/fleet/status` carries its
+old name in `replacesServer`, so the dashboard can warn. The same id can now be
+another machine, so after the owner confirms, the server is taken off every AI
+pass that lists chosen servers, and the audit log says so. Passes for all
+servers cover it, like any server that is added.
+
 `vpsjoin_` + base64url(JSON `{v:1,o:<https origin>,i:<inviteId>,c:<inviteCode>}`).
 
 ## Relay protocol (`packages/shared/src/relay.ts`)
@@ -86,7 +94,15 @@ own dashboard (password + 2FA required there, with the trade-off spelled out).
 - Requests carry an id and a deadline. The member remembers recent ids and never
   runs one twice. **The hub never retries a change.** If the connection drops
   after a change was sent, the owner sees "may or may not have finished".
+- A `relay-respond` body is one line of JSON (`{id, status, contentType}`)
+  followed by the answer as it is, so the hub never parses the answer there.
 - Limits: 1 MiB request, 4 MiB response, 32 waiting requests per server.
+- A body over 16 KB counts as a large upload: at most 2 at a time per server, in
+  24 MiB of room shared by all servers. A second one may only use the first half
+  of it. Smaller messages do not use the shared room. An upload ends after 30 s,
+  or at once when the server is disconnected.
+- "Busy" answers (408, 429, 5xx) and network failures keep the session; the
+  member tries again. Only a refused session or link opens a new one.
 - The existing 30-second signed capacity report is unchanged.
 
 **On the member**, a request is run in-process through the normal Hono app with
@@ -109,6 +125,13 @@ Aggregate rows carry `serverId` and `serverName`. Aggregate answers include
 an unreachable server or show it as empty.** Answers are cached for a few
 seconds and shared by all open tabs; a change hint clears the cache.
 
+A managed server can be hacked, so the main server trusts nothing in these
+lists. A list over 512 KB, or with one value of the wrong type or size, makes
+that server `stale` or `unavailable`; unknown fields are dropped. The size is
+checked before parsing, because hostile JSON can take 20 times its size in
+memory. Other answers that are parsed have their own limits (AI tool answers
+1 MB, errors when copying GitHub access 16 KB).
+
 A password typed for a remote action is checked against the **main** server's
 password and 2FA. It is never forwarded; the member receives "owner confirmed".
 
@@ -118,6 +141,13 @@ A request is stored on the server that will run it, together with the exact
 payload and its SHA-256, so what you approve is exactly what runs. The main
 server shows all of them in one list and is where you decide. Approving a
 request on an offline server is refused, never queued.
+
+Approval lists cut long commands, files and details (about 1.5 KB of command or
+file, 2 KB of details). Such a row has `truncated: true`, ends with a note, and
+its `executionReview.payloadSha256` is empty. `GET /api/approvals/:id` gives the
+full request, also through `/api/servers/:serverId/`. Approving a cut request
+without the checksum from the full one (`expectedPayloadSha256`), or
+`reviewedInFull: true` when it has none, is refused with `full_review_required`.
 
 ## AI access
 
@@ -135,6 +165,16 @@ AI tools connect to the main server only.
   pass row that cannot be used to sign in, and applies its normal rules. A pass
   revoked on the main server stops at once: the main server checks it on every
   call and again before running an approval.
+
+At most 1,000 passes can be active at once, because the full list of valid passes
+is sent to managed servers and a cut list would revoke the rest.
+
+## Mixed versions
+
+- **Main server updated first:** a 0.1.0 server keeps reporting. Remote restart
+  requests are gone, so its questions about them get a signed "nothing to do".
+- **Managed server updated first:** it keeps reporting. If management is on, it
+  tries to open a relay about every 30 seconds until the main server is updated.
 
 ## Failure table
 

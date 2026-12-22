@@ -24,7 +24,7 @@ export function useOwnerCheck(): {
     proof: { passphrase, ...(twoStep ? { totpCode: code.trim() } : {}) },
     clear,
     fields: (
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <TextField
           label="Your password"
           type="password"
@@ -36,6 +36,7 @@ export function useOwnerCheck(): {
           <TextField
             label="Two-step code"
             autoComplete="one-time-code"
+            inputMode="numeric"
             mono
             value={code}
             onChange={setCode}

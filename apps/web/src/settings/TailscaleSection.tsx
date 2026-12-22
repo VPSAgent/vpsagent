@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { buttonGhost, buttonPrimary, buttonSecondary } from "../components/PageHeader";
 import type { TailscaleStatus } from "../api";
 import { Check, ChevronDown, ChevronUp, Copy, ExternalLink, RefreshCw } from "../components/Icons";
 import { useCopy } from "../components/useCopy";
@@ -107,44 +108,44 @@ export function TailscaleSection({
     : null;
 
   return (
-    <section className="surface-panel rounded-xl p-6 space-y-5">
+    <section className="surface-panel p-5 sm:p-6 space-y-5">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2.5">
-            <h2 className="text-sm font-medium text-fg">
+            <h2 className="section-title">
               Tailscale private access
             </h2>
             {tailscaleLoading && !tailscaleStatus ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-fill px-2.5 py-0.5 text-[11px] font-medium text-muted">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-fill px-2.5 py-0.5 text-[12px] font-medium text-muted">
                 Checking...
               </span>
             ) : tailscaleStatus?.serveEnabled ? (
-              <span className="inline-flex items-center gap-1.5 text-xs text-ok">
+              <span className="inline-flex items-center gap-1.5 text-[13px] text-ok">
                 <span className="h-1.5 w-1.5 rounded-full bg-ok" />
                 Private HTTPS active
               </span>
             ) : tailscaleStatus?.connected ? (
-              <span className="inline-flex items-center gap-1.5 text-xs text-info">
+              <span className="inline-flex items-center gap-1.5 text-[13px] text-info">
                 <span className="h-1.5 w-1.5 rounded-full bg-info" />
                 Connected
               </span>
             ) : tailscaleStatus?.backendState === "needs_login" ||
               tailscaleStatus?.backendState === "needs_machine_auth" ? (
-              <span className="inline-flex items-center gap-1.5 text-xs text-warn">
+              <span className="inline-flex items-center gap-1.5 text-[13px] text-warn">
                 <span className="h-1.5 w-1.5 rounded-full bg-warn" />
                 Sign-in needed
               </span>
             ) : tailscaleStatus?.installed ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-fill px-2.5 py-0.5 text-[11px] font-medium text-muted">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-fill px-2.5 py-0.5 text-[12px] font-medium text-muted">
                 Stopped
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-fill px-2.5 py-0.5 text-[11px] font-medium text-muted">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-fill px-2.5 py-0.5 text-[12px] font-medium text-muted">
                 Not installed
               </span>
             )}
           </div>
-          <p className="text-xs text-muted leading-relaxed">
+          <p className="text-[13px] text-muted leading-relaxed">
             Reach your dashboard and AI connection over your private Tailscale
             network with automatic{" "}
             <code className="text-fg">https://</code> — no domain
@@ -159,7 +160,7 @@ export function TailscaleSection({
             onClick={() =>
               void Promise.all([loadTailscaleStatus(), onRefresh()])
             }
-            className="btn-press inline-flex items-center gap-1.5 rounded-lg border border-line-strong bg-well px-3 py-2 text-xs font-medium text-fg hover:bg-surface-2 disabled:opacity-50 cursor-pointer"
+            className={buttonSecondary}
           >
             <RefreshCw
               className={`h-3.5 w-3.5 ${tailscaleLoading ? "animate-spin" : ""}`}
@@ -173,7 +174,7 @@ export function TailscaleSection({
                 type="button"
                 disabled={tailscaleBusy}
                 onClick={() => void handleToggleTailscaleServe(false)}
-                className="btn-press rounded-lg border border-line-strong px-3.5 py-2 text-xs font-medium text-muted hover:text-bad hover:border-bad-line disabled:opacity-50 cursor-pointer"
+                className={`${buttonGhost} hover:text-bad`}
               >
                 {tailscaleBusy ? "Updating..." : "Disable private HTTPS"}
               </button>
@@ -182,7 +183,7 @@ export function TailscaleSection({
                 type="button"
                 disabled={tailscaleBusy || !tailscaleStatus.dnsName}
                 onClick={() => void handleToggleTailscaleServe(true, false)}
-                className="btn-press rounded-lg bg-primary px-4 py-2 text-[13px] font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
+                className={buttonPrimary}
               >
                 {tailscaleBusy ? "Enabling..." : "Enable private HTTPS"}
               </button>
@@ -194,7 +195,7 @@ export function TailscaleSection({
                 type="button"
                 disabled={tailscaleBusy}
                 onClick={() => void handleTailscaleConnect("login")}
-                className="btn-press rounded-lg bg-primary px-4 py-2 text-[13px] font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
+                className={buttonPrimary}
               >
                 {tailscaleBusy ? "Starting..." : "Sign in to Tailscale"}
               </button>
@@ -203,12 +204,12 @@ export function TailscaleSection({
       </div>
 
       {!tailscaleBridgeSupported ? (
-        <p className="text-xs text-muted">
+        <p className="text-[13px] text-muted">
           {tailscaleStatus?.detail ||
             "Update VPSAgent on your server once to enable Tailscale status detection and private HTTPS."}
         </p>
       ) : tailscaleStatus && !tailscaleStatus.installed ? (
-        <div className="surface-well rounded-lg p-4 space-y-3 text-xs">
+        <div className="surface-well rounded-lg p-4 space-y-3 text-[13px]">
           <p className="text-fg-2">
             Tailscale is not installed on this server yet. Run this command on
             your server via SSH (or run{" "}
@@ -218,13 +219,13 @@ export function TailscaleSection({
             ), then click <strong className="text-fg">Refresh</strong>:
           </p>
           <div className="flex items-center gap-2">
-            <code className="flex-1 overflow-x-auto rounded-md bg-canvas border border-line px-3 py-2 font-mono text-[11px] text-fg-2">
+            <code className="flex-1 overflow-x-auto rounded-md bg-canvas border border-line px-3 py-2 font-mono text-[12px] text-fg-2">
               {TAILSCALE_INSTALL_CMD}
             </code>
             <button
               type="button"
               onClick={() => copy("ts-install-cmd", TAILSCALE_INSTALL_CMD)}
-              className="btn-press inline-flex items-center gap-1.5 rounded-md border border-line-strong bg-surface px-3 py-2 text-xs font-medium text-fg hover:bg-surface-2 cursor-pointer shrink-0"
+              className={`${buttonSecondary} shrink-0`}
             >
               {copiedId === "ts-install-cmd" ? (
                 <Check className="h-3.5 w-3.5 text-ok" />
@@ -238,7 +239,7 @@ export function TailscaleSection({
       ) : tailscaleStatus?.installed && !tailscaleStatus.connected ? (
         <div className="space-y-3">
           {tailscaleLoginUrl && (
-            <div className="rounded-lg border border-line bg-surface-2 p-4 text-xs space-y-2.5">
+            <div className="rounded-lg border border-line bg-surface-2 p-4 text-[13px] space-y-2.5">
               <p className="font-medium text-ok">
                 Open this Tailscale link to sign in and approve your server,
                 then click Refresh above:
@@ -255,7 +256,7 @@ export function TailscaleSection({
             </div>
           )}
           {tailscaleStatus.backendState === "needs_machine_auth" && (
-            <div className="rounded-lg border border-warn-line bg-warn-soft px-4 py-3 text-xs text-warn">
+            <div className="rounded-lg border border-warn-line bg-warn-soft px-4 py-3 text-[13px] text-warn">
               This server is waiting for device approval in your{" "}
               <a
                 href="https://login.tailscale.com/admin/machines"
@@ -269,13 +270,13 @@ export function TailscaleSection({
             </div>
           )}
           {tailscaleStatus.detail && (
-            <p className="text-xs text-muted">{tailscaleStatus.detail}</p>
+            <p className="text-[13px] text-muted">{tailscaleStatus.detail}</p>
           )}
           <div>
             <button
               type="button"
               onClick={() => setShowTailscaleAuthKey((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-muted hover:text-fg cursor-pointer"
+              className="inline-flex items-center gap-1.5 text-[13px] font-medium text-muted hover:text-fg cursor-pointer"
             >
               {showTailscaleAuthKey ? (
                 <ChevronUp className="h-3.5 w-3.5" />
@@ -304,7 +305,7 @@ export function TailscaleSection({
                 <button
                   type="submit"
                   disabled={tailscaleBusy || !tailscaleAuthKey.trim()}
-                  className="btn-press rounded-lg bg-primary px-4 py-2 text-xs font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
+                  className={buttonPrimary}
                 >
                   {tailscaleBusy ? "Connecting..." : "Connect with key"}
                 </button>
@@ -314,7 +315,7 @@ export function TailscaleSection({
         </div>
       ) : tailscaleStatus?.connected ? (
         <div className="space-y-3.5">
-          <div className="surface-well rounded-lg p-4 grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+          <div className="surface-well rounded-lg p-4 grid grid-cols-1 md:grid-cols-2 gap-4 text-[13px]">
             <div className="space-y-1">
               <span className="text-muted">Tailscale IP</span>
               <div className="flex items-center gap-2">
@@ -406,7 +407,7 @@ export function TailscaleSection({
                 {tailscaleStatus.mcpUrl && (
                   <div className="space-y-1 pt-2 border-t border-line">
                     <span className="text-muted">
-                      Private AI connection (MCP) address
+                      Private address for your AI
                     </span>
                     <div className="flex items-center gap-2">
                       <code className="font-mono text-fg break-all">
@@ -418,7 +419,7 @@ export function TailscaleSection({
                           copy("ts-mcp-url", tailscaleStatus.mcpUrl!)
                         }
                         className="text-muted hover:text-fg cursor-pointer shrink-0"
-                        title="Copy private MCP URL"
+                        title="Copy the private address"
                       >
                         {copiedId === "ts-mcp-url" ? (
                           <Check className="h-3.5 w-3.5 text-ok" />
@@ -435,7 +436,7 @@ export function TailscaleSection({
 
           {(!tailscaleStatus.magicDnsEnabled ||
             !tailscaleStatus.httpsCertsAvailable) && (
-            <div className="rounded-lg border border-warn-line bg-warn-soft px-4 py-3 text-xs text-warn">
+            <div className="rounded-lg border border-warn-line bg-warn-soft px-4 py-3 text-[13px] text-warn">
               Turn on <strong className="font-medium">MagicDNS</strong> and{" "}
               <strong className="font-medium">HTTPS Certificates</strong> in{" "}
               <a
@@ -452,7 +453,7 @@ export function TailscaleSection({
           )}
 
           {tailscaleConflict && tailscaleStatus && (
-            <div className="rounded-lg border border-warn-line bg-warn-soft px-4 py-3 text-xs text-warn space-y-3">
+            <div className="rounded-lg border border-warn-line bg-warn-soft px-4 py-3 text-[13px] text-warn space-y-3">
               <p>{tailscaleConflict.headline}</p>
               <ul className="space-y-2">
                 {tailscaleConflict.effects.map((effect) => (
@@ -463,10 +464,10 @@ export function TailscaleSection({
                     <div className="font-medium text-warn">
                       {effect.label}
                     </div>
-                    <div className="font-mono text-[11px] text-warn break-all">
+                    <div className="font-mono text-[12px] text-warn break-all">
                       {effect.routes}
                     </div>
-                    <div className="text-[11px] text-warn">
+                    <div className="text-[12px] text-warn">
                       {effect.explanation}
                     </div>
                   </li>
@@ -477,7 +478,7 @@ export function TailscaleSection({
                   type="button"
                   disabled={tailscaleBusy || !tailscaleStatus.dnsName}
                   onClick={() => void handleToggleTailscaleServe(true, true)}
-                  className="btn-press rounded-lg bg-warn px-3 py-1.5 text-xs font-medium text-on-warn hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                  className={buttonSecondary}
                 >
                   {tailscaleBusy
                     ? "Updating..."

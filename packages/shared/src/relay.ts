@@ -13,6 +13,11 @@ export const RELAY_PROTOCOL_VERSION = 1 as const;
 export const RELAY_POLL_HOLD_MS = 25_000;
 export const RELAY_MAX_REQUEST_BYTES = 1024 * 1024;
 export const RELAY_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+/** Bodies above this size count as large uploads, of which a member sends a few at a time. */
+export const RELAY_SMALL_BODY_BYTES = 16 * 1024;
+export const RELAY_MAX_LARGE_UPLOADS = 2;
+/** Active AI passes one main server can hold, so that `sync-passes` always lists all of them. */
+export const RELAY_MAX_SYNCED_PASSES = 1_000;
 export const RELAY_MAX_QUEUED_REQUESTS = 32;
 export const RELAY_MAX_CONCURRENT_REQUESTS = 8;
 export const RELAY_MAX_BATCH = 16;
@@ -84,21 +89,43 @@ export const RelayRequestSchema = z.discriminatedUnion("kind", [
     .object({
       ...RelayRequestBase,
       kind: z.literal("sync-passes"),
-      activePassIds: z.array(z.string().min(1).max(128)).max(1000),
+      activePassIds: z.array(z.string().min(1).max(128)).max(RELAY_MAX_SYNCED_PASSES),
     })
     .strict(),
 ]);
 export type RelayRequest = z.infer<typeof RelayRequestSchema>;
 
-export const RelayResponseSchema = z
+const RelayResponseMetaSchema = z
   .object({
     id: RequestIdSchema,
     status: z.number().int().min(200).max(599),
     contentType: z.string().max(200),
-    body: z.string(),
   })
   .strict();
-export type RelayResponse = z.infer<typeof RelayResponseSchema>;
+export interface RelayResponse extends z.infer<typeof RelayResponseMetaSchema> {
+  body: string;
+}
+
+const MAX_RESPONSE_META_BYTES = 2 * 1024;
+
+/**
+ * Body of `relay_respond`: one line of JSON, then the answer as it is. The hub never parses
+ * the answer here, because a few MB of hostile JSON can take over 100 MB of memory.
+ */
+export function encodeRelayResponse({ body, ...meta }: RelayResponse): string {
+  return `${JSON.stringify(meta)}\n${body}`;
+}
+
+export function decodeRelayResponse(raw: Buffer): RelayResponse | null {
+  const end = raw.subarray(0, MAX_RESPONSE_META_BYTES).indexOf(10);
+  if (end < 0) return null;
+  try {
+    const meta = RelayResponseMetaSchema.safeParse(JSON.parse(raw.toString("utf8", 0, end)));
+    return meta.success ? { ...meta.data, body: raw.toString("utf8", end + 1) } : null;
+  } catch {
+    return null;
+  }
+}
 
 /** Hints and alerts sent by a member. Text is untrusted: bound it, never render it as HTML. */
 export const RelayEventSchema = z.discriminatedUnion("type", [

@@ -1,4 +1,4 @@
-import { type RegistryStore, type RelayEvent, redactSecrets } from "@vpsagent/shared";
+import { type RegistryStore, type RelayEvent, redactSecrets, sha256Base64Url } from "@vpsagent/shared";
 import { serverPageHash } from "./dashboard-links.js";
 import type { NotificationMessageEvent, NotificationService } from "./notifications.js";
 import { SlidingWindowRateLimiter } from "./rate-limiter.js";
@@ -46,7 +46,8 @@ export class ManagedServerAlerts {
     const name = this.managedName(serverId);
     if (!name) return;
     const nowMs = Date.now();
-    const same = `same:${serverId}:${event.kind}:${event.slug}:${event.title}:${event.message}`;
+    // A digest, because the limiter keeps its keys and this text is long.
+    const same = `same:${serverId}:${sha256Base64Url(JSON.stringify(event))}`;
     if (
       !this.limiter.check(same, 1, REPEAT_WINDOW_MS, nowMs) ||
       !this.limiter.check(`all:${serverId}`, MAX_ALERTS_PER_WINDOW, WINDOW_MS, nowMs)

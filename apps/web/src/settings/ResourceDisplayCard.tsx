@@ -1,40 +1,21 @@
-import { buttonSecondary } from "../components/PageHeader";
 import type { ResourceDisplayMode } from "../resource-display";
-import { useServerScope } from "../server/ServerScope";
 
 /** How usage is drawn on the Overview page. Saved in this browser, for every server. */
 export function ResourceDisplayCard({
-  hostname,
   resourceDisplay,
   onResourceDisplayChange,
 }: {
-  hostname?: string;
   resourceDisplay: ResourceDisplayMode;
   onResourceDisplayChange: (mode: ResourceDisplayMode) => void;
 }) {
-  const { nav } = useServerScope();
-
   return (
     <section className="surface-panel p-5 sm:p-6 space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-[17px] font-semibold tracking-[-0.025em] text-fg">
-            Overview display
-          </h2>
-          <p className="mt-1 text-[13px] text-muted">
-            Choose how server CPU, memory, and disk usage appear on the
-            Overview page.
-          </p>
-        </div>
-        {hostname && (
-          <button
-            type="button"
-            onClick={() => nav.go("overview")}
-            className={buttonSecondary}
-          >
-            Overview ({hostname})
-          </button>
-        )}
+      <div>
+        <h2 className="section-title">Overview display</h2>
+        <p className="mt-1 text-[14px] text-muted">
+          How processor, memory and disk use are drawn on the Overview page. Saved in this
+          browser.
+        </p>
       </div>
 
       <fieldset className="space-y-2.5">
@@ -47,44 +28,28 @@ export function ResourceDisplayCard({
               {
                 id: "chart",
                 title: "Chart",
-                desc: "Live interactive area chart tracking usage over time.",
+                desc: "Shows how use changes over time.",
               },
               {
                 id: "bar",
                 title: "Bars",
-                desc: "Compact progress bars showing current usage.",
+                desc: "Shows only what is used now.",
               },
             ] as const
           ).map((option) => {
-            const selected = resourceDisplay === option.id;
             return (
-              <label
-                key={option.id}
-                className={`btn-press block rounded-[9px] border px-4 py-3.5 text-left cursor-pointer has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-ram has-[:focus-visible]:outline-offset-2 ${
-                  selected
-                    ? "border-cpu/60 bg-surface-2 text-fg"
-                    : "border-line bg-well text-muted hover:text-fg hover:border-line-strong"
-                }`}
-              >
+              <label key={option.id} className="choice-card">
                 <input
                   type="radio"
                   name="resource-display"
                   value={option.id}
-                  checked={selected}
+                  checked={resourceDisplay === option.id}
                   onChange={() => onResourceDisplayChange(option.id)}
-                  className="sr-only"
                 />
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[14px] font-medium text-fg">
-                    {option.title}
-                  </span>
-                  <span
-                    className={`h-2 w-2 rounded-full ${
-                      selected ? "bg-cpu" : "bg-line-strong"
-                    }`}
-                  />
-                </div>
-                <p className="mt-1 text-[13px] text-muted">{option.desc}</p>
+                <span>
+                  <span className="block text-[14px] font-medium text-fg">{option.title}</span>
+                  <span className="block text-[13px] text-muted">{option.desc}</span>
+                </span>
               </label>
             );
           })}

@@ -7,12 +7,11 @@ import {
   DatabaseBackup,
   KeyRound,
   Rocket,
-  Search,
   Settings2,
   ShieldCheck,
   type IconComponent,
 } from "./Icons";
-import { PageHeader } from "./PageHeader";
+import { FilterBar, FilterSelect } from "./FilterBar";
 
 export type ActivityCategory =
   | "All"
@@ -52,8 +51,8 @@ export function humanizeAuditAction(action: string): string {
 }
 
 export function describeActor(actor: AuditEvent["actor"]): string {
-  if (actor === "agent") return "AI agent";
-  return actor === "user" ? "Admin" : "System";
+  if (actor === "agent") return "Your AI";
+  return actor === "user" ? "You" : "VPSAgent";
 }
 
 export const EventStamp = memo(function EventStamp({
@@ -83,13 +82,13 @@ interface ActivityTabProps {
   onSearchAudit: (query?: string) => Promise<void>;
 }
 
-const CATEGORIES: ActivityCategory[] = [
-  "All",
-  "Deploys",
-  "Approvals",
-  "Backups",
-  "Access",
-  "Other",
+const CATEGORIES: ReadonlyArray<readonly [ActivityCategory, string]> = [
+  ["All", "Everything"],
+  ["Deploys", "New versions"],
+  ["Approvals", "Approvals"],
+  ["Backups", "Backups"],
+  ["Access", "Sign-in and keys"],
+  ["Other", "Other"],
 ];
 
 export function ActivityTab({
@@ -113,44 +112,20 @@ export function ActivityTab({
 
   return (
     <div className="space-y-5">
-      <PageHeader
-        title="Server history"
-        description="Changes made by you and your agents."
-      />
-
       <form
         onSubmit={(e) => {
           e.preventDefault();
           if (reachable) void onSearchAudit(query.trim() || undefined);
         }}
-        className="flex flex-wrap items-center justify-between gap-3"
       >
-        <label className="relative flex-1 min-w-[200px] max-w-[380px]">
-          <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted" />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search activity"
-            aria-label="Search activity"
-            className="w-full min-h-[42px] rounded-[7px] border border-line bg-surface pl-10 pr-3.5 text-[14px] text-fg placeholder:text-muted focus:border-ram focus:outline-none"
-          />
-        </label>
-
-        <div className="flex items-center gap-2.5">
-          <select
-            aria-label="Filter activity"
+        <FilterBar label="Search activity" query={query} onQueryChange={setQuery}>
+          <FilterSelect
+            label="Kind of activity"
             value={category}
-            onChange={(e) => setCategory(e.target.value as ActivityCategory)}
-            className="min-h-[42px] rounded-[7px] border border-line bg-surface px-3 text-[13px] text-fg focus:border-ram focus:outline-none cursor-pointer"
-          >
-            {CATEGORIES.map((c) => (
-              <option key={c} value={c}>
-                {c}
-              </option>
-            ))}
-          </select>
-        </div>
+            onChange={(value) => setCategory(value as ActivityCategory)}
+            options={CATEGORIES}
+          />
+        </FilterBar>
       </form>
 
       <section className="surface-panel overflow-hidden" aria-live="polite">
@@ -159,7 +134,7 @@ export function ActivityTab({
             <h3 className="text-[16px] font-semibold text-fg">No matches</h3>
             <p className="mt-1.5 text-[13px] text-muted">
               {events.length === 0
-                ? "No server activity recorded yet."
+                ? "Nothing has happened yet."
                 : "Try another search or clear the filter."}
             </p>
           </div>

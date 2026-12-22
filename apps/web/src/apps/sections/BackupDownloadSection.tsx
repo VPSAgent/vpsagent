@@ -32,12 +32,12 @@ export function BackupDownloadSection({
   };
 
   return (
-    <section className="surface-panel rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
+    <section className="surface-panel p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4">
       <div>
-        <h2 className="text-sm font-medium text-fg">
+        <h2 className="section-title">
           App backup
         </h2>
-        <p className="text-xs text-muted mt-0.5">
+        <p className="text-[13px] text-muted mt-0.5">
           Downloads your app&rsquo;s{" "}
           <code className="font-mono">/app/data</code> files, compose config, and a safe Postgres dump if running. Secret variables (
           <code className="font-mono">.env</code>) are excluded for safety.

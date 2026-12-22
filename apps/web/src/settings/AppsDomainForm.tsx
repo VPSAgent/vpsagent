@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { buttonPrimary } from "../components/PageHeader";
 import { errorMessage } from "../errors";
 import { useApi } from "../server/ServerScope";
 import type { PaneProps } from "./types";
@@ -42,10 +43,10 @@ export function AppsDomainForm({
   return (
     <div className="space-y-3.5">
       <div>
-        <h3 className="text-sm font-medium text-fg">
+        <h3 className="section-title">
           Default web address for new apps (optional)
         </h3>
-        <p className="text-xs text-muted mt-1 leading-relaxed">
+        <p className="text-[13px] text-muted mt-1 leading-relaxed">
           Set a base domain once so every new app automatically gets{" "}
           <code className="text-fg">
             https://app-name.{appsBaseDomain || "yourdomain.com"}
@@ -67,7 +68,7 @@ export function AppsDomainForm({
         className="grid grid-cols-1 md:grid-cols-3 gap-3.5 items-end"
       >
         <div className="md:col-span-2">
-          <label className="block text-xs font-medium text-muted mb-1.5">
+          <label className="field-label">
             Default apps base domain
           </label>
           <input
@@ -81,7 +82,7 @@ export function AppsDomainForm({
         <button
           type="submit"
           disabled={busy}
-          className="btn-press rounded-lg bg-primary px-4 py-2 text-[13px] font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
+          className={`${buttonPrimary} min-h-[42px]`}
         >
           Save default domain
         </button>

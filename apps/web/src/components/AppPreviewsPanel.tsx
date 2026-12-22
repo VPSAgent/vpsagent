@@ -5,7 +5,7 @@ import { errorMessage } from "../errors";
 import { useApi } from "../server/ServerScope";
 import { useConfirm } from "./ConfirmDialog";
 import { AppStatus } from "./AppStatus";
-import { buttonPrimary, buttonSecondary } from "./PageHeader";
+import { buttonGhost, buttonPrimary, buttonSecondary } from "./PageHeader";
 
 interface AppPreviewsPanelProps {
   parentApp: AppRecord;
@@ -151,20 +151,20 @@ export function AppPreviewsPanel({
     <div className="space-y-6">
       <form
         onSubmit={(e) => void handleCreate(e)}
-        className="surface-panel rounded-xl p-5 space-y-4"
+        className="surface-panel p-5 sm:p-6 space-y-4"
       >
         <div>
-          <h3 className="text-sm font-medium text-fg">
+          <h3 className="section-title">
             Create temporary preview link
           </h3>
-          <p className="text-xs text-muted mt-1">
+          <p className="text-[13px] text-muted mt-1">
             Launch an isolated test copy of <span className="font-medium text-fg">{parentApp.name}</span> from any Git branch. It gets its own fresh database (never touching live data) and deletes itself automatically when the timer runs out.
           </p>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div>
-            <label className="block text-xs font-medium text-muted mb-1">
+            <label className="block text-[13px] font-medium text-muted mb-1">
               Git branch
             </label>
             <input
@@ -177,7 +177,7 @@ export function AppPreviewsPanel({
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-muted mb-1">
+            <label className="block text-[13px] font-medium text-muted mb-1">
               Auto-delete after
             </label>
             <select
@@ -192,7 +192,7 @@ export function AppPreviewsPanel({
             </select>
           </div>
           <div>
-            <label className="block text-xs font-medium text-muted mb-1">
+            <label className="block text-[13px] font-medium text-muted mb-1">
               Preview domain (optional)
             </label>
             <input
@@ -210,12 +210,12 @@ export function AppPreviewsPanel({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <label className="inline-flex items-center gap-2 text-xs text-muted cursor-pointer">
+          <label className="inline-flex items-center gap-2 text-[13px] text-muted cursor-pointer">
             <input
               type="checkbox"
               checked={copyEnv}
               onChange={(e) => setCopyEnv(e.target.checked)}
-              className="rounded border-line-strong bg-canvas accent-fg"
+              className="tick"
             />
             Copy non-database environment variables from {parentApp.slug}
           </label>
@@ -229,16 +229,16 @@ export function AppPreviewsPanel({
       </form>
 
       <div className="space-y-3">
-        <h3 className="text-xs font-medium uppercase tracking-wider text-muted">
+        <h3 className="text-[13px] font-medium uppercase tracking-wider text-muted">
           Active previews ({previews.length})
         </h3>
         {loading ? (
-          <div className="rounded-lg border border-line bg-surface p-6 text-xs text-muted flex items-center gap-2">
+          <div className="rounded-lg border border-line bg-surface p-6 text-[13px] text-muted flex items-center gap-2">
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
             Loading previews...
           </div>
         ) : previews.length === 0 ? (
-          <div className="rounded-lg border border-dashed border-line bg-surface/50 p-6 text-xs text-muted">
+          <div className="rounded-lg border border-dashed border-line bg-surface/50 p-6 text-[13px] text-muted">
             No active previews for this app yet. Create one above or ask your AI agent to spin up a preview for a branch.
           </div>
         ) : (
@@ -260,11 +260,11 @@ export function AppPreviewsPanel({
                         {preview.previewBranch ?? preview.gitBranch ?? preview.slug}
                       </button>
                       <AppStatus status={preview.status} />
-                      <span className="text-[11px] text-muted">
+                      <span className="text-[12px] text-muted">
                         {formatTimeRemaining(preview.previewExpiresAt)}
                       </span>
                     </div>
-                    <div className="flex flex-wrap items-center gap-3 text-xs text-muted">
+                    <div className="flex flex-wrap items-center gap-3 text-[13px] text-muted">
                       {preview.domain ? (
                         <a
                           href={`https://${preview.domain}`}
@@ -278,7 +278,7 @@ export function AppPreviewsPanel({
                       ) : (
                         <span className="text-subtle">No public domain</span>
                       )}
-                      <span className="font-mono text-[11px] text-subtle">
+                      <span className="font-mono text-[12px] text-subtle">
                         {preview.slug}
                       </span>
                     </div>
@@ -304,7 +304,7 @@ export function AppPreviewsPanel({
                       type="button"
                       disabled={busy}
                       onClick={() => void handleDelete(preview.slug)}
-                      className="btn-press rounded-md px-2.5 py-1.5 text-xs text-muted hover:text-bad hover:bg-bad-soft disabled:opacity-50 cursor-pointer"
+                      className={`${buttonGhost} hover:text-bad`}
                     >
                       Delete
                     </button>

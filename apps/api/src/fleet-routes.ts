@@ -120,6 +120,19 @@ export function registerFleetRoutes(app: Hono, deps: FleetRouteDeps): void {
       return signedJson(c, res.responseJson, res.status);
     }),
   );
+  for (const [path, operation] of [
+    ["poll-proposals", "poll_proposals"],
+    ["confirm-proposal", "confirm_proposal"],
+    ["proposal-status", "proposal_status"],
+  ] as const) {
+    app.post(
+      `/api/fleet/ingress/${path}`,
+      route(async (c) => {
+        const res = fleet.handleLegacyProposalRaw(operation, await c.req.text(), getClientKey(c));
+        return signedJson(c, res.responseJson, res.status);
+      }),
+    );
+  }
   app.post(
     "/api/fleet/ingress/rotate-key",
     route(async (c) => {

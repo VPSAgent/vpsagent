@@ -6,6 +6,7 @@ import {
   type RuntimeBridge,
   decodeJoinCode,
   decodeRelayMemberHeader,
+  encodeRelayResponse,
   generateFleetKeypair,
   sha256Base64Url,
   signRelayMemberHeader,
@@ -24,6 +25,9 @@ import {
 } from "./fleet.test-support.js";
 
 type WireMessage = { path: string; body: string; relayHeader?: string };
+
+// Several full servers per test, each with its own database and password hash.
+vi.setConfig({ testTimeout: 30_000 });
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -531,8 +535,8 @@ describe("relay message security", () => {
       sessions: Map<string, { pending: Map<string, unknown> }>;
     };
     const [requestId] = hub.sessions.get(parisId)!.pending.keys();
-    const forged = JSON.stringify({
-      id: requestId,
+    const forged = encodeRelayResponse({
+      id: requestId!,
       status: 200,
       contentType: "application/json",
       body: '{"forged":true}',

@@ -135,7 +135,7 @@ export function OverviewTab({
         <p className="text-sm font-medium text-fg">
           Couldn’t load the server overview.
         </p>
-        <p className="text-xs text-muted">
+        <p className="text-[13px] text-muted">
           Check that VPSAgent is running, then try again.
         </p>
         <button type="button" onClick={onRefresh} className={buttonPrimary}>
@@ -219,10 +219,10 @@ export function OverviewTab({
           <span className="min-w-0 flex-1">
             <strong className="block text-[15px] font-medium">
               {data.pendingApprovals > 0
-                ? `${data.pendingApprovals} pending ${
-                    data.pendingApprovals === 1 ? "approval" : "approvals"
+                ? `${data.pendingApprovals} waiting ${
+                    data.pendingApprovals === 1 ? "request" : "requests"
                   }`
-                : "No pending approvals"}
+                : "No requests waiting"}
             </strong>
             <small
               className={`mt-0.5 block text-[13px] ${
@@ -231,7 +231,7 @@ export function OverviewTab({
             >
               {data.pendingApprovals > 0
                 ? "Nothing runs until you approve"
-                : "All agent requests are up to date"}
+                : "Your AI is not waiting for you"}
             </small>
           </span>
           <ChevronRight className="ml-auto h-4 w-4 shrink-0" />
@@ -276,7 +276,7 @@ export function OverviewTab({
           <button
             type="button"
             onClick={() => nav.openSettings("network")}
-            className="text-xs font-medium text-fg hover:underline cursor-pointer"
+            className="text-[13px] font-medium text-fg hover:underline cursor-pointer"
           >
             Check network settings
           </button>
@@ -304,7 +304,7 @@ export function OverviewTab({
         <section className="surface-panel overflow-hidden" aria-label="Apps">
           <div className="flex items-center justify-between gap-3 px-4 sm:px-6 min-h-[64px]">
             <div className="flex items-baseline gap-2.5 min-w-0">
-              <h2 className="text-[17px] font-semibold tracking-[-0.025em] text-fg">
+              <h2 className="section-title">
                 Apps
               </h2>
               <span className="text-[13px] text-muted tabular-nums">
@@ -325,7 +325,7 @@ export function OverviewTab({
             <div className="border-t border-rule px-6 py-10 text-center">
               <p className="text-[15px] font-medium text-fg">No apps yet</p>
               <p className="mt-1 text-[13px] text-muted">
-                Deploy a GitHub repo or Docker image, or ask your AI agent to do it.
+                Launch one yourself, or connect your AI and ask it to do it.
               </p>
               <ActionGate>
                 <button
@@ -334,7 +334,7 @@ export function OverviewTab({
                   className={`${buttonPrimary} mt-4`}
                 >
                   <Plus className="h-4 w-4" />
-                  Deploy an app
+                  Launch your first app
                 </button>
               </ActionGate>
             </div>
@@ -355,13 +355,13 @@ export function OverviewTab({
                           {app.name}
                         </span>
                         {app.previewOfSlug && (
-                          <span className="shrink-0 rounded-full border border-line-strong bg-surface-2 px-1.5 py-0.5 text-[10px] font-medium text-muted">
+                          <span className="shrink-0 rounded-full border border-line-strong bg-surface-2 px-1.5 py-0.5 text-[12px] font-medium text-muted">
                             Preview
                           </span>
                         )}
                       </span>
                       <span className="block truncate text-[13px] text-muted">
-                        {app.domain ?? "Private network"}
+                        {app.domain ?? "No public address"}
                       </span>
                     </span>
                   </span>
@@ -387,7 +387,7 @@ export function OverviewTab({
           aria-label="Recent activity"
         >
           <div className="flex items-center justify-between gap-3 px-4 sm:px-6 min-h-[64px]">
-            <h2 className="text-[17px] font-semibold tracking-[-0.025em] text-fg">
+            <h2 className="section-title">
               Recent activity
             </h2>
             <button

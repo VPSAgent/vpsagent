@@ -9,10 +9,11 @@ import { AppIcon } from "../components/AppIcon";
 import { AppPreviewsPanel } from "../components/AppPreviewsPanel";
 import { AppStatus } from "../components/AppStatus";
 import { ArrowLeft, RefreshCw, Rocket, RotateCcw } from "../components/Icons";
-import { buttonPrimary, buttonSecondary } from "../components/PageHeader";
+import { buttonGhost, buttonPrimary, buttonSecondary } from "../components/PageHeader";
 import { T3PairingPanel } from "../components/T3PairingPanel";
-import { formatRoute, type AppSection } from "../server/routes";
+import { ALL_SERVERS, formatRoute, type AppSection } from "../server/routes";
 import { ActionGate, useServerScope } from "../server/ServerScope";
+import { useServers } from "../server/ServersProvider";
 import { AutoDeploySection, type WebhookSecret } from "./sections/AutoDeploySection";
 import { BackupDownloadSection } from "./sections/BackupDownloadSection";
 import { DeploymentsSection } from "./sections/DeploymentsSection";
@@ -24,6 +25,7 @@ import { SettingsSection } from "./sections/SettingsSection";
 import type { SectionProps } from "./types";
 import type { AppAction, AppActions } from "./useAppActions";
 import { useAppSection } from "./useAppSection";
+import { formatFullTime } from "../format";
 
 const AppRecoveryPanel = lazy(() =>
   import("../components/AppRecoveryPanel").then((m) => ({
@@ -54,6 +56,7 @@ export function AppDetail({
   ...common
 }: AppDetailProps) {
   const { server, nav, reachable } = useServerScope();
+  const { several } = useServers();
   const { onRefresh, setError, setNotice } = common;
   const data = useAppSection({ slug: app.slug, section, onInspectSync, setError });
   const [webhookSecret, setWebhookSecret] = useState<WebhookSecret | null>(null);
@@ -79,7 +82,7 @@ export function AppDetail({
   };
   const rebuild = () => act("rebuild");
 
-  const sections: Array<[AppSection, string]> = [["deployments", "Deploys"]];
+  const sections: Array<[AppSection, string]> = [["deployments", "Versions"]];
   if (app.sourceType === "git" && !app.previewOfSlug) {
     sections.push(["previews", "Previews"]);
   }
@@ -181,7 +184,7 @@ export function AppDetail({
             {reachable && (
               <Suspense
                 fallback={
-                  <div className="surface-panel rounded-xl p-5 text-xs text-muted">
+                  <div className="surface-panel p-5 sm:p-6 text-[13px] text-muted">
                     Loading recovery points...
                   </div>
                 }
@@ -198,7 +201,7 @@ export function AppDetail({
             {server.isMain ? (
               <BackupDownloadSection app={app} setError={setError} setNotice={setNotice} />
             ) : (
-              <p className="text-xs text-muted">
+              <p className="text-[13px] text-muted">
                 Backup downloads are only available on the main server for now. Use
                 recovery points above.
               </p>
@@ -211,8 +214,8 @@ export function AppDetail({
   return (
     <div className="space-y-6">
       <a
-        href={formatRoute({ scope: server.id, page: "apps" })}
-        className="btn-press inline-flex items-center gap-1.5 text-[13px] text-muted hover:text-fg"
+        href={formatRoute({ scope: several ? ALL_SERVERS : server.id, page: "apps" })}
+        className="btn-press inline-flex min-h-[40px] items-center gap-1.5 text-[14px] text-muted hover:text-fg"
       >
         <ArrowLeft className="h-4 w-4" />
         <span>All apps</span>
@@ -244,7 +247,7 @@ export function AppDetail({
                   {app.domain}
                 </a>
               ) : (
-                "Private network"
+                "No public address"
               )}
             </p>
           </div>
@@ -301,17 +304,14 @@ export function AppDetail({
                 className={buttonSecondary}
               >
                 <RotateCcw className="h-3.5 w-3.5" />
-                Rollback
-                {app.previousCommitSha
-                  ? ` (${app.previousCommitSha.slice(0, 7)})`
-                  : ""}
+                Go back a version
               </button>
             )}
             <button
               type="button"
               disabled={isBusy}
               onClick={() => void actions.remove(app)}
-              className="btn-press rounded-md px-3 py-2 text-[13px] text-muted hover:text-fg hover:bg-bad-soft disabled:opacity-50 cursor-pointer"
+              className={`${buttonGhost} hover:text-bad`}
             >
               Delete
             </button>
@@ -321,7 +321,7 @@ export function AppDetail({
 
       {app.previewOfSlug && (
         <div className="rounded-lg border border-line-strong bg-surface-2 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-          <div className="text-xs text-muted">
+          <div className="text-[13px] text-muted">
             <span className="font-medium text-fg">Temporary preview</span>{" "}
             of{" "}
             <button
@@ -333,7 +333,7 @@ export function AppDetail({
             </button>
             {app.previewBranch ? ` (${app.previewBranch})` : ""}
             {app.previewExpiresAt
-              ? ` · auto-deletes ${new Date(app.previewExpiresAt).toLocaleString()}`
+              ? ` · auto-deletes ${formatFullTime(app.previewExpiresAt)}`
               : ""}
           </div>
           <ActionGate>
@@ -344,7 +344,7 @@ export function AppDetail({
                 onClick={() => void actions.extendPreview(app)}
                 className={buttonSecondary}
               >
-                Extend +24h
+                Keep 24 h longer
               </button>
               <button
                 type="button"
@@ -352,7 +352,7 @@ export function AppDetail({
                 onClick={() => void actions.promotePreview(app)}
                 className={buttonPrimary}
               >
-                Promote to live
+                Make it live
               </button>
             </div>
           </ActionGate>
@@ -384,7 +384,7 @@ export function AppDetail({
           ] as Array<[string, React.ReactNode]>
         ).map(([label, value]) => (
           <div key={label} className="bg-surface px-4 py-3 min-w-0">
-            <dt className="text-xs text-muted">{label}</dt>
+            <dt className="text-[13px] text-muted">{label}</dt>
             <dd className="mt-1 truncate text-sm">{value}</dd>
           </div>
         ))}
@@ -392,7 +392,7 @@ export function AppDetail({
 
       <nav
         aria-label={`${app.name} sections`}
-        className="flex flex-wrap gap-x-6 border-b border-line"
+        className="flex gap-x-6 no-scrollbar overflow-x-auto border-b border-line"
       >
         {sections.map(([key, label]) => {
           const active = section === key;
@@ -405,7 +405,7 @@ export function AppDetail({
                 app: { slug: app.slug, section: key },
               })}
               aria-current={active ? "page" : undefined}
-              className={`btn-press -mb-px border-b-2 pb-3 text-[14px] font-medium ${
+              className={`btn-press inline-flex min-h-[44px] shrink-0 items-center border-b-2 text-[14px] font-medium ${
                 active
                   ? "border-cpu text-fg"
                   : "border-transparent text-muted hover:text-fg"

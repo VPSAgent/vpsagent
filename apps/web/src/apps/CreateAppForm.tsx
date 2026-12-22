@@ -8,17 +8,24 @@ import type {
   GithubRepoSummary,
 } from "../api";
 import { Loader2, RefreshCw } from "../components/Icons";
+import { buttonPrimary, buttonSecondary } from "../components/PageHeader";
+import { Tabs } from "../components/Tabs";
 import { parseEnvBlock } from "../env-utils";
 import { errorMessage } from "../errors";
 import { ActionGate, useServerScope } from "../server/ServerScope";
 import { pickUnusedSlug } from "./app-slugs";
+import { GithubAccessOffer } from "./GithubAccessOffer";
 
 interface CreateAppFormProps {
   /** While closed the form shows nothing but keeps what was typed. */
   open: boolean;
   apps: AppRecord[];
   appsBaseDomain: string | null;
-  gitCredentials: GitCredentialRecord[];
+  git: {
+    credentials: GitCredentialRecord[];
+    loaded: boolean;
+    refresh: () => Promise<void>;
+  };
   onClose: () => void;
   onLaunched: (deployment: DeploymentRecord | null) => void;
   setError: (message: string | null) => void;
@@ -29,13 +36,14 @@ export function CreateAppForm({
   open,
   apps,
   appsBaseDomain,
-  gitCredentials,
+  git,
   onClose,
   onLaunched,
   setError,
   setNotice,
 }: CreateAppFormProps) {
-  const { api, nav } = useServerScope();
+  const { api } = useServerScope();
+  const gitCredentials = git.credentials;
   const [slug, setSlug] = useState("");
   const [name, setName] = useState("");
   const [sourceType, setSourceType] = useState<"git" | "image">("git");
@@ -277,101 +285,48 @@ export function CreateAppForm({
     <ActionGate>
       <form
         onSubmit={handleCreate}
-        className="surface-panel rounded-xl p-6 space-y-5"
+        className="surface-panel max-w-[860px] space-y-6 p-5 sm:p-6"
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-sm font-medium text-fg">
-            Deploy a new app
-          </h2>
-          <div
-            role="tablist"
-            aria-label="App source type"
-            className="inline-flex rounded-lg border border-line bg-well p-1 gap-0.5"
-            onKeyDown={(e) => {
-              if (
-                e.key !== "ArrowLeft" &&
-                e.key !== "ArrowRight" &&
-                e.key !== "Home" &&
-                e.key !== "End"
-              ) {
-                return;
-              }
-              e.preventDefault();
-              const order = ["git", "image"] as const;
-              const idx = order.indexOf(sourceType);
-              const next =
-                e.key === "Home"
-                  ? order[0]
-                  : e.key === "End"
-                    ? order[order.length - 1]!
-                    : e.key === "ArrowRight"
-                      ? order[(idx + 1) % order.length]!
-                      : order[(idx - 1 + order.length) % order.length]!;
-              setSourceType(next);
-              document.getElementById(`app-source-tab-${next}`)?.focus();
-            }}
-          >
-            <button
-              id="app-source-tab-git"
-              role="tab"
-              aria-selected={sourceType === "git"}
-              aria-controls="app-source-panel-git"
-              tabIndex={sourceType === "git" ? 0 : -1}
-              type="button"
-              onClick={() => setSourceType("git")}
-              className={`btn-press rounded-md px-3 py-1.5 text-xs font-medium cursor-pointer ${
-                sourceType === "git"
-                  ? "bg-fill text-fg"
-                  : "text-muted hover:text-fg"
-              }`}
-            >
-              GitHub repository
-            </button>
-            <button
-              id="app-source-tab-image"
-              role="tab"
-              aria-selected={sourceType === "image"}
-              aria-controls="app-source-panel-image"
-              tabIndex={sourceType === "image" ? 0 : -1}
-              type="button"
-              onClick={() => setSourceType("image")}
-              className={`btn-press rounded-md px-3 py-1.5 text-xs font-medium cursor-pointer ${
-                sourceType === "image"
-                  ? "bg-fill text-fg"
-                  : "text-muted hover:text-fg"
-              }`}
-            >
-              Docker image
-            </button>
-          </div>
+          <h2 className="section-title">Where does the app come from?</h2>
+          <Tabs
+            label="Where the app comes from"
+            tabs={[
+              ["git", "GitHub"],
+              ["image", "Docker image"],
+            ]}
+            value={sourceType}
+            onChange={setSourceType}
+            panelId="app-source"
+          />
         </div>
 
         {sourceType === "git" ? (
           <div
-            id="app-source-panel-git"
+            id="app-source"
             role="tabpanel"
-            aria-labelledby="app-source-tab-git"
+            aria-label="Where the app comes from"
             className="space-y-4"
           >
             {gitCredentials.length > 0 ? (
               <div className="surface-well rounded-lg p-3.5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-fg">
-                    Your GitHub repositories
+                  <span className="inline-flex items-center gap-1.5 text-[13px] font-medium text-fg">
+                    Your GitHub projects
                   </span>
-                  <div className="flex items-center gap-2">
+                  <div className="flex w-full items-center gap-2 sm:w-auto">
                     <input
                       type="text"
                       value={repoFilter}
                       onChange={(e) => setRepoFilter(e.target.value)}
-                      placeholder="Filter repos..."
-                      className="field-input rounded-md px-2.5 py-1 text-xs w-44"
+                      placeholder="Search projects"
+                      className="field-input w-0 min-w-0 flex-1 rounded-[8px] px-3 py-2 text-[14px] sm:w-52 sm:flex-none"
                     />
                     <button
                       type="button"
                       disabled={reposLoading}
                       onClick={() => void loadGithubRepos(repoFilter)}
-                      className="btn-press inline-flex items-center gap-1 rounded-md border border-line-strong bg-surface px-2.5 py-1 text-xs text-fg-2 hover:text-fg disabled:opacity-50 cursor-pointer"
+                      className={buttonSecondary}
                     >
                       <RefreshCw
                         className={`h-3 w-3 ${reposLoading ? "animate-spin" : ""}`}
@@ -382,20 +337,20 @@ export function CreateAppForm({
                 </div>
 
                 {reposError && (
-                  <p className="text-xs text-bad">{reposError}</p>
+                  <p className="text-[13px] text-bad">{reposError}</p>
                 )}
 
                 {reposLoading && githubRepos.length === 0 ? (
-                  <p className="text-xs text-muted">
-                    Loading your accessible repositories...
+                  <p className="text-[13px] text-muted">
+                    Loading your projects…
                   </p>
                 ) : githubRepos.length === 0 ? (
-                  <p className="text-xs text-muted">
+                  <p className="text-[13px] text-muted">
                     {repoFilter.trim()
                       ? reposHasMore
                         ? "No matches in the 500 most recently updated repositories — paste any GitHub URL below to deploy it directly."
                         : "No repositories match that search."
-                      : "No repositories returned for your saved token yet — check Contents: Read-only permission or paste a repo URL below."}
+                      : "No projects found with your GitHub token. Check that it may read “Contents”, or paste a link below."}
                   </p>
                 ) : (
                   <>
@@ -409,7 +364,7 @@ export function CreateAppForm({
                             key={`${repo.credentialId}:${repo.fullName}`}
                             type="button"
                             onClick={() => handleSelectGithubRepo(repo)}
-                            className={`w-full text-left px-3 py-2 flex items-center justify-between gap-3 text-xs cursor-pointer transition-colors ${
+                            className={`w-full text-left px-3 py-2 flex items-center justify-between gap-3 text-[13px] cursor-pointer transition-colors ${
                               selected
                                 ? "bg-ok-soft text-fg"
                                 : "hover:bg-fill text-fg-2"
@@ -421,25 +376,25 @@ export function CreateAppForm({
                                   {repo.fullName}
                                 </span>
                                 {repo.private ? (
-                                  <span className="inline-flex items-center gap-1 rounded bg-warn-soft px-1.5 py-0.5 text-[10px] font-medium text-warn shrink-0">
+                                  <span className="inline-flex items-center gap-1 rounded bg-warn-soft px-1.5 py-0.5 text-[12px] font-medium text-warn shrink-0">
                                     Private
                                   </span>
                                 ) : (
-                                  <span className="rounded bg-fill px-1.5 py-0.5 text-[10px] text-muted shrink-0">
+                                  <span className="rounded bg-fill px-1.5 py-0.5 text-[12px] text-muted shrink-0">
                                     Public
                                   </span>
                                 )}
                               </div>
                               {repo.description && (
-                                <p className="text-[11px] text-subtle truncate mt-0.5">
+                                <p className="text-[12px] text-subtle truncate mt-0.5">
                                   {repo.description}
                                 </p>
                               )}
                             </div>
-                            <div className="text-right shrink-0 text-[11px] text-subtle font-mono">
+                            <div className="text-right shrink-0 text-[12px] text-subtle font-mono">
                               {repo.defaultBranch ?? "main"}
                               {gitCredentials.length > 1 && (
-                                <span className="block text-[10px] text-muted font-sans">
+                                <span className="block text-[12px] text-muted font-sans">
                                   {repo.credentialLabel}
                                 </span>
                               )}
@@ -449,7 +404,7 @@ export function CreateAppForm({
                       })}
                     </div>
                     {reposHasMore && (
-                      <p className="text-[11px] text-muted">
+                      <p className="text-[12px] text-muted">
                         {repoFilter.trim()
                           ? `Showing up to ${githubRepos.length} recent matches — refine your search or paste any GitHub URL below if you don't see your repo.`
                           : `Showing the ${githubRepos.length} most recently updated repositories — search above or paste any GitHub URL below.`}
@@ -462,8 +417,8 @@ export function CreateAppForm({
 
             <div className="flex flex-wrap gap-2.5 items-end">
               <div className="flex-1 min-w-[260px]">
-                <label className="block text-xs font-medium text-muted mb-1.5">
-                  HTTPS GitHub repo URL (public or private)
+                <label className="field-label">
+                  Link to the GitHub project
                 </label>
                 <input
                   type="url"
@@ -482,31 +437,26 @@ export function CreateAppForm({
                 type="button"
                 disabled={inspectingGit || !gitRepoUrl.trim()}
                 onClick={handleInspectGit}
-                className="btn-press inline-flex items-center gap-1.5 rounded-lg border border-line-strong px-3.5 py-2 text-xs font-medium text-fg-2 hover:bg-fill disabled:opacity-50 cursor-pointer"
+                className={buttonSecondary}
               >
                 {inspectingGit ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : null}
-                {inspectingGit ? "Inspecting..." : "Inspect & auto-fill"}
+                {inspectingGit ? "Looking…" : "Look and fill in"}
               </button>
             </div>
 
-            {gitCredentials.length === 0 && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-well px-3.5 py-2 text-xs text-muted">
-                <span>Deploying a private GitHub repo?</span>
-                <button
-                    type="button"
-                    onClick={() => nav.openSettings("github")}
-                    className="btn-press inline-flex items-center gap-1 link font-medium cursor-pointer"
-                  >
-                    Connect GitHub in Settings
-                  </button>
-              </div>
+            {git.loaded && gitCredentials.length === 0 && (
+              <GithubAccessOffer
+                onCopied={git.refresh}
+                setError={setError}
+                setNotice={setNotice}
+              />
             )}
 
             {gitCredentials.length > 1 && (
               <div>
-                <label className="block text-xs font-medium text-muted mb-1.5">
+                <label className="field-label">
                   GitHub access token
                 </label>
                 <select
@@ -527,7 +477,7 @@ export function CreateAppForm({
             )}
 
             {gitPreview && (
-              <div className="rounded-lg border border-info-line bg-info-soft p-3.5 space-y-1.5 text-xs">
+              <div className="rounded-lg border border-info-line bg-info-soft p-3.5 space-y-1.5 text-[13px]">
                 <div className="flex flex-wrap items-center gap-2 text-info font-medium">
                   <span>{gitPreview.buildPlanSummary}</span>
                 </div>
@@ -550,8 +500,8 @@ export function CreateAppForm({
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
-                <label className="block text-xs font-medium text-muted mb-1.5">
-                  Branch (optional, defaults to repo default)
+                <label className="field-label">
+                  Branch (optional)
                 </label>
                 <input
                   type="text"
@@ -565,8 +515,8 @@ export function CreateAppForm({
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-muted mb-1.5">
-                  Dockerfile path (leave &ldquo;auto&rdquo; to auto-detect)
+                <label className="field-label">
+                  Dockerfile (“auto” finds it for you)
                 </label>
                 <input
                   type="text"
@@ -583,11 +533,11 @@ export function CreateAppForm({
           </div>
         ) : (
           <div
-            id="app-source-panel-image"
+            id="app-source"
             role="tabpanel"
-            aria-labelledby="app-source-tab-image"
+            aria-label="Where the app comes from"
           >
-            <label className="block text-xs font-medium text-muted mb-1.5">
+            <label className="field-label">
               Docker image
             </label>
             <input
@@ -603,8 +553,8 @@ export function CreateAppForm({
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div>
-            <label className="block text-xs font-medium text-muted mb-1.5">
-              Display name
+            <label className="field-label">
+              Name
             </label>
             <input
               type="text"
@@ -619,8 +569,8 @@ export function CreateAppForm({
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-muted mb-1.5">
-              Short ID (lowercase letters &amp; hyphens)
+            <label className="field-label">
+              Short name (small letters and hyphens)
             </label>
             <input
               type="text"
@@ -638,11 +588,11 @@ export function CreateAppForm({
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div>
-            <label className="block text-xs font-medium text-muted mb-1.5">
-              App internal port{" "}
+            <label className="field-label">
+              Port inside the app{" "}
               {sourceType === "git" && (
                 <span className="text-subtle">
-                  (optional, auto-detected)
+                  (optional, found by itself)
                 </span>
               )}
             </label>
@@ -661,8 +611,8 @@ export function CreateAppForm({
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-muted mb-1.5">
-              Public domain{" "}
+            <label className="field-label">
+              Web address{" "}
               {appsBaseDomain && !noDomain && (
                 <span className="text-ok">
                   (auto: {slug || "your-app"}.{appsBaseDomain})
@@ -685,14 +635,14 @@ export function CreateAppForm({
               className="field-input w-full rounded-lg px-3.5 py-2 text-sm disabled:opacity-45"
             />
             {appsBaseDomain && (
-              <label className="mt-2 inline-flex items-center gap-2 text-xs text-muted cursor-pointer">
+              <label className="mt-2 inline-flex items-center gap-2 text-[13px] text-muted cursor-pointer">
                 <input
                   type="checkbox"
                   checked={noDomain}
                   onChange={(e) => setNoDomain(e.target.checked)}
-                  className="rounded border-line-strong bg-canvas accent-fg"
+                  className="tick"
                 />
-                Keep private (skip automatic subdomain)
+                No public address
               </label>
             )}
           </div>
@@ -707,9 +657,9 @@ export function CreateAppForm({
                 manualFieldsRef.current.add("postgres");
                 setWithPostgres(e.target.checked);
               }}
-              className="rounded border-line-strong bg-canvas accent-fg"
+              className="tick"
             />
-            Attach private Postgres database
+            Add a Postgres database
           </label>
           <label className="inline-flex items-center gap-2 text-sm text-fg-2 cursor-pointer">
             <input
@@ -719,15 +669,15 @@ export function CreateAppForm({
                 manualFieldsRef.current.add("redis");
                 setWithRedis(e.target.checked);
               }}
-              className="rounded border-line-strong bg-canvas accent-fg"
+              className="tick"
             />
-            Attach private Redis cache
+            Add a Redis cache
           </label>
         </div>
 
         <div>
-          <label className="block text-xs font-medium text-muted mb-1.5">
-            Environment variables (optional, one KEY=VALUE per line)
+          <label className="field-label">
+            Settings and secrets (optional, one KEY=VALUE per line)
           </label>
           <textarea
             rows={3}
@@ -742,16 +692,16 @@ export function CreateAppForm({
           <button
             type="button"
             onClick={onClose}
-            className="btn-press rounded-lg border border-line-strong bg-surface px-4 py-2 text-[13px] font-medium text-muted hover:text-fg cursor-pointer"
+            className={buttonSecondary}
           >
             Cancel
           </button>
           <button
             type="submit"
             disabled={creating}
-            className="btn-press rounded-lg bg-primary px-4 py-2 text-[13px] font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
+            className={buttonPrimary}
           >
-            {creating ? "Starting..." : "Launch app"}
+            {creating ? "Starting…" : "Launch app"}
           </button>
         </div>
       </form>

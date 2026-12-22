@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { z } from "zod";
 import {
+  ALREADY_CONNECTED_MESSAGE,
   type CapacityReasonCode,
   DEFAULT_CAPACITY_POLICY,
   FLEET_INVITE_MAX_ATTEMPTS,
@@ -42,6 +43,7 @@ import {
   generateRandomNonce,
   generateServerId,
   hashInviteCode,
+  isConnectedStatus,
   isValidEd25519PublicKey,
   rankPlacementCandidates,
   sha256Base64Url,
@@ -79,6 +81,19 @@ const DEFAULT_REPORT_INTERVAL_MS = 30_000;
 const DEFAULT_REPORT_JITTER_MS = 3_000;
 const DEFAULT_HTTP_TIMEOUT_MS = 5_000;
 const MAX_BACKOFF_MS = 5 * 60_000;
+
+/**
+ * Version 0.1.0 could ask its main server for app restarts. Such a server repeats an
+ * unanswered request before every report, so it would go silent without these answers.
+ */
+const LEGACY_PROPOSAL_ANSWERS = {
+  poll_proposals: { proposal: null },
+  confirm_proposal: { confirmed: false, reasonCode: "expired" },
+  proposal_status: { acknowledged: true },
+} as const;
+export type LegacyProposalOperation = keyof typeof LEGACY_PROPOSAL_ANSWERS;
+/** It may have 50 old results to hand in at once. */
+const LEGACY_RATE_PER_MIN = 60;
 
 export interface FleetSigningIdentity {
   serverId: string;
@@ -469,6 +484,12 @@ export class FleetService {
       );
     }
 
+    // Joining must never take over a server that is connected.
+    const existing = this.store.fleet.getMember(hello.memberServerId);
+    if (existing && isConnectedStatus(existing.status)) {
+      throw new FleetServiceError(409, "already_connected", ALREADY_CONNECTED_MESSAGE);
+    }
+
     const sasCode = computePairingSas({
       hubServerId: hub.serverId,
       hubPublicKey: hub.publicKeyB64,
@@ -511,6 +532,7 @@ export class FleetService {
     const genesisAckToken = generateRandomNonce(24);
     const expectedAckHash = sha256Base64Url(genesisAckToken);
     const nowIso = new Date(this.nowFn()).toISOString();
+    const replaced = this.getReplacedServer(this.store.fleet.getInvite(inviteId));
     const member = this.store.fleet.consumeInviteAndActivateMember({
       inviteId,
       genesisAckToken,
@@ -518,8 +540,28 @@ export class FleetService {
       nowIso,
       maxMembers: this.maxMembers,
     });
+    if (replaced) {
+      // The same id can be another machine now, so passes for chosen servers do not carry over.
+      const changedPasses = this.store.removeServerFromPasses(member.serverId);
+      this.store.recordAudit({
+        actor: "user",
+        action: "fleet.server_replaced",
+        summary: `"${member.label}" joined in place of "${replaced}".${
+          changedPasses > 0
+            ? ` ${changedPasses} AI pass(es) limited to chosen servers no longer include it.`
+            : ""
+        }`,
+        riskLevel: "high",
+      });
+    }
     this.emitMemberChanged(member.serverId);
     return member;
+  }
+
+  /** Name of the disconnected or blocked server whose id a joining server uses. */
+  private getReplacedServer(invite: FleetInviteRecord | null): string | null {
+    if (invite?.status !== "pending_confirmation" || !invite.memberServerId) return null;
+    return this.store.fleet.getMember(invite.memberServerId)?.label ?? null;
   }
 
   cancelInvite(inviteId: string): void {
@@ -664,9 +706,23 @@ export class FleetService {
    * Fast-path checks (4 KiB cap, rate limits, member lookup, status, generation, timestamps)
    * run BEFORE Ed25519 verification to protect hub CPU.
    */
-  handleMemberReportRaw(
+  handleMemberReportRaw(rawBodyText: string, sourceKey = "local") {
+    return this.handleMemberExchangeRaw("report", rawBodyText, sourceKey);
+  }
+
+  /** Answers "nothing to do" to a message that only version 0.1.0 sends. */
+  handleLegacyProposalRaw(
+    operation: LegacyProposalOperation,
     rawBodyText: string,
     sourceKey = "local",
+  ) {
+    return this.handleMemberExchangeRaw(operation, rawBodyText, sourceKey);
+  }
+
+  private handleMemberExchangeRaw(
+    operation: "report" | LegacyProposalOperation,
+    rawBodyText: string,
+    sourceKey: string,
   ): {
     status: number;
     responseJson: string;
@@ -765,7 +821,7 @@ export class FleetService {
     // 2. Fast-path member lookup + status + generation + clock skew BEFORE Ed25519 verification
     if (
       envelope.direction !== "member_to_hub" ||
-      envelope.operation !== "report" ||
+      envelope.operation !== operation ||
       envelope.hubServerId !== hub.serverId
     ) {
       throw rejectUnauthenticated(
@@ -849,8 +905,8 @@ export class FleetService {
     // 4. Authenticated per-member and global quotas (charged ONLY for cryptographically verified members)
     if (
       !this.rateLimiter.check(
-        `member:${member.serverId}`,
-        this.perMemberRatePerMin,
+        `${operation === "report" ? "member" : "legacy"}:${member.serverId}`,
+        operation === "report" ? this.perMemberRatePerMin : LEGACY_RATE_PER_MIN,
         60_000,
         nowMs,
       )
@@ -872,15 +928,18 @@ export class FleetService {
     }
 
     // 5. Strict closed-enum payload validation (rejects ANY free text or extra keys)
-    const reportCheck = FleetMemberReportPayloadSchema.safeParse(body);
-    if (!reportCheck.success) {
-      throw new FleetServiceError(
-        400,
-        "invalid_report_schema",
-        "Report contains invalid or disallowed fields.",
-      );
+    let report: FleetMemberReportPayload | null = null;
+    if (operation === "report") {
+      const reportCheck = FleetMemberReportPayloadSchema.safeParse(body);
+      if (!reportCheck.success) {
+        throw new FleetServiceError(
+          400,
+          "invalid_report_schema",
+          "Report contains invalid or disallowed fields.",
+        );
+      }
+      report = reportCheck.data;
     }
-    const report = reportCheck.data;
 
     // 6. 1-step idempotent retry check (dropped network reply from same boot & same payload)
     const cache = member.lastAckCache;
@@ -930,14 +989,16 @@ export class FleetService {
     // 8. Issue fresh nextAckToken, sign hub response, and UPSERT bounded member row atomically
     const nextAckToken = generateRandomNonce(24);
     const nextExpectedAckHash = sha256Base64Url(nextAckToken);
+    const answer = operation === "report" ? null : LEGACY_PROPOSAL_ANSWERS[operation];
     const response: FleetResponseEnvelope = {
       v: FLEET_PROTOCOL_VERSION,
       hubServerId: hub.serverId,
       memberServerId: member.serverId,
       pairingGeneration: member.pairingGeneration,
-      operation: "report",
+      operation,
       requestSeq: envelope.seq,
       requestBodyDigest: envelope.bodyDigest,
+      ...(answer ? { responseBodyDigest: sha256Base64Url(canonicalJson(answer)) } : {}),
       status: "ok",
       nextAckToken,
       issuedAtMs: nowMs,
@@ -945,9 +1006,10 @@ export class FleetService {
     const responseJson = JSON.stringify({
       response,
       signature: signFleetResponse(response, hub.privateKeyB64),
+      ...(answer ? { body: answer } : {}),
     });
 
-    const updated = this.store.fleet.commitMemberReport({
+    const exchange = {
       serverId: member.serverId,
       seq: envelope.seq,
       bootNonce: envelope.instanceBootNonce,
@@ -960,10 +1022,11 @@ export class FleetService {
         nextAckToken,
         signedResponseJson: responseJson,
       },
-      report,
-      receivedAtMs: nowMs,
       nowIso,
-    });
+    };
+    const updated = report
+      ? this.store.fleet.commitMemberReport({ ...exchange, report, receivedAtMs: nowMs })
+      : this.store.fleet.commitMemberExchange(exchange);
 
     return { status: 200, responseJson, member: updated };
   }
@@ -1664,8 +1727,6 @@ export class FleetService {
     if (!pending) return null;
 
     if (
-      // Left behind by a version that still had remote proposals.
-      (pending.operation !== "report" && pending.operation !== "rotate_key") ||
       pending.seq !== link.lastSeq + 1 ||
       pending.hubServerId !== link.hubServerId ||
       pending.pairingGeneration !== link.pairingGeneration ||
@@ -1691,7 +1752,9 @@ export class FleetService {
       errorCodeOnNon200:
         pending.operation === "report"
           ? "report_delivery_failed"
-          : "key_rotation_failed",
+          : pending.operation === "rotate_key"
+            ? "key_rotation_failed"
+            : "hub_unreachable",
     });
     return { operation: pending.operation, updatedLink, body: pending.body };
   }
@@ -1916,14 +1979,19 @@ export class FleetService {
     hubServerId: string | null;
     hubOrigin: string | null;
     members: FleetMemberRecord[];
-    invites: Array<Omit<FleetInviteRecord, "inviteSalt" | "inviteHash" | "genesisAckToken">>;
+    invites: Array<
+      Omit<FleetInviteRecord, "inviteSalt" | "inviteHash" | "genesisAckToken"> & {
+        /** Old name of the disconnected or blocked server that a waiting one would replace. */
+        replacesServer: string | null;
+      }
+    >;
     memberLink: Omit<FleetMemberLinkRecord, "nextAckToken"> | null;
     recentEvents: ReturnType<RegistryStore["fleet"]["listStateEvents"]>;
   } {
     const ring = this.keyStore.read();
     const invites = this.store.fleet.listInvites().map((inv) => {
       const { inviteSalt: _s, inviteHash: _h, genesisAckToken: _g, ...safe } = inv;
-      return safe;
+      return { ...safe, replacesServer: this.getReplacedServer(inv) };
     });
     const rawLink = this.store.fleet.getMemberLink();
     let safeLink: Omit<FleetMemberLinkRecord, "nextAckToken"> | null = null;

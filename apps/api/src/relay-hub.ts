@@ -4,11 +4,13 @@ import {
   type FleetMemberRecord,
   RELAY_MAX_BATCH,
   RELAY_MAX_BATCH_BYTES,
+  RELAY_MAX_LARGE_UPLOADS,
   RELAY_MAX_QUEUED_REQUESTS,
   RELAY_MAX_RESPONSE_BYTES,
   RELAY_NO_SESSION,
   RELAY_POLL_HOLD_MS,
   RELAY_PROTOCOL_VERSION,
+  RELAY_SMALL_BODY_BYTES,
   type RegistryStore,
   type RelayEvent,
   RelayEventSchema,
@@ -17,8 +19,8 @@ import {
   RelayOpenBodySchema,
   type RelayRequest,
   type RelayResponse,
-  RelayResponseSchema,
   decodeRelayMemberHeader,
+  decodeRelayResponse,
   generateRandomNonce,
   relayEnvelopeDigest,
   sha256Base64Url,
@@ -35,7 +37,11 @@ const SESSION_LOST_MS = 60_000;
 const NONCE_WINDOW_MS = 2 * FLEET_MAX_CLOCK_SKEW_MS;
 const MAX_NONCES = 5_000;
 const MAX_QUEUED_BYTES = 16 * 1024 * 1024;
+/** Room for large answers from all servers together. */
 const MAX_INBOUND_BYTES = 24 * 1024 * 1024;
+const BODY_TIMEOUT_MS = 30_000;
+/** Per server. Together at most 512 KB, so these need no share of the common room. */
+const MAX_SMALL_UPLOADS = 32;
 const REQUEST_OVERHEAD_BYTES = 256;
 
 const BODY_LIMITS: Record<RelayOp, number> = {
@@ -100,9 +106,15 @@ interface Session {
 export interface RelayIngress {
   header: string | undefined;
   contentLength: string | undefined;
-  readBody: (maxBytes: number) => Promise<Buffer | null>;
+  readBody: (maxBytes: number, signal: AbortSignal) => Promise<Buffer | null>;
   sourceKey: string;
   signal: AbortSignal;
+}
+
+interface Upload {
+  bytes: number;
+  isLarge: boolean;
+  abort: (reason: FleetServiceError) => void;
 }
 
 class NonceWindow {
@@ -134,7 +146,10 @@ export class RelayHub {
   private readonly limiter = new SlidingWindowRateLimiter();
   private readonly eventListeners = new Set<(serverId: string, event: RelayEvent) => void>();
   private readonly changeListeners = new Set<(serverId: string) => void>();
+  /** Bodies being received, by server. */
+  private readonly uploads = new Map<string, Set<Upload>>();
   private readonly offlineGraceMs: number;
+  private readonly bodyTimeoutMs: number;
   private queuedBytes = 0;
   private inboundBytes = 0;
   private closed = false;
@@ -142,8 +157,9 @@ export class RelayHub {
   constructor(
     private readonly fleet: FleetService,
     private readonly store: RegistryStore,
-    options: { offlineGraceMs?: number | undefined } = {},
+    options: { offlineGraceMs?: number | undefined; bodyTimeoutMs?: number | undefined } = {},
   ) {
+    this.bodyTimeoutMs = options.bodyTimeoutMs ?? BODY_TIMEOUT_MS;
     this.offlineGraceMs = options.offlineGraceMs ?? OFFLINE_GRACE_MS;
     fleet.onMemberChanged((serverId) => this.closeSession(serverId));
   }
@@ -253,6 +269,7 @@ export class RelayHub {
   }
 
   closeSession(serverId: string): void {
+    for (const upload of this.uploads.get(serverId) ?? []) upload.abort(sessionUnknown());
     const session = this.sessions.get(serverId);
     if (!session) return;
     this.sessions.delete(serverId);
@@ -285,38 +302,75 @@ export class RelayHub {
     op: RelayOp,
     envelope: RelayMemberEnvelope,
     ingress: RelayIngress,
-  ): Promise<string> {
+  ): Promise<Buffer> {
     const limit = BODY_LIMITS[op];
     const declared = Number.parseInt(ingress.contentLength ?? "", 10);
-    const reserve = Number.isFinite(declared) && declared >= 0 ? declared : limit;
-    if (reserve > limit) {
+    const bytes = Number.isFinite(declared) && declared >= 0 ? declared : limit;
+    if (bytes > limit) {
       throw new FleetServiceError(413, "payload_too_large", "Relay message is too large.");
     }
-    if (this.inboundBytes + reserve > MAX_INBOUND_BYTES) {
-      throw new FleetServiceError(503, "hub_busy", "Main server is busy.", 1);
-    }
-    this.inboundBytes += reserve;
+    const stopper = new AbortController();
+    const stopped = new Promise<never>((_, reject) => {
+      stopper.signal.addEventListener("abort", () => reject(stopper.signal.reason), {
+        once: true,
+      });
+    });
+    const release = this.admitUpload(envelope.memberServerId, {
+      bytes,
+      isLarge: bytes > RELAY_SMALL_BODY_BYTES,
+      abort: (reason) => stopper.abort(reason),
+    });
+    const timer = setTimeout(
+      () => stopper.abort(new FleetServiceError(408, "body_timeout", "Relay message took too long.")),
+      this.bodyTimeoutMs,
+    );
+    timer.unref();
     try {
-      const raw = await ingress.readBody(reserve);
+      const raw = await Promise.race([ingress.readBody(bytes, stopper.signal), stopped]);
       if (!raw) {
         throw new FleetServiceError(413, "payload_too_large", "Relay message is too large.");
       }
       if (sha256Base64Url(raw) !== envelope.bodyDigest) {
         throw new FleetServiceError(400, "digest_mismatch", "Relay body digest mismatch.");
       }
-      return raw.toString("utf8");
+      return raw;
     } finally {
-      this.inboundBytes -= reserve;
+      clearTimeout(timer);
+      release();
     }
+  }
+
+  /** Keeps one server, or a few, from using up the memory and room of all others. */
+  private admitUpload(serverId: string, upload: Upload): () => void {
+    const uploads = this.uploads.get(serverId) ?? new Set<Upload>();
+    const sameKind = [...uploads].filter((u) => u.isLarge === upload.isLarge).length;
+    if (sameKind >= (upload.isLarge ? RELAY_MAX_LARGE_UPLOADS : MAX_SMALL_UPLOADS)) {
+      throw new FleetServiceError(429, "too_many_uploads", "Too many messages at once.", 1);
+    }
+    if (upload.isLarge) {
+      // A second upload may only use the first half, so the rest is left for other servers.
+      const room = sameKind === 0 ? MAX_INBOUND_BYTES : MAX_INBOUND_BYTES / 2;
+      if (this.inboundBytes + upload.bytes > room) {
+        throw new FleetServiceError(503, "hub_busy", "Main server is busy.", 1);
+      }
+      this.inboundBytes += upload.bytes;
+    }
+    uploads.add(upload);
+    this.uploads.set(serverId, uploads);
+    return () => {
+      uploads.delete(upload);
+      if (uploads.size === 0) this.uploads.delete(serverId);
+      if (upload.isLarge) this.inboundBytes -= upload.bytes;
+    };
   }
 
   private parse<T>(
     schema: { safeParse: (value: unknown) => { success: boolean; data?: T } },
-    body: string,
+    body: Buffer,
   ): T {
     let value: unknown;
     try {
-      value = JSON.parse(body);
+      value = JSON.parse(body.toString("utf8"));
     } catch {
       value = undefined;
     }
@@ -355,7 +409,7 @@ export class RelayHub {
   private open(
     hub: FleetSigningIdentity,
     envelope: RelayMemberEnvelope,
-    body: string,
+    body: Buffer,
   ): { header: string; body: string } {
     if (envelope.sessionId !== RELAY_NO_SESSION) {
       throw new FleetServiceError(400, "invalid_envelope", "Invalid relay message.");
@@ -438,8 +492,11 @@ export class RelayHub {
     if (batch.length > 0) session.parked(`{"requests":[${batch.join(",")}]}`);
   }
 
-  private respond(session: Session, body: string): void {
-    const response = this.parse(RelayResponseSchema, body);
+  private respond(session: Session, body: Buffer): void {
+    const response = decodeRelayResponse(body);
+    if (!response) {
+      throw new FleetServiceError(400, "invalid_body", "Invalid relay message body.");
+    }
     const pending = session.pending.get(response.id);
     // A late or repeated answer is acknowledged and ignored so the member stops retrying.
     if (pending && !pending.call) {
@@ -447,7 +504,7 @@ export class RelayHub {
     }
   }
 
-  private receiveEvent(session: Session, body: string): void {
+  private receiveEvent(session: Session, body: Buffer): void {
     if (!this.limiter.check(`event:${session.serverId}`, 120, 60_000, this.fleet.nowMs())) {
       throw new FleetServiceError(429, "rate_limited", "Too many relay events.", 30);
     }

@@ -76,20 +76,20 @@ export function AccountPane({ setError, setNotice }: PaneProps) {
     <div className="space-y-6">
       <form
         onSubmit={(e) => void handleChangePassword(e)}
-        className="surface-panel rounded-xl p-6 space-y-4"
+        className="surface-panel p-5 sm:p-6 space-y-4"
       >
         <div>
-          <h2 className="text-sm font-medium text-fg">
+          <h2 className="section-title">
             Change login password
           </h2>
-          <p className="text-xs text-muted mt-1">
+          <p className="text-[13px] text-muted mt-1">
             Updating your password keeps this browser signed in and automatically signs out all older sessions.
           </p>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div>
-            <label className="block text-xs font-medium text-muted mb-1.5">
+            <label className="field-label">
               Current password
             </label>
             <input
@@ -101,7 +101,7 @@ export function AccountPane({ setError, setNotice }: PaneProps) {
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-muted mb-1.5">
+            <label className="field-label">
               New password (min 8 chars)
             </label>
             <input
@@ -114,7 +114,7 @@ export function AccountPane({ setError, setNotice }: PaneProps) {
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-muted mb-1.5">
+            <label className="field-label">
               Confirm new password
             </label>
             <input
@@ -153,12 +153,12 @@ export function AccountPane({ setError, setNotice }: PaneProps) {
         }}
       />
 
-      <section className="surface-panel rounded-xl p-6 flex flex-wrap items-center justify-between gap-4">
+      <section className="surface-panel p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-sm font-medium text-fg">
+          <h2 className="section-title">
             Active dashboard sessions
           </h2>
-          <p className="text-xs text-muted mt-1">
+          <p className="text-[13px] text-muted mt-1">
             Immediately sign out every browser and device using this dashboard (including this window).
           </p>
         </div>
@@ -172,14 +172,14 @@ export function AccountPane({ setError, setNotice }: PaneProps) {
         </button>
       </section>
 
-      <section className="surface-panel rounded-xl p-6 space-y-3">
-        <h2 className="text-sm font-medium text-fg">
+      <section className="surface-panel p-5 sm:p-6 space-y-3">
+        <h2 className="section-title">
           Forgot your password?
         </h2>
-        <p className="text-xs text-muted">
+        <p className="text-[13px] text-muted">
           If you ever get locked out, connect to your VPS over SSH and run this recovery command as root/sudo:
         </p>
-        <div className="flex items-center justify-between gap-3 rounded-lg border border-line bg-canvas px-3.5 py-2.5 text-xs">
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-line bg-canvas px-3.5 py-2.5 text-[13px]">
           <code className="font-mono text-fg break-all">
             {RESET_PASSWORD_CMD}
           </code>

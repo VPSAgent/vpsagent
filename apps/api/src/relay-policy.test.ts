@@ -11,6 +11,7 @@ describe("relay policy", () => {
     ["PUT", "/api/apps/blog/env"],
     ["POST", "/api/apps/blog/recovery-points/rp_1/restore"],
     ["GET", "/api/deployments?slug=blog%20x"],
+    ["GET", "/api/approvals/apr_1"],
     ["POST", "/api/approvals/apr_1/approve"],
     ["GET", "/api/git/repos"],
     ["PUT", "/api/system/backups/settings"],

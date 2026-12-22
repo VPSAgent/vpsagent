@@ -11,6 +11,9 @@ import {
 } from "./fleet.test-support.js";
 import { MCP_TOOLS } from "./mcp-tools.js";
 
+// Several full servers per test, each with its own database and password hash.
+vi.setConfig({ testTimeout: 30_000 });
+
 const cleanups: Array<() => void> = [];
 afterEach(() => {
   for (const close of cleanups.splice(0).reverse()) close();

@@ -18,7 +18,7 @@ const ALLOWED = [
   rule("POST", "capacity/admission(/reconcile)?"),
   rule("GET POST PUT PATCH DELETE", `apps(/${ID})*`),
   rule("GET", `deployments(/${ID})?`),
-  rule("GET", "approvals"),
+  rule("GET", `approvals(/${ID})?`),
   rule("POST", `approvals/${ID}/(approve|reject)`),
   rule("GET POST DELETE", `git(/${ID})+`),
   rule("GET PUT", "notifications"),

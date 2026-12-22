@@ -43,18 +43,22 @@ async function performFetch<T>(
       typeof (data as { error: unknown }).error === "string"
         ? (data as { error: string }).error
         : `Request failed (${res.status}).`;
-    throw new ApiHttpError(msg, res.status);
+    const code = (data as { code?: unknown } | null)?.code;
+    throw new ApiHttpError(msg, res.status, typeof code === "string" ? code : null);
   }
   return data as T;
 }
 
 export class ApiHttpError extends Error {
   readonly status: number;
+  /** Tells apart failures that need different help, for example "server_offline". */
+  readonly code: string | null;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, code: string | null = null) {
     super(message);
     this.name = "ApiHttpError";
     this.status = status;
+    this.code = code;
   }
 }
 

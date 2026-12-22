@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { buttonPrimary, buttonSecondary } from "../../components/PageHeader";
 import type { AppRecord } from "../../api";
 import { errorMessage } from "../../errors";
 import { useApi } from "../../server/ServerScope";
@@ -33,7 +34,7 @@ export function DomainSection({ app, onRefresh, setError, setNotice }: SectionPr
       <div className="flex-1 min-w-[220px]">
         <label
           htmlFor="app-domain"
-          className="block text-xs font-medium text-muted mb-1.5"
+          className="field-label"
         >
           Public web address (automatic HTTPS)
         </label>
@@ -50,7 +51,7 @@ export function DomainSection({ app, onRefresh, setError, setNotice }: SectionPr
         type="button"
         disabled={busy}
         onClick={() => void save(false)}
-        className="btn-press rounded-lg bg-primary px-4 py-2 text-xs font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
+        className={buttonPrimary}
       >
         Connect domain
       </button>
@@ -59,7 +60,7 @@ export function DomainSection({ app, onRefresh, setError, setNotice }: SectionPr
           type="button"
         disabled={busy}
           onClick={() => void save(true)}
-          className="btn-press rounded-lg border border-line-strong bg-surface px-3.5 py-2 text-xs font-medium text-muted hover:text-fg disabled:opacity-50 cursor-pointer"
+          className={buttonSecondary}
         >
           Disconnect
         </button>

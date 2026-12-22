@@ -1,5 +1,5 @@
 import { useMemo, useSyncExternalStore } from "react";
-import { DEFAULT_ROUTE, formatRoute, parseRoute, type Route } from "./routes";
+import { formatRoute, parseRoute, type Route } from "./routes";
 
 function subscribe(onChange: () => void): () => void {
   window.addEventListener("hashchange", onChange);
@@ -8,10 +8,10 @@ function subscribe(onChange: () => void): () => void {
 
 const readHash = () => window.location.hash;
 
-/** The page currently in the address bar. Re-renders on link clicks and back/forward. */
-export function useRoute(): Route {
+/** The page in the address bar, or null when it names none. Follows back and forward. */
+export function useRoute(): Route | null {
   const hash = useSyncExternalStore(subscribe, readHash);
-  return useMemo(() => parseRoute(hash) ?? DEFAULT_ROUTE, [hash]);
+  return useMemo(() => parseRoute(hash), [hash]);
 }
 
 export function navigate(route: Route, options?: { replace?: boolean }): void {

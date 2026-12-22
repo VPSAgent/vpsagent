@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { buttonPrimary } from "../components/PageHeader";
 import { useSession } from "../data/SessionProvider";
 import { errorMessage } from "../errors";
 import { useMainApi } from "../server/ServersProvider";
@@ -40,9 +41,9 @@ export function NetworkPane({
 
   return (
     <>
-      <section className="surface-panel rounded-xl p-6 space-y-6">
+      <section className="surface-panel p-5 sm:p-6 space-y-6">
         <div className="flex items-center gap-2">
-          <h2 className="text-sm font-medium text-fg">
+          <h2 className="section-title">
             Domains &amp; automatic HTTPS
           </h2>
         </div>
@@ -52,7 +53,7 @@ export function NetworkPane({
           className="grid grid-cols-1 md:grid-cols-3 gap-3.5 items-end"
         >
           <div>
-            <label className="block text-xs font-medium text-muted mb-1.5">
+            <label className="field-label">
               Dashboard domain name
             </label>
             <input
@@ -64,7 +65,7 @@ export function NetworkPane({
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-muted mb-1.5">
+            <label className="field-label">
               Certificate notice email (optional)
             </label>
             <input
@@ -78,7 +79,7 @@ export function NetworkPane({
           <button
             type="submit"
             disabled={busy}
-            className="btn-press rounded-lg bg-primary px-4 py-2 text-[13px] font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
+            className={`${buttonPrimary} min-h-[42px]`}
           >
             Save dashboard domain
           </button>

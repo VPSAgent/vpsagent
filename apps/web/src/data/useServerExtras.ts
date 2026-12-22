@@ -60,12 +60,14 @@ export function useActivity({ ready, visible }: { ready: boolean; visible: boole
 export function useGitCredentials({ needed }: { needed: boolean }) {
   const { api, reachable } = useServerScope();
   const [credentials, setCredentials] = useState<GitCredentialRecord[]>([]);
+  const [loaded, setLoaded] = useState(false);
   const loadedRef = useRef(false);
 
   const refresh = useCallback(async () => {
     loadedRef.current = true;
     try {
       setCredentials((await api.listGitCredentials()).credentials);
+      setLoaded(true);
     } catch (err) {
       loadedRef.current = false;
       throw err;
@@ -76,7 +78,7 @@ export function useGitCredentials({ needed }: { needed: boolean }) {
     if (needed && reachable && !loadedRef.current) refresh().catch(() => {});
   }, [needed, reachable, refresh]);
 
-  return { credentials, refresh };
+  return { credentials, loaded, refresh };
 }
 
 /** Whether a new VPSAgent version is ready for the current server. */

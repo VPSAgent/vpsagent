@@ -9,7 +9,10 @@ const shortDateWithYearFormatter = new Intl.DateTimeFormat(undefined, {
   day: "numeric",
   year: "numeric",
 });
-const fullDateTimeFormatter = new Intl.DateTimeFormat();
+const fullDateTimeFormatter = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
 
 /** "just now", "4 min ago", "3 h ago", "yesterday", "5 days ago", then a short date. */
 export function formatRelativeTime(iso: string, now: number = Date.now()): string {
@@ -41,8 +44,10 @@ export function formatTimeLeft(iso: string, now: number = Date.now()): string {
   return `expires in ${Math.round(minutes / 60)} h`;
 }
 
+/** Date and time, without seconds. */
 export function formatFullTime(iso: string): string {
-  return fullDateTimeFormatter.format(new Date(iso));
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? iso : fullDateTimeFormatter.format(date);
 }
 
 /** "512 MB" or "1.5 GB". */

@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { AppRecord } from "../../api";
 import { useConfirm } from "../../components/ConfirmDialog";
 import { Check, Copy } from "../../components/Icons";
-import { buttonSecondary } from "../../components/PageHeader";
+import { buttonGhost, buttonSecondary } from "../../components/PageHeader";
 import { useCopy } from "../../components/useCopy";
 import { errorMessage } from "../../errors";
 import { formatFullTime } from "../../format";
@@ -79,15 +79,15 @@ export function AutoDeploySection({
   };
 
   return (
-    <section className="surface-panel rounded-xl p-5 space-y-4">
+    <section className="surface-panel p-5 sm:p-6 space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <div className="flex items-center gap-2">
-            <h2 className="text-sm font-medium text-fg">
+            <h2 className="section-title">
               Auto-deploy on GitHub push
             </h2>
             <span
-              className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${
+              className={`inline-flex items-center rounded-full px-2 py-0.5 text-[12px] font-medium ${
                 app.webhookEnabled
                   ? "bg-ok-soft text-ok"
                   : "bg-fill text-muted"
@@ -96,7 +96,7 @@ export function AutoDeploySection({
               {app.webhookEnabled ? "Enabled" : "Off"}
             </span>
           </div>
-          <p className="text-xs text-muted mt-0.5">
+          <p className="text-[13px] text-muted mt-0.5">
             Automatically rebuild and restart this app whenever you push to{" "}
             <code className="font-mono text-fg-2">
               {app.gitBranch || "the default branch"}
@@ -125,7 +125,7 @@ export function AutoDeploySection({
               onClick={() =>
                 void handleDisableWebhook()
               }
-              className="btn-press rounded-md px-3 py-2 text-xs text-muted hover:text-bad hover:bg-bad-soft cursor-pointer"
+              className={`${buttonGhost} hover:text-bad`}
             >
               Disable
             </button>
@@ -134,7 +134,7 @@ export function AutoDeploySection({
       </div>
 
       {secret && (
-        <div className="surface-well rounded-lg p-4 space-y-3 text-xs">
+        <div className="surface-well rounded-lg p-4 space-y-3 text-[13px]">
           {!secret.publicDomainReady && (
             <p className="text-warn">
               Note: GitHub needs a public HTTPS domain on your VPSAgent dashboard (not Tailscale-only) to send webhooks.
@@ -149,7 +149,7 @@ export function AutoDeploySection({
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2 rounded-md border border-line bg-canvas px-3 py-2">
               <div className="min-w-0">
-                <span className="text-[11px] text-subtle block">
+                <span className="text-[12px] text-subtle block">
                   Payload URL
                 </span>
                 <code className="font-mono text-fg break-all">
@@ -173,7 +173,7 @@ export function AutoDeploySection({
             </div>
             <div className="flex items-center justify-between gap-2 rounded-md border border-line bg-canvas px-3 py-2">
               <div className="min-w-0">
-                <span className="text-[11px] text-subtle block">
+                <span className="text-[12px] text-subtle block">
                   Webhook Secret (shown once)
                 </span>
                 <code className="font-mono text-fg break-all">

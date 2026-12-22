@@ -17,8 +17,10 @@ import {
   type MainApi,
   type OverviewResponse,
 } from "../api";
-import { errorMessage } from "../errors";
-import { keepUnchanged, toDashboardServers, type DashboardServer } from "./server-list";
+import { Poller, reuseUnchanged } from "../data/poller";
+import { usePoller } from "../data/usePoller";
+import { serverErrorMessage } from "../errors";
+import { toDashboardServers, type DashboardServer } from "./server-list";
 
 const mainApi: MainApi = createMainApi();
 
@@ -43,10 +45,13 @@ interface ServersContextValue {
   /** True when there is more than one server. With one, nothing about servers is shown. */
   several: boolean;
   loading: boolean;
+  /** Nothing is known yet: which dashboard to show depends on the first answer. */
+  firstVisit: boolean;
   error: string | null;
   /** The full answer, for the Servers page. */
   overview: FleetServersOverviewResponse | null;
   refresh: () => Promise<void>;
+  refreshIfOlderThan: (ageMs: number) => Promise<void>;
   getLastKnown: (serverId: string) => LastKnownData;
   remember: (serverId: string, data: LastKnownData) => void;
 }
@@ -56,55 +61,61 @@ const ServersContext = createContext<ServersContextValue | null>(null);
 const POLL_MS = 30_000;
 /** Look more often while a server is away, so its page recovers quickly. */
 const POLL_WHILE_OFFLINE_MS = 10_000;
+const NO_SERVERS: FleetServersOverviewResponse["servers"] = [];
+
+const SEVERAL_KEY = "vpsagent.several-servers";
+/** Null on the first visit with this browser. */
+const readSeveral = (): boolean | null => {
+  try {
+    const saved = window.localStorage.getItem(SEVERAL_KEY);
+    return saved === null ? null : saved === "1";
+  } catch {
+    return null;
+  }
+};
+
+/** With one server there is nothing to keep an eye on here. */
+function pollInterval(data: FleetServersOverviewResponse | null): number | null {
+  if (!data || data.servers.length < 2) return null;
+  return toDashboardServers(data.servers).some((s) => s.connection === "offline")
+    ? POLL_WHILE_OFFLINE_MS
+    : POLL_MS;
+}
 
 export function ServersProvider({ children }: { children: ReactNode }) {
-  const [overview, setOverview] = useState<FleetServersOverviewResponse | null>(null);
-  const [servers, setServers] = useState<DashboardServer[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const seqRef = useRef(0);
+  const [poller] = useState(
+    () =>
+      new Poller<FleetServersOverviewResponse>({
+        load: () => mainApi.getFleetServers({ fresh: true }),
+        intervalMs: pollInterval,
+        describeError: (err) => serverErrorMessage(err, "Could not load your servers."),
+      }),
+  );
+  const { data: overview, error } = usePoller(poller, true);
+  const { refresh, refreshIfOlderThan } = poller;
   const lastKnownRef = useRef(new Map<string, LastKnownData>());
+  const serversRef = useRef<DashboardServer[]>([]);
 
-  const refresh = useCallback(async () => {
-    const seq = ++seqRef.current;
+  const entries = overview?.servers ?? NO_SERVERS;
+  const servers = useMemo(() => {
+    serversRef.current = reuseUnchanged(serversRef.current, toDashboardServers(entries));
+    return serversRef.current;
+  }, [entries]);
+
+  // Until the list is here, expect what it was last time, so the right page opens at once.
+  const [expectSeveral] = useState(readSeveral);
+  const loaded = overview !== null;
+  const several = loaded ? servers.length > 1 : expectSeveral === true;
+  useEffect(() => {
+    if (!loaded) return;
     try {
-      const res = await mainApi.getFleetServers({ fresh: true });
-      if (seqRef.current !== seq) return;
-      setOverview(res);
-      setServers((prev) => keepUnchanged(prev, toDashboardServers(res.servers ?? [])));
-      setError(null);
-    } catch (err) {
-      if (seqRef.current !== seq) return;
-      setError(errorMessage(err, "Could not load your servers."));
-    } finally {
-      if (seqRef.current === seq) setLoading(false);
+      window.localStorage.setItem(SEVERAL_KEY, several ? "1" : "0");
+    } catch {
+      // Private browsing: every visit waits for the list first.
     }
-  }, []);
-
-  useEffect(() => {
-    void refresh();
-  }, [refresh]);
-
-  const several = servers.length > 1;
-  const anyOffline = servers.some((s) => s.connection === "offline");
-
-  useEffect(() => {
-    if (!several) return;
-    const timer = window.setInterval(
-      () => {
-        if (!document.hidden) void refresh();
-      },
-      anyOffline ? POLL_WHILE_OFFLINE_MS : POLL_MS,
-    );
-    const onVisibilityChange = () => {
-      if (!document.hidden) void refresh();
-    };
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-    };
-  }, [several, anyOffline, refresh]);
+  }, [loaded, several]);
+  const loading = !loaded && error === null;
+  const firstVisit = loading && expectSeveral === null;
 
   const getLastKnown = useCallback(
     (serverId: string) => lastKnownRef.current.get(serverId) ?? {},
@@ -120,13 +131,26 @@ export function ServersProvider({ children }: { children: ReactNode }) {
       servers,
       several,
       loading,
+      firstVisit,
       error,
       overview,
       refresh,
+      refreshIfOlderThan,
       getLastKnown,
       remember,
     }),
-    [servers, several, loading, error, overview, refresh, getLastKnown, remember],
+    [
+      servers,
+      several,
+      loading,
+      firstVisit,
+      error,
+      overview,
+      refresh,
+      refreshIfOlderThan,
+      getLastKnown,
+      remember,
+    ],
   );
   return <ServersContext.Provider value={value}>{children}</ServersContext.Provider>;
 }

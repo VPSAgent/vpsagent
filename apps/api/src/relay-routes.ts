@@ -27,6 +27,8 @@ const READ_TIMEOUT_MS = 30_000;
 const CHANGE_TIMEOUT_MS = 10 * 60_000;
 /** GitHub gives up on a delivery after 10 seconds. */
 const WEBHOOK_TIMEOUT_MS = 9_000;
+/** An error message is short; anything longer is not worth parsing. */
+const MAX_CREDENTIAL_ANSWER_CHARS = 16 * 1024;
 /** The other server asks GitHub about the token before it saves it. */
 const CREDENTIAL_TIMEOUT_MS = 60_000;
 const MAX_PATH_CHARS = 4_096;
@@ -53,7 +55,7 @@ export function registerRelayRoutes(app: Hono, deps: RelayRouteDeps): void {
         const { header, body } = await hub.handle(op, {
           header: c.req.header(RELAY_HEADER),
           contentLength: c.req.header("content-length"),
-          readBody: (maxBytes) => readBoundedBody(c.req.raw, maxBytes),
+          readBody: (maxBytes, signal) => readBoundedBody(c.req.raw, maxBytes, signal),
           sourceKey: getClientKey(c),
           signal: c.req.raw.signal,
         });
@@ -167,7 +169,7 @@ export function registerRelayRoutes(app: Hono, deps: RelayRouteDeps): void {
     const { status, body: answer } = outcome.response;
     if (status !== 201) {
       // Only its error text, and never the token even if that server echoes it.
-      const error = CredentialErrorSchema.safeParse(parseJson(answer)).data?.error;
+      const error = CredentialErrorSchema.safeParse(parseCredentialAnswer(answer)).data?.error;
       return c.json(
         { error: scrubTokenFromText(error ?? "The other server could not save this access.", token) },
         status >= 400 ? (status as ContentfulStatusCode) : 502,
@@ -252,7 +254,8 @@ export function registerRelayRoutes(app: Hono, deps: RelayRouteDeps): void {
 
 const CredentialErrorSchema = z.object({ error: z.string().max(1_000) });
 
-function parseJson(text: string): unknown {
+function parseCredentialAnswer(text: string): unknown {
+  if (text.length > MAX_CREDENTIAL_ANSWER_CHARS) return null;
   try {
     return JSON.parse(text);
   } catch {

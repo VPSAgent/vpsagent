@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { AppRecord, CompanionService, GitCredentialRecord } from "../../api";
 import { Loader2 } from "../../components/Icons";
-import { buttonPrimary } from "../../components/PageHeader";
+import { buttonPrimary, buttonSecondary } from "../../components/PageHeader";
 import { errorMessage } from "../../errors";
 import { useApi } from "../../server/ServerScope";
 import type { SectionProps } from "../types";
@@ -116,7 +116,7 @@ export function SettingsSection({
   return (
     <>
       {needsRebuildBanner && (
-        <div className="rounded-lg border border-warn-line bg-warn-soft px-4 py-3 text-xs text-warn flex flex-wrap items-center justify-between gap-3">
+        <div className="rounded-lg border border-warn-line bg-warn-soft px-4 py-3 text-[13px] text-warn flex flex-wrap items-center justify-between gap-3">
           <span>
             Settings saved. Your Git branch, Dockerfile, or token changed — rebuild to apply it to the running app.
           </span>
@@ -127,7 +127,7 @@ export function SettingsSection({
               setNeedsRebuildBanner(false);
               void onRebuild();
             }}
-            className="btn-press rounded-md bg-warn px-3 py-1.5 text-xs font-medium text-on-warn hover:opacity-90 cursor-pointer"
+            className={buttonSecondary}
           >
             Rebuild now
           </button>
@@ -136,20 +136,20 @@ export function SettingsSection({
 
       <form
         onSubmit={(e) => void save(e)}
-        className="surface-panel rounded-xl p-5 space-y-4"
+        className="surface-panel p-5 sm:p-6 space-y-4"
       >
         <div>
-          <h2 className="text-sm font-medium text-fg">
+          <h2 className="section-title">
             App settings
           </h2>
-          <p className="text-xs text-muted mt-0.5">
+          <p className="text-[13px] text-muted mt-0.5">
             Resize CPU/RAM, update the port or health check, or attach Postgres/Redis without losing existing data or passwords.
           </p>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
-            <label className="block text-xs font-medium text-muted mb-1.5">
+            <label className="field-label">
               Display name
             </label>
             <input
@@ -161,7 +161,7 @@ export function SettingsSection({
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-muted mb-1.5">
+            <label className="field-label">
               Internal port
             </label>
             <input
@@ -175,7 +175,7 @@ export function SettingsSection({
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-muted mb-1.5">
+            <label className="field-label">
               CPU limit (cores)
             </label>
             <input
@@ -188,7 +188,7 @@ export function SettingsSection({
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-muted mb-1.5">
+            <label className="field-label">
               Memory limit (MB)
             </label>
             <input
@@ -206,7 +206,7 @@ export function SettingsSection({
         {app.sourceType === "git" ? (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="block text-xs font-medium text-muted mb-1.5">
+              <label className="field-label">
                 Git branch
               </label>
               <input
@@ -218,7 +218,7 @@ export function SettingsSection({
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-muted mb-1.5">
+              <label className="field-label">
                 Dockerfile path
               </label>
               <input
@@ -231,7 +231,7 @@ export function SettingsSection({
             </div>
             {gitCredentials.length > 0 && (
               <div className="sm:col-span-2">
-                <label className="block text-xs font-medium text-muted mb-1.5">
+                <label className="field-label">
                   GitHub access token
                 </label>
                 <select
@@ -258,7 +258,7 @@ export function SettingsSection({
           </div>
         ) : (
           <div>
-            <label className="block text-xs font-medium text-muted mb-1.5">
+            <label className="field-label">
               Docker image
             </label>
             <input
@@ -277,12 +277,12 @@ export function SettingsSection({
               type="checkbox"
               checked={form.probeHttp}
               onChange={(e) => change({ probeHttp: e.target.checked })}
-              className="rounded border-line-strong bg-canvas accent-fg"
+              className="tick"
             />
             Enable HTTP health check
           </label>
           <div>
-            <label className="block text-xs font-medium text-muted mb-1.5">
+            <label className="field-label">
               Health check path
             </label>
             <input
@@ -302,7 +302,7 @@ export function SettingsSection({
               type="checkbox"
               checked={form.postgres}
               onChange={(e) => change({ postgres: e.target.checked })}
-              className="rounded border-line-strong bg-canvas accent-fg"
+              className="tick"
             />
             Private Postgres database
           </label>
@@ -311,7 +311,7 @@ export function SettingsSection({
               type="checkbox"
               checked={form.redis}
               onChange={(e) => change({ redis: e.target.checked })}
-              className="rounded border-line-strong bg-canvas accent-fg"
+              className="tick"
             />
             Private Redis cache
           </label>

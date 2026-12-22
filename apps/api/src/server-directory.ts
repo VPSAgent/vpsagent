@@ -1,4 +1,3 @@
-import { z } from "zod";
 import {
   type AggregatedServerState,
   MAIN_SERVER_ID,
@@ -7,36 +6,16 @@ import {
 } from "@vpsagent/shared";
 import { MAIN_SERVER_NAME } from "./pass-coverage.js";
 import type { RelayHub } from "./relay-hub.js";
+import { type ListKind, type ServerList, readServerList } from "./server-rows.js";
 
 const FRESH_MS = 5_000;
 const SERVER_TIMEOUT_MS = 4_000;
 /** Last known answers are kept in memory only, up to this much JSON in total. */
 const MAX_CACHED_BYTES = 8 * 1024 * 1024;
 
-const Row = z.record(z.string(), z.unknown());
-const LISTS = {
-  apps: {
-    path: "/api/apps",
-    schema: z
-      .object({ apps: z.array(Row).max(1_000) })
-      .transform((v) => ({ rows: v.apps, pendingApprovals: 0 })),
-  },
-  approvals: {
-    path: "/api/approvals",
-    schema: z
-      .object({
-        approvals: z.array(Row).max(1_000),
-        pendingApprovals: z.number().int().min(0).max(100_000),
-      })
-      .transform((v) => ({ rows: v.approvals, pendingApprovals: v.pendingApprovals })),
-  },
-} as const;
+const PATHS: Record<ListKind, string> = { apps: "/api/apps", approvals: "/api/approvals" };
 
-type ListKind = keyof typeof LISTS;
-interface ListData {
-  rows: Array<Record<string, unknown>>;
-  pendingApprovals: number;
-}
+type ListData = Omit<ServerList, "bytes">;
 
 interface CacheEntry {
   data: ListData | null;
@@ -90,7 +69,7 @@ export class ServerDirectory {
   }
 
   invalidate(serverId: string): void {
-    for (const kind of Object.keys(LISTS)) {
+    for (const kind of Object.keys(PATHS)) {
       const entry = this.cache.get(`${kind}:${serverId}`);
       if (!entry) continue;
       entry.checkedAtMs = 0;
@@ -178,10 +157,10 @@ export class ServerDirectory {
       entry.shownAttempt = number;
       entry.lastAttemptOk = result !== null;
       if (result) {
-        entry.data = result.data;
+        entry.data = result;
         entry.bytes = result.bytes;
         entry.asOf = new Date().toISOString();
-        this.trim(entry);
+        this.trim();
       }
       if (entry.inFlight === attempt) {
         entry.inFlight = null;
@@ -191,36 +170,29 @@ export class ServerDirectory {
     return attempt;
   }
 
-  private async fetchList(
-    kind: ListKind,
-    serverId: string,
-  ): Promise<{ data: ListData; bytes: number } | null> {
+  private async fetchList(kind: ListKind, serverId: string): Promise<ServerList | null> {
     const outcome = await this.hub.send(
       serverId,
       {
         kind: "http",
         method: "GET",
-        path: LISTS[kind].path,
+        path: PATHS[kind],
         body: null,
         ownerConfirmed: false,
       },
       SERVER_TIMEOUT_MS,
     );
     if (outcome.kind !== "answered" || outcome.response.status !== 200) return null;
-    try {
-      const data = LISTS[kind].schema.parse(JSON.parse(outcome.response.body));
-      return { data, bytes: outcome.response.body.length };
-    } catch {
-      return null;
-    }
+    return readServerList(kind, outcome.response.body);
   }
 
-  private trim(keep: CacheEntry): void {
-    const byAge = [...this.cache.values()]
-      .filter((e) => e.data && e !== keep)
-      .sort((a, b) => (a.asOf! < b.asOf! ? -1 : 1));
-    let total = keep.bytes + byAge.reduce((sum, e) => sum + e.bytes, 0);
-    for (const entry of byAge) {
+  /** Drops the largest lists first, so one server cannot push out all others. */
+  private trim(): void {
+    const bySize = [...this.cache.values()]
+      .filter((e) => e.data)
+      .sort((a, b) => b.bytes - a.bytes);
+    let total = bySize.reduce((sum, e) => sum + e.bytes, 0);
+    for (const entry of bySize) {
       if (total <= MAX_CACHED_BYTES) return;
       total -= entry.bytes;
       Object.assign(entry, { data: null, bytes: 0, asOf: null, checkedAtMs: 0 });

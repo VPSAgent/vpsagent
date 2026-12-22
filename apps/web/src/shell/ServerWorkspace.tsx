@@ -1,5 +1,7 @@
 import { Suspense, useCallback, useEffect, useState } from "react";
 import { ConfirmProvider } from "../components/ConfirmDialog";
+import { Notice } from "../components/Notice";
+import { buttonSecondary } from "../components/PageHeader";
 import { useSession } from "../data/SessionProvider";
 import { useApprovals } from "../data/useApprovals";
 import { useOverview } from "../data/useOverview";
@@ -20,12 +22,12 @@ import {
   AppsTab,
   MonitorTab,
   OverviewTab,
-  PAGES,
   SettingsTab,
+  pageTitle,
 } from "./pages";
 import { OfflineBanner } from "./ServerStatus";
 import type { ServerSummary } from "./Sidebar";
-import { NewAppButton, RefreshButton, TopBar } from "./TopBar";
+import { NewAppLink, RefreshButton, TopBar, type MenuButtonProps } from "./TopBar";
 
 interface ServerWorkspaceProps {
   server: DashboardServer;
@@ -33,13 +35,12 @@ interface ServerWorkspaceProps {
   /** False while a page about all servers is open. The data is kept meanwhile. */
   visible: boolean;
   onSummary: (summary: ServerSummary) => void;
-  menuOpen: boolean;
-  onOpenMenu: () => void;
+  menu: MenuButtonProps;
   /** The tablet page tabs, shown between the title and the page. */
   quickNav: React.ReactNode;
 }
 
-/** All pages of one server and the data they share. Use with `key={server.id}`. */
+/** All pages of one server and the data they share. Use below a `key={server.id}`. */
 export function ServerWorkspace(props: ServerWorkspaceProps) {
   const { several } = useServers();
   return (
@@ -55,11 +56,10 @@ function WorkspacePages({
   route,
   visible,
   onSummary,
-  menuOpen,
-  onOpenMenu,
+  menu,
   quickNav,
 }: ServerWorkspaceProps) {
-  const { server, nav, reachable } = useServerScope();
+  const { server, reachable } = useServerScope();
   const { several } = useServers();
   const { session, refreshSession, keys } = useSession();
   const page = visible ? route.page : null;
@@ -101,9 +101,10 @@ function WorkspacePages({
   useEffect(() => {
     onSummary({
       serverId: server.id,
-      hostname: hostname ?? null,
-      pendingApprovals,
-      updateLabel,
+      // The menu is shared by all servers, so only plain values may get there.
+      hostname: typeof hostname === "string" ? hostname : null,
+      pendingApprovals: typeof pendingApprovals === "number" ? pendingApprovals : 0,
+      updateLabel: typeof updateLabel === "string" ? updateLabel : null,
     });
   }, [onSummary, server.id, hostname, pendingApprovals, updateLabel]);
 
@@ -183,9 +184,8 @@ function WorkspacePages({
             apps={main.apps}
             appsLoaded={main.appsLoaded}
             loading={main.loading}
-            hostname={hostname}
             appsBaseDomain={setup?.appsBaseDomain ?? null}
-            gitCredentials={git.credentials}
+            git={git}
             onRefresh={refreshOverview}
             onInspectSync={main.syncInspect}
             onAppUpdated={main.updateApp}
@@ -223,10 +223,9 @@ function WorkspacePages({
   return (
     <>
       <TopBar
-        title={PAGES[page].label}
+        title={pageTitle(route)}
         server={several ? server : null}
-        menuOpen={menuOpen}
-        onOpenMenu={onOpenMenu}
+        menu={menu}
       >
         {page !== "monitor" && (
           <RefreshButton
@@ -235,31 +234,28 @@ function WorkspacePages({
             onClick={refreshPage}
           />
         )}
-        {(page === "overview" || page === "apps") && (
-          <NewAppButton disabled={!reachable} onClick={nav.newApp} />
+        {(page === "overview" || page === "apps") && !route.newApp && (
+          <NewAppLink scope={server.id} disabled={!reachable} />
         )}
       </TopBar>
       {quickNav}
-      <main className="min-w-0">
+      <main id="main-content" tabIndex={-1} className="min-w-0 outline-none">
         {!reachable && (
           <OfflineBanner server={server} hasData={hasSavedData} />
         )}
         {reachable && pageError && (
-          <div
-            role="alert"
-            className="mt-5 rounded-[10px] border border-warn-line bg-warn-soft px-4 py-3 text-xs text-warn flex flex-wrap items-center justify-between gap-3"
-          >
-            <span className="min-w-0 break-words">
-              <strong className="font-semibold">Could not refresh server data:</strong>{" "}
-              {pageError}
-            </span>
-            <button
-              type="button"
-              onClick={refreshPage}
-              className="btn-press inline-flex items-center gap-1.5 rounded-[7px] bg-warn px-3 py-1.5 text-xs font-semibold text-on-warn hover:opacity-90 cursor-pointer"
-            >
-              Retry
-            </button>
+          <div className="mt-5">
+            <Notice tone="warn">
+              <span className="flex flex-wrap items-center justify-between gap-3">
+                <span className="min-w-0 break-words">
+                  <strong className="font-semibold">Could not refresh this page.</strong>{" "}
+                  {pageError}
+                </span>
+                <button type="button" onClick={refreshPage} className={buttonSecondary}>
+                  Try again
+                </button>
+              </span>
+            </Notice>
           </div>
         )}
         <div className={page === "overview" ? "" : "pt-6"}>

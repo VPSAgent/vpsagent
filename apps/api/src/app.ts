@@ -9,10 +9,8 @@ import { bodyLimit } from "hono/body-limit";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { z } from "zod";
 import {
-  type ApprovalExecutionReview,
   ApprovalExpiredError,
   ApprovalPayloadMismatchError,
-  type ApprovalRequest,
   ApprovalTokenRevokedError,
   CreateMcpTokenInputSchema,
   FLEET_MAX_REPORT_BYTES,
@@ -64,6 +62,11 @@ import {
   AdmissionController,
   CapacityAdmissionError,
 } from "./admission-controller.js";
+import {
+  getOwnerApproval,
+  isShortenedInLists,
+  listOwnerApprovals,
+} from "./approval-list.js";
 import { buildLocalCapacitySummary } from "./capacity-summary.js";
 import { registerFleetRoutes } from "./fleet-routes.js";
 import {
@@ -215,6 +218,8 @@ const DecisionBodySchema = z.object({
     .string()
     .regex(/^[a-f0-9]{64}$/i, "Invalid payload checksum.")
     .optional(),
+  /** The owner opened the full request, which lists shorten. */
+  reviewedInFull: z.boolean().optional(),
 });
 
 const CreateGitCredentialBodySchema = z.object({
@@ -337,112 +342,6 @@ function toStatusCode(code: number): ContentfulStatusCode {
     return code as ContentfulStatusCode;
   }
   return 500;
-}
-
-function listApprovalsWithPending(store: RegistryStore): {
-  approvals: ApprovalRequest[];
-  pendingApprovals: number;
-} {
-  const pendingList = store.listApprovals({ status: "pending", limit: 50 });
-  const recentApprovals = store.listApprovals({ limit: 100 });
-  const seenIds = new Set(recentApprovals.map((a) => a.id));
-  return {
-    approvals: [
-      ...pendingList.filter((a) => !seenIds.has(a.id)),
-      ...recentApprovals,
-    ],
-    pendingApprovals: store.countPendingApprovals(),
-  };
-}
-
-function buildOwnerApprovalExecutionReview(
-  store: RegistryStore,
-  approval: ApprovalRequest,
-): ApprovalExecutionReview | undefined {
-  if (approval.status !== "pending") {
-    return undefined;
-  }
-  let peeked: { payload: Record<string, unknown>; sha256: string } | null = null;
-  try {
-    peeked = store.peekApprovalExecutionPayload(approval.id);
-  } catch {
-    return undefined;
-  }
-  if (!peeked) {
-    return undefined;
-  }
-  const raw = peeked.payload;
-
-  if (approval.action === "run_host_command") {
-    const text = typeof raw.command === "string" ? raw.command : "";
-    return {
-      kind: "host_command",
-      label: "Exact host command that will run",
-      text,
-      cwd: typeof raw.cwd === "string" ? raw.cwd : null,
-      containsPossibleSecrets: redactSecrets(text) !== text,
-      payloadSha256: peeked.sha256,
-    };
-  }
-
-  if (approval.action === "exec_in_app") {
-    const text = typeof raw.command === "string" ? raw.command : "";
-    return {
-      kind: "app_command",
-      label: "Exact container command that will run",
-      text,
-      service: typeof raw.service === "string" ? raw.service : "app",
-      containsPossibleSecrets: redactSecrets(text) !== text,
-      payloadSha256: peeked.sha256,
-    };
-  }
-
-  if (approval.action === "write_file") {
-    const text = typeof raw.content === "string" ? raw.content : "";
-    return {
-      kind: "file_write",
-      label: raw.append
-        ? "Exact content that will be appended"
-        : "Exact file content that will be written",
-      text,
-      path: typeof raw.path === "string" ? raw.path : "",
-      append: Boolean(raw.append),
-      createDirs: Boolean(raw.createDirs),
-      bytes: Buffer.byteLength(text, "utf8"),
-      containsPossibleSecrets: redactSecrets(text) !== text,
-      payloadSha256: peeked.sha256,
-    };
-  }
-
-  if (approval.action === "deploy_app" && raw.command !== undefined) {
-    const text =
-      typeof raw.command === "string"
-        ? raw.command
-        : Array.isArray(raw.command) && raw.command.length > 0
-          ? JSON.stringify(raw.command)
-          : "";
-    if (text) {
-      return {
-        kind: "container_command",
-        label: "Exact container command that will run",
-        text,
-        containsPossibleSecrets: redactSecrets(text) !== text,
-        payloadSha256: peeked.sha256,
-      };
-    }
-  }
-
-  return undefined;
-}
-
-function attachOwnerApprovalExecutionReviews(
-  store: RegistryStore,
-  approvals: ApprovalRequest[],
-) {
-  return approvals.map((approval) => {
-    const executionReview = buildOwnerApprovalExecutionReview(store, approval);
-    return executionReview ? { ...approval, executionReview } : approval;
-  });
 }
 
 function handleError(err: unknown): {
@@ -2321,9 +2220,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         });
       }
       const apps = store.listApps();
-      const { approvals: rawApprovals, pendingApprovals } =
-        listApprovalsWithPending(store);
-      const approvals = attachOwnerApprovalExecutionReviews(store, rawApprovals);
+      const { approvals, pendingApprovals } = listOwnerApprovals(store);
       return c.json({
         ...hostStats,
         telemetryHistory,
@@ -2508,13 +2405,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     appVersion: installedVersion,
     isHostAdminEnabled: () => isHostAdminEnabled(bridge),
     listLocalApps: getCoalescedAppStatuses,
-    listLocalApprovals: () => {
-      const { approvals, pendingApprovals } = listApprovalsWithPending(store);
-      return {
-        approvals: attachOwnerApprovalExecutionReviews(store, approvals),
-        pendingApprovals,
-      };
-    },
+    listLocalApprovals: () => listOwnerApprovals(store),
   });
   registerRelayRoutes(app, {
     store,
@@ -3163,14 +3054,15 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
             | "executed"
             | "failed")
         : undefined;
-    const rawApprovals = status
-      ? store.listApprovals({ status, limit: 100 })
-      : listApprovalsWithPending(store).approvals;
-    const approvals = attachOwnerApprovalExecutionReviews(store, rawApprovals);
-    return c.json({
-      approvals,
-      pendingApprovals: store.countPendingApprovals(),
-    });
+    return c.json(listOwnerApprovals(store, status));
+  });
+
+  /** The full request, because lists cut long commands and files. */
+  app.get("/api/approvals/:id", (c) => {
+    const approval = getOwnerApproval(store, c.req.param("id"));
+    return approval
+      ? c.json({ approval })
+      : c.json({ error: "Approval request not found." }, 404);
   });
 
   app.post("/api/approvals/:id/approve", async (c) => {
@@ -3179,6 +3071,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       let note: string | undefined;
       let asyncDeploy = c.req.query("async") === "true";
       let expectedPayloadSha256: string | undefined;
+      let reviewedInFull = false;
       const rawBody = await c.req.text();
       if (rawBody.trim().length > 0) {
         let jsonBody: unknown;
@@ -3193,6 +3086,17 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           asyncDeploy = true;
         }
         expectedPayloadSha256 = parsed.expectedPayloadSha256;
+        reviewedInFull = parsed.reviewedInFull === true;
+      }
+      if (!expectedPayloadSha256 && !reviewedInFull && isShortenedInLists(store, id)) {
+        return c.json(
+          {
+            code: "full_review_required",
+            error:
+              "This request is longer than the list shows. Open the full request before you approve it. Nothing was changed.",
+          },
+          409,
+        );
       }
 
       const decided = store.decideApproval(

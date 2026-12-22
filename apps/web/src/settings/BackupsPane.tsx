@@ -15,7 +15,7 @@ export function BackupsPane({ setError, setNotice }: PaneProps) {
       {server.isMain ? (
         <SystemBackupCard setError={setError} setNotice={setNotice} />
       ) : (
-        <p className="text-xs text-muted">
+        <p className="text-[13px] text-muted">
           Downloading a full server backup is only available on the main server for now.
         </p>
       )}
@@ -45,15 +45,15 @@ function SystemBackupCard({ setError, setNotice }: PaneProps) {
   };
 
   return (
-      <section className="surface-panel rounded-xl p-6 space-y-5">
+      <section className="surface-panel p-5 sm:p-6 space-y-5">
     <div>
-      <h2 className="text-sm font-medium text-fg">Server backup</h2>
-      <p className="text-xs text-muted mt-1">
+      <h2 className="section-title">Server backup</h2>
+      <p className="text-[13px] text-muted mt-1">
         Download a safe archive of your VPSAgent database, reverse-proxy routes, app blueprints, and optionally all app data + Postgres dumps.
       </p>
     </div>
 
-    <div className="rounded-lg border border-warn-line bg-warn-soft px-4 py-3 text-xs text-warn space-y-1">
+    <div className="rounded-lg border border-warn-line bg-warn-soft px-4 py-3 text-[13px] text-warn space-y-1">
       <p className="font-medium">Secrets are excluded on purpose</p>
       <p>
         For your protection, downloadable backups never include{" "}
@@ -67,9 +67,9 @@ function SystemBackupCard({ setError, setNotice }: PaneProps) {
         type="checkbox"
         checked={includeBackupAppData}
         onChange={(e) => setIncludeBackupAppData(e.target.checked)}
-        className="rounded border-line-strong bg-canvas accent-fg"
+        className="tick"
       />
-      Include app <code className="font-mono text-xs">/app/data</code>{" "}
+      Include app <code className="font-mono text-[13px]">/app/data</code>{" "}
       files and live Postgres database dumps
     </label>
 

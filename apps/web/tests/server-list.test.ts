@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { FleetServerOverviewEntry } from "../src/api/types.ts";
-import { keepUnchanged, toDashboardServers } from "../src/server/server-list.ts";
+import { reuseUnchanged } from "../src/data/poller.ts";
+import { toDashboardServers } from "../src/server/server-list.ts";
 
 const entry = (fields: Partial<FleetServerOverviewEntry>) =>
   ({ isLocal: false, ...fields }) as FleetServerOverviewEntry;
@@ -12,12 +13,12 @@ describe("server list", () => {
       entry({ serverId: "srv_b", label: "Paris", managed: true, connection: "connected" }),
       entry({ serverId: "srv_a", label: "London", managed: true, connection: "offline" }),
       // The main server reports managed: false about itself.
-      entry({ serverId: "srv_x", label: "Home", isLocal: true, managed: false }),
+      entry({ serverId: "srv_x", label: "This server (Hub)", isLocal: true, managed: false }),
     ]);
     assert.deepEqual(
       list.map((s) => [s.id, s.name, s.connection, s.managed]),
       [
-        ["main", "Home", "connected", true],
+        ["main", "Main server", "connected", true],
         ["srv_a", "London", "offline", true],
         ["srv_b", "Paris", "connected", true],
       ],
@@ -41,8 +42,8 @@ describe("server list", () => {
         entry({ serverId: "srv_a", label: "A", managed: true, connection }),
       ]);
     const before = read("connected");
-    assert.equal(keepUnchanged(before, read("connected"))[1], before[1]);
-    const after = keepUnchanged(before, read("offline"));
+    assert.equal(reuseUnchanged(before, read("connected"))[1], before[1]);
+    const after = reuseUnchanged(before, read("offline"));
     assert.equal(after[0], before[0]);
     assert.notEqual(after[1], before[1]);
   });

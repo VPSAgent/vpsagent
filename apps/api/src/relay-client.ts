@@ -3,10 +3,12 @@ import {
   type FleetMemberLinkRecord,
   RELAY_MAX_BATCH_BYTES,
   RELAY_MAX_CONCURRENT_REQUESTS,
+  RELAY_MAX_LARGE_UPLOADS,
   RELAY_MAX_RESPONSE_BYTES,
   RELAY_NO_SESSION,
   RELAY_POLL_HOLD_MS,
   RELAY_PROTOCOL_VERSION,
+  RELAY_SMALL_BODY_BYTES,
   type RelayEvent,
   type RelayMemberEnvelope,
   type RelayOp,
@@ -15,6 +17,7 @@ import {
   type RelayRequest,
   type StoreChange,
   decodeRelayHubHeader,
+  encodeRelayResponse,
   generateRandomNonce,
   relayEnvelopeDigest,
   sha256Base64Url,
@@ -30,11 +33,24 @@ const MAX_BACKOFF_MS = 30_000;
 const MAX_REMEMBERED_IDS = 1_000;
 const CHANGE_DEBOUNCE_MS = 1_000;
 const RESPOND_RETRY_DELAYS_MS = [500, 2_000, 5_000];
+/** At most one immediate reopen in this time, so a confused main server is not flooded. */
+const REOPEN_GUARD_MS = 10_000;
 
 class RelayCallError extends Error {
-  constructor(readonly code: string) {
+  constructor(
+    readonly code: string,
+    /** The main server is busy or restarting; the session itself is still good. */
+    readonly isTemporary: boolean,
+    readonly retryAfterMs = 0,
+  ) {
     super(`Relay call failed (${code}).`);
   }
+}
+
+interface WaitingRequest {
+  request: RelayRequest;
+  sessionId: string | null;
+  deadlineMs: number;
 }
 
 /** Managed-server side of the relay: keeps one poll waiting and runs what comes back. */
@@ -42,7 +58,9 @@ export class RelayClient {
   private running: AbortController | null = null;
   private sessionId: string | null = null;
   private active = 0;
-  private waiting: Array<{ request: RelayRequest; deadlineMs: number }> = [];
+  private waiting: WaitingRequest[] = [];
+  private largeUploads = 0;
+  private readonly waitingUploads: Array<() => void> = [];
   private readonly seenIds = new Set<string>();
   private readonly changed = new Set<StoreChange>();
   private changeTimer: NodeJS.Timeout | null = null;
@@ -114,6 +132,7 @@ export class RelayClient {
   private async loop(run: AbortController): Promise<void> {
     const { signal } = run;
     let failures = 0;
+    let reopenedAtMs = Number.NEGATIVE_INFINITY;
     while (!signal.aborted) {
       const identity = this.options.fleet.getManagedIdentity();
       if (!identity) {
@@ -152,13 +171,18 @@ export class RelayClient {
       } catch (err) {
         if (signal.aborted) return;
         failures += 1;
+        let retryAfterMs = 0;
         if (err instanceof RelayCallError) {
-          this.sessionId = null;
+          retryAfterMs = err.retryAfterMs;
+          if (!err.isTemporary) this.sessionId = null;
           // The main server restarted or the key was rotated: reopen straight away once.
-          if (err.code === "session_unknown" && failures === 1) continue;
+          if (err.code === "session_unknown" && Date.now() - reopenedAtMs > REOPEN_GUARD_MS) {
+            reopenedAtMs = Date.now();
+            continue;
+          }
         }
         const backoff = Math.min(MAX_BACKOFF_MS, 1_000 * 2 ** Math.min(failures - 1, 5));
-        await sleep(backoff * (0.5 + Math.random() / 2), undefined, {
+        await sleep(Math.max(retryAfterMs, backoff * (0.5 + Math.random() / 2)), undefined, {
           ref: false,
           signal,
         }).catch(() => {});
@@ -167,18 +191,20 @@ export class RelayClient {
   }
 
   private accept(requests: RelayRequest[]): void {
+    const { sessionId } = this;
     for (const request of requests) {
       if (this.seenIds.has(request.id)) continue;
       this.seenIds.add(request.id);
       if (this.seenIds.size > MAX_REMEMBERED_IDS) {
         this.seenIds.delete(this.seenIds.values().next().value!);
       }
+      const waiting = { request, sessionId, deadlineMs: Date.now() + request.timeoutMs };
       // Waiting for the owner does no work, and the owner's answer needs a free slot itself.
       if (request.kind === "mcp" && request.tool === "wait_for_approval") {
-        void this.run(request);
+        void this.run(waiting);
         continue;
       }
-      this.waiting.push({ request, deadlineMs: Date.now() + request.timeoutMs });
+      this.waiting.push(waiting);
     }
     this.pump();
   }
@@ -189,14 +215,14 @@ export class RelayClient {
       if (!next) return;
       if (Date.now() >= next.deadlineMs) continue;
       this.active += 1;
-      void this.run(next.request).finally(() => {
+      void this.run(next).finally(() => {
         this.active -= 1;
         this.pump();
       });
     }
   }
 
-  private async run(request: RelayRequest): Promise<void> {
+  private async run({ request, sessionId, deadlineMs }: WaitingRequest): Promise<void> {
     let result: RelayResult;
     try {
       result = await this.options.execute(request);
@@ -207,9 +233,9 @@ export class RelayClient {
         body: JSON.stringify({ error: "The server could not run this request." }),
       };
     }
-    let body = JSON.stringify({ id: request.id, ...result });
+    let body = encodeRelayResponse({ id: request.id, ...result });
     if (Buffer.byteLength(body, "utf8") > RELAY_MAX_RESPONSE_BYTES) {
-      body = JSON.stringify({
+      body = encodeRelayResponse({
         id: request.id,
         status: 502,
         contentType: "application/json",
@@ -219,23 +245,49 @@ export class RelayClient {
         }),
       });
     }
-    for (const delayMs of [0, ...RESPOND_RETRY_DELAYS_MS]) {
-      if (delayMs) await sleep(delayMs, undefined, { ref: false });
-      try {
-        const identity = this.options.fleet.getManagedIdentity();
-        if (!identity || !this.sessionId) return;
-        await this.exchange(
-          identity,
-          this.sessionId,
-          "relay_respond",
-          body,
-          RESPOND_TIMEOUT_MS,
-        );
-        return;
-      } catch {
-        // Sending the answer again is safe: the hub takes one answer per request id.
-      }
+    const release = await this.uploadTurn(Buffer.byteLength(body, "utf8"));
+    try {
+      await this.respond(body, sessionId, deadlineMs);
+    } finally {
+      release();
     }
+  }
+
+  /** Repeats until it arrives: the hub takes one answer per request id. */
+  private async respond(body: string, sessionId: string | null, deadlineMs: number) {
+    for (let attempt = 0; ; attempt += 1) {
+      const identity = this.options.fleet.getManagedIdentity();
+      // After either of these the main server has already given up on the request.
+      if (!identity || !sessionId || this.sessionId !== sessionId || Date.now() >= deadlineMs) {
+        return;
+      }
+      let delayMs = RESPOND_RETRY_DELAYS_MS[attempt] ?? RESPOND_RETRY_DELAYS_MS.at(-1)!;
+      try {
+        await this.exchange(identity, sessionId, "relay_respond", body, RESPOND_TIMEOUT_MS);
+        return;
+      } catch (err) {
+        if (err instanceof RelayCallError) {
+          if (!err.isTemporary) return;
+          delayMs = Math.max(delayMs, err.retryAfterMs);
+        }
+      }
+      await sleep(delayMs, undefined, { ref: false });
+    }
+  }
+
+  /** Waits for a turn to send a large body, because the hub refuses too many at once. */
+  private async uploadTurn(bytes: number): Promise<() => void> {
+    if (bytes <= RELAY_SMALL_BODY_BYTES) return () => {};
+    if (this.largeUploads >= RELAY_MAX_LARGE_UPLOADS) {
+      await new Promise<void>((resolve) => this.waitingUploads.push(resolve));
+    } else {
+      this.largeUploads += 1;
+    }
+    return () => {
+      const next = this.waitingUploads.shift();
+      if (next) next();
+      else this.largeUploads -= 1;
+    };
   }
 
   private async exchange(
@@ -275,7 +327,11 @@ export class RelayClient {
       } catch {
         // keep the generic code
       }
-      throw new RelayCallError(code);
+      throw new RelayCallError(
+        code,
+        res.status === 408 || res.status === 429 || res.status >= 500,
+        (res.retryAfterSeconds ?? 0) * 1_000,
+      );
     }
     const answer = decodeRelayHubHeader(res.relayHeader);
     if (
@@ -289,7 +345,7 @@ export class RelayClient {
       answer.envelope.bodyDigest !== sha256Base64Url(res.bodyText) ||
       !verifyRelayHub(answer.envelope, answer.signature, link.hubPublicKey)
     ) {
-      throw new RelayCallError("invalid_hub_answer");
+      throw new RelayCallError("invalid_hub_answer", false);
     }
     return { sessionId: answer.envelope.sessionId, body: res.bodyText };
   }

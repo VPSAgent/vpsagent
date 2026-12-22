@@ -2230,7 +2230,7 @@ export class RegistryStore {
   peekApprovalExecutionPayload(
     id: string,
   ): { payload: Record<string, unknown>; sha256: string } | null {
-    this.expireStaleApprovals();
+    this.expireStaleApprovalsThrottled();
     const meta = this.stmt(
       "SELECT status, execution_payload_sha256 FROM approval_requests WHERE id = ?",
     ).get(id) as
@@ -2809,11 +2809,15 @@ export class RegistryStore {
     return rows.filter(({ id }) => !keep.has(id) && this.revokePassRow(id)).length;
   }
 
-  /** Takes a removed server off every pass list. A list that becomes empty covers nothing. */
-  removeServerFromPasses(serverId: string): void {
+  /**
+   * Takes a removed server off every pass list and returns how many active passes changed.
+   * A list that becomes empty covers nothing.
+   */
+  removeServerFromPasses(serverId: string): number {
     const rows = this.stmt(
       "SELECT id, server_access_json FROM mcp_tokens WHERE server_access_json LIKE '[%'",
     ).all() as Array<{ id: string; server_access_json: string }>;
+    let changed = 0;
     for (const row of rows) {
       const ids = JSON.parse(row.server_access_json) as string[];
       if (!ids.includes(serverId)) continue;
@@ -2821,7 +2825,9 @@ export class RegistryStore {
         JSON.stringify(ids.filter((id) => id !== serverId)),
         row.id,
       );
+      if (this.isMcpTokenActive(row.id)) changed += 1;
     }
+    return changed;
   }
 
   verifyMcpToken(rawToken: string): McpTokenRecord | null {
@@ -3105,6 +3111,7 @@ export class RegistryStore {
     };
   }
 
+  /** Saves a GitHub token. A token that is already saved is updated instead of added twice. */
   createGitCredential(input: {
     provider?: GitProvider | undefined;
     label: string;
@@ -3121,6 +3128,16 @@ export class RegistryStore {
     const accountLogin = input.accountLogin?.trim()
       ? input.accountLogin.trim().slice(0, 100)
       : null;
+    const saved = this.findGitCredentialByToken(safeToken);
+    if (saved) {
+      this.updateGitCredentialMeta(saved.id, {
+        label,
+        ...(accountLogin ? { accountLogin } : {}),
+      });
+      return input.isDefault === true
+        ? this.setDefaultGitCredential(saved.id)!
+        : this.getGitCredential(saved.id)!;
+    }
     const id = `ghc_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const now = new Date().toISOString();
     const tokenEnc = encryptValue(safeToken, this.encryptionKey);
@@ -3161,6 +3178,21 @@ export class RegistryStore {
     }
 
     return this.getGitCredential(id)!;
+  }
+
+  private findGitCredentialByToken(token: string): GitCredentialRecord | null {
+    // The hint narrows it down, so normally at most one token is decrypted.
+    const rows = this.stmt("SELECT * FROM git_credentials WHERE token_hint = ?").all(
+      formatGitTokenHint(token),
+    ) as unknown as GitCredentialRow[];
+    const row = rows.find((r) => {
+      try {
+        return decryptValue(r.token_enc, this.encryptionKey) === token;
+      } catch {
+        return false; // Unreadable after a key change; it must not block saving the token again.
+      }
+    });
+    return row ? this.mapGitCredentialRow(row) : null;
   }
 
   hasGitCredentials(): boolean {

@@ -23,7 +23,7 @@ export function Notice({
       role={tone === "bad" ? "alert" : "status"}
       className={`border break-words ${
         size === "sm"
-          ? "rounded-[8px] px-3 py-2 text-xs"
+          ? "rounded-[8px] px-3 py-2 text-[13px]"
           : "rounded-[10px] px-4 py-3 text-sm"
       } ${TONES[tone]}`}
     >

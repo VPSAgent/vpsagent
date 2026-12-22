@@ -75,6 +75,7 @@ export interface FleetServerOverviewEntry {
       committedMb: number;
       pendingMb: number;
     };
+    filesystems?: Array<{ totalMb: number; freeMb: number }>;
     cpuWarmupComplete: boolean;
     heavyWorkActive: boolean;
   };
@@ -106,6 +107,8 @@ export interface FleetInviteSafeRecord {
   label: string;
   dashboardOrigin: string;
   memberServerId: string | null;
+  /** Set when the new server takes the place of one that is already connected. */
+  replacesServer?: string | null;
   sasCode: string | null;
   status: "open" | "pending_confirmation" | "consumed" | "expired" | "locked";
   failedAttempts: number;
@@ -113,12 +116,16 @@ export interface FleetInviteSafeRecord {
   expiresAt: string;
 }
 
+export type FleetManagementMode = "managed" | "monitor";
+
 export interface FleetMemberLinkSafeRecord {
   hubServerId: string;
   hubOrigin: string;
   hubPublicKey: string;
   pairingGeneration: number;
   status: "pending_confirmation" | "active" | "revoked" | "repair_required";
+  /** `monitor`: the main server only sees this server's health. */
+  managementMode?: FleetManagementMode;
   inviteId: string | null;
   sasCode: string | null;
   lastSeq: number;
@@ -670,11 +677,16 @@ export interface AuditEvent {
 
 export type McpTokenTtlHours = 1 | 24 | 168 | null;
 
+/** The servers a key works on. "main" may also be one of the listed ids. */
+export type ServerAccess = "main" | "all" | string[];
+
 export interface McpTokenRecord {
   id: string;
   name: string;
   scope: McpTokenScope;
   allowedSlugs: string[];
+  /** Missing in answers from older versions, where every key is for the main server. */
+  serverAccess?: ServerAccess;
   tokenPrefix: string;
   createdAt: string;
   expiresAt: string | null;

@@ -5,6 +5,7 @@ import {
   isServerPage,
   parseRoute,
   routeOnServer,
+  settleRoute,
   type Route,
 } from "../src/server/routes.ts";
 
@@ -104,5 +105,59 @@ describe("dashboard addresses", () => {
       scope: "srv_london",
       page: "overview",
     });
+  });
+
+  it("has pages for all servers together", () => {
+    assert.deepEqual(parseRoute("#all"), { scope: "all", page: "overview" });
+    assert.deepEqual(parseRoute("#all/new-app"), { scope: "all", page: "apps", newApp: true });
+    assert.deepEqual(parseRoute("#all/keys/alerts"), {
+      scope: "all",
+      page: "keys",
+      settings: "alerts",
+    });
+    // One app always belongs to one server, and use is measured per server.
+    assert.deepEqual(parseRoute("#all/apps/shop/env"), { scope: "all", page: "apps" });
+    assert.deepEqual(parseRoute("#all/monitor"), { scope: "all", page: "overview" });
+    for (const hash of ["#add-server", "#join-main-server", "#all/apps", "#all/new-app"]) {
+      assert.equal(formatRoute(parseRoute(hash)!), hash);
+    }
+  });
+
+  it("opens every link used in alerts and AI messages", () => {
+    const open = (hash: string) => formatRoute(settleRoute(parseRoute(hash)!, true));
+    assert.equal(open("#approvals"), "#all/approvals");
+    assert.equal(open("#servers"), "#servers");
+    for (const path of [
+      "overview",
+      "apps",
+      "keys/github",
+      "apps/shop/env",
+      "apps/shop/pairing",
+      "apps/shop/deployments",
+      "apps/shop/security",
+    ]) {
+      assert.equal(open(`#servers/srv_paris/${path}`), `#servers/srv_paris/${path}`);
+    }
+    assert.equal(
+      open("#servers/srv_paris/settings/backups"),
+      "#servers/srv_paris/keys/backups",
+    );
+    // GitHub of the main server is shared, so it lives with the shared settings.
+    assert.equal(open("#keys/github"), "#all/keys/github");
+  });
+
+  it("moves shared pages to where they live", () => {
+    const approvals: Route = { scope: "srv_london", page: "approvals" };
+    assert.deepEqual(settleRoute(approvals, true), { scope: "all", page: "approvals" });
+    const account: Route = { scope: "srv_london", page: "keys", settings: "account" };
+    assert.equal(settleRoute(account, true).scope, "all");
+    const network: Route = { scope: "all", page: "keys", settings: "network" };
+    assert.equal(settleRoute(network, true).scope, "main");
+    // With one server there is no "all".
+    assert.deepEqual(settleRoute({ scope: "all", page: "apps" }, false), {
+      scope: "main",
+      page: "apps",
+    });
+    assert.equal(settleRoute({ scope: "all", page: "servers" }, false).scope, "all");
   });
 });

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { buttonPrimary, buttonSecondary } from "../components/PageHeader";
 import type { SystemUpdateStatus } from "../api";
 import {
   Check,
@@ -11,6 +12,7 @@ import {
 import { errorMessage } from "../errors";
 import { useServerScope } from "../server/ServerScope";
 import type { PaneProps } from "./types";
+import { formatFullTime } from "../format";
 
 const RELEASE_UPDATE_STEPS = [
   { key: "downloading", label: "Download release" },
@@ -257,21 +259,21 @@ export function UpdatesPane({
   );
 
   return (
-    <section className="surface-panel rounded-xl p-6 space-y-5">
+    <section className="surface-panel p-5 sm:p-6 space-y-5">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2.5">
-            <h2 className="text-sm font-medium text-fg">
+            <h2 className="section-title">
               VPSAgent updates
             </h2>
             {isUpdating && (
-              <span className="inline-flex items-center gap-1.5 text-xs text-warn">
+              <span className="inline-flex items-center gap-1.5 text-[13px] text-warn">
                 <span className="h-1.5 w-1.5 rounded-full bg-warn animate-pulse" />
                 {reconnectingUpdate ? "Restarting..." : "Updating..."}
               </span>
             )}
             {!isUpdating && updateStatus?.updateAvailable && (
-              <span className="inline-flex items-center gap-1.5 text-xs text-ok">
+              <span className="inline-flex items-center gap-1.5 text-[13px] text-ok">
                 <span className="h-1.5 w-1.5 rounded-full bg-ok" />
                 {isReleaseUpdate && updateStatus.latestReleaseTag
                   ? `${updateStatus.latestReleaseTag} ready`
@@ -287,30 +289,30 @@ export function UpdatesPane({
               updateStatus?.checkedAt &&
               !updateStatus.updateAvailable &&
               updateStatus.canUpdate && (
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-fill px-2.5 py-0.5 text-[11px] font-medium text-fg-2">
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-fill px-2.5 py-0.5 text-[12px] font-medium text-fg-2">
                   Up to date
                 </span>
               )}
             {updateStatus?.checksumStatus === "verified" && (
-              <span className="inline-flex items-center gap-1 text-xs text-ok">
+              <span className="inline-flex items-center gap-1 text-[13px] text-ok">
                 SHA-256 verified
               </span>
             )}
             {updateStatus?.checksumStatus !== "verified" &&
               updateStatus?.checksumAvailable && (
-                <span className="inline-flex items-center gap-1 text-xs text-info">
+                <span className="inline-flex items-center gap-1 text-[13px] text-info">
                   SHA-256 check included
                 </span>
               )}
             {updateStatus?.updateSource === "git" &&
               (updateStatus.releaseStatus === "no_releases" ||
                 updateStatus.releaseStatus === "unavailable") && (
-                <span className="inline-flex items-center rounded-full border border-line-strong bg-fill px-2.5 py-0.5 text-[11px] font-medium text-muted">
+                <span className="inline-flex items-center rounded-full border border-line-strong bg-fill px-2.5 py-0.5 text-[12px] font-medium text-muted">
                   Branch fallback
                 </span>
               )}
           </div>
-          <p className="text-xs text-muted">
+          <p className="text-[13px] text-muted">
             Checks GitHub Releases (or your linked branch if no release
             is published yet) and safely updates VPSAgent without
             touching your apps, secrets, or database.
@@ -327,7 +329,7 @@ export function UpdatesPane({
               isUpdating
             }
             onClick={handleCheckUpdates}
-            className="btn-press inline-flex items-center gap-1.5 rounded-lg border border-line-strong bg-well px-3 py-2 text-xs font-medium text-fg hover:bg-surface-2 disabled:opacity-50 cursor-pointer"
+            className={buttonSecondary}
           >
             <RefreshCw
               className={`h-3.5 w-3.5 ${checkingUpdate ? "animate-spin" : ""}`}
@@ -344,18 +346,14 @@ export function UpdatesPane({
               isUpdating
             }
             onClick={handleApplyUpdate}
-            className={
-              isSecondaryRebuild
-                ? "btn-press inline-flex items-center gap-1.5 rounded-lg border border-line-strong bg-surface px-3.5 py-2 text-xs font-medium text-fg hover:bg-surface-2 disabled:opacity-50 cursor-pointer"
-                : "btn-press inline-flex items-center gap-1.5 rounded-lg bg-primary px-4 py-2 text-[13px] font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
-            }
+            className={isSecondaryRebuild ? buttonSecondary : buttonPrimary}
           >
             {updateButtonLabel}
           </button>
         </div>
       </div>
 
-      <div className="surface-well rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+      <div className="surface-well rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[13px]">
         <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-muted">
           <span>
             Installed:{" "}
@@ -368,7 +366,7 @@ export function UpdatesPane({
               </code>
             )}
             {updateStatus?.installedFrom === "release" && (
-              <span className="ml-1.5 text-[11px] text-ok">
+              <span className="ml-1.5 text-[12px] text-ok">
                 release
               </span>
             )}
@@ -388,7 +386,7 @@ export function UpdatesPane({
                   {latestReleaseLabel}
                 </code>
                 {updateStatus?.latestReleasePrerelease && (
-                  <span className="ml-1.5 text-[11px] text-warn">
+                  <span className="ml-1.5 text-[12px] text-warn">
                     Pre-release
                   </span>
                 )}
@@ -397,7 +395,7 @@ export function UpdatesPane({
                     href={safeReleaseUrl}
                     target="_blank"
                     rel="noreferrer"
-                    className="ml-2 inline-flex items-center gap-1 text-[11px] link"
+                    className="ml-2 inline-flex items-center gap-1 text-[12px] link"
                   >
                     <span>View release</span>
                     <ExternalLink className="h-3 w-3" />
@@ -443,9 +441,9 @@ export function UpdatesPane({
           )}
         </div>
         {updateStatus?.checkedAt && (
-          <span className="text-[11px] text-subtle tabular-nums">
+          <span className="text-[12px] text-subtle tabular-nums">
             Last checked{" "}
-            {new Date(updateStatus.checkedAt).toLocaleString()}
+            {formatFullTime(updateStatus.checkedAt)}
           </span>
         )}
       </div>
@@ -453,7 +451,7 @@ export function UpdatesPane({
       {!isUpdating &&
         updateStatus?.updateAvailable &&
         isReleaseUpdate && (
-          <div className="rounded-lg border border-line bg-surface-2 px-4 py-3 text-xs text-fg-2 space-y-2">
+          <div className="rounded-lg border border-line bg-surface-2 px-4 py-3 text-[13px] text-fg-2 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <span className="font-medium text-fg">
@@ -462,7 +460,7 @@ export function UpdatesPane({
                     "New release available"}
                 </span>
                 {updateStatus.latestReleasePublishedAt && (
-                  <span className="ml-2 text-[11px] text-muted">
+                  <span className="ml-2 text-[12px] text-muted">
                     Published{" "}
                     {new Date(
                       updateStatus.latestReleasePublishedAt,
@@ -475,7 +473,7 @@ export function UpdatesPane({
                   href={safeReleaseUrl}
                   target="_blank"
                   rel="noreferrer"
-                  className="inline-flex items-center gap-1 text-[11px] font-medium link"
+                  className="inline-flex items-center gap-1 text-[12px] font-medium link"
                 >
                   <span>Release notes on GitHub</span>
                   <ExternalLink className="h-3 w-3" />
@@ -483,11 +481,11 @@ export function UpdatesPane({
               )}
             </div>
             {updateStatus.latestReleaseNotes && (
-              <p className="whitespace-pre-line text-[11px] text-fg-2 leading-relaxed max-h-28 overflow-y-auto">
+              <p className="whitespace-pre-line text-[12px] text-fg-2 leading-relaxed max-h-28 overflow-y-auto">
                 {updateStatus.latestReleaseNotes}
               </p>
             )}
-            <p className="text-[11px] text-muted">
+            <p className="text-[12px] text-muted">
               {updateStatus.checksumAvailable
                 ? "Includes a SHA-256 checksum that VPSAgent verifies automatically before rebuilding."
                 : "Downloads directly from GitHub Releases without touching your apps, secrets, or database."}
@@ -499,7 +497,7 @@ export function UpdatesPane({
         updateStatus?.updateAvailable &&
         !isReleaseUpdate &&
         updateStatus.latestCommitSubject && (
-          <div className="rounded-lg border border-line bg-surface-2 px-4 py-3 text-xs text-fg-2">
+          <div className="rounded-lg border border-line bg-surface-2 px-4 py-3 text-[13px] text-fg-2">
             <span className="font-medium">Latest change: </span>
             {updateStatus.latestCommitSubject}
             {updateStatus.latestCommit && (
@@ -511,13 +509,13 @@ export function UpdatesPane({
         )}
 
       {!isUpdating && updateStatus?.releaseNote && (
-        <p className="text-xs text-muted">
+        <p className="text-[13px] text-muted">
           {updateStatus.releaseNote}
         </p>
       )}
 
       {isUpdating && (
-        <div className="rounded-lg border border-warn-line bg-warn-soft px-4 py-3.5 text-xs text-warn space-y-3">
+        <div className="rounded-lg border border-warn-line bg-warn-soft px-4 py-3.5 text-[13px] text-warn space-y-3">
           <div>
             <span className="font-medium">
               {reconnectingUpdate
@@ -536,7 +534,7 @@ export function UpdatesPane({
               return (
                 <div
                   key={step.key}
-                  className={`rounded-md border px-2.5 py-1.5 text-[11px] flex items-center gap-1.5 ${
+                  className={`rounded-md border px-2.5 py-1.5 text-[12px] flex items-center gap-1.5 ${
                     done
                       ? "border-line-strong bg-fill text-fg"
                       : current
@@ -556,7 +554,7 @@ export function UpdatesPane({
               );
             })}
           </div>
-          <p className="text-[11px] text-warn">
+          <p className="text-[12px] text-warn">
             Your apps, secrets, database, and login stay untouched while
             VPSAgent restarts.
           </p>
@@ -564,7 +562,7 @@ export function UpdatesPane({
       )}
 
       {updateStatus?.state === "failed" && updateStatus.error && (
-        <div className="rounded-lg border border-bad-line bg-bad-soft px-4 py-3 text-xs text-bad">
+        <div className="rounded-lg border border-bad-line bg-bad-soft px-4 py-3 text-[13px] text-bad">
           <span className="font-medium">Last update failed: </span>
           {updateStatus.error}
         </div>
@@ -574,13 +572,13 @@ export function UpdatesPane({
         updateStatus &&
         !updateStatus.canUpdate &&
         updateStatus.unavailableReason && (
-          <p className="text-xs text-muted">
+          <p className="text-[13px] text-muted">
             {updateStatus.unavailableReason}
           </p>
         )}
 
       {!updateLoading && !updateStatus && updateLoadError && (
-        <p className="text-xs text-warn">
+        <p className="text-[13px] text-warn">
           Could not check update availability: {updateLoadError}
         </p>
       )}
@@ -590,7 +588,7 @@ export function UpdatesPane({
           <button
             type="button"
             onClick={() => setShowUpdateLogs((prev) => !prev)}
-            className="inline-flex items-center gap-1.5 text-xs font-medium text-muted hover:text-fg cursor-pointer"
+            className="inline-flex items-center gap-1.5 text-[13px] font-medium text-muted hover:text-fg cursor-pointer"
           >
             {showUpdateLogs ? (
               <ChevronUp className="h-3.5 w-3.5" />
@@ -600,7 +598,7 @@ export function UpdatesPane({
             {showUpdateLogs ? "Hide update log" : "View update log"}
           </button>
           {showUpdateLogs && (
-            <pre className="surface-well max-h-56 overflow-auto rounded-lg p-3 text-[11px] font-mono text-fg-2 leading-relaxed">
+            <pre className="surface-well max-h-56 overflow-auto rounded-lg p-3 text-[12px] font-mono text-fg-2 leading-relaxed">
               {updateStatus.logs.join("\n")}
             </pre>
           )}

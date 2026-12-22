@@ -5,25 +5,27 @@ type TextFieldProps = Omit<
   "onChange" | "value" | "className"
 > & {
   label: ReactNode;
+  hint?: ReactNode;
   value: string | number;
   onChange: (value: string) => void;
   mono?: boolean;
 };
 
 /** A text box with its label. */
-export function TextField({ label, value, onChange, mono, ...input }: TextFieldProps) {
+export function TextField({ label, hint, value, onChange, mono, ...input }: TextFieldProps) {
   return (
-    <label className="block min-w-0 space-y-1 text-xs">
-      <span className="text-muted">{label}</span>
+    <label className="block min-w-0">
+      <span className="field-label">{label}</span>
       <input
         type="text"
         {...input}
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        className={`w-full rounded-[7px] border border-line bg-well px-3 py-2 text-sm text-fg ${
+        className={`field-input w-full rounded-[8px] px-3.5 py-2 text-[14px] ${
           mono ? "font-mono" : ""
         }`}
       />
+      {hint && <span className="mt-1.5 block text-[13px] text-muted">{hint}</span>}
     </label>
   );
 }

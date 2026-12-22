@@ -1,10 +1,14 @@
 import { useState } from "react";
+import { buttonGhost, buttonPrimary, buttonSecondary } from "../components/PageHeader";
 import type { GitCredentialRecord } from "../api";
 import { useConfirm } from "../components/ConfirmDialog";
 import { Check, ExternalLink, Loader2, Lock } from "../components/Icons";
-import { errorMessage } from "../errors";
-import { useApi } from "../server/ServerScope";
+import { errorMessage, serverErrorMessage } from "../errors";
+import type { DashboardServer } from "../server/server-list";
+import { useServerScope } from "../server/ServerScope";
+import { useMainApi, useServers } from "../server/ServersProvider";
 import type { PaneProps } from "./types";
+import { formatFullTime } from "../format";
 
 export function GithubPane({
   gitCredentials,
@@ -15,7 +19,8 @@ export function GithubPane({
   gitCredentials: GitCredentialRecord[];
   onRefresh: () => Promise<void>;
 }) {
-  const api = useApi();
+  const { api, server } = useServerScope();
+  const others = useServers().servers.filter((s) => !s.isMain && s.managed);
   const confirm = useConfirm();
   const [githubToken, setGithubToken] = useState("");
   const [githubLabel, setGithubLabel] = useState("");
@@ -101,45 +106,45 @@ export function GithubPane({
 
   return (
     <section
-      className="surface-panel rounded-xl p-6 space-y-5"
+      className="surface-panel p-5 sm:p-6 space-y-5"
     >
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2.5">
-            <h2 className="text-sm font-medium text-fg">
+            <h2 className="section-title">
               Private GitHub repositories
             </h2>
             {gitCredentials.length > 0 ? (
-              <span className="inline-flex items-center gap-1.5 text-xs text-ok">
+              <span className="inline-flex items-center gap-1.5 text-[13px] text-ok">
                 <span className="h-1.5 w-1.5 rounded-full bg-ok" />
                 Connected ({gitCredentials.length})
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-fill px-2.5 py-0.5 text-[11px] font-medium text-muted">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-fill px-2.5 py-0.5 text-[12px] font-medium text-muted">
                 Not connected
               </span>
             )}
           </div>
-          <p className="text-xs text-muted leading-relaxed">
+          <p className="text-[13px] text-muted leading-relaxed">
             Connect a read-only GitHub token so you and your AI can browse and
-            deploy private GitHub repos. Your token is encrypted at rest and
-            never shown again or sent to AI chats.
+            deploy your private projects. A token is a
+            password for apps. It is stored locked, never shown again and never sent to an AI.
           </p>
         </div>
         <a
           href="https://github.com/settings/personal-access-tokens/new"
           target="_blank"
           rel="noreferrer"
-          className="btn-press inline-flex items-center gap-1.5 rounded-lg border border-line-strong bg-well px-3 py-1.5 text-xs font-medium text-fg hover:bg-surface-2 shrink-0"
+          className={`${buttonSecondary} shrink-0`}
         >
           <span>Create token on GitHub</span>
           <ExternalLink className="h-3.5 w-3.5" />
         </a>
       </div>
 
-      <div className="surface-well rounded-lg px-4 py-3 text-xs text-fg-2 space-y-1">
+      <div className="surface-well rounded-lg px-4 py-3 text-[13px] text-fg-2 space-y-1">
         <p className="font-medium text-fg">
-          Quick 3-step setup on GitHub (recommended fine-grained token):
+          On GitHub, in 3 steps:
         </p>
         <ol className="list-decimal list-inside space-y-0.5 text-muted">
           <li>
@@ -148,7 +153,7 @@ export function GithubPane({
           <li>
             Under <strong className="text-fg">Repository permissions</strong>, set{" "}
             <strong className="text-fg">Contents</strong> to{" "}
-            <strong className="text-fg">Read-only</strong> (Metadata is included automatically).
+            <strong className="text-fg">Read-only</strong> (GitHub adds “Metadata” itself).
           </li>
           <li>
             Click <strong className="text-fg">Generate token</strong>, copy it, and paste it below.
@@ -158,10 +163,10 @@ export function GithubPane({
 
       <form
         onSubmit={handleAddGithubToken}
-        className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-end"
+        className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-end"
       >
-        <div className="md:col-span-5">
-          <label className="block text-xs font-medium text-muted mb-1.5">
+        <div className="lg:col-span-5">
+          <label className="field-label">
             GitHub personal access token
           </label>
           <input
@@ -174,23 +179,23 @@ export function GithubPane({
             className="field-input w-full rounded-lg px-3.5 py-2 text-sm font-mono"
           />
         </div>
-        <div className="md:col-span-4">
-          <label className="block text-xs font-medium text-muted mb-1.5">
-            Label (optional)
+        <div className="lg:col-span-4">
+          <label className="field-label">
+            Name (optional)
           </label>
           <input
             type="text"
             value={githubLabel}
             onChange={(e) => setGithubLabel(e.target.value)}
-            placeholder="Personal GitHub or Work Org"
+            placeholder="My GitHub"
             className="field-input w-full rounded-lg px-3.5 py-2 text-sm"
           />
         </div>
-        <div className="md:col-span-3">
+        <div className="lg:col-span-3">
           <button
             type="submit"
             disabled={githubBusy || !githubToken.trim()}
-            className="btn-press w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-primary px-4 py-2 text-[13px] font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
+            className={`${buttonPrimary} min-h-[42px] w-full`}
           >
             {githubBusy ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -215,20 +220,20 @@ export function GithubPane({
                     {cred.label}
                   </span>
                   {cred.accountLogin && (
-                    <span className="text-xs font-mono text-info">
+                    <span className="text-[13px] font-mono text-info">
                       @{cred.accountLogin}
                     </span>
                   )}
                   {cred.isDefault && (
-                    <span className="inline-flex items-center gap-1 text-xs text-ok">
+                    <span className="inline-flex items-center gap-1 text-[13px] text-ok">
                       Default
                     </span>
                   )}
                 </div>
-                <p className="text-xs font-mono text-subtle tabular-nums">
+                <p className="text-[13px] font-mono text-subtle tabular-nums">
                   {cred.tokenHint} &middot;{" "}
                   {cred.lastUsedAt
-                    ? `Last used ${new Date(cred.lastUsedAt).toLocaleString()}`
+                    ? `Last used ${formatFullTime(cred.lastUsedAt)}`
                     : `Added ${new Date(cred.createdAt).toLocaleDateString()}`}
                 </p>
               </div>
@@ -237,7 +242,7 @@ export function GithubPane({
                   type="button"
                   disabled={githubBusy || testingCredId === cred.id}
                   onClick={() => void handleTestGithubCred(cred.id)}
-                  className="btn-press inline-flex items-center gap-1 rounded-lg border border-line-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-fg hover:bg-surface-2 disabled:opacity-50 cursor-pointer"
+                  className={buttonSecondary}
                 >
                   {testingCredId === cred.id ? (
                     <Loader2 className="h-3 w-3 animate-spin" />
@@ -251,7 +256,7 @@ export function GithubPane({
                     type="button"
                     disabled={githubBusy}
                     onClick={() => void handleSetDefaultGithubCred(cred.id)}
-                    className="btn-press rounded-lg border border-line-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-fg-2 hover:text-fg disabled:opacity-50 cursor-pointer"
+                    className={buttonSecondary}
                   >
                     Set default
                   </button>
@@ -262,15 +267,68 @@ export function GithubPane({
                   onClick={() =>
                     void handleDeleteGithubCred(cred.id, cred.label)
                   }
-                  className="btn-press inline-flex items-center gap-1 rounded-lg border border-line-strong px-2.5 py-1.5 text-xs font-medium text-muted hover:text-bad hover:border-bad-line disabled:opacity-50 cursor-pointer"
+                  className={`${buttonGhost} hover:text-bad`}
                 >
                   Remove
                 </button>
               </div>
+              {server.isMain && others.length > 0 && (
+                <ShareCredential credential={cred} servers={others} setError={setError} setNotice={setNotice} />
+              )}
             </div>
           ))}
         </div>
       )}
     </section>
+  );
+}
+
+/** Gives another server its own copy, so it can open the same private projects. */
+function ShareCredential({
+  credential,
+  servers,
+  setError,
+  setNotice,
+}: PaneProps & { credential: GitCredentialRecord; servers: DashboardServer[] }) {
+  const api = useMainApi();
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [copiedTo, setCopiedTo] = useState<ReadonlySet<string>>(new Set());
+
+  const share = async (server: DashboardServer) => {
+    setBusyId(server.id);
+    setError(null);
+    try {
+      await api.shareGitCredential(server.id, credential.id);
+      setCopiedTo((prev) => new Set(prev).add(server.id));
+      setNotice(`${server.name} can use “${credential.label}” now.`);
+    } catch (err) {
+      setError(serverErrorMessage(err, "Could not copy the GitHub access."));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <div className="flex basis-full flex-wrap items-center gap-2 border-t border-rule pt-3">
+      <span className="text-[13px] text-muted">Also use on:</span>
+      {servers.map((server) => {
+        const copied = copiedTo.has(server.id);
+        const away = server.connection !== "connected";
+        return (
+          <button
+            key={server.id}
+            type="button"
+            disabled={busyId !== null || copied || away}
+            title={away ? `${server.name} is not reachable` : undefined}
+            aria-label={`Also use ${credential.label} on ${server.name}`}
+            onClick={() => void share(server)}
+            className={buttonSecondary}
+          >
+            {copied && <Check className="h-3.5 w-3.5 text-ok" />}
+            {server.name}
+          </button>
+        );
+      })}
+    </div>
   );
 }

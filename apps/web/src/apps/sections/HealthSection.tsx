@@ -18,7 +18,7 @@ const TONE_CLASS: Partial<Record<HealthBadge["tone"], string>> = {
 function HealthTile({ label, badge }: { label: string; badge: HealthBadge }) {
   return (
     <div className="rounded-lg border border-line bg-canvas px-3.5 py-2.5">
-      <p className="text-[11px] text-subtle">{label}</p>
+      <p className="text-[12px] text-subtle">{label}</p>
       <p
         className={`mt-0.5 font-mono font-medium ${TONE_CLASS[badge.tone] ?? "text-fg"}`}
       >
@@ -58,7 +58,7 @@ export function HealthSection({
   };
 
   return (
-    <div className="space-y-3 text-xs">
+    <div className="space-y-3 text-[13px]">
       {inspectData && health ? (
         <div className="space-y-3">
           <div className="flex flex-wrap items-center gap-4">
@@ -110,11 +110,11 @@ export function HealthSection({
       <div className="rounded-xl border border-line bg-canvas p-4 flex flex-wrap items-center justify-between gap-4">
         <div className="space-y-1 min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <h3 className="text-xs font-semibold text-fg">
+            <h3 className="text-[13px] font-semibold text-fg">
               Automatic self-healing
             </h3>
             <span
-              className={`inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-medium ${
+              className={`inline-flex items-center rounded-md px-2 py-0.5 text-[12px] font-medium ${
                 selfHealing?.enabled
                   ? "bg-ok-soft text-ok"
                   : selfHealingError && !selfHealing
@@ -131,18 +131,18 @@ export function HealthSection({
                   : "Loading…"}
             </span>
           </div>
-          <p className="text-xs text-muted">
+          <p className="text-[13px] text-muted">
             Automatically restarts this app if its Docker or HTTP health check fails (up to{" "}
             {selfHealing?.maxAttempts ?? 3} tries per hour, with a{" "}
             {selfHealing?.cooldownMinutes ?? 5}-minute pause between restarts, and sends you an alert).
           </p>
           {selfHealingError && (
-            <p className="text-[11px] text-bad">
+            <p className="text-[12px] text-bad">
               {selfHealingError}
             </p>
           )}
           {selfHealing && (
-            <p className="text-[11px] text-subtle tabular-nums">
+            <p className="text-[12px] text-subtle tabular-nums">
               Restarts this hour: {selfHealing.attempts} of {selfHealing.maxAttempts}
               {selfHealing.lastAttemptAt
                 ? ` · Last attempt ${formatRelativeTime(selfHealing.lastAttemptAt)}`

@@ -54,6 +54,10 @@ export const FleetOperationSchema = z.enum([
   "rotate_key",
   "revoke",
   "pair_activate",
+  // Only sent by version 0.1.0; the main server answers them so that such a server goes on.
+  "poll_proposals",
+  "confirm_proposal",
+  "proposal_status",
 ]);
 export type FleetOperation = z.infer<typeof FleetOperationSchema>;
 
@@ -793,6 +797,8 @@ export class FleetKeyFileStore {
   private readonly encKey: Buffer;
   private readonly fallbackEncKeys: Buffer[];
   private memoryRing: FleetKeyRingData = {};
+  /** Last ring read, valid while the file is the same one: this is read for every message. */
+  private cached: { version: string; ring: FleetKeyRingData } | null = null;
 
   constructor(options: {
     filePath: string | null;
@@ -841,9 +847,11 @@ export class FleetKeyFileStore {
     if (this.filePath === null) {
       return structuredClone(this.memoryRing);
     }
-    if (!fs.existsSync(this.filePath)) {
-      return {};
-    }
+    const stat = fs.statSync(this.filePath, { bigint: true, throwIfNoEntry: false });
+    if (!stat) return {};
+    // `write` always replaces the file, so a change gives a new inode and change time.
+    const version = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    if (this.cached?.version === version) return structuredClone(this.cached.ring);
     const raw = fs.readFileSync(this.filePath, "utf8").trim();
     if (!raw) return {};
     const parts = raw.split(":");
@@ -886,6 +894,8 @@ export class FleetKeyFileStore {
       } catch {
         // Non-fatal: still return decrypted ring
       }
+    } else {
+      this.cached = { version, ring: structuredClone(result) };
     }
     return result;
   }

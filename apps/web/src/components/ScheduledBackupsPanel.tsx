@@ -4,6 +4,7 @@ import type { BackupRunRecord, BackupStorageSettings } from "../api";
 import { errorMessage } from "../errors";
 import { useApi } from "../server/ServerScope";
 import { buttonPrimary, buttonSecondary } from "./PageHeader";
+import { formatFullTime } from "../format";
 
 interface ScheduledBackupsPanelProps {
   onError: (msg: string | null) => void;
@@ -140,15 +141,15 @@ export function ScheduledBackupsPanel({
   return (
     <form
       onSubmit={(e) => void handleSave(e)}
-      className="surface-panel rounded-xl p-6 space-y-5"
+      className="surface-panel p-5 sm:p-6 space-y-5"
     >
       <div>
         <div className="flex flex-wrap items-center gap-2">
-          <h2 className="text-sm font-medium text-fg">
+          <h2 className="section-title">
             Automatic daily backups
           </h2>
           <span
-            className={`inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-medium ${
+            className={`inline-flex items-center rounded-md px-2 py-0.5 text-[12px] font-medium ${
               config?.enabled
                 ? "bg-ok-soft text-ok"
                 : "bg-surface-2 text-muted"
@@ -161,14 +162,14 @@ export function ScheduledBackupsPanel({
                 : "Not configured"}
           </span>
         </div>
-        <p className="text-xs text-muted mt-1">
+        <p className="text-[13px] text-muted mt-1">
           Back up each app and its Postgres database daily to S3-compatible storage. VPSAgent encrypts every backup, then downloads it once to verify it before removing older copies. Your storage provider may charge for downloads.
         </p>
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <label className="block">
-          <span className="block text-xs font-medium text-muted mb-1.5">
+          <span className="field-label">
             Storage endpoint URL (HTTPS)
           </span>
           <input
@@ -180,7 +181,7 @@ export function ScheduledBackupsPanel({
           />
         </label>
         <label className="block">
-          <span className="block text-xs font-medium text-muted mb-1.5">
+          <span className="field-label">
             Bucket name
           </span>
           <input
@@ -192,7 +193,7 @@ export function ScheduledBackupsPanel({
           />
         </label>
         <label className="block">
-          <span className="block text-xs font-medium text-muted mb-1.5">
+          <span className="field-label">
             Region
           </span>
           <input
@@ -204,7 +205,7 @@ export function ScheduledBackupsPanel({
           />
         </label>
         <label className="block">
-          <span className="block text-xs font-medium text-muted mb-1.5">
+          <span className="field-label">
             Folder prefix
           </span>
           <input
@@ -216,7 +217,7 @@ export function ScheduledBackupsPanel({
           />
         </label>
         <label className="block">
-          <span className="block text-xs font-medium text-muted mb-1.5">
+          <span className="field-label">
             Access Key ID
           </span>
           <input
@@ -228,7 +229,7 @@ export function ScheduledBackupsPanel({
           />
         </label>
         <label className="block">
-          <span className="block text-xs font-medium text-muted mb-1.5">
+          <span className="field-label">
             Secret Access Key
           </span>
           <input
@@ -244,7 +245,7 @@ export function ScheduledBackupsPanel({
           />
         </label>
         <label className="block">
-          <span className="block text-xs font-medium text-muted mb-1.5">
+          <span className="field-label">
             Daily run time (UTC)
           </span>
           <select
@@ -260,7 +261,7 @@ export function ScheduledBackupsPanel({
           </select>
         </label>
         <label className="block">
-          <span className="block text-xs font-medium text-muted mb-1.5">
+          <span className="field-label">
             Keep last backups per app
           </span>
           <input
@@ -277,7 +278,7 @@ export function ScheduledBackupsPanel({
       </div>
 
       <label className="block">
-        <span className="block text-xs font-medium text-muted mb-1.5">
+        <span className="field-label">
           Backup encryption passphrase (optional)
         </span>
         <input
@@ -291,7 +292,7 @@ export function ScheduledBackupsPanel({
           }
           className="field-input w-full rounded-lg px-3 py-2 text-sm"
         />
-        <span className="mt-1 block text-[11px] text-subtle">
+        <span className="mt-1 block text-[12px] text-subtle">
           Keep the current key to verify and restore older backups. Changing it can make them unreadable.
         </span>
       </label>
@@ -301,7 +302,7 @@ export function ScheduledBackupsPanel({
           type="checkbox"
           checked={enabled}
           onChange={(e) => setEnabled(e.target.checked)}
-          className="rounded border-line-strong bg-canvas accent-fg"
+          className="tick"
         />
         Enable automatic daily backups
       </label>
@@ -345,8 +346,8 @@ export function ScheduledBackupsPanel({
 
       {runs.length > 0 && (
         <div className="border-t border-line pt-4 space-y-2">
-          <h3 className="text-xs font-medium text-fg">Recent backup runs</h3>
-          <ul className="space-y-1.5 text-xs">
+          <h3 className="text-[13px] font-medium text-fg">Recent backup runs</h3>
+          <ul className="space-y-1.5 text-[13px]">
             {runs.slice(0, 5).map((run) => (
               <li
                 key={run.id}
@@ -354,7 +355,7 @@ export function ScheduledBackupsPanel({
               >
                 <div className="min-w-0 flex items-center gap-2">
                   <span
-                    className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                    className={`inline-flex items-center rounded px-1.5 py-0.5 text-[12px] font-medium ${
                       run.status === "succeeded"
                         ? "bg-ok-soft text-ok"
                         : run.status === "partial"
@@ -371,8 +372,8 @@ export function ScheduledBackupsPanel({
                       `${run.appsSucceeded}/${run.appsAttempted} apps backed up`}
                   </span>
                 </div>
-                <span className="text-[11px] text-subtle tabular-nums shrink-0">
-                  {new Date(run.startedAt).toLocaleString()} ({run.trigger})
+                <span className="text-[12px] text-subtle tabular-nums shrink-0">
+                  {formatFullTime(run.startedAt)} ({run.trigger})
                 </span>
               </li>
             ))}

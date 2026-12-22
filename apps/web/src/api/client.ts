@@ -12,6 +12,7 @@ import type {
   CapacityAdmissionStatusResponse,
   CompanionService,
   DeploymentRecord,
+  FleetManagementMode,
   FleetRecommendRequest,
   FleetRecommendResponse,
   FleetServersOverviewResponse,
@@ -31,6 +32,7 @@ import type {
   PerformanceResponse,
   RecoveryPointRecord,
   RestartStatus,
+  ServerAccess,
   SelfHealingStatus,
   SessionInfo,
   SetupState,
@@ -666,10 +668,11 @@ const mainOnlyCalls = (send: Send) => ({
     scope: McpTokenScope,
     allowedSlugs: string[] = [],
     ttlHours: McpTokenTtlHours = null,
+    serverAccess: ServerAccess = "main",
   ) =>
     send<{ token: McpTokenRecord; rawToken: string }>("/api/mcp/tokens", {
       method: "POST",
-      body: JSON.stringify({ name, scope, allowedSlugs, ttlHours }),
+      body: JSON.stringify({ name, scope, allowedSlugs, ttlHours, serverAccess }),
     }),
   revokeToken: (id: string) =>
     send<{ ok: true }>(`/api/mcp/tokens/${encodeURIComponent(id)}`, {
@@ -760,6 +763,21 @@ const mainOnlyCalls = (send: Send) => ({
   confirmMemberPairing: () =>
     send<{ status: string; pairingGeneration: number }>("/api/fleet/member/confirm", {
       method: "POST",
+    }),
+  setManagementMode: (params: {
+    mode: FleetManagementMode;
+    passphrase: string;
+    totpCode?: string;
+  }) =>
+    send<{ mode: FleetManagementMode }>("/api/fleet/member/management", {
+      method: "POST",
+      body: JSON.stringify(params),
+    }),
+  /** Lets another server use a GitHub connection that is saved on the main server. */
+  shareGitCredential: (serverId: string, credentialId: string) =>
+    send<unknown>(`/api/fleet/members/${encodeURIComponent(serverId)}/git-credentials`, {
+      method: "POST",
+      body: JSON.stringify({ credentialId }),
     }),
   rotateMemberKey: (params: { passphrase: string; totpCode?: string }) =>
     send<{ status: string; pairingGeneration: number }>(

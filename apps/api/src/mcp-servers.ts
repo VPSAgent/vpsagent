@@ -29,8 +29,13 @@ const CHANGE_TIMEOUT_MS = 10 * 60_000;
 /** Added to a tool's own time limit so its answer still arrives. */
 const TIMEOUT_MARGIN_MS = 20_000;
 
+/** Tools answer with far less. Hostile JSON can take over 20 times its size once parsed. */
+const MAX_REMOTE_RESULT_CHARS = 1024 * 1024;
+
 const RemoteResultSchema = z.object({
-  content: z.array(z.object({ type: z.literal("text"), text: z.string() })).min(1).max(4),
+  content: z
+    .custom<unknown[]>((value) => Array.isArray(value) && value.length > 0 && value.length <= 4)
+    .pipe(z.array(z.object({ type: z.literal("text"), text: z.string() }))),
   isError: z.boolean(),
 });
 
@@ -306,10 +311,14 @@ function readRemoteOutcome(
   }
   const { status, body } = outcome.response;
   let parsed: unknown = null;
-  try {
-    parsed = JSON.parse(body);
-  } catch {
-    // handled below as an unreadable answer
+  if (body.length > MAX_REMOTE_RESULT_CHARS) {
+    parsed = { code: "response_too_large" };
+  } else {
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      // handled below as an unreadable answer
+    }
   }
   if (status === 200) {
     const remote = RemoteResultSchema.safeParse(parsed);
