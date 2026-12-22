@@ -150,6 +150,7 @@ export async function createNode(options: {
     close: () => {
       node.relayClient.stop();
       node.relayHub.close();
+      node.managedAlerts?.stop();
       node.fleetService.stopMemberReporter();
       store.close();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -163,4 +164,53 @@ export async function waitFor(check: () => boolean | Promise<boolean>, ms = 5_00
     if (Date.now() > deadline) throw new Error("Timed out waiting for a condition.");
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
+}
+
+function expectOk(res: { status: number; body: unknown }): void {
+  if (res.status !== 200) throw new Error(`HTTP ${res.status}: ${JSON.stringify(res.body)}`);
+}
+
+export async function createJoinCode(main: TestNode, label = "London") {
+  const res = await main.call("POST", "/api/fleet/join-codes", {
+    label,
+    passphrase: main.passphrase,
+  });
+  expectOk(res);
+  return res.body as { inviteId: string; joinCode: string; installCommand: string };
+}
+
+export const memberId = (member: TestNode) => member.fleetService.getManagedIdentity()!.key.serverId;
+
+export async function joinAndConnect(main: TestNode, member: TestNode, label = "London") {
+  const { inviteId, joinCode } = await createJoinCode(main, label);
+  const joined = await member.call("POST", "/api/fleet/member/join", {
+    joinCode,
+    passphrase: member.passphrase,
+  });
+  expectOk(joined);
+  expectOk(await main.call("POST", `/api/fleet/invites/${inviteId}/confirm`));
+  expectOk(await member.call("POST", "/api/fleet/member/confirm"));
+  const serverId = memberId(member);
+  await waitFor(() => main.relayHub.isConnected(serverId));
+  return serverId;
+}
+
+export function addApp(node: TestNode, slug: string, extra: Record<string, unknown> = {}) {
+  node.store.upsertApp({
+    slug,
+    name: slug,
+    sourceType: "git",
+    image: `vpsagent-app-${slug}:latest`,
+    gitRepoUrl: `https://github.com/acme/${slug}`,
+    gitBranch: "main",
+    dockerfilePath: "auto",
+    domain: null,
+    folderPath: `/tmp/${slug}`,
+    internalPort: 3000,
+    status: "running",
+    cpuLimit: "0.5",
+    memoryLimitMb: 512,
+    companions: [],
+    ...extra,
+  } as Parameters<typeof node.store.upsertApp>[0]);
 }

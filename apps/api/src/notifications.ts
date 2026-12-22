@@ -8,11 +8,13 @@ import {
   type HostLookupFn,
   type NotificationChannel,
   type RegistryStore,
+  type RelayEvent,
   type RuntimeBridge,
   redactSecrets,
   resolveAndValidateHttpTarget,
   syncAppStatuses,
 } from "@vpsagent/shared";
+import { type DashboardLinks, createDashboardLinks } from "./dashboard-links.js";
 
 const DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org";
 const TELEGRAM_BOT_TOKEN_RE = /^\d{5,15}:[A-Za-z0-9_-]{20,}$/;
@@ -30,6 +32,8 @@ export interface NotificationServiceOptions {
   lookupFn?: HostLookupFn | undefined;
   fetchFn?: typeof fetch | undefined;
   telegramApiBaseUrl?: string | undefined;
+  links?: DashboardLinks | undefined;
+  mainServer?: MainServerAlerts | undefined;
 }
 
 export interface NotificationMessageEvent {
@@ -40,22 +44,20 @@ export interface NotificationMessageEvent {
     | "app_recovered"
     | "self_healing"
     | "deploy_failed"
-    | "backup_failed";
+    | "backup_failed"
+    | "server_offline"
+    | "server_back";
   title: string;
   body: string;
   slug?: string | null | undefined;
   linkPath?: string | null | undefined;
 }
 
-export function buildActiveDashboardBaseUrl(store: RegistryStore): string | null {
-  const setup = store.getSetupState();
-  if (setup.domain && setup.httpsActive && setup.tlsStatus === "active") {
-    return `https://${setup.domain}`;
-  }
-  if (setup.tailscaleDomain && setup.tailscaleServeEnabled) {
-    return `https://${setup.tailscaleDomain}`;
-  }
-  return null;
+/** Set on a managed server, where alerts go through the main server's channels. */
+export interface MainServerAlerts {
+  isManaged(): boolean;
+  /** False when the main server could not be reached. */
+  send(alert: Extract<RelayEvent, { type: "alert" }>): Promise<boolean>;
 }
 
 function assertWebhookUrlMatchesChannel(
@@ -167,10 +169,14 @@ export class NotificationService {
   private readonly lookupFn: HostLookupFn | undefined;
   private readonly customFetchFn: typeof fetch | undefined;
   private readonly telegramApiBaseUrl: string;
+  private readonly links: DashboardLinks;
+  private readonly mainServer: MainServerAlerts | undefined;
 
   constructor(options: NotificationServiceOptions) {
     this.store = options.store;
     this.lookupFn = options.lookupFn;
+    this.links = options.links ?? createDashboardLinks(options.store, () => null);
+    this.mainServer = options.mainServer;
     this.customFetchFn = options.fetchFn;
     this.telegramApiBaseUrl = (
       options.telegramApiBaseUrl ?? DEFAULT_TELEGRAM_API_BASE
@@ -233,7 +239,43 @@ export class NotificationService {
     };
   }
 
+  sendsToMainServer(): boolean {
+    return this.mainServer?.isManaged() === true;
+  }
+
+  /** A managed server uses its own channel only while the main server cannot be reached. */
   async sendMessage(
+    event: NotificationMessageEvent,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const { kind } = event;
+    if (
+      kind === "test" ||
+      kind === "server_offline" ||
+      kind === "server_back" ||
+      !this.sendsToMainServer()
+    ) {
+      return this.sendToOwnChannel(event);
+    }
+    // An app that was never created has no page to link to.
+    const hasAppPage = kind !== "deploy_failed" || event.linkPath !== "/#approvals";
+    const delivered = await this.mainServer!.send({
+      type: "alert",
+      kind,
+      title: redactSecrets(event.title).slice(0, 200),
+      message: redactSecrets(event.body).slice(0, 2000),
+      slug: hasAppPage ? (event.slug ?? null) : null,
+    });
+    if (delivered) return { ok: true };
+    const result = await this.sendToOwnChannel(event);
+    if (!result.ok) {
+      console.warn(
+        `[vpsagent-api] Alert (${kind}) not sent: the main server is unreachable and this server's own channel did not take it.`,
+      );
+    }
+    return result;
+  }
+
+  private async sendToOwnChannel(
     event: NotificationMessageEvent,
   ): Promise<{ ok: boolean; error?: string }> {
     const cfg = this.store.getNotificationConfigForRuntime();
@@ -248,7 +290,11 @@ export class NotificationService {
         return { ok: false, error: "Approval alerts are disabled." };
       }
       if (
-        (event.kind === "app_down" || event.kind === "app_recovered" || event.kind === "self_healing") &&
+        (event.kind === "app_down" ||
+          event.kind === "app_recovered" ||
+          event.kind === "self_healing" ||
+          event.kind === "server_offline" ||
+          event.kind === "server_back") &&
         !cfg.notifyOnAppDown
       ) {
         return { ok: false, error: "App health alerts are disabled." };
@@ -267,9 +313,7 @@ export class NotificationService {
 
     const safeTitle = redactSecrets(event.title).slice(0, 180);
     const safeBody = redactSecrets(event.body).slice(0, 1200);
-    const baseUrl = buildActiveDashboardBaseUrl(this.store);
-    const fullLink =
-      baseUrl && event.linkPath ? `${baseUrl}${event.linkPath}` : baseUrl;
+    const fullLink = this.links.forAlert(event.linkPath);
     const textMessage = fullLink
       ? `${safeTitle}\n${safeBody}\nOpen dashboard: ${fullLink}`
       : `${safeTitle}\n${safeBody}`;
@@ -389,10 +433,6 @@ export class NotificationService {
   }
 
   notifyApprovalPending(approval: ApprovalRequest): void {
-    const cfg = this.store.getNotificationConfigForRuntime();
-    if (!cfg.enabled || !cfg.notifyOnApproval || cfg.channel === "none") {
-      return;
-    }
     const target = approval.targetSlug ? ` on "${approval.targetSlug}"` : "";
     void this.sendMessage({
       kind: "approval",
@@ -409,10 +449,6 @@ export class NotificationService {
     errorMessage: string,
     options?: { appExists?: boolean },
   ): void {
-    const cfg = this.store.getNotificationConfigForRuntime();
-    if (!cfg.enabled || !cfg.notifyOnDeployFailure || cfg.channel === "none") {
-      return;
-    }
     void this.sendMessage({
       kind: "deploy_failed",
       title: `VPSAgent: ${deployment.action === "rollback_app" ? "Rollback" : "Build"} Failed for "${slug}"`,
@@ -430,10 +466,6 @@ export class NotificationService {
     appName: string,
     state: "down" | "recovered",
   ): void {
-    const cfg = this.store.getNotificationConfigForRuntime();
-    if (!cfg.enabled || !cfg.notifyOnAppDown || cfg.channel === "none") {
-      return;
-    }
     void this.sendMessage({
       kind: state === "down" ? "app_down" : "app_recovered",
       title:
@@ -567,7 +599,8 @@ export class AppHealthAlerter {
       if (this.running) return;
       const settings = this.store.getNotificationSettings();
       const alertsOff =
-        settings.channel === "none" || !settings.enabled || !settings.notifyOnAppDown;
+        !this.notifier.sendsToMainServer() &&
+        (settings.channel === "none" || !settings.enabled || !settings.notifyOnAppDown);
       const candidates = this.healApp ? this.store.selfHealing.candidates() : null;
       if (alertsOff && !candidates?.size) {
         return;

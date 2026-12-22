@@ -22,7 +22,8 @@
 > **Note on Host Administration:** Host administration is **turned off by default** inside the host Runtime Bridge so AI tools can manage apps safely without root host access. While it is off, host-admin tool calls return a clear error instead of queueing an approval, and **Full admin** cannot be selected in the dashboard. See [Operations Guide → Turning Host Administration On or Off](06-api-and-operations.md#turning-host-administration-on-or-off) if you want to enable it.
 
 5. *(Optional)* Enter **Allowed Apps** (comma-separated slugs like `my-blog, api-v2`) to lock the pass to only those apps.
-6. Copy the generated `vpsmcp_...` token immediately — **for your security, it is shown only once.**
+6. *(Only with several servers)* Choose which servers the pass covers: the main server (the default), all servers, or certain ones. "All" includes servers you add later. A pass locked to certain apps covers exactly one server. If you remove a server, passes stop covering it.
+7. Copy the generated `vpsmcp_...` token immediately — **for your security, it is shown only once.**
 
 ---
 
@@ -106,6 +107,10 @@ sequenceDiagram
 
 > **Security Tip for Secrets:** Never paste database passwords, API keys, or GitHub tokens into your AI chat. When an app needs `.env` values (detected from `.env.example`), VPSAgent gives your AI an encrypted dashboard link (`envSettingsUrl` or `githubSettingsUrl`) to share with you so you can enter secrets directly in your browser.
 
+### Several servers
+
+Your AI connects to your main server only, with one address and one pass. If the pass covers more servers, just name the server: *"Restart `blog` on London."* Your AI can call `list_servers` to see its servers and `find_room` to pick one for a new app. Approvals from every server wait in the main dashboard, and links your AI gives you open there with the right server selected.
+
 ---
 
 ## 4. Example Prompts to Try
@@ -114,6 +119,7 @@ sequenceDiagram
 - *"Inspect `https://github.com/vercel/next-learn` and tell me what runtime and env vars it needs."*
 - *"Deploy my private repo `my-org/billing-api` with a Postgres companion database and attach `api.yourdomain.com`."*
 - *"Show me the last 50 log lines for `billing-api` and check if its Locked Apartment security checks pass."*
+- *"Which of my servers has room for a new app with a Postgres database?"*
 - *"Restart `billing-api` and wait for my approval in the dashboard."*
 
 ---

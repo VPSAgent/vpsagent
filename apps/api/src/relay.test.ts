@@ -14,8 +14,12 @@ import type { VpsAgentAppOptions } from "./app.js";
 import {
   CLAIM_TOKEN,
   type TestNode,
+  addApp,
   createInProcessHubTransport,
+  createJoinCode,
   createNode,
+  joinAndConnect,
+  memberId,
   waitFor,
 } from "./fleet.test-support.js";
 
@@ -51,31 +55,6 @@ async function createMember(
   return member;
 }
 
-async function createJoinCode(main: TestNode, label = "London") {
-  const res = await main.call("POST", "/api/fleet/join-codes", {
-    label,
-    passphrase: main.passphrase,
-  });
-  expect(res.status).toBe(200);
-  return res.body as { inviteId: string; joinCode: string; installCommand: string };
-}
-
-const memberId = (member: TestNode) => member.fleetService.getManagedIdentity()!.key.serverId;
-
-async function joinAndConnect(main: TestNode, member: TestNode, label = "London") {
-  const { inviteId, joinCode } = await createJoinCode(main, label);
-  const joined = await member.call("POST", "/api/fleet/member/join", {
-    joinCode,
-    passphrase: member.passphrase,
-  });
-  expect(joined.status).toBe(200);
-  expect((await main.call("POST", `/api/fleet/invites/${inviteId}/confirm`)).status).toBe(200);
-  expect((await member.call("POST", "/api/fleet/member/confirm")).status).toBe(200);
-  const serverId = memberId(member);
-  await waitFor(() => main.relayHub.isConnected(serverId));
-  return serverId;
-}
-
 async function connectedPair(
   options: Parameters<typeof createMember>[1] & { main?: Partial<VpsAgentAppOptions> } = {},
 ) {
@@ -83,26 +62,6 @@ async function connectedPair(
   const member = await createMember(main, options);
   const serverId = await joinAndConnect(main, member);
   return { main, member, serverId };
-}
-
-function addApp(node: TestNode, slug: string, extra: Record<string, unknown> = {}) {
-  node.store.upsertApp({
-    slug,
-    name: slug,
-    sourceType: "git",
-    image: `vpsagent-app-${slug}:latest`,
-    gitRepoUrl: `https://github.com/acme/${slug}`,
-    gitBranch: "main",
-    dockerfilePath: "auto",
-    domain: null,
-    folderPath: `/tmp/${slug}`,
-    internalPort: 3000,
-    status: "running",
-    cpuLimit: "0.5",
-    memoryLimitMb: 512,
-    companions: [],
-    ...extra,
-  } as Parameters<typeof node.store.upsertApp>[0]);
 }
 
 const setupJoin = (
@@ -398,16 +357,6 @@ describe("requests through the relay", () => {
     expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
     expect(res.headers.get("x-content-type-options")).toBe("nosniff");
   });
-
-  it("answers 501 for AI-pass requests until a handler is provided", async () => {
-    const { main, serverId } = await connectedPair();
-    const outcome = await main.relayHub.send(
-      serverId,
-      { kind: "sync-passes", activePassIds: [] },
-      5_000,
-    );
-    expect(outcome).toMatchObject({ kind: "answered", response: { status: 501 } });
-  });
 });
 
 describe("outcomes", () => {
@@ -495,6 +444,11 @@ describe("outcomes", () => {
       },
     });
     addApp(member, "blog");
+    // Let the pass list sent on connect finish, because it uses a waiting place too.
+    const sessions = main.relayHub as unknown as {
+      sessions: Map<string, { pending: Map<string, unknown> }>;
+    };
+    await waitFor(() => sessions.sessions.get(serverId)!.pending.size === 0);
     const calls = Array.from({ length: 33 }, () =>
       main.call("GET", `/api/servers/${serverId}/apps/blog/logs`),
     );

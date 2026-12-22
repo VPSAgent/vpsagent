@@ -1321,3 +1321,44 @@ describe("RegistryStore (SQLite WAL)", () => {
     }
   });
 });
+
+describe("server access of AI passes", () => {
+  it("limits passes from before this setting to the main server", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-pass-access-"));
+    const dbPath = path.join(dir, "registry.db");
+    try {
+      const before = new RegistryStore(dbPath, { encryptionSecret: "a-test-secret" });
+      const { rawToken } = before.createMcpToken({
+        name: "Old",
+        scope: "auto-approve",
+        allowedSlugs: ["blog"],
+      });
+      before.close();
+      const db = new DatabaseSync(dbPath);
+      db.exec("ALTER TABLE mcp_tokens DROP COLUMN server_access_json");
+      db.exec("ALTER TABLE mcp_tokens DROP COLUMN origin");
+      db.close();
+
+      const after = new RegistryStore(dbPath, { encryptionSecret: "a-test-secret" });
+      expect(after.verifyMcpToken(rawToken)).toMatchObject({
+        name: "Old",
+        scope: "auto-approve",
+        allowedSlugs: ["blog"],
+        serverAccess: "main",
+      });
+      after.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("ends a mirrored pass at its own expiry time", () => {
+    const store = new RegistryStore(":memory:", { encryptionSecret: "a-test-secret" });
+    const pass = { id: "tok_1", name: "Main", scope: "read-only" as const, allowedSlugs: [] };
+    const { id } = store.upsertMirroredPass({ ...pass, expiresAt: null });
+    expect(store.isMcpTokenActive(id)).toBe(true);
+    store.upsertMirroredPass({ ...pass, expiresAt: new Date(Date.now() - 1_000).toISOString() });
+    expect(store.isMcpTokenActive(id)).toBe(false);
+    store.close();
+  });
+});

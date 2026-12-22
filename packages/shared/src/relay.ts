@@ -295,5 +295,3 @@ export interface OnServer {
   serverId: string;
   serverName: string;
 }
-
-export type PassServerAccess = "main" | "all" | string[];

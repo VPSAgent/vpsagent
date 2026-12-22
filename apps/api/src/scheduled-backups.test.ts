@@ -6,7 +6,7 @@ import path from "node:path";
 import { RegistryStore, type HostLookupFn, type RuntimeBridge } from "@vpsagent/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createVpsAgentApp } from "./app.js";
-import { MCP_TOOLS } from "./mcp-gateway.js";
+import { MCP_TOOLS } from "./mcp-tools.js";
 import { Readable } from "node:stream";
 import {
   S3CompatibleClient,

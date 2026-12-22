@@ -1138,6 +1138,8 @@ export class FleetService {
     if (!updated) {
       throw new FleetServiceError(404, "member_not_found", "Fleet member not found.");
     }
+    // For good, so a server that joins again later does not get its old passes back.
+    this.store.removeServerFromPasses(serverId);
     this.emitMemberChanged(serverId);
     return updated;
   }
@@ -2187,6 +2189,7 @@ export class FleetService {
   recommendPlacement(
     workload: ProposedWorkloadInput,
     nowMs = this.nowFn(),
+    includeServer: (server: { serverId: string; isLocal: boolean }) => boolean = () => true,
   ): {
     generatedAt: string;
     shortlist: PlacementShortlist;
@@ -2203,7 +2206,8 @@ export class FleetService {
     >;
   } {
     const overview = this.listServersOverview(nowMs);
-    const snapshots = overview.servers.map((s) => s.snapshot);
+    const candidates = overview.servers.filter(includeServer);
+    const snapshots = candidates.map((s) => s.snapshot);
     const shortlist = rankPlacementCandidates(snapshots, workload);
     const serverMeta: Record<
       string,
@@ -2216,7 +2220,7 @@ export class FleetService {
         lastContactAgeSeconds: number | null;
       }
     > = {};
-    for (const s of overview.servers) {
+    for (const s of candidates) {
       serverMeta[s.serverId] = {
         label: s.label,
         dashboardOrigin: s.dashboardOrigin,

@@ -5,13 +5,13 @@ import {
   type OnServer,
   type RegistryStore,
 } from "@vpsagent/shared";
+import { MAIN_SERVER_NAME } from "./pass-coverage.js";
 import type { RelayHub } from "./relay-hub.js";
 
 const FRESH_MS = 5_000;
 const SERVER_TIMEOUT_MS = 4_000;
 /** Last known answers are kept in memory only, up to this much JSON in total. */
 const MAX_CACHED_BYTES = 8 * 1024 * 1024;
-const MAIN_SERVER_NAME = "Main server";
 
 const Row = z.record(z.string(), z.unknown());
 const LISTS = {
@@ -63,11 +63,16 @@ export class ServerDirectory {
     hub.onConnectionChange((serverId) => this.invalidate(serverId));
   }
 
-  async listApps(local: () => Promise<object[]>) {
-    const { rows, servers } = await this.collect("apps", async () => ({
-      rows: (await local()) as ListData["rows"],
-      pendingApprovals: 0,
-    }));
+  /** `only` limits the answer, and the servers asked, to these server ids. */
+  async listApps(local: () => Promise<object[]>, only?: ReadonlySet<string>) {
+    const { rows, servers } = await this.collect(
+      "apps",
+      async () => ({
+        rows: (await local()) as ListData["rows"],
+        pendingApprovals: 0,
+      }),
+      only,
+    );
     return { apps: rows, servers };
   }
 
@@ -93,21 +98,31 @@ export class ServerDirectory {
     }
   }
 
-  private async collect(kind: ListKind, local: () => Promise<ListData>) {
-    const members = this.store.fleet
+  private async collect(
+    kind: ListKind,
+    local: () => Promise<ListData>,
+    only?: ReadonlySet<string>,
+  ) {
+    const managed = this.store.fleet
       .listMembers()
       .filter((m) => m.status !== "revoked" && m.relayOpenedAt !== null);
-    this.forgetExcept(new Set(members.map((m) => m.serverId)));
+    this.forgetExcept(new Set(managed.map((m) => m.serverId)));
+    const members = only ? managed.filter((m) => only.has(m.serverId)) : managed;
+    const includeMain = !only || only.has(MAIN_SERVER_ID);
 
     const parts = await Promise.all([
-      local().then(
-        (data) => ({ state: "ok" as const, asOf: new Date().toISOString(), data }),
-        () => ({ state: "unavailable" as const, asOf: null, data: null }),
-      ),
+      ...(includeMain
+        ? [
+            local().then(
+              (data) => ({ state: "ok" as const, asOf: new Date().toISOString(), data }),
+              () => ({ state: "unavailable" as const, asOf: null, data: null }),
+            ),
+          ]
+        : []),
       ...members.map((m) => this.fromMember(kind, m.serverId)),
     ]);
     const names: OnServer[] = [
-      { serverId: MAIN_SERVER_ID, serverName: MAIN_SERVER_NAME },
+      ...(includeMain ? [{ serverId: MAIN_SERVER_ID, serverName: MAIN_SERVER_NAME }] : []),
       ...members.map((m) => ({ serverId: m.serverId, serverName: m.label })),
     ];
     const servers: AggregatedServerState[] = parts.map((part, i) => ({
@@ -119,7 +134,9 @@ export class ServerDirectory {
       servers,
       // The server's own identity goes last so a row can never claim to be elsewhere.
       rows: parts.flatMap((part, i) =>
-        (part.data?.rows ?? []).map((row) => ({ ...row, ...names[i]! })),
+        (part.data?.rows ?? []).map(
+          (row): Record<string, unknown> & OnServer => ({ ...row, ...names[i]! }),
+        ),
       ),
       pendingApprovals: parts.reduce((sum, p) => sum + (p.data?.pendingApprovals ?? 0), 0),
     };

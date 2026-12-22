@@ -41,7 +41,9 @@ export const FLEET_KEY_ROTATION_GRACE_MS = 2 * 60_000;
 export const FLEET_LINK_KEY_FILENAME = "fleet-link.key";
 export const FleetServerIdSchema = z
   .string()
-  .regex(/^[a-zA-Z0-9_-]{4,64}$/, "Invalid serverId format.");
+  .regex(/^[a-zA-Z0-9_-]{4,64}$/, "Invalid serverId format.")
+  // "main" always means the main server itself, so no other server may claim it.
+  .refine((id) => id !== "main", "Invalid serverId format.");
 export type FleetServerId = z.infer<typeof FleetServerIdSchema>;
 
 export const FleetDirectionSchema = z.enum(["member_to_hub", "hub_to_member"]);

@@ -53,7 +53,7 @@ export type RelayOutcome =
   | { kind: "answered"; response: RelayResponse }
   | {
       kind: "not_sent";
-      code: "server_offline" | "server_busy" | "request_too_large";
+      code: "server_offline" | "server_busy" | "request_too_large" | "no_longer_allowed";
       message: string;
     }
   | { kind: "unknown" };
@@ -69,11 +69,18 @@ const BUSY: RelayOutcome = {
   message: "This server is busy with other requests. Nothing was changed. Try again shortly.",
 };
 
+const NO_LONGER_ALLOWED: RelayOutcome = {
+  kind: "not_sent",
+  code: "no_longer_allowed",
+  message: "This AI pass has expired or been revoked. Nothing was changed.",
+};
+
 interface PendingCall {
   id: string;
   /** Dropped once sent. */
   call: RelayCall | null;
   bytes: number;
+  isStillAllowed: () => boolean;
   deadlineMs: number;
   timer: NodeJS.Timeout;
   resolve: (outcome: RelayOutcome) => void;
@@ -155,7 +162,13 @@ export class RelayHub {
     this.changeListeners.add(listener);
   }
 
-  send(serverId: string, call: RelayCall, timeoutMs: number): Promise<RelayOutcome> {
+  /** `isStillAllowed` is asked again at the moment a waiting request is handed over. */
+  send(
+    serverId: string,
+    call: RelayCall,
+    timeoutMs: number,
+    isStillAllowed: () => boolean = () => true,
+  ): Promise<RelayOutcome> {
     const session = this.sessions.get(serverId);
     if (this.closed || !session?.online) return Promise.resolve(OFFLINE);
     if (session.pending.size >= RELAY_MAX_QUEUED_REQUESTS) return Promise.resolve(BUSY);
@@ -175,6 +188,7 @@ export class RelayHub {
         id,
         call,
         bytes,
+        isStillAllowed,
         deadlineMs: Date.now() + timeoutMs,
         timer: setTimeout(() => {
           this.settle(session, id, pending.call ? OFFLINE : { kind: "unknown" });
@@ -406,6 +420,10 @@ export class RelayHub {
     let bytes = REQUEST_OVERHEAD_BYTES;
     for (const pending of session.pending.values()) {
       if (!pending.call) continue;
+      if (!pending.isStillAllowed()) {
+        this.settle(session, pending.id, NO_LONGER_ALLOWED);
+        continue;
+      }
       const timeoutMs = pending.deadlineMs - Date.now();
       // Too late to finish: leave it queued so it ends as "never sent".
       if (timeoutMs < 1_000) continue;

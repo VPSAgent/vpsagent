@@ -1,6 +1,8 @@
 # Complete MCP Tools & Resources Reference
 
-VPSAgent exposes MCP tools and **3 MCP resources** over Streamable HTTP at `POST /mcp`. Every tool respects your Visitor Pass scope (`read-only`, `approval-required`, `safe-auto-deploy`, `auto-approve`, `host-admin`) and optional `allowedSlugs` restriction.
+VPSAgent exposes **45 MCP tools** and **4 MCP resources** over Streamable HTTP at `POST /mcp`. Every tool respects your Visitor Pass scope (`read-only`, `approval-required`, `safe-auto-deploy`, `auto-approve`, `host-admin`), its optional `allowedSlugs` restriction, and the servers it covers.
+
+43 tools work on one server. The other two, `list_servers` and `find_room`, appear only for passes that cover something other than the main server alone (see [Working with several servers](#6-working-with-several-servers)).
 
 ---
 
@@ -9,19 +11,26 @@ VPSAgent exposes MCP tools and **3 MCP resources** over Streamable HTTP at `POST
 | Resource URI | Name | Description |
 | :--- | :--- | :--- |
 | `vpsagent://server/overview` | Server Overview | Live VPS CPU, memory, disk space, uptime, `hostAdminEnabled`, domain/HTTPS status, and running app / pending approval counts (all counts and setup details are scoped to `allowedSlugs` for app-locked passes). |
+| `vpsagent://server/performance` | Server Performance & Telemetry | CPU breakdown, swap, stalls, disk and network activity, use per container, top processes, and plain-English findings for the last hour. |
 | `vpsagent://apps/list` | Managed Apps | Live list of apps managed by VPSAgent (filtered to `allowedSlugs` for app-locked passes). |
 | `vpsagent://audit/recent` | Recent Activity History | Latest 30 audit events recorded on the VPS (filtered to `allowedSlugs` for app-locked passes, excluding global host events and other apps). |
 
+Resources always describe the main server. A pass that does not cover it sees none; use the tools instead.
+
 ---
 
-## 2. Read-Only Inspection Tools (16 Tools)
+## 2. Read-Only Inspection Tools (21 Tools)
 
-All 16 tools below are available to **every** Visitor Pass scope, including `read-only` (subject to `allowedSlugs` restrictions where noted).
+All 21 tools below are available to **every** Visitor Pass scope, including `read-only` (subject to `allowedSlugs` restrictions where noted).
 
 | Tool | Description | Parameters |
 | :--- | :--- | :--- |
-| `get_server_info` | Server capabilities, CPU/RAM/disk headroom, `appsBaseDomain`, dashboard URL, `hostAdminEnabled`, `githubConnected`, and your pass permissions (`canRunHostAdminActions`, `allowedSlugs`). | *(none)* |
+| `get_server_info` | VPSAgent version (`server.vpsagentVersion`), server capabilities, CPU/RAM/disk headroom, `appsBaseDomain`, dashboard URL, `hostAdminEnabled`, `githubConnected`, and your pass permissions (`canRunHostAdminActions`, `allowedSlugs`). | *(none)* |
+| `diagnose` | Check-up of the server, or of one app with `slug`: health, pressure and recent deployments, with severity, reason and next steps. App-locked passes must name an allowed app. | `slug?: string` |
 | `get_host_health` | Live server CPU, memory, uptime, disk space, and running app counts. | *(none)* |
+| `get_host_performance` | Detailed live performance report: CPU breakdown, memory and swap, stalls, disk and network speed, use per container, top processes, and what is slowing the server down. | `range?: "15m" \| "1h" \| "6h" \| "24h"` (default `"1h"`) |
+| `get_telemetry_history` | Saved performance samples over time with min/avg/p95/max, for slowdowns that come and go. | `range?: "15m" \| "1h" \| "6h" \| "24h"` (default `"1h"`), `maxPoints?: integer` (`10..120`, default `60`) |
+| `get_vps_restart_status` | Whether the latest server restart finished and which apps came back. Never retries a restart. | *(none)* |
 | `get_setup_status` | Configured domain, HTTPS/TLS certificate status, and Tailscale status. | `recheckTls?: boolean` (default `false`) |
 | `list_github_repos` | List public and private GitHub repos accessible via saved GitHub tokens (never exposes raw tokens). | `query?: string`, `credentialId?: string`, `limit?: integer` (`1..100`, default `30`) |
 | `inspect_git_repo` | Inspect a public/private GitHub repo before deploying: detects `Dockerfile` or auto-build runtime (`nextjs`, `vite-static`, `node`, `python`, `static`), suggested port, slug, DB hints, preview domain, and `.env.example` key names. | `gitRepoUrl: string` *(required)*, `gitBranch?: string`, `gitCredentialId?: string`, `dockerfilePath?: string` |
@@ -30,6 +39,7 @@ All 16 tools below are available to **every** Visitor Pass scope, including `rea
 | `list_deployments` | List recent deployments and build statuses. | `slug?: string`, `limit?: integer` (`1..50`, default `10`) |
 | `get_app_logs` | Read recent container logs for an app (automatically secret-scrubbed and byte-budgeted). | `slug: string` *(required)*, `tail?: integer` (`1..500`, default `100`) |
 | `inspect_app` | Inspect live container health, Locked Apartment security compliance, masked env variable names, missing `.env.example` keys, and `envSettingsUrl`. | `slug: string` *(required)*, `probeHttp?: boolean` (default `false`), `probePath?: string` (default `"/"`) |
+| `list_previews` | List active temporary branch previews with their links and expiry times. | `parentSlug?: string` |
 | `list_approvals` | List pending and recent approval requests in the dashboard queue. | `status?: "pending" \| "approved" \| "rejected" \| "executed" \| "failed"` |
 | `wait_for_approval` | Wait up to 60s for a queued human approval request to be decided and executed. | `approvalId: string` *(required)*, `timeoutSeconds?: integer` (`1..60`, default `30`) |
 | `get_audit_history` | Search and read recent activity and audit history (app-locked passes only see events for their `allowedSlugs` and cannot query other apps or global events). | `query?: string`, `targetSlug?: string`, `limit?: integer` (`1..200`, default `50`) |
@@ -41,7 +51,7 @@ All 16 tools below are available to **every** Visitor Pass scope, including `rea
 
 ---
 
-## 3. App Lifecycle & Configuration Tools (11 Tools)
+## 3. App Lifecycle & Configuration Tools (12 Tools)
 
 Blocked for `read-only`. Queued for approval under `approval-required`. Run immediately under `safe-auto-deploy` (except `delete_app`), `auto-approve`, and `host-admin`.
 
@@ -52,6 +62,7 @@ Blocked for `read-only`. Queued for approval under `approval-required`. Run imme
 | `rollback_app` | Roll back an app to its previous working build/image and verify startup health. | `slug: string` *(required)* |
 | `update_app_settings` | Update an existing app's display name, CPU/RAM limits, internal port, health check path, Git branch, Dockerfile path, image, or Postgres/Redis companions without losing data or secrets. | `slug: string` *(required)*, `name?: string`, `cpuLimit?: string`, `memoryLimitMb?: integer`, `internalPort?: integer`, `probeHttp?: boolean`, `probePath?: string`, `image?: string`, `gitBranch?: string \| null`, `dockerfilePath?: string`, `gitCredentialId?: string \| null`, `companions?: Array<{ type: "postgres" \| "redis", version?: string, envKey?: string }>`, `pidsLimit?: integer \| null`, `shmSizeMb?: integer \| null` (`null` resets to the default) |
 | `update_app_env` | Set or remove encrypted environment variables for an app and re-apply its `.env` file. | `slug: string` *(required)*, `vars?: Array<{ key: string, value: string, isSecret?: boolean }>`, `deleteKeys?: string[]` |
+| `request_app_env` | Prepare a checklist of variable names in the dashboard and return its link, so the owner enters the values without showing them in chat. Changes nothing in the app, so it never waits for approval. | `slug: string` *(required)*, `keys: Array<{ key: string, description?: string, isSecret?: boolean, required?: boolean }>` *(required)*, `note?: string`, `rebuildAfterSave?: boolean` |
 | `set_app_domain` | Connect a public HTTPS domain to an app, or pass `null` to unroute it. | `slug: string` *(required)*, `domain: string \| null` *(required)* |
 | `start_app` | Start a stopped app container. | `slug: string` *(required)* |
 | `restart_app` | Restart an app container. | `slug: string` *(required)* |
@@ -95,7 +106,20 @@ You may still set `name`, `gitBranch`, `cpuLimit`, `memoryLimitMb`, `pidsLimit`,
 
 ---
 
-## 4. Host Administration Tools (6 Tools)
+## 4. Preview Tools (4 Tools)
+
+Temporary copies of a GitHub app, built from a branch. They follow the same permission rules as the app tools above; `delete_preview` waits for approval wherever `delete_app` does. `list_previews` is in section 2.
+
+| Tool | Description | Parameters |
+| :--- | :--- | :--- |
+| `create_preview` | Launch or refresh a preview of a branch with its own link, its own database and an expiry time. | `parentSlug: string` *(required)*, `branch: string` *(required)*, `ttlHours?: number` (`1..168`, default `24`), `domain?: string`, `copyEnv?: boolean` (default `true`), `env?: Array<{ key: string, value: string, isSecret?: boolean }>` |
+| `extend_preview` | Keep a preview longer, up to 7 days from now. | `slug: string` *(required)*, `ttlHours?: number` (`1..168`, default `24`) |
+| `delete_preview` | Delete a preview now. Refuses apps that are not previews. | `slug: string` *(required)* |
+| `promote_preview` | Switch the live app to the preview's branch and rebuild it. | `slug: string` *(required)*, `deletePreviewAfter?: boolean` (default `false`) |
+
+---
+
+## 5. Host Administration Tools (6 Tools)
 
 These tools operate directly on the VPS host. **Host administration is OFF by default** in the host Runtime Bridge (`VPSAGENT_ENABLE_HOST_ADMIN=false`), so all six mutating host actions below — including `docker_cleanup` and any `manage_service` action other than `"status"` — are **refused with a clear error** (never queued for approval) until the owner turns host administration on from the server itself over SSH (`sudo python3 /var/lib/vpsagent/runtime-bridge.py --set-host-admin on && sudo systemctl restart vpsagent-runtime`, or `install.sh --enable-host-admin`). Read-only host inspection (`list_files`, `read_file`, `list_services`, and `manage_service` with `action: "status"`) keeps working when host administration is off.
 
@@ -109,3 +133,23 @@ When host administration is **enabled** on the server, these tools are still **a
 | `manage_service` | Control a systemd service on the host (`action: "status"` stays available while host admin is off; all other actions require host admin to be enabled; `stop`/`disable` on critical services like `ssh`, `docker`, `tailscaled`, `ufw`, and `vpsagent-runtime` are always blocked). | `service: string` *(required)*, `action: "start" \| "stop" \| "restart" \| "reload" \| "enable" \| "disable" \| "status"` *(required)* |
 | `restart_vps` | Schedule a full VPS reboot in 10 seconds. All apps, the dashboard and MCP disconnect temporarily. Confirm with the owner first. A scheduled response does not mean the VPS is back online. Do not retry on disconnect. The dashboard equivalent is **Settings → General → Restart VPS**. | `confirm: true` *(required)* |
 | `docker_cleanup` | Prune stopped containers and unused Docker images, build cache, or volumes (blocked while host admin is off). | `pruneImages?: boolean` (default `true`), `pruneBuildCache?: boolean` (default `true`), `pruneVolumes?: boolean` (default `false`) |
+
+---
+
+## 6. Working with several servers
+
+Your AI always connects to the **main server**. If its pass also covers managed servers, every tool in sections 2 to 5 takes one more optional parameter:
+
+- `server?: string`: the server's name or id. Upper and lower case do not matter in names.
+- Left out, it means the only server the pass covers, otherwise the main server. If the pass covers several servers but not the main one, `server` is required.
+- An unknown server, a name used twice, or a server the pass does not cover is an error that lists the servers this pass may use. Nothing runs.
+- Results from a managed server end with a line saying which server they ran on. Apps, approvals and deployments belong to one server, so use the same `server` for follow-up calls such as `wait_for_approval`.
+- "Nothing was changed" means the server was not reached. "May or may not have finished" means the connection was lost on the way: check before trying again. VPSAgent never repeats a change by itself.
+- Host administration is switched on or off separately on each server.
+
+A pass that covers only the main server sees none of this: its tool list is unchanged.
+
+| Tool | Description | Parameters |
+| :--- | :--- | :--- |
+| `list_servers` | The servers this pass can use: name, id, connection (`connected`, `offline`, `watch-only`), free room and number of apps. An app-locked pass sees no server totals. | *(none)* |
+| `find_room` | Rank the covered servers for a new app, with reasons. Advice only: nothing is reserved. Only for passes that cover more than one server and are not locked to apps. | `template?: "t3-code"`, `sourceType?: "image" \| "git"`, `cpuLimit?: string` (default `"0.5"`), `memoryLimitMb?: integer` (default `512`), `companions?: Array<{ type: "postgres" \| "redis" }>`, `requiredArch?: "amd64" \| "arm64"`, `diskGrowthMb?: integer` (without it no server is a confirmed fit) |

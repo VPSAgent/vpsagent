@@ -5,7 +5,7 @@ import path from "node:path";
 import { RegistryStore, type RuntimeBridge } from "@vpsagent/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createVpsAgentApp } from "./app.js";
-import { MCP_TOOLS } from "./mcp-gateway.js";
+import { MCP_TOOLS } from "./mcp-tools.js";
 
 function createHarness() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-autonomy-"));

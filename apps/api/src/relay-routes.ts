@@ -1,10 +1,12 @@
 import type { Context, Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
+import { z } from "zod";
 import {
   FleetServerIdSchema,
   RELAY_HEADER,
   type RegistryStore,
   type RelayOp,
+  scrubTokenFromText,
   validateAppSlug,
 } from "@vpsagent/shared";
 import {
@@ -14,6 +16,7 @@ import {
 } from "./auth.js";
 import type { FleetErrorHandler, StepUpCheck } from "./fleet-routes.js";
 import { readBoundedBody } from "./http-body.js";
+import type { PassSync } from "./pass-coverage.js";
 import { SlidingWindowRateLimiter } from "./rate-limiter.js";
 import { RELAY_WEBHOOK_HEADERS } from "./relay-executor.js";
 import type { RelayHub, RelayOutcome } from "./relay-hub.js";
@@ -24,13 +27,17 @@ const READ_TIMEOUT_MS = 30_000;
 const CHANGE_TIMEOUT_MS = 10 * 60_000;
 /** GitHub gives up on a delivery after 10 seconds. */
 const WEBHOOK_TIMEOUT_MS = 9_000;
+/** The other server asks GitHub about the token before it saves it. */
+const CREDENTIAL_TIMEOUT_MS = 60_000;
 const MAX_PATH_CHARS = 4_096;
+const APPROVE_PATH = /^\/api\/approvals\/[^/?]+\/approve(\?|$)/;
 const CONFIRMED_PLACEHOLDER = "confirmed-on-main-server";
 
 export interface RelayRouteDeps {
   store: RegistryStore;
   hub: RelayHub;
   directory: ServerDirectory;
+  passSync: PassSync;
   transportOptions: TransportContextOptions;
   requireStepUp: StepUpCheck;
   handleFleetError: FleetErrorHandler;
@@ -107,6 +114,21 @@ export function registerRelayRoutes(app: Hono, deps: RelayRouteDeps): void {
         }
       }
 
+      // An AI pass may have been revoked while this server was away. The server must know
+      // before it hears "approve", so that it refuses a request made with such a pass.
+      if (method === "POST" && APPROVE_PATH.test(path)) {
+        if (!hub.isConnected(serverId)) return offline(c);
+        if (!(await deps.passSync.push(serverId))) {
+          return c.json(
+            {
+              code: "server_busy",
+              error: "This server did not confirm which AI passes are valid. Nothing was changed. Try again shortly.",
+            },
+            503,
+          );
+        }
+      }
+
       const isRead = method === "GET";
       const outcome = await hub.send(
         serverId,
@@ -117,6 +139,48 @@ export function registerRelayRoutes(app: Hono, deps: RelayRouteDeps): void {
       return toResponse(c, outcome, isRead);
     },
   );
+
+  app.post("/api/fleet/members/:serverId/git-credentials", async (c) => {
+    const serverId = c.req.param("serverId");
+    const body = z
+      .object({ credentialId: z.string().min(1).max(64) })
+      .safeParse(await c.req.json().catch(() => null));
+    if (!body.success) return c.json({ error: "Choose a saved GitHub access first." }, 400);
+    const blocked = refuseUnmanaged(c, serverId);
+    if (blocked) return blocked;
+    const saved = store.getGitCredentialSecretForRuntime(body.data.credentialId);
+    if (!saved) return c.json({ error: "Saved GitHub access not found." }, 404);
+
+    const { record, token } = saved;
+    const outcome = await hub.send(
+      serverId,
+      {
+        kind: "http",
+        method: "POST",
+        path: "/api/git/credentials",
+        body: JSON.stringify({ label: record.label, token }),
+        ownerConfirmed: false,
+      },
+      CREDENTIAL_TIMEOUT_MS,
+    );
+    if (outcome.kind !== "answered") return toResponse(c, outcome, false);
+    const { status, body: answer } = outcome.response;
+    if (status !== 201) {
+      // Only its error text, and never the token even if that server echoes it.
+      const error = CredentialErrorSchema.safeParse(parseJson(answer)).data?.error;
+      return c.json(
+        { error: scrubTokenFromText(error ?? "The other server could not save this access.", token) },
+        status >= 400 ? (status as ContentfulStatusCode) : 502,
+      );
+    }
+    store.recordAudit({
+      actor: "user",
+      action: "git.credential_copied",
+      summary: `Copied GitHub access "${record.label}" to server "${store.fleet.getMember(serverId)?.label ?? serverId}"`,
+      riskLevel: "high",
+    });
+    return c.json({ ok: true, serverId, label: record.label, accountLogin: record.accountLogin }, 201);
+  });
 
   // Public: GitHub calls the main server because managed servers may not be reachable.
   // The signature is checked on the managed server, which holds the secret.
@@ -182,6 +246,16 @@ export function registerRelayRoutes(app: Hono, deps: RelayRouteDeps): void {
         409,
       );
     }
+    return null;
+  }
+}
+
+const CredentialErrorSchema = z.object({ error: z.string().max(1_000) });
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
     return null;
   }
 }

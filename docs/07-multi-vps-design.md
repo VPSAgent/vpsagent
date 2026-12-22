@@ -125,7 +125,8 @@ AI tools connect to the main server only.
 
 - A pass has `serverAccess`: `"main"` (default, and all older passes), `"all"`,
   or a list of server ids. A pass locked to certain apps covers one server.
-- Every tool takes an optional `server` (name or id). It defaults to the only
+- For passes that cover more than the main server, every tool takes an optional
+  `server` (name or id). It defaults to the only
   server the pass covers, else the main server. An unknown, ambiguous or
   forbidden server is an error. Never guess from an app name.
 - `list_servers` and `find_room` replace the earlier `fleet_*` tools.

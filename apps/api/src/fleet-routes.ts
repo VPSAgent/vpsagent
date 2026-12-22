@@ -17,9 +17,9 @@ import {
   getClientKey,
 } from "./auth.js";
 import { FLEET_PLACEMENT_PAUSED_SETTING } from "./capacity-summary.js";
+import { buildActiveDashboardBaseUrl } from "./dashboard-links.js";
 import type { FleetService } from "./fleet-service.js";
 import { FleetServiceError } from "./fleet-transport.js";
-import { buildActiveDashboardBaseUrl } from "./notifications.js";
 import { SlidingWindowRateLimiter } from "./rate-limiter.js";
 import type { RelayClient } from "./relay-client.js";
 import type { RelayHub } from "./relay-hub.js";
@@ -331,6 +331,8 @@ export function registerFleetRoutes(app: Hono, deps: FleetRouteDeps): void {
         if (mode === "monitor") void relayClient.sendEvent({ type: "management_off" });
         const link = fleet.setManagementMode(mode);
         relayClient.sync();
+        // The main server can no longer vouch for its AI passes or cancel their requests.
+        if (mode === "monitor") store.revokeMirroredPassesExcept([]);
         store.recordAudit({
           actor: "user",
           action: "fleet.management_changed",
@@ -359,6 +361,7 @@ export function registerFleetRoutes(app: Hono, deps: FleetRouteDeps): void {
       void relayClient.sendEvent({ type: "management_off" });
       const link = fleet.revokeHubLinkOnMember();
       relayClient.sync();
+      store.revokeMirroredPassesExcept([]);
       return c.json({ status: link?.status ?? "revoked" });
     }),
   );

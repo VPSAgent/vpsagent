@@ -35,14 +35,6 @@ export function relayJson(status: number, value: unknown): RelayResult {
   return { status, contentType: "application/json", body: JSON.stringify(value) };
 }
 
-const notSupported = async () =>
-  relayJson(501, { error: "This server does not support this yet. Update it first." });
-
-export const defaultRelayHooks: RelayHooks = {
-  handleMcp: notSupported,
-  syncPasses: notSupported,
-};
-
 /** Runs one relayed request on this managed server. */
 export function createRelayExecutor(
   fetchApp: FetchApp,

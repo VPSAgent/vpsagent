@@ -13,10 +13,15 @@ export * from "./admission-controller.js";
 export * from "./app.js";
 export * from "./auth.js";
 export * from "./capacity-summary.js";
+export * from "./dashboard-links.js";
 export * from "./executor.js";
 export * from "./fleet-service.js";
 export * from "./github.js";
+export * from "./managed-alerts.js";
+export * from "./mcp-clients.js";
 export * from "./mcp-gateway.js";
+export * from "./mcp-resources.js";
+export * from "./mcp-tools.js";
 export * from "./notifications.js";
 export * from "./relay-client.js";
 export * from "./relay-executor.js";
@@ -111,6 +116,8 @@ function startServerFromEnv(): void {
     relayHub,
     relayClient,
     serverDirectory,
+    passSync,
+    managedAlerts,
     generatedClaimToken,
   } = createVpsAgentApp({
     store,
@@ -137,6 +144,7 @@ function startServerFromEnv(): void {
     fleetService.startMemberReporter();
   }
   relayClient.sync();
+  managedAlerts?.start();
   if (process.env.VPSAGENT_ALERT_POLL_MS !== "0") {
     healthAlerter.start();
   }
@@ -192,6 +200,7 @@ function startServerFromEnv(): void {
         relayHub,
         relayClient,
         serverDirectory,
+        passSync,
       },
     });
     servers.push(
@@ -208,6 +217,7 @@ function startServerFromEnv(): void {
   const shutdown = () => {
     relayClient.stop();
     relayHub.close();
+    managedAlerts?.stop();
     fleetService.stopMemberReporter();
     setTimeout(() => process.exit(0), SHUTDOWN_GRACE_MS).unref();
     let open = servers.length;

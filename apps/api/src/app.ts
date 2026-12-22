@@ -84,21 +84,23 @@ import {
 } from "./executor.js";
 import { verifyGithubToken } from "./github.js";
 import { readBoundedBody } from "./http-body.js";
+import { ManagedServerAlerts } from "./managed-alerts.js";
+import { McpSessionStore, buildMcpSetupSnippets } from "./mcp-clients.js";
+import { createMcpContext } from "./mcp-context.js";
+import { createMcpToolRunner } from "./mcp-dispatch.js";
 import {
-  MCP_TOOLS,
-  McpSessionStore,
   SUPPORTED_MCP_PROTOCOL_VERSIONS,
-  buildMcpSetupSnippets,
   createMcpPostHandler,
   enforceMcpBoundary,
 } from "./mcp-gateway.js";
+import { createMirroredPassHooks } from "./mcp-mirrored.js";
+import { McpServerRouter } from "./mcp-servers.js";
+import { MCP_TOOLS } from "./mcp-tools.js";
+import { createDashboardLinks } from "./dashboard-links.js";
 import { AppHealthAlerter, NotificationService } from "./notifications.js";
+import { PassSync, checkNewPassCoverage, coveredServers } from "./pass-coverage.js";
 import { RelayClient } from "./relay-client.js";
-import {
-  type RelayHooks,
-  createRelayExecutor,
-  defaultRelayHooks,
-} from "./relay-executor.js";
+import { createRelayExecutor } from "./relay-executor.js";
 import { RelayHub } from "./relay-hub.js";
 import { currentAuditNote, getRelayPrincipal } from "./relay-principal.js";
 import { registerRelayRoutes } from "./relay-routes.js";
@@ -144,8 +146,8 @@ export interface VpsAgentAppOptions {
   fleetKeyFilePath?: string | null | undefined;
   fleetKeyEncryptionSecret?: string | undefined;
   fleetTransport?: FleetHttpTransport | undefined;
-  /** How this server runs AI-pass work sent by its main server. */
-  relayHooks?: Partial<RelayHooks> | undefined;
+  /** How long a managed server may be unreachable before the owner is alerted. */
+  serverOfflineAlertMs?: number | undefined;
   relayOfflineGraceMs?: number | undefined;
   s3Client?: S3CompatibleClient | undefined;
   executor?: AppExecutor | undefined;
@@ -158,6 +160,7 @@ export interface VpsAgentAppOptions {
     relayHub?: RelayHub | undefined;
     relayClient?: RelayClient | undefined;
     serverDirectory?: ServerDirectory | undefined;
+    passSync?: PassSync | undefined;
   } | undefined;
 }
 
@@ -697,6 +700,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   relayHub: RelayHub;
   relayClient: RelayClient;
   serverDirectory: ServerDirectory;
+  passSync: PassSync;
+  /** Null for a second listener that shares the first one's relay. */
+  managedAlerts: ManagedServerAlerts | null;
   generatedClaimToken: string | null;
 } {
   const { store, bridge } = options;
@@ -719,6 +725,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     ? null
     : sessions.ensureClaimToken();
 
+  const links = createDashboardLinks(store, () => fleetService.getManagedIdentity());
   const notifier =
     options.notifier ??
     new NotificationService({
@@ -726,6 +733,11 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       lookupFn: options.lookupFn,
       fetchFn: options.notificationFetchFn,
       telegramApiBaseUrl: options.telegramApiBaseUrl,
+      links,
+      mainServer: {
+        isManaged: () => fleetService.getManagedIdentity() !== null,
+        send: (alert) => relayClient.sendEvent(alert),
+      },
     });
 
   const healthAlerter =
@@ -795,7 +807,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     backupScheduler.isRunning() || manualBackupDownloadsActive > 0;
   const isSelfUpdating = () => selfUpdatingActive;
 
-  const fleetService =
+  const fleetService: FleetService =
     options.fleetService ??
     new FleetService({
       store,
@@ -824,23 +836,40 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     new RelayHub(fleetService, store, { offlineGraceMs: options.relayOfflineGraceMs });
   const serverDirectory =
     options.shared?.serverDirectory ?? new ServerDirectory(store, relayHub);
-  let relayClient = options.shared?.relayClient;
-  if (!relayClient) {
+  const passSync = options.shared?.passSync ?? new PassSync(store, relayHub);
+  const managedAlerts = options.shared?.relayHub
+    ? null
+    : new ManagedServerAlerts(store, relayHub, notifier, {
+        offlineAfterMs: options.serverOfflineAlertMs,
+      });
+  const mcpContext = createMcpContext({
+    store,
+    bridge,
+    executor,
+    links,
+    appVersion: installedVersion,
+    appsRoot: options.appsRoot,
+    hostAppsRoot: options.hostAppsRoot,
+    mcpDeployGraceMs: options.mcpDeployGraceMs,
+    notifier,
+    telemetryCollector,
+  });
+  const runMcpTool = createMcpToolRunner(mcpContext);
+
+  const createRelayClient = () => {
     const client = new RelayClient({
       fleet: fleetService,
       describe: async () => ({
         appVersion: installedVersion ?? "unknown",
         hostAdminEnabled: await isHostAdminEnabled(bridge),
       }),
-      execute: createRelayExecutor(app.fetch, {
-        ...defaultRelayHooks,
-        ...options.relayHooks,
-      }),
+      execute: createRelayExecutor(app.fetch, createMirroredPassHooks(store, runMcpTool)),
     });
     store.onDataChanged((what) => client.notifyChanged(what));
     store.setAuditNote(currentAuditNote);
-    relayClient = client;
-  }
+    return client;
+  };
+  const relayClient: RelayClient = options.shared?.relayClient ?? createRelayClient();
 
   // Security headers + gzip compression for JSON API / MCP responses (>= 1 KiB)
   app.use("*", async (c, next) => {
@@ -1320,16 +1349,17 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   app.post(
     "/mcp",
     createMcpPostHandler({
-      store,
-      bridge,
-      executor,
+      context: mcpContext,
+      servers: new McpServerRouter({
+        store,
+        hub: relayHub,
+        directory: serverDirectory,
+        fleet: fleetService,
+        runLocal: runMcpTool,
+        listLocalApps: () => getCoalescedAppStatuses(),
+      }),
       transportOptions,
-      appsRoot: options.appsRoot,
-      hostAppsRoot: options.hostAppsRoot,
-      mcpDeployGraceMs: options.mcpDeployGraceMs,
       sessions: mcpSessions,
-      notifier,
-      telemetryCollector,
     }),
   );
 
@@ -2490,6 +2520,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     store,
     hub: relayHub,
     directory: serverDirectory,
+    passSync,
     transportOptions,
     requireStepUp: requireStepUpOwnerAuth,
     handleFleetError,
@@ -3271,7 +3302,14 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     }
     try {
       const input = CreateMcpTokenInputSchema.parse(await c.req.json());
-      if (input.scope === "host-admin" && !(await isHostAdminEnabled(bridge))) {
+      const coverageProblem = checkNewPassCoverage(store, input);
+      if (coverageProblem) return c.json({ error: coverageProblem }, 400);
+      const covered = coveredServers(store, input);
+      if (
+        input.scope === "host-admin" &&
+        !covered.some((s) => s.member?.relayHostAdminEnabled) &&
+        !(covered.some((s) => !s.member) && (await isHostAdminEnabled(bridge)))
+      ) {
         return c.json(
           {
             error: `Cannot create a "Full admin (root)" access key because ${buildHostAdminDisabledError()}`,
@@ -3303,6 +3341,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     if (!revoked) {
       return c.json({ error: "Token not found, expired or already revoked." }, 404);
     }
+    passSync.pushAll();
     store.recordAudit({
       actor: "user",
       actorTokenId: id,
@@ -4362,6 +4401,8 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     relayHub,
     relayClient,
     serverDirectory,
+    passSync,
+    managedAlerts,
     generatedClaimToken,
   };
 }

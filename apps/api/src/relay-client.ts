@@ -173,6 +173,11 @@ export class RelayClient {
       if (this.seenIds.size > MAX_REMEMBERED_IDS) {
         this.seenIds.delete(this.seenIds.values().next().value!);
       }
+      // Waiting for the owner does no work, and the owner's answer needs a free slot itself.
+      if (request.kind === "mcp" && request.tool === "wait_for_approval") {
+        void this.run(request);
+        continue;
+      }
       this.waiting.push({ request, deadlineMs: Date.now() + request.timeoutMs });
     }
     this.pump();

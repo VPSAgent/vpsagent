@@ -23,10 +23,12 @@ import {
   type McpTokenRecord,
   type McpTokenScope,
   McpTokenRecordSchema,
+  type PassServerAccess,
   canScopeMutate,
   generateMcpToken,
   hashMcpToken,
 } from "./mcp.js";
+import type { RelayPass } from "./relay.js";
 import {
   collectScrubbableSecretValues,
   formatGitTokenHint,
@@ -203,6 +205,8 @@ interface McpTokenRow {
   name: string;
   scope: McpTokenScope;
   allowed_slugs_json: string;
+  server_access_json: string;
+  origin: string | null;
   token_hash: string;
   token_prefix: string;
   created_at: string;
@@ -298,6 +302,9 @@ export const APPROVAL_TOKEN_REVOKED_NOTE =
 const APPROVAL_TOKEN_EXPIRED_NOTE = "Cancelled: AI pass expired.";
 const APPROVAL_SELECT = `SELECT a.*, t.expires_at AS token_expires_at
   FROM approval_requests a LEFT JOIN mcp_tokens t ON t.id = a.token_id`;
+/** Mirrored passes belong to the main server. Their ids can never equal a local pass id. */
+const MIRRORED_PASS_ORIGIN = "main";
+const mirroredPassId = (id: string) => `${MIRRORED_PASS_ORIGIN}:${id}`;
 const ACTIVE_TOKEN_SQL = "revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)";
 
 const DEFAULT_SETUP_STATE: SetupState = {
@@ -681,6 +688,9 @@ export class RegistryStore {
     );
     this.migrateScopeCheckConstraints();
     this.ensureColumn("mcp_tokens", "expires_at", "TEXT");
+    this.ensureColumn("mcp_tokens", "server_access_json", `TEXT NOT NULL DEFAULT '"main"'`);
+    // NULL: created here and usable for sign-in. Otherwise a mirrored pass.
+    this.ensureColumn("mcp_tokens", "origin", "TEXT");
     this.ensureColumn(
       "approval_requests",
       "execution_payload_sha256",
@@ -2682,17 +2692,19 @@ export class RegistryStore {
     const allowedSlugs = Array.from(
       new Set((input.allowedSlugs ?? []).map((s) => validateAppSlug(s))),
     );
+    const serverAccess = input.serverAccess ?? "main";
 
     this.db
       .prepare(
-        `INSERT INTO mcp_tokens (id, name, scope, allowed_slugs_json, token_hash, token_prefix, created_at, expires_at, last_used_at, revoked_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+        `INSERT INTO mcp_tokens (id, name, scope, allowed_slugs_json, server_access_json, token_hash, token_prefix, created_at, expires_at, last_used_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
       )
       .run(
         id,
         input.name.trim(),
         input.scope,
         JSON.stringify(allowedSlugs),
+        JSON.stringify(serverAccess),
         tokenHash,
         tokenPrefix,
         now,
@@ -2704,6 +2716,7 @@ export class RegistryStore {
       name: input.name.trim(),
       scope: input.scope,
       allowedSlugs,
+      serverAccess,
       tokenPrefix,
       createdAt: now,
       expiresAt,
@@ -2716,28 +2729,99 @@ export class RegistryStore {
 
   countActiveMcpTokens(): number {
     const row = this.stmt(
-      `SELECT COUNT(*) AS cnt FROM mcp_tokens WHERE ${ACTIVE_TOKEN_SQL}`,
+      `SELECT COUNT(*) AS cnt FROM mcp_tokens WHERE origin IS NULL AND ${ACTIVE_TOKEN_SQL}`,
     ).get(new Date().toISOString()) as { cnt: number };
     return Number(row.cnt);
   }
 
   listMcpTokens(): McpTokenRecord[] {
     const rows = this.stmt(
-      "SELECT * FROM mcp_tokens ORDER BY created_at DESC",
+      "SELECT * FROM mcp_tokens WHERE origin IS NULL ORDER BY created_at DESC",
     ).all() as unknown as McpTokenRow[];
-    return rows.map((row) => ({
+    return rows.map((row) => this.mapMcpTokenRow(row));
+  }
+
+  /** Active passes created here, newest first. */
+  listActiveMcpTokens(): McpTokenRecord[] {
+    const rows = this.stmt(
+      `SELECT * FROM mcp_tokens WHERE origin IS NULL AND ${ACTIVE_TOKEN_SQL} ORDER BY created_at DESC`,
+    ).all(new Date().toISOString()) as unknown as McpTokenRow[];
+    return rows.map((row) => this.mapMcpTokenRow(row));
+  }
+
+  private mapMcpTokenRow(row: McpTokenRow): McpTokenRecord {
+    return {
       id: row.id,
       name: row.name,
       scope: row.scope,
       allowedSlugs: row.allowed_slugs_json
         ? (JSON.parse(row.allowed_slugs_json) as string[])
         : [],
+      serverAccess: JSON.parse(row.server_access_json) as PassServerAccess,
       tokenPrefix: row.token_prefix,
       createdAt: row.created_at,
       expiresAt: row.expires_at,
       lastUsedAt: row.last_used_at,
       revokedAt: row.revoked_at,
-    }));
+    };
+  }
+
+  /**
+   * Saves a pass held by the main server so approvals, history, expiry and revocation work
+   * here as for any pass. It has no usable token. The main server vouches for the pass on
+   * every call, so a row revoked by an earlier `revokeMirroredPassesExcept` becomes active again.
+   */
+  upsertMirroredPass(pass: RelayPass): McpTokenRecord {
+    const id = mirroredPassId(pass.id);
+    const now = new Date().toISOString();
+    const row = this.stmt(
+      `INSERT INTO mcp_tokens (id, name, scope, allowed_slugs_json, origin, token_hash, token_prefix, created_at, expires_at, last_used_at, revoked_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'mirrored', ?, ?, ?, NULL)
+       ON CONFLICT(id) DO UPDATE SET
+         name = excluded.name,
+         scope = excluded.scope,
+         allowed_slugs_json = excluded.allowed_slugs_json,
+         expires_at = excluded.expires_at,
+         last_used_at = excluded.last_used_at,
+         revoked_at = NULL
+       RETURNING *`,
+    ).get(
+      id,
+      pass.name.slice(0, 80),
+      pass.scope,
+      JSON.stringify(pass.allowedSlugs.map((slug) => validateAppSlug(slug))),
+      MIRRORED_PASS_ORIGIN,
+      // Real hashes are plain hex, so no token can ever match this.
+      `mirrored:${crypto.randomBytes(32).toString("hex")}`,
+      now,
+      pass.expiresAt,
+      now,
+    ) as unknown as McpTokenRow;
+    return this.mapMcpTokenRow(row);
+  }
+
+  /** Revokes mirrored passes whose main-server id is not listed, with their waiting approvals. */
+  revokeMirroredPassesExcept(activePassIds: readonly string[]): number {
+    const keep = new Set(activePassIds.map(mirroredPassId));
+    const rows = this.stmt(
+      "SELECT id FROM mcp_tokens WHERE origin IS NOT NULL AND revoked_at IS NULL",
+    ).all() as Array<{ id: string }>;
+    return rows.filter(({ id }) => !keep.has(id) && this.revokePassRow(id)).length;
+  }
+
+  /** Takes a removed server off every pass list. A list that becomes empty covers nothing. */
+  removeServerFromPasses(serverId: string): void {
+    const rows = this.stmt(
+      "SELECT id, server_access_json FROM mcp_tokens WHERE server_access_json LIKE '[%'",
+    ).all() as Array<{ id: string; server_access_json: string }>;
+    for (const row of rows) {
+      const ids = JSON.parse(row.server_access_json) as string[];
+      if (!ids.includes(serverId)) continue;
+      this.stmt("UPDATE mcp_tokens SET server_access_json = ? WHERE id = ?").run(
+        JSON.stringify(ids.filter((id) => id !== serverId)),
+        row.id,
+      );
+    }
   }
 
   verifyMcpToken(rawToken: string): McpTokenRecord | null {
@@ -2745,7 +2829,7 @@ export class RegistryStore {
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
     const row = this.stmt(
-      `SELECT * FROM mcp_tokens WHERE token_hash = ? AND ${ACTIVE_TOKEN_SQL}`,
+      `SELECT * FROM mcp_tokens WHERE token_hash = ? AND origin IS NULL AND ${ACTIVE_TOKEN_SQL}`,
     ).get(hash, now) as McpTokenRow | undefined;
     if (!row) {
       return null;
@@ -2760,19 +2844,7 @@ export class RegistryStore {
       );
     }
 
-    return {
-      id: row.id,
-      name: row.name,
-      scope: row.scope,
-      allowedSlugs: row.allowed_slugs_json
-        ? (JSON.parse(row.allowed_slugs_json) as string[])
-        : [],
-      tokenPrefix: row.token_prefix,
-      createdAt: row.created_at,
-      expiresAt: row.expires_at,
-      lastUsedAt,
-      revokedAt: row.revoked_at,
-    };
+    return { ...this.mapMcpTokenRow(row), lastUsedAt };
   }
 
   isMcpTokenActive(id: string): boolean {
@@ -2781,7 +2853,13 @@ export class RegistryStore {
     ).get(id, new Date().toISOString()));
   }
 
+  /** Revokes a pass created here. Mirrored passes are only revoked by the main server. */
   revokeMcpToken(id: string): boolean {
+    const isLocal = this.stmt("SELECT 1 FROM mcp_tokens WHERE id = ? AND origin IS NULL").get(id);
+    return isLocal ? this.revokePassRow(id) : false;
+  }
+
+  private revokePassRow(id: string): boolean {
     const now = new Date().toISOString();
     const notifications: ApprovalRequest[] = [];
     let revoked = false;
