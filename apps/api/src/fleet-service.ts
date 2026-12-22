@@ -609,12 +609,42 @@ export class FleetService {
     return this.store.fleet.getMember(invite.memberServerId)?.label ?? null;
   }
 
+  /** Cancels a request to add a server, or clears one that has already ended. */
   cancelInvite(inviteId: string): void {
-    if (!this.store.fleet.deleteOpenInvite(inviteId)) {
+    this.store.fleet.expireStaleInvites(new Date(this.nowFn()).toISOString());
+    const invite = this.store.fleet.getInvite(inviteId);
+    if (!invite || !this.store.fleet.deleteOpenInvite(inviteId)) {
       throw new FleetServiceError(
         404,
         "invite_not_found",
         "This invite no longer exists or the server was already added.",
+      );
+    }
+    if (invite.status !== "open" && invite.status !== "pending_confirmation") return;
+    this.store.recordAudit({
+      actor: "user",
+      action: "fleet.join_cancelled",
+      summary: `Cancelled adding server "${invite.label}"`,
+      riskLevel: "low",
+    });
+  }
+
+  /** A new command may replace an unused or ended one, never a server that already answered. */
+  assertInviteReplaceable(inviteId: string): void {
+    this.store.fleet.expireStaleInvites(new Date(this.nowFn()).toISOString());
+    const status = this.store.fleet.getInvite(inviteId)?.status;
+    if (!status) {
+      throw new FleetServiceError(
+        404,
+        "invite_not_found",
+        "This invite no longer exists or the server was already added.",
+      );
+    }
+    if (status === "pending_confirmation" || status === "consumed") {
+      throw new FleetServiceError(
+        409,
+        "invite_in_use",
+        "The new server has already used this command. Compare the codes instead.",
       );
     }
   }
@@ -1595,6 +1625,28 @@ export class FleetService {
   }
 
   /**
+   * The owner's "Confirm and connect". When the main server says that the code was cancelled or
+   * has expired, the waiting join is removed here too, so that it does not stay forever.
+   */
+  async confirmOrEndPairingOnMember(): Promise<FleetMemberLinkRecord> {
+    const inviteId = this.store.fleet.getMemberLink()?.inviteId;
+    try {
+      return await this.confirmPairingOnMember();
+    } catch (err) {
+      const link = this.store.fleet.getMemberLink();
+      if (
+        err instanceof FleetServiceError &&
+        err.code === "invite_expired" &&
+        link?.status === "pending_confirmation" &&
+        link.inviteId === inviteId
+      ) {
+        this.revokeHubLinkOnMember();
+      }
+      throw err;
+    }
+  }
+
+  /**
    * Verifies member link key integrity (detecting restored backups where `fleet-link.key`
    * was intentionally excluded) and returns the active link + private key.
    */
@@ -2149,7 +2201,12 @@ export class FleetService {
         replacesServer: string | null;
       }
     >;
-    memberLink: Omit<FleetMemberLinkRecord, "nextAckToken"> | null;
+    memberLink:
+      | (Omit<FleetMemberLinkRecord, "nextAckToken"> & {
+          /** While waiting: from then on the code can no longer be confirmed on the main server. */
+          joinExpiresAt: string | null;
+        })
+      | null;
     recentEvents: ReturnType<RegistryStore["fleet"]["listStateEvents"]>;
   } {
     const ring = this.keyStore.read();
@@ -2182,7 +2239,13 @@ export class FleetService {
       hubOrigin: this.getHubOrigin(),
       members: this.store.fleet.listMembers(),
       invites,
-      memberLink: safeLink,
+      memberLink: safeLink && {
+        ...safeLink,
+        joinExpiresAt:
+          safeLink.status === "pending_confirmation"
+            ? joinDeadline(Date.parse(safeLink.updatedAt))
+            : null,
+      },
       recentEvents: this.store.fleet.listStateEvents(50),
     };
   }

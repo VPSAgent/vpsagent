@@ -153,6 +153,8 @@ You can manage several servers from one dashboard. The server where you sign in 
 
 With Tailscale, the command ends in `--tailscale`. If the new server is not signed in to Tailscale yet, the installer stops and tells you what to do. You can also set `VPSAGENT_TAILSCALE_AUTHKEY` to sign in without a browser.
 
+You can reload or close the dashboard at any time, or go on from another device. As long as the server is not connected, it is listed under **Servers → Being added** with its state and the time left. There you can compare the codes, or cancel. Only the command itself is not shown again, because the main server does not keep it. If you had not used it yet, click **Create new command** and confirm with your password. The old command then stops working. When the time is over, the list says so for a day, or until you dismiss it.
+
 If something goes wrong, nothing needs to be undone. Start again in the dashboard and run the new command.
 
 ### A server that already has VPSAgent
@@ -162,6 +164,8 @@ Update that server first if it runs version 0.1.0 or older. Its apps keep runnin
 1. On the main server, choose **Add server**, type a name and confirm. Then click **This server already has VPSAgent** and copy the code.
 2. Open the dashboard of the other server. Choose **Add server**, then **Manage this server from there**. Paste the code and enter that server's password.
 3. Compare the codes. Click **Codes match** on the main server, then **Confirm and connect** on the other one.
+
+After a reload, the other server shows its code again under **Main server connection**. If you cancelled on the main server, **Confirm and connect** says so and clears the request there too.
 
 A server that manages others cannot be managed itself. Disconnect its servers first.
 

@@ -1,7 +1,7 @@
 import { Logo } from "../brand/Logo";
 import { ChevronRight, Link2, LogOut, Plus, X, type IconComponent } from "../components/Icons";
 import { Modal } from "../components/Modal";
-import { useMainServerLink } from "../data/AllServersProvider";
+import { useJoinRequests, useMainServerLink } from "../data/AllServersProvider";
 import { useSession } from "../data/SessionProvider";
 import {
   ALL_SERVERS,
@@ -240,6 +240,9 @@ function SidebarFoot(props: NavigationProps) {
   const { session, keys, signOut } = useSession();
   const { several, route, server, summary, onNavigate } = props;
   const { link: record } = useMainServerLink();
+  const adding = useJoinRequests().requests.some(
+    ({ step }) => step === "compare" || step === "command",
+  );
   // The sign-in answer already says it when this server is managed.
   const link = record ? mainLinkKind(record) : session.managedBy ? "managed" : null;
   const aiReady = hasWebAddress(session.setup);
@@ -276,6 +279,7 @@ function SidebarFoot(props: NavigationProps) {
               href="#add-server"
               icon={Plus}
               label="Add server"
+              {...(adding ? { state: { label: "Not finished yet", tone: "warn" } } : {})}
               active={route.serversView === "add" || (!link && route.serversView === "join")}
               onNavigate={onNavigate}
             />

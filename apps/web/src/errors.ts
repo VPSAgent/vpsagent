@@ -5,6 +5,7 @@ const BY_CODE: Record<string, string> = {
   invite_expired: "This code has expired or was cancelled. Create a new one on the main server.",
   invite_unavailable: "This code was already used. Create a new one on the main server.",
   invite_not_found: "This was already cancelled, or the server is already connected.",
+  invite_in_use: "The new server just used the command. Compare the codes now.",
   invite_locked: "Too many wrong tries. Create a new code on the main server.",
   sas_mismatch:
     "The check codes do not match, so nothing was connected. Create a new code and try again.",

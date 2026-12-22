@@ -125,7 +125,7 @@ To turn a **Watch only** server into a managed one, sign in on its own dashboard
 
 ### Add Server
 
-**Add server** leads you through four steps: give it a name, run one command, compare a code, done. If the window on the new server closes too early, run the same command there again: it shows the same code. You can confirm the code as long as it is valid. See [Add another server](01-getting-started.md#5-add-another-server).
+**Add server** leads you through four steps: give it a name, run one command, compare a code, done. If the window on the new server closes too early, run the same command there again: it shows the same code. You can confirm the code as long as it is valid. You can reload or close the page: unfinished servers are listed under **Servers → Being added**, where you go on or cancel. See [Add another server](01-getting-started.md#5-add-another-server).
 
 ---
 

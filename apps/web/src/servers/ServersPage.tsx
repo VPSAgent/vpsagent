@@ -11,7 +11,7 @@ import {
   buttonSecondary,
 } from "../components/PageHeader";
 import { useMessages } from "../components/useMessages";
-import { useAllApps, useLatestVersion } from "../data/AllServersProvider";
+import { useAllApps, useJoinRequests, useLatestVersion } from "../data/AllServersProvider";
 import { serverErrorMessage } from "../errors";
 import { getVerifiedOpenServerUrl } from "../fleet-display";
 import { formatRoute } from "../server/routes";
@@ -20,6 +20,7 @@ import { useMainApi, useServers } from "../server/ServersProvider";
 import { PageFallback } from "../shell/PageFallback";
 import { ServersNotLoaded } from "../shell/ServerStatus";
 import { DisconnectServerDialog } from "./DisconnectServerDialog";
+import { JoinRequestList } from "./JoinRequests";
 import { RenameServerDialog } from "./RenameServerDialog";
 import { describeServer, newestVersion } from "./server-facts";
 import { ServerCard } from "./ServerCard";
@@ -34,6 +35,7 @@ export function ServersPage() {
   const { servers, several, error, overview, refresh, refreshIfOlderThan } = useServers();
   const { data: apps } = useAllApps();
   const latest = useLatestVersion();
+  const { refreshIfOlderThan: refreshJoinRequests } = useJoinRequests();
   const { setError, setNotice, view } = useMessages();
   const [dialog, setDialog] = useState<OpenDialog | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -41,7 +43,8 @@ export function ServersPage() {
   // The list may be old when you come back to this page.
   useEffect(() => {
     void refreshIfOlderThan(FRESH_MS);
-  }, [refreshIfOlderThan]);
+    void refreshJoinRequests(FRESH_MS);
+  }, [refreshIfOlderThan, refreshJoinRequests]);
 
   const cards = useMemo(
     () =>
@@ -104,6 +107,7 @@ export function ServersPage() {
           <Notice tone="warn">Could not refresh. You see what was last known. {error}</Notice>
         </div>
       )}
+      <JoinRequestList onMessage={setNotice} />
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
         {cards.map(({ entry, server }) => {
           const { paused, state } = describeServer(entry, server.connection);

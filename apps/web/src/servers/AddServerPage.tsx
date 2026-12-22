@@ -1,5 +1,5 @@
 import { LoadFailed } from "../components/LoadFailed";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import type { FleetInviteSafeRecord } from "../api";
 import { Check, CheckCircle2, Loader2 } from "../components/Icons";
 import { CopyBox } from "../components/CopyBox";
@@ -7,17 +7,15 @@ import { Notice } from "../components/Notice";
 import { buttonGhost, buttonPrimary, buttonSecondary } from "../components/PageHeader";
 import { TextField } from "../components/TextField";
 import { useNow } from "../components/useNow";
+import { useJoinRequests } from "../data/AllServersProvider";
 import { useSession } from "../data/SessionProvider";
 import { serverErrorMessage } from "../errors";
-import { formatRoute } from "../server/routes";
+import { navigate } from "../server/router";
+import { ALL_SERVERS, formatRoute, type Route } from "../server/routes";
 import { useMainApi, useServers } from "../server/ServersProvider";
 import { PageFallback } from "../shell/PageFallback";
-import {
-  addServerStep,
-  formatCountdown,
-  unfinishedInvites,
-  type AddServerStep,
-} from "./add-server";
+import { addServerStep, formatCountdown, type AddServerStep } from "./add-server";
+import { JoinRequestList } from "./JoinRequests";
 import { useLinkStatus } from "./useLinkStatus";
 import { useOwnerCheck } from "./useOwnerCheck";
 import { hasWebAddress } from "./web-address";
@@ -30,8 +28,9 @@ interface Started {
 }
 
 /**
- * The command is only ever sent once. It is kept in memory, never in browser storage, so
- * leaving this page and coming back works while a reload asks for a new one.
+ * The command is only ever sent once, and the main server keeps no copy. It is kept in memory,
+ * never in browser storage, so leaving this page and coming back works, while after a reload
+ * the owner makes a new one.
  */
 let started: Started | null = null;
 
@@ -42,16 +41,22 @@ const STEP_NUMBER: Record<AddServerStep, number> = {
   expired: 1,
   locked: 1,
   gone: 1,
+  removed: 3,
   compare: 2,
   finishing: 3,
   connected: 3,
 };
 const WAITING: ReadonlySet<AddServerStep> = new Set(["command", "compare", "finishing"]);
 
-/** Adds a server, one step at a time. What the main server knows decides the step. */
-export function AddServerPage() {
+const ADD_SERVER: Route = { scope: ALL_SERVERS, page: "servers", serversView: "add" };
+
+/**
+ * Adds a server, one step at a time. The address names the request and the main server knows
+ * its step, so a reload or another device continues at the same place.
+ */
+export function AddServerPage({ requestId: inviteId }: { requestId: string | null }) {
   const { servers, refresh: refreshServers } = useServers();
-  const [inviteId, setInviteId] = useState<string | null>(started?.inviteId ?? null);
+  const { show } = useJoinRequests();
   const [message, setMessage] = useState<string | null>(null);
 
   const stepOf = (invites: readonly FleetInviteSafeRecord[]) =>
@@ -61,14 +66,11 @@ export function AddServerPage() {
   const step = invites ? stepOf(invites) : null;
   const invite = invites?.find((i) => i.id === inviteId) ?? null;
   const now = useNow(step === "command" || step === "compare");
-  const unfinished = useMemo(() => unfinishedInvites(invites ?? [], Date.now()), [invites]);
 
-  // After a reload: continue where it was.
-  const [resumed, setResumed] = useState(inviteId !== null);
-  if (invites && !resumed) {
-    setResumed(true);
-    if (unfinished[0]) setInviteId(unfinished[0].id);
-  }
+  // The menu and the Servers page show the same requests.
+  useEffect(() => {
+    if (invites) show(invites);
+  }, [invites, show]);
 
   // The new server shows up in the list of servers once it is connected.
   useEffect(() => {
@@ -77,8 +79,15 @@ export function AddServerPage() {
 
   const startOver = (text: string | null = null) => {
     started = null;
-    setInviteId(null);
+    navigate(ADD_SERVER);
     setMessage(text);
+  };
+
+  const onStarted = async (next: Started) => {
+    started = next;
+    await refresh();
+    setMessage(null);
+    navigate({ ...ADD_SERVER, joinRequest: next.inviteId });
   };
 
   if (!step) {
@@ -93,24 +102,16 @@ export function AddServerPage() {
   const renderStep = () => {
     switch (step) {
       case "name":
-        return (
-          <NameStep
-            unfinished={unfinished}
-            onContinue={setInviteId}
-            onStarted={async (next) => {
-              started = next;
-              await refresh();
-              setMessage(null);
-              setInviteId(next.inviteId);
-            }}
-          />
-        );
+        return <NameStep onStarted={onStarted} />;
       case "command":
         return (
           <CommandStep
+            key={inviteId}
             invite={invite!}
             command={started?.inviteId === inviteId ? started : null}
             now={now}
+            onStarted={onStarted}
+            onOutdated={refresh}
             onCancelled={startOver}
           />
         );
@@ -128,8 +129,28 @@ export function AddServerPage() {
             onAnother={() => startOver()}
           />
         );
+      case "expired":
+      case "locked":
+        return (
+          <>
+            <StoppedTitle step={step} label={label} />
+            <NewCommandForm
+              key={inviteId}
+              invite={invite!}
+              onStarted={onStarted}
+              onOutdated={refresh}
+            />
+          </>
+        );
       default:
-        return <StoppedStep step={step} label={label} onAgain={() => startOver()} />;
+        return (
+          <>
+            <StoppedTitle step={step} label={label} />
+            <button type="button" onClick={() => startOver()} className={buttonPrimary}>
+              Start again
+            </button>
+          </>
+        );
     }
   };
 
@@ -138,6 +159,7 @@ export function AddServerPage() {
       <StepList current={STEP_NUMBER[step]} done={step === "connected"} />
       <Notice tone="plain">{message}</Notice>
       {error && <Notice tone="warn">{error} Trying again by itself.</Notice>}
+      {step === "name" && <JoinRequestList onMessage={setMessage} />}
       <section aria-live="polite" className="surface-panel space-y-5 p-5 sm:p-7">
         {renderStep()}
       </section>
@@ -202,15 +224,7 @@ function NeedsAddress() {
   );
 }
 
-function NameStep({
-  unfinished,
-  onContinue,
-  onStarted,
-}: {
-  unfinished: readonly FleetInviteSafeRecord[];
-  onContinue: (inviteId: string) => void;
-  onStarted: (started: Started) => Promise<void>;
-}) {
+function NameStep({ onStarted }: { onStarted: (started: Started) => Promise<void> }) {
   const api = useMainApi();
   const owner = useOwnerCheck();
   const { session } = useSession();
@@ -262,23 +276,63 @@ function NameStep({
       >
         {busy ? "One moment…" : "Continue"}
       </button>
-      {unfinished.length > 0 && (
-        <p className="border-t border-line pt-4 text-[14px] text-muted">
-          Not finished yet:{" "}
-          {unfinished.map((invite, i) => (
-            <span key={invite.id}>
-              {i > 0 && ", "}
-              <button
-                type="button"
-                onClick={() => onContinue(invite.id)}
-                className="link cursor-pointer"
-              >
-                {invite.label}
-              </button>
-            </span>
-          ))}
-        </p>
-      )}
+    </form>
+  );
+}
+
+/** Makes a new command for the same server. The old one ends at that moment. */
+function NewCommandForm({
+  invite,
+  onStarted,
+  onOutdated,
+  onBack,
+}: {
+  invite: FleetInviteSafeRecord;
+  onStarted: (started: Started) => Promise<void>;
+  /** The request is no longer in the state that is shown. */
+  onOutdated: () => Promise<void>;
+  onBack?: () => void;
+}) {
+  const api = useMainApi();
+  const owner = useOwnerCheck();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const submit = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const { label, id } = invite;
+      const res = await api.createJoinCode({ label, replaces: id, ...owner.proof });
+      await onStarted({ ...res, label });
+    } catch (err) {
+      setError(serverErrorMessage(err, "Could not make a new command."));
+      setBusy(false);
+      const { code } = err as { code?: unknown };
+      if (code === "invite_in_use" || code === "invite_not_found") await onOutdated();
+    }
+  };
+
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        void submit();
+      }}
+      className="space-y-4"
+    >
+      {owner.fields}
+      <Notice tone="bad">{error}</Notice>
+      <div className="flex flex-wrap gap-2.5">
+        <button type="submit" disabled={busy || !owner.ready} className={buttonPrimary}>
+          {busy ? "One moment…" : "Create new command"}
+        </button>
+        {onBack && (
+          <button type="button" onClick={onBack} className={buttonSecondary}>
+            Back
+          </button>
+        )}
+      </div>
     </form>
   );
 }
@@ -330,30 +384,52 @@ function CommandStep({
   invite,
   command,
   now,
+  onStarted,
+  onOutdated,
   onCancelled,
 }: {
   invite: FleetInviteSafeRecord;
   /** Null after a reload: it is shown only once. */
   command: Started | null;
   now: number;
+  onStarted: (started: Started) => Promise<void>;
+  onOutdated: () => Promise<void>;
   onCancelled: (message: string | null) => void;
 }) {
   const [hasVpsAgent, setHasVpsAgent] = useState(false);
+  const [renewing, setRenewing] = useState(false);
   if (!command) {
     return (
       <>
         <StepTitle title={`Waiting for ${invite.label}`}>
-          The command was shown once and is gone after reloading the page. If you already ran it,
-          the next step appears here by itself. If not, cancel and start again.
+          Did you already run the command there, or paste the code? Then just wait, also while the
+          installer is still running. The next step appears here by itself.
         </StepTitle>
         <Waiting until={invite.expiresAt} now={now} />
-        <div className="flex flex-wrap gap-2">
-          <CancelButton
-            invite={invite}
-            label="Cancel and start again"
-            className={buttonSecondary}
-            onCancelled={() => onCancelled(null)}
-          />
+        <div className="space-y-4 border-t border-line pt-4">
+          <p className="text-[14px] leading-relaxed text-fg-2">
+            <strong className="font-semibold text-fg">Not used it yet, or lost it?</strong> For
+            safety it is shown only once. Create a new one, and the old one stops working.
+          </p>
+          {renewing ? (
+            <NewCommandForm
+              invite={invite}
+              onStarted={onStarted}
+              onOutdated={onOutdated}
+              onBack={() => setRenewing(false)}
+            />
+          ) : (
+            <div className="flex flex-wrap gap-2.5">
+              <button
+                type="button"
+                onClick={() => setRenewing(true)}
+                className={buttonSecondary}
+              >
+                Create new command
+              </button>
+              <CancelButton invite={invite} label="Cancel" onCancelled={onCancelled} />
+            </div>
+          )}
         </div>
       </>
     );
@@ -554,38 +630,32 @@ function ConnectedStep({
   );
 }
 
-const STOPPED: Record<"expired" | "locked" | "gone", { title: string; text: string }> = {
+const STOPPED: Record<"expired" | "locked" | "gone" | "removed", { title: string; text: string }> = {
   expired: {
     title: "The time is over",
-    text: "For safety the command only works for a short time. Start again to get a new one.",
+    text: "For safety the command only works for a short time. Create a new one to try again.",
   },
   locked: {
     title: "Stopped for safety",
-    text: "There were too many tries with a wrong code. Start again to get a new one.",
+    text: "There were too many tries with a wrong code. Create a new command to try again.",
   },
   gone: {
     title: "This was cancelled",
-    text: "Nothing was connected. You can start again.",
+    text: "You can start again.",
+  },
+  removed: {
+    title: "Not connected any more",
+    text: "This server was disconnected after it was added. You can add it again.",
   },
 };
 
-function StoppedStep({
-  step,
-  label,
-  onAgain,
-}: {
-  step: "expired" | "locked" | "gone";
-  label: string;
-  onAgain: () => void;
-}) {
+function StoppedTitle({ step, label }: { step: keyof typeof STOPPED; label: string }) {
+  const { title, text } = STOPPED[step];
   return (
-    <>
-      <StepTitle title={STOPPED[step].title}>
-        {STOPPED[step].text} {label.charAt(0).toUpperCase() + label.slice(1)} was not connected.
-      </StepTitle>
-      <button type="button" onClick={onAgain} className={buttonPrimary}>
-        Start again
-      </button>
-    </>
+    <StepTitle title={title}>
+      {text}
+      {step !== "removed" &&
+        ` ${label.charAt(0).toUpperCase()}${label.slice(1)} was not connected.`}
+    </StepTitle>
   );
 }

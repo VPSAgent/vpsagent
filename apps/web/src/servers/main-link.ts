@@ -6,6 +6,21 @@ export const currentLink = (
   link: FleetMemberLinkSafeRecord | null,
 ): FleetMemberLinkSafeRecord | null => (link && link.status !== "revoked" ? link : null);
 
+/** The time to compare the codes is over, so there is nothing to continue any more. */
+export const isJoinOver = (link: FleetMemberLinkSafeRecord, nowMs: number): boolean =>
+  link.status === "pending_confirmation" &&
+  Boolean(link.joinExpiresAt) &&
+  Date.parse(link.joinExpiresAt!) <= nowMs;
+
+/** The connection to show in the menu: one that exists, or that can still be made. */
+export function linkForMenu(
+  link: FleetMemberLinkSafeRecord | null,
+  nowMs: number,
+): FleetMemberLinkSafeRecord | null {
+  const current = currentLink(link);
+  return current && !isJoinOver(current, nowMs) ? current : null;
+}
+
 export type MainLinkKind = "waiting" | "blocked" | "managed" | "watch-only";
 
 export function mainLinkKind(link: FleetMemberLinkSafeRecord): MainLinkKind {

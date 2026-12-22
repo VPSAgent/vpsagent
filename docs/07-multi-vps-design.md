@@ -76,6 +76,20 @@ minutes after the join started (`auto_confirm_until`). So the owner can still
 click **Codes match**, and running the same command again shows the same check
 code. Joins started from a server's own dashboard are never finished this way.
 
+Everything except the command survives a reload, because the state is on the main
+server and not in the browser. `GET /api/fleet/status` lists the requests, and the
+dashboard shows them under **Servers** and at `#add-server/<inviteId>`. The id is not
+secret: without the code it adds nothing. The code itself is stored only as a salted
+hash, so it cannot be shown again, and it is never put in browser storage. Instead the
+owner makes a new one with password and 2FA: `POST /api/fleet/join-codes` with
+`replaces` deletes the old request. That is refused once a server has answered
+(`invite_in_use`), so a waiting check code is never pushed out.
+
+On a server that joins from its own dashboard, the waiting link has `joinExpiresAt`.
+After that it leaves the menu. Its page still offers **Confirm and connect**, because
+the codes may have been confirmed in time. If the main server answers
+`invite_expired`, the waiting link is removed there.
+
 Nothing stored on the server changes until the main server has accepted a code. A
 failed attempt leaves a waiting or working link as it was.
 

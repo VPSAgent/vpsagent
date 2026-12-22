@@ -6,7 +6,7 @@
  *       the main server (these are the original addresses and keep working)
  *   #servers/<serverId>/<any of the above>
  *       another server
- *   #servers  #add-server  #join-main-server  #access
+ *   #servers  #add-server[/<request>]  #join-main-server  #access
  *       pages about the whole dashboard, not about one server
  *   #all/<page>
  *       one page for all servers together (see ALL_SERVERS_PAGES)
@@ -66,6 +66,8 @@ export interface Route {
   settings?: SettingsSection;
   /** A step-by-step page that belongs to the Servers page. */
   serversView?: "add" | "join";
+  /** With `add`: the request to continue. This is its id, never the secret join code. */
+  joinRequest?: string;
 }
 
 /** Pages about the whole dashboard and the scope they always have. */
@@ -93,6 +95,8 @@ export const SHARED_SETTINGS: ReadonlySet<SettingsSection> = new Set<SettingsSec
 
 const SLUG = /^[a-z0-9][a-z0-9-]{0,46}[a-z0-9]$/;
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+
+const JOIN_REQUEST = /^inv_[a-f0-9]{20}$/;
 
 const SIMPLE_PAGES: Record<string, PageId> = {
   overview: "overview",
@@ -152,8 +156,13 @@ export function parseRoute(hash: string): Route | null {
   const head = parts[0]!.toLowerCase();
   if (head === "") return null;
 
-  if (parts.length === 1 && head === "add-server") {
-    return { scope: ALL_SERVERS, page: "servers", serversView: "add" };
+  if (head === "add-server") {
+    const add: Route = { scope: ALL_SERVERS, page: "servers", serversView: "add" };
+    if (parts.length === 1) return add;
+    // Anything else, such as a join code pasted by mistake, must not stay in the address.
+    return parts.length === 2 && JOIN_REQUEST.test(parts[1]!)
+      ? { ...add, joinRequest: parts[1]! }
+      : add;
   }
   if (parts.length === 1 && head === "join-main-server") {
     return { scope: ALL_SERVERS, page: "servers", serversView: "join" };
@@ -188,7 +197,9 @@ function withValidScope(route: Route | null): Route | null {
 /** The address for a route, including the leading `#`. */
 export function formatRoute(route: Route): string {
   if (route.page === "servers") {
-    if (route.serversView === "add") return "#add-server";
+    if (route.serversView === "add") {
+      return route.joinRequest ? `#add-server/${route.joinRequest}` : "#add-server";
+    }
     return route.serversView === "join" ? "#join-main-server" : "#servers";
   }
   if (route.page === "access") return "#access";

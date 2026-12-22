@@ -694,7 +694,13 @@ const mainOnlyCalls = (send: Send) => ({
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  createJoinCode: (params: { label: string; passphrase: string; totpCode?: string }) =>
+  createJoinCode: (params: {
+    label: string;
+    /** The unused or ended request that the new command takes the place of. */
+    replaces?: string;
+    passphrase: string;
+    totpCode?: string;
+  }) =>
     send<{
       inviteId: string;
       joinCode: string;

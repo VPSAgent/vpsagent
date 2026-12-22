@@ -272,12 +272,20 @@ export function registerFleetRoutes(app: Hono, deps: FleetRouteDeps): void {
   app.post(
     "/api/fleet/join-codes",
     confirmed(
-      z.object({ label: z.string().trim().min(1).max(64), ...StepUpFields }),
+      z.object({
+        label: z.string().trim().min(1).max(64),
+        /** The unused or ended request that this one takes the place of. */
+        replaces: z.string().min(1).max(64).optional(),
+        ...StepUpFields,
+      }),
       (c, body) => {
+        if (body.replaces) fleet.assertInviteReplaceable(body.replaces);
         fleet.enableHub(requireHttpsOrigin());
         const { invite, inviteCode, hubOrigin } = fleet.createPairingInvite({
           label: body.label,
         });
+        // Last, so that the old command keeps working when no new one could be made.
+        if (body.replaces) fleet.cancelInvite(body.replaces);
         const joinCode = encodeJoinCode({ hubOrigin, inviteId: invite.id, inviteCode });
         const flags = isTailscaleDomain(new URL(hubOrigin).hostname) ? " --tailscale" : "";
         store.recordAudit({
@@ -331,7 +339,7 @@ export function registerFleetRoutes(app: Hono, deps: FleetRouteDeps): void {
   app.post(
     "/api/fleet/member/confirm",
     route(async (c) => {
-      const link = await fleet.confirmPairingOnMember();
+      const link = await fleet.confirmOrEndPairingOnMember();
       return c.json({ status: link.status, pairingGeneration: link.pairingGeneration });
     }),
   );

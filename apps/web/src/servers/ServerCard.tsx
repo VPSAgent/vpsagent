@@ -85,8 +85,9 @@ export function ServerCard({
       )}
       {!compact && watchOnly && (
         <p className="text-[13px] text-fg-2">
-          You can only see its health here. To manage it too, open its own dashboard and turn on
-          “Let the main server manage this server”.
+          {entry.lastContactAgeSeconds === null
+            ? "It has not reported yet. If you pasted the code in its own dashboard, choose “Confirm and connect” there."
+            : "You can only see its health here. To manage it too, open its own dashboard and turn on “Let the main server manage this server”."}
         </p>
       )}
       {canUpdate && (
