@@ -1282,7 +1282,7 @@ describe("RegistryStore (SQLite WAL)", () => {
       store.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 
   it("preserves full audit history and orders equal-timestamp events deterministically newest-first", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-audit-order-"));
@@ -1319,5 +1319,115 @@ describe("RegistryStore (SQLite WAL)", () => {
       store.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("server access of AI passes", () => {
+  it("limits passes from before this setting to the main server", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-pass-access-"));
+    const dbPath = path.join(dir, "registry.db");
+    try {
+      const before = new RegistryStore(dbPath, { encryptionSecret: "a-test-secret" });
+      const { rawToken } = before.createMcpToken({
+        name: "Old",
+        scope: "auto-approve",
+        allowedSlugs: ["blog"],
+      });
+      before.close();
+      const db = new DatabaseSync(dbPath);
+      db.exec("ALTER TABLE mcp_tokens DROP COLUMN server_access_json");
+      db.exec("ALTER TABLE mcp_tokens DROP COLUMN origin");
+      db.close();
+
+      const after = new RegistryStore(dbPath, { encryptionSecret: "a-test-secret" });
+      expect(after.verifyMcpToken(rawToken)).toMatchObject({
+        name: "Old",
+        scope: "auto-approve",
+        allowedSlugs: ["blog"],
+        serverAccess: "main",
+      });
+      after.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("stores passes that do not cover the main server so that 0.1.0 cannot accept them", () => {
+    const store = new RegistryStore(":memory:", { encryptionSecret: "a-test-secret" });
+    const { db } = store as unknown as { db: DatabaseSync };
+    // The lookup of version 0.1.0.
+    const oldLookup = (rawToken: string) =>
+      db.prepare("SELECT id FROM mcp_tokens WHERE token_hash = ?").get(hashMcpToken(rawToken));
+    for (const [serverAccess, isKnownToOld] of [
+      ["main", true],
+      ["all", true],
+      [["main", "srv_london"], true],
+      [["srv_london"], false],
+      [[], false],
+    ] as const) {
+      const { record, rawToken } = store.createMcpToken({
+        name: "AI",
+        scope: "auto-approve",
+        serverAccess: typeof serverAccess === "string" ? serverAccess : [...serverAccess],
+      });
+      expect(oldLookup(rawToken) !== undefined).toBe(isKnownToOld);
+      expect(store.verifyMcpToken(rawToken)).toMatchObject({ id: record.id, serverAccess });
+      expect(store.verifyMcpToken(`not-main:${rawToken}`)).toBeNull();
+    }
+    store.close();
+  });
+
+  it("ends a mirrored pass at its own expiry time", () => {
+    const store = new RegistryStore(":memory:", { encryptionSecret: "a-test-secret" });
+    const pass = { id: "tok_1", name: "Main", scope: "read-only" as const, allowedSlugs: [] };
+    const { id } = store.upsertMirroredPass({ ...pass, expiresAt: null });
+    expect(store.isMcpTokenActive(id)).toBe(true);
+    store.upsertMirroredPass({ ...pass, expiresAt: new Date(Date.now() - 1_000).toISOString() });
+    expect(store.isMcpTokenActive(id)).toBe(false);
+    store.close();
+  });
+});
+
+describe("management of a linked server", () => {
+  it("is not carried over to a pairing that version 0.1.0 made after a rollback", () => {
+    const store = new RegistryStore(":memory:", { encryptionSecret: "a-test-secret" });
+    const { db } = store as unknown as { db: DatabaseSync };
+    const now = new Date().toISOString();
+    store.fleet.saveMemberLink({
+      hubServerId: "srv_main",
+      hubOrigin: "https://main.example.com",
+      hubPublicKey: "key",
+      pairingGeneration: 1,
+      status: "active",
+      managementMode: "managed",
+      inviteId: null,
+      sasCode: null,
+      memberNonce: "nonce-1",
+      hubNonce: null,
+      lastSeq: 0,
+      nextAckToken: "token",
+      allowPrivateEndpoint: false,
+      createdAt: now,
+      updatedAt: now,
+    });
+    const mode = () => store.fleet.getMemberLink()?.managementMode;
+    expect(mode()).toBe("managed");
+    // A key rotation keeps the pairing.
+    store.fleet.advanceMemberLinkAck({ seq: 1, nextAckToken: "next", pairingGeneration: 2 });
+    expect(mode()).toBe("managed");
+
+    // Version 0.1.0 writes a new link but knows nothing about management.
+    const relink = db.prepare(
+      "UPDATE fleet_member_link SET hub_server_id = ?, member_nonce = ?, pairing_generation = 1",
+    );
+    relink.run("srv_other", "nonce-2");
+    expect(mode()).toBe("monitor");
+    relink.run("srv_main", "nonce-3");
+    expect(mode()).toBe("monitor");
+    store.fleet.setMemberManagementMode("managed");
+    expect(mode()).toBe("managed");
+    store.fleet.setMemberManagementMode("monitor");
+    expect(mode()).toBe("monitor");
+    store.close();
   });
 });

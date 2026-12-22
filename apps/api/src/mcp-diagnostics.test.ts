@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { RegistryStore, type RuntimeBridge } from "@vpsagent/shared";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { createVpsAgentApp } from "./app.js";
-import { MCP_TOOLS } from "./mcp-gateway.js";
+import { MCP_TOOLS } from "./mcp-tools.js";
 
 function harness(allowedSlugs: string[] = []) {
   const store = new RegistryStore(":memory:");

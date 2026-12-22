@@ -13,7 +13,6 @@ import {
 import {
   type HostLookupFn,
   assertAllowedIpAddress,
-  validateAppSlug,
 } from "./safety.js";
 
 /**
@@ -33,43 +32,18 @@ export const FLEET_PROTOCOL_VERSION = 1 as const;
 export const FLEET_MAX_REPORT_BYTES = 4096;
 export const FLEET_MAX_PAIRING_BYTES = 4096;
 export const FLEET_MAX_CLOCK_SKEW_MS = 60_000;
-export const FLEET_INVITE_TTL_MS = 5 * 60_000;
+/** Long enough to install a fresh server; the join code alone never adds it. */
+export const FLEET_INVITE_TTL_MS = 60 * 60_000;
 export const FLEET_INVITE_MAX_ATTEMPTS = 5;
 export const FLEET_MAX_MEMBERS_DEFAULT = 50;
 export const FLEET_MAX_AUDIT_EVENTS = 500;
 export const FLEET_KEY_ROTATION_GRACE_MS = 2 * 60_000;
 export const FLEET_LINK_KEY_FILENAME = "fleet-link.key";
-export const FLEET_GRANT_MIN_TTL_HOURS = 1;
-export const FLEET_GRANT_MAX_TTL_HOURS = 24 * 90; // 90 days max; grants MUST expire
-export const FLEET_GRANT_MAX_SERVERS = 50;
-export const FLEET_GRANT_MAX_APP_TARGETS = 100;
-
-// PR 7: Member-opt-in, locally approved remote restart proposals
-export const FLEET_PROPOSAL_TTL_MS = 10 * 60_000; // 10 minutes
-export const FLEET_PROPOSAL_CONFIRM_TTL_MS = 15_000; // 15 seconds max fresh confirmation
-export const FLEET_PROPOSAL_MAX_OPEN_PER_APP = 1;
-export const FLEET_PROPOSAL_MAX_OPEN_PER_SERVER = 10;
-export const FLEET_MEMBER_PROPOSAL_MAX_PER_HOUR = 5;
-export const FLEET_MEMBER_REJECTION_BASE_COOLDOWN_MS = 60_000; // 60s * 2^(n-1)
-export const FLEET_MEMBER_REJECTION_MAX_COOLDOWN_MS = 60 * 60_000; // cap at 60m
-export const FLEET_PROTECTED_PROPOSAL_SLUGS = new Set([
-  "vpsagent",
-  "vpsagent-core",
-  "vpsagent-runtime",
-  "runtime-bridge",
-  "caddy",
-  "docker",
-  "containerd",
-  "ssh",
-  "sshd",
-  "tailscaled",
-  "systemd",
-  "ufw",
-]);
-
 export const FleetServerIdSchema = z
   .string()
-  .regex(/^[a-zA-Z0-9_-]{4,64}$/, "Invalid serverId format.");
+  .regex(/^[a-zA-Z0-9_-]{4,64}$/, "Invalid serverId format.")
+  // "main" always means the main server itself, so no other server may claim it.
+  .refine((id) => id !== "main", "Invalid serverId format.");
 export type FleetServerId = z.infer<typeof FleetServerIdSchema>;
 
 export const FleetDirectionSchema = z.enum(["member_to_hub", "hub_to_member"]);
@@ -80,6 +54,7 @@ export const FleetOperationSchema = z.enum([
   "rotate_key",
   "revoke",
   "pair_activate",
+  // Only sent by version 0.1.0; the main server answers them so that such a server goes on.
   "poll_proposals",
   "confirm_proposal",
   "proposal_status",
@@ -108,6 +83,10 @@ export const FleetMemberLinkStatusSchema = z.enum([
   "repair_required",
 ]);
 export type FleetMemberLinkStatus = z.infer<typeof FleetMemberLinkStatusSchema>;
+
+/** "monitor": reports capacity only. "managed": also takes instructions from the hub. */
+export const FleetManagementModeSchema = z.enum(["monitor", "managed"]);
+export type FleetManagementMode = z.infer<typeof FleetManagementModeSchema>;
 
 export const FleetInviteStatusSchema = z.enum([
   "open",
@@ -441,20 +420,44 @@ export function generateFleetKeypair(): FleetKeypair {
   };
 }
 
+const MAX_CACHED_KEYS = 128;
+const publicKeyCache = new Map<string, crypto.KeyObject>();
+const privateKeyCache = new Map<string, crypto.KeyObject>();
+
+function getCachedKey(
+  cache: Map<string, crypto.KeyObject>,
+  rawB64: string,
+  create: () => crypto.KeyObject,
+): crypto.KeyObject {
+  const hit = cache.get(rawB64);
+  if (hit) return hit;
+  const key = create();
+  if (cache.size >= MAX_CACHED_KEYS) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(rawB64, key);
+  return key;
+}
+
 function importEd25519PublicKey(publicKeyB64: string): crypto.KeyObject {
-  return crypto.createPublicKey({
-    key: Buffer.from(publicKeyB64, "base64url"),
-    format: "der",
-    type: "spki",
-  });
+  return getCachedKey(publicKeyCache, publicKeyB64, () =>
+    crypto.createPublicKey({
+      key: Buffer.from(publicKeyB64, "base64url"),
+      format: "der",
+      type: "spki",
+    }),
+  );
 }
 
 function importEd25519PrivateKey(privateKeyB64: string): crypto.KeyObject {
-  return crypto.createPrivateKey({
-    key: Buffer.from(privateKeyB64, "base64url"),
-    format: "der",
-    type: "pkcs8",
-  });
+  return getCachedKey(privateKeyCache, privateKeyB64, () =>
+    crypto.createPrivateKey({
+      key: Buffer.from(privateKeyB64, "base64url"),
+      format: "der",
+      type: "pkcs8",
+    }),
+  );
 }
 
 export function isValidEd25519PublicKey(publicKeyB64: string): boolean {
@@ -466,16 +469,44 @@ export function isValidEd25519PublicKey(publicKeyB64: string): boolean {
   }
 }
 
+/** Signs canonical JSON under a domain tag, so one message type can never pass for another. */
+export function signFleetValue(
+  domain: string,
+  value: unknown,
+  privateKeyB64: string,
+): string {
+  return crypto
+    .sign(
+      null,
+      Buffer.from(`${domain}\0${canonicalJson(value)}`, "utf8"),
+      importEd25519PrivateKey(privateKeyB64),
+    )
+    .toString("base64url");
+}
+
+export function verifyFleetValue(
+  domain: string,
+  value: unknown,
+  signatureB64: string,
+  publicKeyB64: string,
+): boolean {
+  try {
+    return crypto.verify(
+      null,
+      Buffer.from(`${domain}\0${canonicalJson(value)}`, "utf8"),
+      importEd25519PublicKey(publicKeyB64),
+      Buffer.from(signatureB64, "base64url"),
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function signFleetEnvelope(
   envelope: FleetEnvelope,
   privateKeyB64: string,
 ): string {
-  const key = importEd25519PrivateKey(privateKeyB64);
-  const message = Buffer.from(
-    `vpsagent-fleet-env-v1\0${canonicalJson(envelope)}`,
-    "utf8",
-  );
-  return crypto.sign(null, message, key).toString("base64url");
+  return signFleetValue("vpsagent-fleet-env-v1", envelope, privateKeyB64);
 }
 
 export function verifyFleetEnvelope(
@@ -483,29 +514,14 @@ export function verifyFleetEnvelope(
   signatureB64: string,
   publicKeyB64: string,
 ): boolean {
-  try {
-    const key = importEd25519PublicKey(publicKeyB64);
-    const message = Buffer.from(
-      `vpsagent-fleet-env-v1\0${canonicalJson(envelope)}`,
-      "utf8",
-    );
-    const sig = Buffer.from(signatureB64, "base64url");
-    return crypto.verify(null, message, key, sig);
-  } catch {
-    return false;
-  }
+  return verifyFleetValue("vpsagent-fleet-env-v1", envelope, signatureB64, publicKeyB64);
 }
 
 export function signFleetResponse(
   response: FleetResponseEnvelope,
   privateKeyB64: string,
 ): string {
-  const key = importEd25519PrivateKey(privateKeyB64);
-  const message = Buffer.from(
-    `vpsagent-fleet-res-v1\0${canonicalJson(response)}`,
-    "utf8",
-  );
-  return crypto.sign(null, message, key).toString("base64url");
+  return signFleetValue("vpsagent-fleet-res-v1", response, privateKeyB64);
 }
 
 export function verifyFleetResponse(
@@ -513,17 +529,7 @@ export function verifyFleetResponse(
   signatureB64: string,
   publicKeyB64: string,
 ): boolean {
-  try {
-    const key = importEd25519PublicKey(publicKeyB64);
-    const message = Buffer.from(
-      `vpsagent-fleet-res-v1\0${canonicalJson(response)}`,
-      "utf8",
-    );
-    const sig = Buffer.from(signatureB64, "base64url");
-    return crypto.verify(null, message, key, sig);
-  } catch {
-    return false;
-  }
+  return verifyFleetValue("vpsagent-fleet-res-v1", response, signatureB64, publicKeyB64);
 }
 
 /**
@@ -810,11 +816,21 @@ const FleetKeyRingSchema = z.object({
     .optional(),
 });
 
+function cloneKeyRing(ring: FleetKeyRingData): FleetKeyRingData {
+  return {
+    hub: ring.hub ? { ...ring.hub } : null,
+    member: ring.member ? { ...ring.member } : null,
+    pendingMember: ring.pendingMember ? { ...ring.pendingMember } : null,
+  };
+}
+
 export class FleetKeyFileStore {
   private readonly filePath: string | null;
   private readonly encKey: Buffer;
   private readonly fallbackEncKeys: Buffer[];
   private memoryRing: FleetKeyRingData = {};
+  /** Last ring read, valid while the file is the same one: this is read for every message. */
+  private cached: { version: string; ring: FleetKeyRingData } | null = null;
 
   constructor(options: {
     filePath: string | null;
@@ -861,11 +877,13 @@ export class FleetKeyFileStore {
 
   read(): FleetKeyRingData {
     if (this.filePath === null) {
-      return structuredClone(this.memoryRing);
+      return cloneKeyRing(this.memoryRing);
     }
-    if (!fs.existsSync(this.filePath)) {
-      return {};
-    }
+    const stat = fs.statSync(this.filePath, { bigint: true, throwIfNoEntry: false });
+    if (!stat) return {};
+    // `write` always replaces the file, so a change gives a new inode and change time.
+    const version = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    if (this.cached?.version === version) return cloneKeyRing(this.cached.ring);
     const raw = fs.readFileSync(this.filePath, "utf8").trim();
     if (!raw) return {};
     const parts = raw.split(":");
@@ -908,6 +926,8 @@ export class FleetKeyFileStore {
       } catch {
         // Non-fatal: still return decrypted ring
       }
+    } else {
+      this.cached = { version, ring: cloneKeyRing(result) };
     }
     return result;
   }
@@ -920,7 +940,7 @@ export class FleetKeyFileStore {
       pendingMember: validated.pendingMember ?? null,
     };
     if (this.filePath === null) {
-      this.memoryRing = structuredClone(normalized);
+      this.memoryRing = cloneKeyRing(normalized);
       return;
     }
     const dir = path.dirname(path.resolve(this.filePath));
@@ -947,470 +967,4 @@ export class FleetKeyFileStore {
     const current = this.read();
     this.write({ ...current, hub: null });
   }
-}
-
-// ---------------------------------------------------------------------------
-// Fleet AI Grants (PR 6: strict isolation, mandatory expiry, explicit targeting)
-// ---------------------------------------------------------------------------
-
-export const FleetGrantAppTargetSchema = z
-  .object({
-    serverId: FleetServerIdSchema,
-    slug: z
-      .string()
-      .trim()
-      .min(1)
-      .max(63)
-      .transform((value) => validateAppSlug(value)),
-  })
-  .strict();
-export type FleetGrantAppTarget = z.infer<typeof FleetGrantAppTargetSchema>;
-
-export const FleetGrantCreateInputSchema = z
-  .object({
-    tokenId: z.string().trim().min(1).max(128),
-    label: z.string().trim().min(1).max(80).default("Fleet access grant"),
-    serverReadIds: z
-      .array(FleetServerIdSchema)
-      .max(FLEET_GRANT_MAX_SERVERS)
-      .default([]),
-    appTargets: z
-      .array(FleetGrantAppTargetSchema)
-      .max(FLEET_GRANT_MAX_APP_TARGETS)
-      .default([]),
-    canProposeRestarts: z.boolean().optional(),
-    expiresInHours: z
-      .number()
-      .finite()
-      .min(FLEET_GRANT_MIN_TTL_HOURS)
-      .max(FLEET_GRANT_MAX_TTL_HOURS)
-      .default(24),
-  })
-  .strict()
-  .refine(
-    (data) => data.serverReadIds.length > 0 || data.appTargets.length > 0,
-    {
-      message:
-        "A fleet grant must include at least one serverReadId or explicit (serverId, slug) app target.",
-    },
-  );
-export type FleetGrantCreateInput = z.infer<typeof FleetGrantCreateInputSchema>;
-
-export interface FleetGrantRecord {
-  id: string;
-  tokenId: string;
-  label: string;
-  serverReadIds: string[];
-  appTargets: FleetGrantAppTarget[];
-  canProposeRestarts: boolean;
-  createdAt: string;
-  expiresAt: string;
-  revokedAt: string | null;
-  lastUsedAt: string | null;
-}
-
-export interface EffectiveFleetGrants {
-  activeGrantIds: string[];
-  hasAnyGrant: boolean;
-  hasServerRead: boolean;
-  serverReadIds: Set<string>;
-  appTargetsByServer: Map<string, Set<string>>;
-  restartTargetsByServer: Map<string, Set<string>>;
-  grantIdsByServerRead: Map<string, string[]>;
-  grantIdsByAppServer: Map<string, string[]>;
-  /** Keyed by `${serverId}\0${slug}` for exact per-app usage tracking. */
-  grantIdsByAppTarget: Map<string, string[]>;
-}
-
-/**
- * Evaluates a set of fleet grants strictly at `nowMs`.
- * Revoked or expired grants are ignored immediately.
- */
-export function evaluateEffectiveFleetGrants(
-  grants: readonly FleetGrantRecord[],
-  nowMs: number,
-): EffectiveFleetGrants {
-  const activeGrantIds: string[] = [];
-  const serverReadIds = new Set<string>();
-  const appTargetsByServer = new Map<string, Set<string>>();
-  const restartTargetsByServer = new Map<string, Set<string>>();
-  const grantIdsByServerRead = new Map<string, string[]>();
-  const grantIdsByAppServer = new Map<string, string[]>();
-  const grantIdsByAppTarget = new Map<string, string[]>();
-
-  for (const grant of grants) {
-    if (grant.revokedAt !== null) continue;
-    const expiresAtMs = Date.parse(grant.expiresAt);
-    if (!Number.isFinite(expiresAtMs) || nowMs >= expiresAtMs) continue;
-
-    let contributed = false;
-
-    for (const serverId of grant.serverReadIds) {
-      serverReadIds.add(serverId);
-      const list = grantIdsByServerRead.get(serverId) ?? [];
-      list.push(grant.id);
-      grantIdsByServerRead.set(serverId, list);
-      contributed = true;
-    }
-
-    for (const target of grant.appTargets) {
-      let slugSet = appTargetsByServer.get(target.serverId);
-      if (!slugSet) {
-        slugSet = new Set<string>();
-        appTargetsByServer.set(target.serverId, slugSet);
-      }
-      slugSet.add(target.slug);
-      if (grant.canProposeRestarts !== false) {
-        let restartSet = restartTargetsByServer.get(target.serverId);
-        if (!restartSet) {
-          restartSet = new Set<string>();
-          restartTargetsByServer.set(target.serverId, restartSet);
-        }
-        restartSet.add(target.slug);
-      }
-      const list = grantIdsByAppServer.get(target.serverId) ?? [];
-      if (!list.includes(grant.id)) list.push(grant.id);
-      grantIdsByAppServer.set(target.serverId, list);
-      const targetKey = `${target.serverId}\0${target.slug}`;
-      const targetList = grantIdsByAppTarget.get(targetKey) ?? [];
-      if (!targetList.includes(grant.id)) targetList.push(grant.id);
-      grantIdsByAppTarget.set(targetKey, targetList);
-      contributed = true;
-    }
-
-    if (contributed) {
-      activeGrantIds.push(grant.id);
-    }
-  }
-
-  return {
-    activeGrantIds,
-    hasAnyGrant: activeGrantIds.length > 0,
-    hasServerRead: serverReadIds.size > 0,
-    serverReadIds,
-    appTargetsByServer,
-    restartTargetsByServer,
-    grantIdsByServerRead,
-    grantIdsByAppServer,
-    grantIdsByAppTarget,
-  };
-}
-
-// ---------------------------------------------------------------------------
-// PR 7: Member-opt-in, locally approved restart proposals & correlated status
-// ---------------------------------------------------------------------------
-
-/** Strictly ONLY `restart_app` is allowed in the remote proposal protocol. */
-export const FleetProposalActionSchema = z.literal("restart_app");
-export type FleetProposalAction = z.infer<typeof FleetProposalActionSchema>;
-
-export const FleetProposalStatusSchema = z.enum([
-  "requested",
-  "awaiting_approval",
-  "running",
-  "succeeded",
-  "failed",
-  "rejected",
-  "expired",
-  "cancelled",
-  "unknown",
-]);
-export type FleetProposalStatus = z.infer<typeof FleetProposalStatusSchema>;
-
-export const FLEET_PROPOSAL_OPEN_STATUSES: ReadonlySet<FleetProposalStatus> =
-  new Set(["requested", "awaiting_approval", "running"]);
-
-export const FLEET_PROPOSAL_TERMINAL_STATUSES: ReadonlySet<FleetProposalStatus> =
-  new Set(["succeeded", "failed", "rejected", "expired", "cancelled"]);
-
-export const FleetProposalReasonCodeSchema = z.enum([
-  "none",
-  "member_disabled",
-  "app_not_allowlisted",
-  "protected_target",
-  "app_not_found",
-  "rate_limited",
-  "rejection_cooldown",
-  "queue_full",
-  "digest_mismatch",
-  "app_revision_changed",
-  "expired",
-  "owner_rejected",
-  "grant_revoked_or_expired",
-  "link_revoked",
-  "hub_unreachable",
-  "confirm_expired",
-  "challenge_mismatch",
-  "execution_failed",
-  "duplicate_ignored",
-  "hub_contact_lost",
-]);
-export type FleetProposalReasonCode = z.infer<
-  typeof FleetProposalReasonCodeSchema
->;
-
-export const FleetOperationIdSchema = z
-  .string()
-  .regex(/^fop_[a-zA-Z0-9_-]{16,48}$/, "Invalid operationId format.");
-
-export function generateProposalOperationId(): string {
-  return `fop_${crypto.randomBytes(16).toString("hex")}`;
-}
-
-export function isProtectedProposalSlug(slug: string): boolean {
-  const normalized = slug.trim().toLowerCase();
-  return (
-    FLEET_PROTECTED_PROPOSAL_SLUGS.has(normalized) ||
-    normalized.startsWith("vpsagent-")
-  );
-}
-
-/**
- * Immutable digest binding a remote restart proposal to its exact parameters,
- * pairing generation, target server, app slug, and expiry.
- */
-export function computeProposalRequestDigest(params: {
-  operationId: string;
-  pairingGeneration: number;
-  hubServerId: string;
-  memberServerId: string;
-  action: FleetProposalAction;
-  slug: string;
-  expiresAtMs: number;
-}): string {
-  return sha256Base64Url(
-    canonicalJson({
-      domain: "vpsagent-fleet-proposal-v1",
-      operationId: params.operationId,
-      pairingGeneration: params.pairingGeneration,
-      hubServerId: params.hubServerId,
-      memberServerId: params.memberServerId,
-      action: params.action,
-      slug: params.slug,
-      expiresAtMs: params.expiresAtMs,
-    }),
-  );
-}
-
-/**
- * Deterministic fingerprint of a local app's spec & revision on the member.
- * If the app is updated/redeployed/changed between proposal receipt and approval,
- * the revision changes and the restart is refused.
- */
-export function computeAppRevisionFingerprint(app: {
-  slug: string;
-  updatedAt: string;
-  image: string | null;
-  gitRepoUrl: string | null;
-  gitBranch: string | null;
-  dockerfilePath: string | null;
-  internalPort: number;
-  cpuLimit: string;
-  memoryLimitMb: number;
-  domain: string | null;
-}): string {
-  const digest = crypto
-    .createHash("sha256")
-    .update(
-      canonicalJson({
-        slug: app.slug,
-        updatedAt: app.updatedAt,
-        image: app.image,
-        gitRepoUrl: app.gitRepoUrl,
-        gitBranch: app.gitBranch,
-        dockerfilePath: app.dockerfilePath,
-        internalPort: app.internalPort,
-        cpuLimit: app.cpuLimit,
-        memoryLimitMb: app.memoryLimitMb,
-        domain: app.domain,
-      }),
-      "utf8",
-    )
-    .digest("hex")
-    .slice(0, 24);
-  return `rev_${digest}`;
-}
-
-/**
- * Sanitizes a hub-claimed initiator label for display on the member (always shown
- * with an "unverified by this server" banner — never trusted for authorization).
- */
-export function sanitizeUnverifiedInitiatorLabel(raw: string): string {
-  const cleaned = raw.replace(/[\r\n\t\x00-\x1f\x7f]/g, " ").trim();
-  return (cleaned || "Hub request").slice(0, 64);
-}
-
-export const FleetWireProposalSchema = z
-  .object({
-    operationId: FleetOperationIdSchema,
-    pairingGeneration: z.number().int().min(1),
-    action: FleetProposalActionSchema,
-    slug: z
-      .string()
-      .trim()
-      .min(1)
-      .max(63)
-      .transform((value) => validateAppSlug(value)),
-    requestDigest: z.string().min(32).max(128),
-    createdAtMs: z.number().int().positive(),
-    expiresAtMs: z.number().int().positive(),
-    unverifiedInitiatorLabel: z.string().min(1).max(64),
-  })
-  .strict();
-export type FleetWireProposal = z.infer<typeof FleetWireProposalSchema>;
-
-export const FleetPollProposalsRequestBodySchema = z.object({}).strict();
-export const FleetPollProposalsResponseBodySchema = z
-  .object({
-    proposal: FleetWireProposalSchema.nullable(),
-  })
-  .strict();
-
-export const FleetProposalConfirmationPayloadSchema = z
-  .object({
-    v: z.literal(FLEET_PROTOCOL_VERSION),
-    hubServerId: FleetServerIdSchema,
-    memberServerId: FleetServerIdSchema,
-    pairingGeneration: z.number().int().min(1),
-    operationId: FleetOperationIdSchema,
-    requestDigest: z.string().min(32).max(128),
-    memberChallenge: z.string().regex(/^[a-zA-Z0-9_-]{16,96}$/),
-    issuedAtMs: z.number().int().positive(),
-    expiresAtMs: z.number().int().positive(),
-  })
-  .strict();
-export type FleetProposalConfirmationPayload = z.infer<
-  typeof FleetProposalConfirmationPayloadSchema
->;
-
-export function signProposalConfirmation(
-  payload: FleetProposalConfirmationPayload,
-  hubPrivateKeyB64: string,
-): string {
-  const msg = Buffer.from(
-    `vpsagent-fleet-confirm-v1\n${canonicalJson(payload)}`,
-    "utf8",
-  );
-  const key = crypto.createPrivateKey({
-    key: Buffer.from(hubPrivateKeyB64, "base64"),
-    format: "der",
-    type: "pkcs8",
-  });
-  return crypto.sign(null, msg, key).toString("base64");
-}
-
-export function verifyProposalConfirmation(
-  payload: FleetProposalConfirmationPayload,
-  signatureB64: string,
-  hubPublicKeyB64: string,
-): boolean {
-  try {
-    const msg = Buffer.from(
-      `vpsagent-fleet-confirm-v1\n${canonicalJson(payload)}`,
-      "utf8",
-    );
-    const key = crypto.createPublicKey({
-      key: Buffer.from(hubPublicKeyB64, "base64"),
-      format: "der",
-      type: "spki",
-    });
-    return crypto.verify(null, msg, key, Buffer.from(signatureB64, "base64"));
-  } catch {
-    return false;
-  }
-}
-
-export const FleetConfirmProposalRequestBodySchema = z
-  .object({
-    operationId: FleetOperationIdSchema,
-    requestDigest: z.string().min(32).max(128),
-    memberChallenge: z.string().regex(/^[a-zA-Z0-9_-]{16,96}$/),
-  })
-  .strict();
-
-export const FleetConfirmProposalResponseBodySchema = z.discriminatedUnion(
-  "confirmed",
-  [
-    z
-      .object({
-        confirmed: z.literal(true),
-        confirmation: FleetProposalConfirmationPayloadSchema,
-        confirmationSignature: z.string().min(40).max(256),
-      })
-      .strict(),
-    z
-      .object({
-        confirmed: z.literal(false),
-        reasonCode: FleetProposalReasonCodeSchema,
-      })
-      .strict(),
-  ],
-);
-
-export const FleetProposalStatusReportBodySchema = z
-  .object({
-    operationId: FleetOperationIdSchema,
-    pairingGeneration: z.number().int().min(1),
-    requestDigest: z.string().min(32).max(128),
-    status: FleetProposalStatusSchema,
-    reasonCode: FleetProposalReasonCodeSchema,
-    updatedAtMs: z.number().int().positive(),
-  })
-  .strict();
-export type FleetProposalStatusReportBody = z.infer<
-  typeof FleetProposalStatusReportBodySchema
->;
-
-export interface FleetHubProposalRecord {
-  operationId: string;
-  serverId: string;
-  pairingGeneration: number;
-  action: FleetProposalAction;
-  slug: string;
-  requestDigest: string;
-  initiatorKind: "owner" | "ai_pass";
-  initiatorTokenId: string | null;
-  initiatorLabel: string;
-  status: FleetProposalStatus;
-  reasonCode: FleetProposalReasonCode;
-  deliveredAt: string | null;
-  confirmedAt: string | null;
-  createdAt: string;
-  expiresAt: string;
-  updatedAt: string;
-}
-
-export interface FleetMemberProposalRecord {
-  pairingGeneration: number;
-  operationId: string;
-  hubServerId: string;
-  hubOrigin: string;
-  action: FleetProposalAction;
-  slug: string;
-  requestDigest: string;
-  capturedAppRevision: string;
-  unverifiedInitiatorLabel: string;
-  status: FleetProposalStatus;
-  reasonCode: FleetProposalReasonCode;
-  claimedForExecution: boolean;
-  statusSyncedToHub: boolean;
-  createdAt: string;
-  expiresAt: string;
-  decidedAt: string | null;
-  executedAt: string | null;
-  updatedAt: string;
-}
-
-export interface FleetMemberProposalPolicy {
-  allowRemoteProposals: boolean;
-  allowedSlugs: string[];
-}
-
-export function computeRejectionCooldownMs(consecutiveRejections: number): number {
-  if (consecutiveRejections <= 0) return 0;
-  const exponent = Math.min(10, consecutiveRejections - 1);
-  return Math.min(
-    FLEET_MEMBER_REJECTION_MAX_COOLDOWN_MS,
-    FLEET_MEMBER_REJECTION_BASE_COOLDOWN_MS * 2 ** exponent,
-  );
 }

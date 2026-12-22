@@ -67,6 +67,20 @@ export function getSocketPeerIp(
   return defaultPeerIp?.trim() || null;
 }
 
+/** Address used to count attempts per visitor. Trusts X-Forwarded-For only when behind a trusted proxy. */
+export function getClientKey(
+  c: Context,
+  opts?: TransportContextOptions,
+): string {
+  const canTrustProxy = opts ? opts.trustProxy && !opts.isLocalListener : true;
+  if (canTrustProxy) {
+    const fwd = c.req.header("x-forwarded-for")?.split(",")[0]?.trim();
+    if (fwd) return fwd.slice(0, 64);
+  }
+  const peer = getSocketPeerIp(c, opts?.defaultPeerIp);
+  return (peer || "local").slice(0, 64);
+}
+
 export function getRequestHost(c: Context, trustProxy: boolean): string {
   if (trustProxy) {
     const fwdHost = c.req.header("x-forwarded-host")?.split(",")[0]?.trim();
@@ -241,7 +255,7 @@ export function validateMcpHostAndOrigin(
 }
 
 function parseCookies(cookieHeader: string | undefined): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = Object.create(null);
   if (!cookieHeader) return out;
   for (const part of cookieHeader.split(";")) {
     const idx = part.indexOf("=");
@@ -249,7 +263,11 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
     const key = part.slice(0, idx).trim();
     const val = part.slice(idx + 1).trim();
     if (key) {
-      out[key] = decodeURIComponent(val);
+      try {
+        out[key] = decodeURIComponent(val);
+      } catch {
+        out[key] = val;
+      }
     }
   }
   return out;

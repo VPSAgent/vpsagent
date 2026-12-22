@@ -9,23 +9,14 @@ import { bodyLimit } from "hono/body-limit";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { z } from "zod";
 import {
-  type ApprovalExecutionReview,
   ApprovalExpiredError,
   ApprovalPayloadMismatchError,
-  type ApprovalRequest,
   ApprovalTokenRevokedError,
   CreateMcpTokenInputSchema,
-  FLEET_GRANT_MAX_APP_TARGETS,
-  FLEET_GRANT_MAX_SERVERS,
-  FLEET_GRANT_MAX_TTL_HOURS,
-  FLEET_GRANT_MIN_TTL_HOURS,
   FLEET_MAX_REPORT_BYTES,
-  FleetGrantAppTargetSchema,
   FleetKeyFileStore,
-  FleetServerIdSchema,
   type HostLookupFn,
   NotificationChannelSchema,
-  ProposedWorkloadInputSchema,
   type RegistryStore,
   type RuntimeBridge,
   RuntimeBridgeError,
@@ -43,6 +34,7 @@ import {
   hashRecoveryCode,
   isBuildTimePublicEnvKey,
   isHostAdminEnabled,
+  isTailscaleDomain,
   redactSecrets,
   renderQrSvg,
   scrubAppDeploymentRecord,
@@ -52,7 +44,6 @@ import {
   syncAppStatuses,
   validateAppSlug,
   validateDomain,
-  validateFleetOrigin,
   validateHttpBaseUrl,
   validateTailscaleAuthKey,
   verifyTotpCode,
@@ -61,8 +52,10 @@ import {
   SessionManager,
   type TransportContextOptions,
   assertSecureTransport,
+  getClientKey,
   getRequestHost,
   getRequestProtocol,
+  isGenuineLocalLoopback,
   normalizeHostWithoutDefaultPort,
 } from "./auth.js";
 import {
@@ -70,9 +63,12 @@ import {
   CapacityAdmissionError,
 } from "./admission-controller.js";
 import {
-  FLEET_PLACEMENT_PAUSED_SETTING,
-  buildLocalCapacitySummary,
-} from "./capacity-summary.js";
+  getOwnerApproval,
+  needsFullReview,
+  listOwnerApprovals,
+} from "./approval-list.js";
+import { buildLocalCapacitySummary } from "./capacity-summary.js";
+import { registerFleetRoutes } from "./fleet-routes.js";
 import {
   type FleetHttpTransport,
   FleetService,
@@ -90,17 +86,31 @@ import {
   UpdateAppSettingsInputSchema,
 } from "./executor.js";
 import { verifyGithubToken } from "./github.js";
+import { shortenBuildLogs } from "./deployment-list.js";
+import { readBoundedBody } from "./http-body.js";
+import { ManagedServerAlerts } from "./managed-alerts.js";
+import { McpSessionStore, buildMcpSetupSnippets } from "./mcp-clients.js";
+import { createMcpContext } from "./mcp-context.js";
+import { createMcpToolRunner } from "./mcp-dispatch.js";
 import {
-  MCP_TOOLS,
-  McpSessionStore,
   SUPPORTED_MCP_PROTOCOL_VERSIONS,
-  buildMcpSetupSnippets,
   createMcpPostHandler,
   enforceMcpBoundary,
 } from "./mcp-gateway.js";
+import { createMirroredPassHooks } from "./mcp-mirrored.js";
+import { McpServerRouter } from "./mcp-servers.js";
+import { MCP_TOOLS } from "./mcp-tools.js";
+import { createDashboardLinks } from "./dashboard-links.js";
 import { AppHealthAlerter, NotificationService } from "./notifications.js";
+import { PassSync, checkNewPassCoverage, coveredServers } from "./pass-coverage.js";
+import { RelayClient } from "./relay-client.js";
+import { createRelayExecutor } from "./relay-executor.js";
+import { RelayHub } from "./relay-hub.js";
+import { currentAuditNote, getRelayPrincipal } from "./relay-principal.js";
+import { registerRelayRoutes } from "./relay-routes.js";
 import type { S3CompatibleClient } from "./s3-client.js";
 import { BackupScheduler } from "./scheduled-backups.js";
+import { ServerDirectory } from "./server-directory.js";
 import {
   TelemetryCollector,
   getCoalescedHostPerformance,
@@ -140,6 +150,13 @@ export interface VpsAgentAppOptions {
   fleetKeyFilePath?: string | null | undefined;
   fleetKeyEncryptionSecret?: string | undefined;
   fleetTransport?: FleetHttpTransport | undefined;
+  /** How long a managed server may be unreachable before the owner is alerted. */
+  serverOfflineAlertMs?: number | undefined;
+  /** Wait before an owner alert about such a server that could not be sent is tried again. */
+  serverOfflineAlertRetryMs?: number | undefined;
+  relayOfflineGraceMs?: number | undefined;
+  /** Waits between attempts to hand an alert to the main server. */
+  alertRetryDelaysMs?: readonly number[] | undefined;
   s3Client?: S3CompatibleClient | undefined;
   executor?: AppExecutor | undefined;
   /** Optional shared instances when running both primary and local-setup listeners in one process. */
@@ -148,6 +165,10 @@ export interface VpsAgentAppOptions {
     executor?: AppExecutor | undefined;
     mcpSessions?: McpSessionStore | undefined;
     assetCache?: Map<string, CachedStaticAsset> | undefined;
+    relayHub?: RelayHub | undefined;
+    relayClient?: RelayClient | undefined;
+    serverDirectory?: ServerDirectory | undefined;
+    passSync?: PassSync | undefined;
   } | undefined;
 }
 
@@ -202,6 +223,8 @@ const DecisionBodySchema = z.object({
     .string()
     .regex(/^[a-f0-9]{64}$/i, "Invalid payload checksum.")
     .optional(),
+  /** The owner opened the full request, which lists shorten. */
+  reviewedInFull: z.boolean().optional(),
 });
 
 const CreateGitCredentialBodySchema = z.object({
@@ -319,155 +342,11 @@ const MAX_GITHUB_WEBHOOK_BYTES = 1024 * 1024;
 const WEBHOOK_RATE_WINDOW_MS = 60_000;
 const WEBHOOK_MAX_REQUESTS_PER_WINDOW = 10;
 
-async function readBoundedRequestBody(
-  req: Request,
-  maxBytes: number,
-): Promise<Buffer | null> {
-  const rawLength = req.headers.get("content-length");
-  if (rawLength !== null) {
-    const parsedLength = Number.parseInt(rawLength, 10);
-    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
-      return null;
-    }
-  }
-  if (!req.body) {
-    return Buffer.alloc(0);
-  }
-  const reader = req.body.getReader();
-  const chunks: Buffer[] = [];
-  let totalBytes = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
-      }
-      if (value) {
-        totalBytes += value.byteLength;
-        if (totalBytes > maxBytes) {
-          await reader.cancel().catch(() => {});
-          return null;
-        }
-        chunks.push(Buffer.from(value));
-      }
-    }
-    return Buffer.concat(chunks, totalBytes);
-  } finally {
-    reader.releaseLock();
-  }
-}
-
 function toStatusCode(code: number): ContentfulStatusCode {
   if (code >= 400 && code <= 599) {
     return code as ContentfulStatusCode;
   }
   return 500;
-}
-
-function listApprovalsWithPending(store: RegistryStore): {
-  approvals: ApprovalRequest[];
-  pendingApprovals: number;
-} {
-  const pendingList = store.listApprovals({ status: "pending", limit: 50 });
-  const recentApprovals = store.listApprovals({ limit: 100 });
-  const seenIds = new Set(recentApprovals.map((a) => a.id));
-  return {
-    approvals: [
-      ...pendingList.filter((a) => !seenIds.has(a.id)),
-      ...recentApprovals,
-    ],
-    pendingApprovals: store.countPendingApprovals(),
-  };
-}
-
-function buildOwnerApprovalExecutionReview(
-  store: RegistryStore,
-  approval: ApprovalRequest,
-): ApprovalExecutionReview | undefined {
-  if (approval.status !== "pending") {
-    return undefined;
-  }
-  let peeked: { payload: Record<string, unknown>; sha256: string } | null = null;
-  try {
-    peeked = store.peekApprovalExecutionPayload(approval.id);
-  } catch {
-    return undefined;
-  }
-  if (!peeked) {
-    return undefined;
-  }
-  const raw = peeked.payload;
-
-  if (approval.action === "run_host_command") {
-    const text = typeof raw.command === "string" ? raw.command : "";
-    return {
-      kind: "host_command",
-      label: "Exact host command that will run",
-      text,
-      cwd: typeof raw.cwd === "string" ? raw.cwd : null,
-      containsPossibleSecrets: redactSecrets(text) !== text,
-      payloadSha256: peeked.sha256,
-    };
-  }
-
-  if (approval.action === "exec_in_app") {
-    const text = typeof raw.command === "string" ? raw.command : "";
-    return {
-      kind: "app_command",
-      label: "Exact container command that will run",
-      text,
-      service: typeof raw.service === "string" ? raw.service : "app",
-      containsPossibleSecrets: redactSecrets(text) !== text,
-      payloadSha256: peeked.sha256,
-    };
-  }
-
-  if (approval.action === "write_file") {
-    const text = typeof raw.content === "string" ? raw.content : "";
-    return {
-      kind: "file_write",
-      label: raw.append
-        ? "Exact content that will be appended"
-        : "Exact file content that will be written",
-      text,
-      path: typeof raw.path === "string" ? raw.path : "",
-      append: Boolean(raw.append),
-      createDirs: Boolean(raw.createDirs),
-      bytes: Buffer.byteLength(text, "utf8"),
-      containsPossibleSecrets: redactSecrets(text) !== text,
-      payloadSha256: peeked.sha256,
-    };
-  }
-
-  if (approval.action === "deploy_app" && raw.command !== undefined) {
-    const text =
-      typeof raw.command === "string"
-        ? raw.command
-        : Array.isArray(raw.command) && raw.command.length > 0
-          ? JSON.stringify(raw.command)
-          : "";
-    if (text) {
-      return {
-        kind: "container_command",
-        label: "Exact container command that will run",
-        text,
-        containsPossibleSecrets: redactSecrets(text) !== text,
-        payloadSha256: peeked.sha256,
-      };
-    }
-  }
-
-  return undefined;
-}
-
-function attachOwnerApprovalExecutionReviews(
-  store: RegistryStore,
-  approvals: ApprovalRequest[],
-) {
-  return approvals.map((approval) => {
-    const executionReview = buildOwnerApprovalExecutionReview(store, approval);
-    return executionReview ? { ...approval, executionReview } : approval;
-  });
 }
 
 function handleError(err: unknown): {
@@ -722,9 +601,16 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   backupScheduler: BackupScheduler;
   admissionController: AdmissionController;
   fleetService: FleetService;
+  relayHub: RelayHub;
+  relayClient: RelayClient;
+  serverDirectory: ServerDirectory;
+  passSync: PassSync;
+  /** Null for a second listener that shares the first one's relay. */
+  managedAlerts: ManagedServerAlerts | null;
   generatedClaimToken: string | null;
 } {
   const { store, bridge } = options;
+  const installedVersion = readInstalledPackageVersion();
   const trustProxy = Boolean(options.trustProxy);
   const transportOptions: TransportContextOptions = {
     trustProxy,
@@ -743,6 +629,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     ? null
     : sessions.ensureClaimToken();
 
+  const links = createDashboardLinks(store, () => fleetService.getManagedIdentity());
   const notifier =
     options.notifier ??
     new NotificationService({
@@ -750,6 +637,11 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       lookupFn: options.lookupFn,
       fetchFn: options.notificationFetchFn,
       telegramApiBaseUrl: options.telegramApiBaseUrl,
+      links,
+      mainServer: {
+        isManaged: () => fleetService.getManagedIdentity() !== null,
+        send: (alert) => relayClient.sendAlert(alert),
+      },
     });
 
   const healthAlerter =
@@ -819,7 +711,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     backupScheduler.isRunning() || manualBackupDownloadsActive > 0;
   const isSelfUpdating = () => selfUpdatingActive;
 
-  const fleetService =
+  const fleetService: FleetService =
     options.fleetService ??
     new FleetService({
       store,
@@ -843,6 +735,55 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
 
   const app = new Hono();
 
+  const relayHub =
+    options.shared?.relayHub ??
+    new RelayHub(fleetService, store, { offlineGraceMs: options.relayOfflineGraceMs });
+  const serverDirectory =
+    options.shared?.serverDirectory ?? new ServerDirectory(store, relayHub);
+  const passSync = options.shared?.passSync ?? new PassSync(store, relayHub);
+  const managedAlerts = options.shared?.relayHub
+    ? null
+    : new ManagedServerAlerts(store, relayHub, fleetService, notifier, {
+        offlineAfterMs: options.serverOfflineAlertMs,
+        offlineRetryMs: options.serverOfflineAlertRetryMs,
+      });
+  const mcpContext = createMcpContext({
+    store,
+    bridge,
+    executor,
+    links,
+    appVersion: installedVersion,
+    appsRoot: options.appsRoot,
+    hostAppsRoot: options.hostAppsRoot,
+    mcpDeployGraceMs: options.mcpDeployGraceMs,
+    notifier,
+    telemetryCollector,
+  });
+  const runMcpTool = createMcpToolRunner(mcpContext);
+
+  const createRelayClient = () => {
+    const client = new RelayClient({
+      fleet: fleetService,
+      describe: async () => ({
+        appVersion: installedVersion ?? "unknown",
+        hostAdminEnabled: await isHostAdminEnabled(bridge),
+      }),
+      execute: createRelayExecutor(app.fetch, createMirroredPassHooks(store, runMcpTool)),
+      alertRetryDelaysMs: options.alertRetryDelaysMs,
+    });
+    store.onDataChanged((what) => client.notifyChanged(what));
+    store.setAuditNote(currentAuditNote);
+    // Restarted, because after joining another main server they may still wait for the old one.
+    fleetService.onLinkActivated(() => {
+      fleetService.stopMemberReporter();
+      fleetService.startMemberReporter();
+      client.stop();
+      client.sync();
+    });
+    return client;
+  };
+  const relayClient: RelayClient = options.shared?.relayClient ?? createRelayClient();
+
   // Security headers + gzip compression for JSON API / MCP responses (>= 1 KiB)
   app.use("*", async (c, next) => {
     await next();
@@ -851,9 +792,10 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     c.header("Referrer-Policy", "no-referrer");
     c.header("Content-Security-Policy", DASHBOARD_CSP);
     c.header("Cross-Origin-Opener-Policy", "same-origin");
+    c.header("Cross-Origin-Resource-Policy", "same-origin");
     c.header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()");
     const forwardedProto = c.req.header("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
-    if (forwardedProto === "https" || new URL(c.req.url).protocol === "https:") {
+    if (forwardedProto === "https" || c.req.url.startsWith("https://")) {
       c.header("Strict-Transport-Security", "max-age=31536000");
     }
 
@@ -881,6 +823,14 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     if (!clientAcceptsGzip(c.req.header("accept-encoding"))) {
       appendVaryAcceptEncoding(res.headers);
       return;
+    }
+    const declaredLen = res.headers.get("content-length");
+    if (declaredLen !== null) {
+      const parsedLen = Number.parseInt(declaredLen, 10);
+      if (Number.isFinite(parsedLen) && parsedLen < 1024) {
+        appendVaryAcceptEncoding(res.headers);
+        return;
+      }
     }
     const rawBuf = Buffer.from(await res.arrayBuffer());
     if (rawBuf.length < 1024) {
@@ -1017,7 +967,14 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   });
   app.use("/api/auth/*", authBodyLimit);
   app.use("/api/setup/claim", authBodyLimit);
-  app.use("/api/fleet/ingress/*", fleetIngressBodyLimit);
+  app.use("/api/setup/join", authBodyLimit);
+  app.use("/api/setup/join/*", authBodyLimit);
+  app.use("/api/fleet/ingress/*", (c, next) =>
+    // Relay messages have their own limits, applied after their signature is checked.
+    c.req.path.startsWith("/api/fleet/ingress/relay-")
+      ? next()
+      : fleetIngressBodyLimit(c, next),
+  );
   app.use("/mcp", defaultBodyLimit);
   app.use("/api/*", async (c, next) => {
     if (
@@ -1054,11 +1011,16 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   app.get("/api/auth/session", (c) => {
     const setup = store.getSetupState();
     const authenticated = sessions.isAuthenticatedRequest(c);
+    const managed = fleetService.getManagedIdentity();
     return c.json({
       claimed: setup.claimed,
       authenticated,
       setup,
       publicIp: options.publicIp ?? null,
+      managedBy:
+        managed && (authenticated || isGenuineLocalLoopback(c, transportOptions))
+          ? { origin: managed.link.hubOrigin }
+          : null,
       ...(authenticated ? { twoFactor: store.getTwoFactorStatus() } : {}),
     });
   });
@@ -1153,8 +1115,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         409,
       );
     }
-    const clientKey =
-      c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || "local";
+    const clientKey = getClientKey(c, transportOptions);
     if (!sessions.tryAcquireLoginSlot(clientKey)) {
       return c.json(
         { error: "Too many failed login attempts. Please wait 5 minutes." },
@@ -1215,8 +1176,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         409,
       );
     }
-    const clientKey =
-      c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || "local";
+    const clientKey = getClientKey(c, transportOptions);
     if (!sessions.tryAcquireLoginSlot(clientKey)) {
       return c.json(
         { error: "Too many failed login attempts. Please wait 5 minutes." },
@@ -1311,17 +1271,17 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   app.post(
     "/mcp",
     createMcpPostHandler({
-      store,
-      bridge,
-      executor,
+      context: mcpContext,
+      servers: new McpServerRouter({
+        store,
+        hub: relayHub,
+        directory: serverDirectory,
+        fleet: fleetService,
+        runLocal: runMcpTool,
+        listLocalApps: () => getCoalescedAppStatuses(),
+      }),
       transportOptions,
-      appsRoot: options.appsRoot,
-      hostAppsRoot: options.hostAppsRoot,
-      mcpDeployGraceMs: options.mcpDeployGraceMs,
       sessions: mcpSessions,
-      notifier,
-      telemetryCollector,
-      fleetService,
     }),
   );
 
@@ -1399,7 +1359,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       );
     }
 
-    const rawBuffer = await readBoundedRequestBody(
+    const rawBuffer = await readBoundedBody(
       c.req.raw,
       MAX_GITHUB_WEBHOOK_BYTES,
     );
@@ -1553,7 +1513,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     c: Parameters<Parameters<typeof app.use>[1]>[0],
     next: () => Promise<void>,
   ) => {
-    if (!sessions.isAuthenticatedRequest(c)) {
+    if (!getRelayPrincipal(c) && !sessions.isAuthenticatedRequest(c)) {
       return c.json({ error: "Authentication required." }, 401);
     }
     await next();
@@ -1569,19 +1529,10 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   app.use("/api/metrics", requireOwner);
   app.use("/api/performance", requireOwner);
   app.use("/api/capacity/*", requireOwner);
-  app.use("/api/fleet/status", requireOwner);
-  app.use("/api/fleet/servers", requireOwner);
-  app.use("/api/fleet/recommend", requireOwner);
-  app.use("/api/fleet/local/*", requireOwner);
-  app.use("/api/fleet/hub/*", requireOwner);
-  app.use("/api/fleet/invites", requireOwner);
-  app.use("/api/fleet/invites/*", requireOwner);
-  app.use("/api/fleet/grants", requireOwner);
-  app.use("/api/fleet/grants/*", requireOwner);
-  app.use("/api/fleet/proposals", requireOwner);
-  app.use("/api/fleet/proposals/*", requireOwner);
-  app.use("/api/fleet/members/*", requireOwner);
-  app.use("/api/fleet/member/*", requireOwner);
+  app.use("/api/fleet/*", (c, next) =>
+    c.req.path.startsWith("/api/fleet/ingress/") ? next() : requireOwner(c, next),
+  );
+  app.use("/api/servers/*", requireOwner);
   app.use("/api/git/*", requireOwner);
   app.use("/api/deployments/*", requireOwner);
   app.use("/api/deployments", requireOwner);
@@ -2188,7 +2139,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         }
         return scrubAppDeploymentRecord(d, secrets);
       });
-    return c.json({ deployments });
+    return c.json({ deployments: shortenBuildLogs(deployments) });
   });
 
   app.get("/api/deployments/:id", (c) => {
@@ -2292,9 +2243,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         });
       }
       const apps = store.listApps();
-      const { approvals: rawApprovals, pendingApprovals } =
-        listApprovalsWithPending(store);
-      const approvals = attachOwnerApprovalExecutionReviews(store, rawApprovals);
+      const { approvals, pendingApprovals } = listOwnerApprovals(store);
       return c.json({
         ...hostStats,
         telemetryHistory,
@@ -2366,6 +2315,16 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       totpCode?: string | undefined;
     },
   ): Promise<{ ok: true } | { ok: false; status: ContentfulStatusCode; error: string }> => {
+    const relayed = getRelayPrincipal(c);
+    if (relayed) {
+      return relayed.ownerConfirmed
+        ? { ok: true }
+        : {
+            ok: false,
+            status: 401,
+            error: "Confirm your owner password to perform this security action.",
+          };
+    }
     if (!params.passphrase || !params.passphrase.trim()) {
       return {
         ok: false,
@@ -2439,7 +2398,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   });
 
   // ---------------------------------------------------------------------------
-  // Multi-VPS Fleet Protocol (PR 3: Opt-in pairing, signed reports, key rotation)
+  // Main server / managed servers (docs/07-multi-vps-design.md)
   // ---------------------------------------------------------------------------
 
   const handleFleetError = (c: Context, err: unknown) => {
@@ -2456,558 +2415,30 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     return c.json({ error }, status);
   };
 
-  // Member -> Hub signed ingress routes (4 KiB pre-auth limit enforced above)
-  app.post("/api/fleet/ingress/pair-hello", async (c) => {
-    try {
-      const rawText = await c.req.text();
-      const sourceKey =
-        c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || "local";
-      const result = fleetService.handlePairingHelloRaw(rawText, sourceKey);
-      return c.json(result);
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
+  registerFleetRoutes(app, {
+    store,
+    fleet: fleetService,
+    relayHub,
+    relayClient,
+    directory: serverDirectory,
+    sessions,
+    transportOptions,
+    requireStepUp: requireStepUpOwnerAuth,
+    handleFleetError,
+    appVersion: installedVersion,
+    isHostAdminEnabled: () => isHostAdminEnabled(bridge),
+    listLocalApps: getCoalescedAppStatuses,
+    listLocalApprovals: () => listOwnerApprovals(store),
   });
-
-  app.post("/api/fleet/ingress/pair-activate", async (c) => {
-    try {
-      const rawText = await c.req.text();
-      const responseJson = fleetService.handlePairingActivateRaw(rawText);
-      return c.body(responseJson, 200, { "Content-Type": "application/json" });
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  app.post("/api/fleet/ingress/report", async (c) => {
-    try {
-      const rawText = await c.req.text();
-      const sourceKey =
-        c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || "local";
-      const { status, responseJson } = fleetService.handleMemberReportRaw(
-        rawText,
-        sourceKey,
-      );
-      return c.body(responseJson, status as ContentfulStatusCode, {
-        "Content-Type": "application/json",
-      });
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  app.post("/api/fleet/ingress/rotate-key", async (c) => {
-    try {
-      const rawText = await c.req.text();
-      const { status, responseJson } = fleetService.handleMemberKeyRotationRaw(rawText);
-      return c.body(responseJson, status as ContentfulStatusCode, {
-        "Content-Type": "application/json",
-      });
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  app.post("/api/fleet/ingress/poll-proposals", async (c) => {
-    try {
-      const rawText = await c.req.text();
-      const { status, responseJson } =
-        fleetService.handleMemberPollProposalsRaw(rawText);
-      return c.body(responseJson, status as ContentfulStatusCode, {
-        "Content-Type": "application/json",
-      });
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  app.post("/api/fleet/ingress/confirm-proposal", async (c) => {
-    try {
-      const rawText = await c.req.text();
-      const { status, responseJson } =
-        fleetService.handleMemberConfirmProposalRaw(rawText);
-      return c.body(responseJson, status as ContentfulStatusCode, {
-        "Content-Type": "application/json",
-      });
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  app.post("/api/fleet/ingress/proposal-status", async (c) => {
-    try {
-      const rawText = await c.req.text();
-      const { status, responseJson } =
-        fleetService.handleMemberProposalStatusRaw(rawText);
-      return c.body(responseJson, status as ContentfulStatusCode, {
-        "Content-Type": "application/json",
-      });
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  // Owner-only fleet overview (read strictly from local SQLite cache, zero network fan-out)
-  app.get("/api/fleet/status", (c) => {
-    return c.json(fleetService.getStatusOverview());
-  });
-
-  // Unified servers list (this server + all non-revoked paired members, zero member traffic)
-  app.get("/api/fleet/servers", (c) => {
-    return c.json(fleetService.listServersOverview());
-  });
-
-  // Read-only placement advisor ("Find room"), computed 100% from hub local cache
-  app.post("/api/fleet/recommend", async (c) => {
-    try {
-      const workload = ProposedWorkloadInputSchema.parse(await c.req.json());
-      return c.json(fleetService.recommendPlacement(workload));
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  app.post("/api/fleet/local/pause", (c) => {
-    store.setSetting(FLEET_PLACEMENT_PAUSED_SETTING, true);
-    return c.json({ paused: true });
-  });
-
-  app.post("/api/fleet/local/resume", (c) => {
-    store.setSetting(FLEET_PLACEMENT_PAUSED_SETTING, false);
-    return c.json({ paused: false });
-  });
-
-  app.patch("/api/fleet/members/:serverId", async (c) => {
-    try {
-      const body = z
-        .object({
-          label: z.string().trim().min(1).max(64).optional(),
-          dashboardOrigin: z.string().min(8).max(255).optional(),
-          allowApprovedPrivateEndpoint: z.boolean().optional(),
-        })
-        .parse(await c.req.json());
-      const validatedOrigin =
-        body.dashboardOrigin !== undefined
-          ? validateFleetOrigin(body.dashboardOrigin, {
-              allowTailscaleCgnat: true,
-              allowApprovedPrivateEndpoint: body.allowApprovedPrivateEndpoint === true,
-            })
-          : undefined;
-      const member = store.fleet.updateMemberOwnerMeta(c.req.param("serverId"), {
-        ...(body.label !== undefined ? { label: body.label } : {}),
-        ...(validatedOrigin !== undefined ? { dashboardOrigin: validatedOrigin } : {}),
-      });
-      if (!member) return c.json({ error: "Fleet member not found." }, 404);
-      return c.json({ member });
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  // Owner-only Hub controls (requireOwner + CSRF + step-up auth)
-  app.post("/api/fleet/hub/enable", async (c) => {
-    try {
-      const body = z
-        .object({
-          hubOrigin: z.string().min(8).max(255),
-          allowApprovedPrivateEndpoint: z.boolean().optional(),
-          passphrase: z.string().min(1).max(256),
-          totpCode: z.string().max(32).optional(),
-        })
-        .parse(await c.req.json());
-      const stepUp = await requireStepUpOwnerAuth(c, body);
-      if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
-      const res = fleetService.enableHub(body.hubOrigin, {
-        allowApprovedPrivateEndpoint: body.allowApprovedPrivateEndpoint === true,
-      });
-      return c.json(res);
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  app.post("/api/fleet/invites", async (c) => {
-    try {
-      const body = z
-        .object({
-          label: z.string().min(1).max(64),
-          dashboardOrigin: z.string().min(8).max(255),
-          allowApprovedPrivateEndpoint: z.boolean().optional(),
-          passphrase: z.string().min(1).max(256),
-          totpCode: z.string().max(32).optional(),
-        })
-        .parse(await c.req.json());
-      const stepUp = await requireStepUpOwnerAuth(c, body);
-      if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
-      const created = fleetService.createPairingInvite({
-        label: body.label,
-        dashboardOrigin: body.dashboardOrigin,
-        allowApprovedPrivateEndpoint: body.allowApprovedPrivateEndpoint === true,
-      });
-      return c.json({
-        inviteId: created.invite.id,
-        inviteCode: created.inviteCode,
-        hubOrigin: created.hubOrigin,
-        hubPublicKey: created.hubPublicKey,
-        expiresAt: created.invite.expiresAt,
-      });
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  app.post("/api/fleet/invites/:id/confirm", async (c) => {
-    try {
-      const body = z
-        .object({
-          passphrase: z.string().min(1).max(256),
-          totpCode: z.string().max(32).optional(),
-        })
-        .parse(await c.req.json());
-      const stepUp = await requireStepUpOwnerAuth(c, body);
-      if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
-      const member = fleetService.confirmPairingOnHub(c.req.param("id"));
-      return c.json({ member });
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  app.post("/api/fleet/members/:serverId/pause", async (c) => {
-    try {
-      const member = store.fleet.updateMemberOwnerMeta(c.req.param("serverId"), {
-        status: "paused",
-      });
-      if (!member) return c.json({ error: "Fleet member not found." }, 404);
-      return c.json({ member });
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  app.post("/api/fleet/members/:serverId/resume", async (c) => {
-    try {
-      const member = store.fleet.updateMemberOwnerMeta(c.req.param("serverId"), {
-        status: "active",
-      });
-      if (!member) return c.json({ error: "Fleet member not found." }, 404);
-      return c.json({ member });
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  app.post("/api/fleet/members/:serverId/revoke", async (c) => {
-    try {
-      const body = z
-        .object({
-          passphrase: z.string().min(1).max(256),
-          totpCode: z.string().max(32).optional(),
-        })
-        .parse(await c.req.json());
-      const stepUp = await requireStepUpOwnerAuth(c, body);
-      if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
-      const member = fleetService.revokeMemberOnHub(c.req.param("serverId"));
-      return c.json({ member });
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  // Owner-only Fleet AI Grant controls (PR 6: expiring, explicit server/app grants)
-  app.get("/api/fleet/grants", (c) => {
-    try {
-      return c.json(fleetService.listFleetGrants());
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  app.post("/api/fleet/grants", async (c) => {
-    try {
-      const body = z
-        .object({
-          tokenId: z.string().trim().min(1).max(128),
-          label: z.string().trim().min(1).max(80).default("Fleet access grant"),
-          serverReadIds: z
-            .array(FleetServerIdSchema)
-            .max(FLEET_GRANT_MAX_SERVERS)
-            .default([]),
-          appTargets: z
-            .array(FleetGrantAppTargetSchema)
-            .max(FLEET_GRANT_MAX_APP_TARGETS)
-            .default([]),
-          expiresInHours: z
-            .number()
-            .finite()
-            .min(FLEET_GRANT_MIN_TTL_HOURS)
-            .max(FLEET_GRANT_MAX_TTL_HOURS)
-            .default(24),
-          canProposeRestarts: z.boolean().optional(),
-          passphrase: z.string().min(1).max(256),
-          totpCode: z.string().max(32).optional(),
-        })
-        .strict()
-        .parse(await c.req.json());
-      const stepUp = await requireStepUpOwnerAuth(c, body);
-      if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
-      const grant = fleetService.createFleetGrant({
-        tokenId: body.tokenId,
-        label: body.label,
-        serverReadIds: body.serverReadIds,
-        appTargets: body.appTargets,
-        ...(body.canProposeRestarts !== undefined
-          ? { canProposeRestarts: body.canProposeRestarts }
-          : {}),
-        expiresInHours: body.expiresInHours,
-      });
-      store.recordAudit({
-        actor: "user",
-        action: "fleet.grant_created",
-        summary: `Granted fleet AI access "${grant.label}" (${grant.serverReadIds.length} server read, ${grant.appTargets.length} app target, expires ${grant.expiresAt}).`,
-        riskLevel: "medium",
-      });
-      return c.json({ grant }, 201);
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  app.post("/api/fleet/grants/:id/revoke", (c) => {
-    try {
-      const grant = fleetService.revokeFleetGrant(c.req.param("id"));
-      store.recordAudit({
-        actor: "user",
-        action: "fleet.grant_revoked",
-        summary: `Revoked fleet AI grant "${grant.label}" (${grant.id}).`,
-        riskLevel: "low",
-      });
-      return c.json({ grant });
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  // Owner-only Member controls (requireOwner + CSRF + step-up auth)
-  app.post("/api/fleet/member/pair", async (c) => {
-    try {
-      const body = z
-        .object({
-          hubOrigin: z.string().min(8).max(255),
-          inviteId: z.string().min(8).max(64),
-          inviteCode: z.string().min(16).max(128),
-          allowApprovedPrivateEndpoint: z.boolean().optional(),
-          passphrase: z.string().min(1).max(256),
-          totpCode: z.string().max(32).optional(),
-        })
-        .parse(await c.req.json());
-      const stepUp = await requireStepUpOwnerAuth(c, body);
-      if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
-      const result = await fleetService.initiatePairingOnMember({
-        hubOrigin: body.hubOrigin,
-        inviteId: body.inviteId,
-        inviteCode: body.inviteCode,
-        allowApprovedPrivateEndpoint: body.allowApprovedPrivateEndpoint === true,
-      });
-      return c.json({ sasCode: result.sasCode, status: result.link.status });
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  app.post("/api/fleet/member/confirm", async (c) => {
-    try {
-      const body = z
-        .object({
-          passphrase: z.string().min(1).max(256),
-          totpCode: z.string().max(32).optional(),
-        })
-        .parse(await c.req.json());
-      const stepUp = await requireStepUpOwnerAuth(c, body);
-      if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
-      const link = await fleetService.confirmPairingOnMember();
-      if (link.status === "active") {
-        fleetService.startMemberReporter();
-      }
-      return c.json({ status: link.status, pairingGeneration: link.pairingGeneration });
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  app.post("/api/fleet/member/rotate-key", async (c) => {
-    try {
-      const body = z
-        .object({
-          passphrase: z.string().min(1).max(256),
-          totpCode: z.string().max(32).optional(),
-        })
-        .parse(await c.req.json());
-      const stepUp = await requireStepUpOwnerAuth(c, body);
-      if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
-      const res = await fleetService.rotateOwnLinkKey();
-      return c.json({
-        status: res.link.status,
-        pairingGeneration: res.link.pairingGeneration,
-      });
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  app.post("/api/fleet/member/revoke", async (c) => {
-    try {
-      const body = z
-        .object({
-          passphrase: z.string().min(1).max(256),
-          totpCode: z.string().max(32).optional(),
-        })
-        .parse(await c.req.json());
-      const stepUp = await requireStepUpOwnerAuth(c, body);
-      if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
-      const link = fleetService.revokeHubLinkOnMember();
-      return c.json({ status: link?.status ?? "revoked" });
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  // Hub-side Owner Proposal controls (PR 7: restart_app ONLY)
-  app.get("/api/fleet/proposals", (c) => {
-    try {
-      const serverId = c.req.query("serverId")?.trim() || undefined;
-      return c.json({
-        proposals: fleetService.listHubProposalsForOwner(serverId),
-      });
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  app.post("/api/fleet/proposals/restart", async (c) => {
-    try {
-      const body = z
-        .object({
-          serverId: FleetServerIdSchema,
-          slug: z.string().trim().min(1).max(63),
-        })
-        .strict()
-        .parse(await c.req.json());
-      const proposal = fleetService.createRestartProposal({
-        serverId: body.serverId,
-        slug: body.slug,
-        initiatorKind: "owner",
-        initiatorLabel: "Hub owner",
-      });
-      store.recordAudit({
-        actor: "user",
-        action: "fleet.proposal_created",
-        summary: `Proposed restart of "${proposal.slug}" on server ${proposal.serverId} (${proposal.operationId}).`,
-        riskLevel: "low",
-      });
-      return c.json({ proposal }, 201);
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  // Member-side Local Approval & Kill-Switch controls (PR 7)
-  app.get("/api/fleet/member/proposals", (c) => {
-    try {
-      return c.json(fleetService.listMemberProposalsForOwner());
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  app.post("/api/fleet/member/proposal-policy", async (c) => {
-    try {
-      const body = z
-        .object({
-          allowRemoteProposals: z.boolean(),
-          allowedSlugs: z.array(z.string().trim().min(1).max(63)).max(100).optional(),
-          passphrase: z.string().min(1).max(256).optional(),
-          totpCode: z.string().max(32).optional(),
-        })
-        .strict()
-        .parse(await c.req.json());
-
-      // Turning OFF remote proposals (kill switch) is one-click (session + CSRF);
-      // turning ON or editing allowlist requires step-up owner password (+2FA if enabled).
-      if (body.allowRemoteProposals || body.allowedSlugs !== undefined) {
-        if (!body.passphrase) {
-          return c.json(
-            {
-              error:
-                "Confirm your owner password to enable or configure remote proposals.",
-            },
-            403,
-          );
-        }
-        const stepUp = await requireStepUpOwnerAuth(c, {
-          passphrase: body.passphrase,
-          totpCode: body.totpCode,
-        });
-        if (!stepUp.ok) return c.json({ error: stepUp.error }, stepUp.status);
-      }
-
-      const policy = fleetService.updateMemberProposalPolicy({
-        allowRemoteProposals: body.allowRemoteProposals,
-        ...(body.allowedSlugs !== undefined
-          ? { allowedSlugs: body.allowedSlugs }
-          : {}),
-      });
-      store.recordAudit({
-        actor: "user",
-        action: body.allowRemoteProposals
-          ? "fleet.remote_proposals_enabled"
-          : "fleet.remote_proposals_paused",
-        summary: body.allowRemoteProposals
-          ? `Enabled locally approved remote restart proposals (${policy.allowedSlugs.length > 0 ? `allowlist: ${policy.allowedSlugs.join(", ")}` : "none allowlisted — blocks all apps"}).`
-          : "Paused remote restart proposals on this server.",
-        riskLevel: body.allowRemoteProposals ? "medium" : "low",
-      });
-      return c.json({ policy });
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  app.post("/api/fleet/member/proposals/:operationId/approve", async (c) => {
-    try {
-      const operationId = c.req.param("operationId");
-      const proposal = await fleetService.approveMemberProposal(
-        operationId,
-        executor,
-      );
-      store.recordAudit({
-        actor: "user",
-        action: "fleet.proposal_approved",
-        targetSlug: proposal.slug,
-        summary: `Approved remote restart proposal ${proposal.operationId} for "${proposal.slug}" (outcome: ${proposal.status}).`,
-        riskLevel: "low",
-      });
-      return c.json({ proposal });
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
-  });
-
-  app.post("/api/fleet/member/proposals/:operationId/reject", async (c) => {
-    try {
-      const operationId = c.req.param("operationId");
-      const res = await fleetService.rejectMemberProposal(operationId);
-      store.recordAudit({
-        actor: "user",
-        action: "fleet.proposal_rejected",
-        targetSlug: res.proposal.slug,
-        summary: `Rejected remote restart proposal ${res.proposal.operationId} for "${res.proposal.slug}" (consecutive rejections: ${res.consecutiveRejections}).`,
-        riskLevel: "low",
-      });
-      return c.json(res);
-    } catch (err) {
-      return handleFleetError(c, err);
-    }
+  registerRelayRoutes(app, {
+    store,
+    hub: relayHub,
+    directory: serverDirectory,
+    passSync,
+    transportOptions,
+    requireStepUp: requireStepUpOwnerAuth,
+    handleFleetError,
+    maxWebhookBytes: MAX_GITHUB_WEBHOOK_BYTES,
   });
 
   // Tab 2 — Apps
@@ -3173,14 +2604,18 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       }
       const { app: updated, rawSecret } = store.enableAppWebhook(slug);
       const setup = store.getSetupState();
-      const publicDomainReady = Boolean(
-        setup.domain && setup.httpsActive && setup.tlsStatus === "active",
-      );
       const baseHost =
         setup.domain ||
         getRequestHost(c, trustProxy) ||
         "vps.yourdomain.com";
-      const webhookUrl = `https://${baseHost}/api/webhooks/github/${slug}`;
+      // GitHub must call the main server: this one may have no public address.
+      const managed = fleetService.getManagedIdentity();
+      const webhookUrl = managed
+        ? `${managed.link.hubOrigin}/api/webhooks/servers/${managed.key.serverId}/github/${slug}`
+        : `https://${baseHost}/api/webhooks/github/${slug}`;
+      const publicDomainReady = managed
+        ? !isTailscaleDomain(new URL(managed.link.hubOrigin).hostname)
+        : Boolean(setup.domain && setup.httpsActive && setup.tlsStatus === "active");
       store.recordAudit({
         actor: "user",
         action: "app.webhook_enabled",
@@ -3642,14 +3077,15 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
             | "executed"
             | "failed")
         : undefined;
-    const rawApprovals = status
-      ? store.listApprovals({ status, limit: 100 })
-      : listApprovalsWithPending(store).approvals;
-    const approvals = attachOwnerApprovalExecutionReviews(store, rawApprovals);
-    return c.json({
-      approvals,
-      pendingApprovals: store.countPendingApprovals(),
-    });
+    return c.json(listOwnerApprovals(store, status));
+  });
+
+  /** The full request, because lists cut long commands and files. */
+  app.get("/api/approvals/:id", (c) => {
+    const approval = getOwnerApproval(store, c.req.param("id"));
+    return approval
+      ? c.json({ approval })
+      : c.json({ error: "Approval request not found." }, 404);
   });
 
   app.post("/api/approvals/:id/approve", async (c) => {
@@ -3658,6 +3094,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       let note: string | undefined;
       let asyncDeploy = c.req.query("async") === "true";
       let expectedPayloadSha256: string | undefined;
+      let reviewedInFull = false;
       const rawBody = await c.req.text();
       if (rawBody.trim().length > 0) {
         let jsonBody: unknown;
@@ -3672,6 +3109,17 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           asyncDeploy = true;
         }
         expectedPayloadSha256 = parsed.expectedPayloadSha256;
+        reviewedInFull = parsed.reviewedInFull === true;
+      }
+      if (!expectedPayloadSha256 && needsFullReview(store, id, reviewedInFull)) {
+        return c.json(
+          {
+            code: "full_review_required",
+            error:
+              "This request is longer than the list shows. Open the full request before you approve it. Nothing was changed.",
+          },
+          409,
+        );
       }
 
       const decided = store.decideApproval(
@@ -3781,7 +3229,14 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     }
     try {
       const input = CreateMcpTokenInputSchema.parse(await c.req.json());
-      if (input.scope === "host-admin" && !(await isHostAdminEnabled(bridge))) {
+      const coverageProblem = checkNewPassCoverage(store, input);
+      if (coverageProblem) return c.json({ error: coverageProblem }, 400);
+      const covered = coveredServers(store, input);
+      if (
+        input.scope === "host-admin" &&
+        !covered.some((s) => s.member?.relayHostAdminEnabled) &&
+        !(covered.some((s) => !s.member) && (await isHostAdminEnabled(bridge)))
+      ) {
         return c.json(
           {
             error: `Cannot create a "Full admin (root)" access key because ${buildHostAdminDisabledError()}`,
@@ -3813,6 +3268,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     if (!revoked) {
       return c.json({ error: "Token not found, expired or already revoked." }, 404);
     }
+    passSync.pushAll();
     store.recordAudit({
       actor: "user",
       actorTokenId: id,
@@ -4102,7 +3558,6 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   // VPSAgent Self-Update (Owner-only + strict same-origin CSRF guard)
   // ---------------------------------------------------------------------------
 
-  const installedVersion = readInstalledPackageVersion();
   const unavailableUpdateStatus = {
     state: "idle" as const,
     phase: null,
@@ -4870,6 +4325,11 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     backupScheduler,
     admissionController,
     fleetService,
+    relayHub,
+    relayClient,
+    serverDirectory,
+    passSync,
+    managedAlerts,
     generatedClaimToken,
   };
 }

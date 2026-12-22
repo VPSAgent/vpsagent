@@ -1,4 +1,4 @@
-# VPSAgent v2 Core Stack (Control API + Remote MCP + 4-Tab Dashboard + Caddy Auto-TLS)
+# VPSAgent Core Stack (Control API + Remote MCP + Dashboard + Caddy Auto-TLS)
 # Zero Docker socket exposure: vpsagent-core mounts ONLY the permission-scoped Unix socket
 # served by the host `vpsagent-runtime` systemd daemon.
 

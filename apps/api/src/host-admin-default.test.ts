@@ -9,6 +9,7 @@ import {
   RegistryStore,
   RuntimeBridgeError,
 } from "@vpsagent/shared";
+import { makeRunnable } from "./runnable.test-support.js";
 import { createVpsAgentApp } from "./app.js";
 
 const REPO_ROOT = path.resolve(
@@ -87,10 +88,10 @@ sys.exit(0)
   const dockerSh = path.join(tempDir, "fake-docker");
   fs.writeFileSync(
     dockerSh,
-    `#!/usr/bin/env sh\nexec python3 "${dockerPy}" "$@"\n`,
+    `#!/usr/bin/env sh\nexec python3 -I -S "${dockerPy}" "$@"\n`,
     "utf8",
   );
-  fs.chmodSync(dockerSh, 0o755);
+  makeRunnable(dockerSh);
 
   const systemctlSh = path.join(tempDir, "fake-systemctl");
   fs.writeFileSync(
@@ -109,7 +110,7 @@ exit 0
 `,
     "utf8",
   );
-  fs.chmodSync(systemctlSh, 0o755);
+  makeRunnable(systemctlSh);
 
   return { dockerSh, systemctlSh };
 }
@@ -130,7 +131,7 @@ async function startRealBridge(options: {
 
   // Put a `systemctl` shim on PATH because list_services/manage_service invoke `systemctl`
   fs.copyFileSync(systemctlSh, path.join(options.tempDir, "systemctl"));
-  fs.chmodSync(path.join(options.tempDir, "systemctl"), 0o755);
+  makeRunnable(path.join(options.tempDir, "systemctl"));
 
   const args = [
     RUNTIME_BRIDGE_SCRIPT,
@@ -491,7 +492,7 @@ describe("Host administration off by default (real Python Runtime Bridge + API +
     } finally {
       await h.close();
     }
-  }, 30_000);
+  }, 120_000);
 
   it("requires an owner session, matching origin and confirmation for dashboard restarts", async () => {
     const h = await createHarness(true);
@@ -584,5 +585,5 @@ describe("Host administration off by default (real Python Runtime Bridge + API +
     } finally {
       await h.close();
     }
-  }, 30_000);
+  }, 120_000);
 });

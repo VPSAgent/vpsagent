@@ -14,7 +14,41 @@ Every upgrade path preserves your `.env` secrets, SQLite database (`registry.db`
 2. Click **Check for updates**.
    - If a GitHub Release is published, VPSAgent downloads the release archive. When the release ships a checksum (`SHA256SUMS` or a GitHub asset digest), it verifies the **SHA-256 checksum** before applying. If no checksum is available, whichever archive is used (the uploaded release archive, or GitHub's source tarball when the release has no uploaded archive) is applied **without** hash verification, so check the checksum status shown in **Settings → Updates** first. Official VPSAgent releases always publish `SHA256SUMS`.
    - If no release is published yet, it checks your configured repository branch.
-3. Click **Update** to rebuild `vpsagent-core`, restart `vpsagent-runtime.service`, and reconnect automatically.
+3. Click **Install update** (or **Update VPSAgent**) to rebuild `vpsagent-core`, restart `vpsagent-runtime.service`, and reconnect automatically.
+
+### Updating Several Servers
+
+Each server is updated on its own. The **Servers** page shows which ones run an older version, with a link to update them. You can do this from the main dashboard. A watch-only server is updated from its own dashboard.
+
+Keep the main server and the managed servers on the same version. A short difference during an update is fine. If a tool or page is missing on one server, update that server first.
+
+### Moving From Version 0.1.0 With Several Servers
+
+Version 0.1.0 had a separate dashboard, approvals list and AI address on every server. Now the main server does this for all of them.
+
+**You can update in any order.** Updating the main server first is easiest.
+
+- **Main server first:** servers still on 0.1.0 keep reporting their health.
+- **Other server first:** it keeps reporting. It can only be managed after the main server is updated too.
+
+**Existing connections stay "watch only".** The update never gives the main server more power by itself. To manage a server from the main dashboard:
+
+1. Update both servers.
+2. Sign in on the *other* server's own dashboard.
+3. Choose **Add server**, then **Manage this server from there**.
+4. Turn on **Let the main server manage this server**, enter your password and click **Save**.
+
+**What was removed:**
+
+- Asking another server to restart an app, and approving that there. You now restart the app directly, or your AI asks and you approve on the main server.
+- The special permission that let an AI look at other servers. Older passes now cover only the main server. Create a new pass and choose its servers.
+- The AI tools whose names began with `fleet_`. Use `list_servers` and `find_room` instead. All other tools now accept a `server` name.
+
+**What to check afterwards:**
+
+- Connect your AI tool to the main server only. Passes made on another server still work at that server's own address, until you turn them off there.
+- Set up alerts on the main server. Managed servers then send theirs through it.
+- GitHub push updates that are already set up on another server keep using that server's own address. If you turn them on again while it is managed, GitHub calls the main server, which passes the message on. The main server then needs a public address. Tailscale alone is not enough.
 
 ### One-Time Step: Moving From 2.0.0-alpha to 0.0.1
 
@@ -79,8 +113,10 @@ For safety, host-level administration (`run_host_command`, `write_file`, `delete
 
 ### One-Click Dashboard Backups
 
-- **App Backup:** Open any app's **Settings** tab and click **Download backup** to get a `.tar.gz` containing its `docker-compose.yml`, `probe.json`, `/app/data` files, and a clean `postgres.sql` dump (when Postgres is running).
-- **Server Backup:** Open **Settings → Backups** and click **Download server backup (`.tar.gz`)** to export a consistent SQLite `registry.db` snapshot, Caddy route files, app blueprints, and optionally all app data + Postgres dumps.
+- **App Backup:** Open an app's **Settings** section and click **Download backup** to get a `.tar.gz` containing its `docker-compose.yml`, `probe.json`, `/app/data` files, and a clean `postgres.sql` dump (when Postgres is running).
+- **Server Backup:** Open **Settings → Backups** and click **Download backup** to export a consistent SQLite `registry.db` snapshot, Caddy route files, app blueprints, and optionally all app data + Postgres dumps.
+
+**With several servers,** both downloads only work for the main server for now. For apps on managed servers, use the recovery points below. You can set them up, check them and restore them from the main dashboard. To download a file anyway, sign in on that server directly through [emergency access](01-getting-started.md#emergency-access).
 
 > **Security Note:** Downloadable backups intentionally **exclude** `/var/lib/vpsagent/.env` and per-app `.env` files so encryption keys and secrets never travel in archive downloads. If you plan to migrate to a brand-new server, store an offline copy of `/var/lib/vpsagent/.env` separately.
 
@@ -98,13 +134,13 @@ Recovery points and cleanup are separate for each storage endpoint and bucket. T
 
 On upgrade, VPSAgent matches older records and pending cleanup to the saved storage address, including hostname capitalization and the default HTTPS port (`:443`). If a previously disconnected bucket's backups are missing, save its original address exactly as you used it, with the same bucket and prefix. Once reconnected, equivalent spellings work. Different paths and nondefault ports stay separate.
 
-**Deleting an app keeps its backup records and encrypted files in every bucket.** Storage charges may continue. To recover them, recreate the app with the same slug (its short ID), reconnect the original bucket and key, then open the app's **Settings**. An archived backup stays protected from automatic cleanup until **Verify** succeeds or **Restore** finishes successfully. If the app rejects a restore, the backup stays protected even if its contents passed the check. Delete a recovery point separately to remove its stored file.
+**Deleting an app keeps its backup records and encrypted files in every bucket.** Storage charges may continue. To recover them, recreate the app with the same slug (its short ID), reconnect the original bucket and key, then open the app's **Settings**. An archived backup stays protected from automatic cleanup until **Check** succeeds or **Restore** finishes successfully. If the app rejects a restore, the backup stays protected even if its contents passed the check. Delete a recovery point separately to remove its stored file.
 
-Older versions did not record where a point was stored. These points remain visible across buckets and are excluded from automatic cleanup. Reconnect the original storage and click **Verify**. Only a successful content check (including the check during a restore) links that individual point to the selected destination. A failed check leaves it unassigned. Verify an unassigned point before deleting it.
+Older versions did not record where a point was stored. These points remain visible across buckets and are excluded from automatic cleanup. Reconnect the original storage and click **Check**. Only a successful content check (including the check during a restore) links that individual point to the selected destination. A failed check leaves it unassigned. Check an unassigned point before deleting it.
 
-Click **Verify** next to an existing point to repeat the check without pausing your app or writing decrypted data to disk. Older points start as **Not checked yet**. A failed check doesn't delete the point: test your storage connection, confirm the original bucket and encryption key, then retry. Changing the key can make older points unreadable.
+Click **Check** next to an existing point to repeat the check without pausing your app or writing decrypted data to disk. Older points start as **Not checked yet**. A failed check doesn't delete the point: test your storage connection, confirm the original bucket and encryption key, then retry. Changing the key can make older points unreadable.
 
-**Verified** means the stored copy matched at the time shown. It is not a test of whether the database will import or the app will start. Restore checks the bytes again before it changes anything. Damaged data updates the result to **Check failed**; an app startup failure does not. These checks apply to encrypted recovery points, not the separate `.tar.gz` downloads.
+**Checked, works** means the stored copy matched at the time shown. It is not a test of whether the database will import or the app will start. Restore checks the bytes again before it changes anything. Damaged data updates the result to **Check failed**; an app startup failure does not. These checks apply to encrypted recovery points, not the separate `.tar.gz` downloads.
 
 ### Forgot Your Dashboard Password?
 
@@ -150,7 +186,11 @@ sudo rm -rf "$TMP_BAK_DIR"
   sudo tailscale funnel --https=443 off
   sudo tailscale serve --bg --https=443 http://127.0.0.1:3001
   ```
-- **Custom Domain TLS still `pending`:** Verify your DNS `A` record points to your server's public IPv4 address and ports `80` and `443` are open in your cloud firewall. Then click **Re-check HTTPS** in **Settings → Domains & network**.
+- **Custom Domain TLS still `pending`:** Verify your DNS `A` record points to your server's public IPv4 address and ports `80` and `443` are open in your cloud firewall. Then open **Access keys** and click **Check again**.
+- **A managed server shows "Not reachable":** check that it is running and has internet access, and that the main server's web address has not changed. With Tailscale, both servers must be signed in to the same network. Also check the clock with `timedatectl`: messages are refused if the clocks differ by more than a minute.
+- **Adding a server was interrupted** (the window closed or SSH dropped): click **Codes match** on the main server while the code is valid. The new server connects by itself. To see the check code again, run the same command again.
+- **The main server is gone or has a new address:** on each other server, run the command from **Add server** on the new main server. If the old connection no longer works, the installer replaces it. A server that has its own password is moved from its own dashboard: **Main server connection**, disconnect, then paste the join code.
+- **A server shows "Blocked for safety"** (you also get one alert): two servers used the same identity, usually because one was copied. On the copy, open **Main server connection** or **Add server → Manage this server from there** and disconnect it. Then disconnect the blocked server on the main server and on itself, and add it again.
 - **Check Runtime Bridge health:**
   ```bash
   sudo systemctl status vpsagent-runtime.service
@@ -177,9 +217,17 @@ sudo rm -rf "$TMP_BAK_DIR"
 
 ---
 
-## 5. Control API Endpoints (`apps/api/src/app.ts`)
+## 5. Control API Endpoints
 
-All `/api/*` endpoints (except `/api/health`, `/api/auth/session`, `/api/setup/claim`, and `/api/auth/login`) require an authenticated dashboard session cookie.
+The routes are in `app.ts`, `fleet-routes.ts` and `relay-routes.ts` under `apps/api/src/`.
+
+All `/api/*` endpoints require an authenticated dashboard session cookie, except:
+
+- `/api/health`, `/api/auth/session`, `/api/setup/claim`, `/api/auth/login` and `/api/auth/login/verify-2fa`
+- `/api/webhooks/*`, which check GitHub's signature
+- `/api/fleet/ingress/*`, which other servers use with signed messages
+- `/api/setup/join` and `/api/setup/join/status`, which only the installer can use, on the server itself and before a password is set
+- `/api/setup/link`, which only answers on the server itself and tells whether the connection to the main server works
 
 | Group | Method & Path | Purpose |
 | :--- | :--- | :--- |
@@ -189,6 +237,7 @@ All `/api/*` endpoints (except `/api/health`, `/api/auth/session`, `/api/setup/c
 | | `POST /api/auth/login` / `logout` | Sign in or sign out of the dashboard |
 | | `POST /api/auth/change-password` | Change owner password and invalidate older sessions |
 | | `POST /api/auth/logout-all` | Sign out all active browser sessions |
+| | `GET /api/auth/2fa/status`, `POST /api/auth/2fa/{setup/start,setup/confirm,disable,recovery-codes/regenerate}` | Two-step login (2FA) |
 | **Setup & TLS** | `POST /api/setup/domain` | Set dashboard domain & trigger Caddy TLS |
 | | `POST /api/setup/tls-recheck` | Actively re-verify live HTTPS certificate |
 | | `POST /api/setup/apps-base-domain` | Set default base domain for auto app subdomains |
@@ -198,6 +247,7 @@ All `/api/*` endpoints (except `/api/health`, `/api/auth/session`, `/api/setup/c
 | | `POST /api/apps/:slug/{start,stop,restart,rebuild,rollback}` | App lifecycle controls & one-click rollback |
 | | `POST` / `DELETE /api/apps/:slug/webhook` | Enable/rotate or disable GitHub push auto-deploy webhook |
 | | `POST /api/webhooks/github/:slug` | Public HMAC-SHA256 verified GitHub push webhook receiver |
+| | `POST /api/webhooks/servers/:serverId/github/:slug` | The same for an app on a managed server. The main server passes it on; the managed server checks the signature |
 | | `POST /api/apps/:slug/backup` | Download single-app `.tar.gz` backup (excludes `.env` secrets) |
 | | `GET` / `POST /api/apps/:slug/recovery-points` | List recovery points and last checks, or save and verify a new point |
 | | `POST /api/apps/:slug/recovery-points/:id/verify` | Owner-only check. A completed check returns `{ verified, recoveryPoint }`; check `verified`, not just HTTP status |
@@ -207,16 +257,17 @@ All `/api/*` endpoints (except `/api/health`, `/api/auth/session`, `/api/setup/c
 | | `GET /api/apps/:slug/inspect` | Inspect container health & Locked Apartment status |
 | | `PUT /api/apps/:slug/domain` | Connect or remove custom domain |
 | | `GET` / `PUT` / `DELETE /api/apps/:slug/env` | Manage encrypted environment variables |
-| **Deployments** | `GET /api/deployments` / `GET /api/deployments/:id` | List or poll build deployments |
+| **Deployments** | `GET /api/deployments` / `GET /api/deployments/:id` | List or poll build deployments. The list cuts very long build logs; a single deployment has the full log |
 | **GitHub** | `POST /api/git/inspect` | Inspect a public/private GitHub repo |
 | | `GET` / `POST` / `DELETE /api/git/credentials` | Manage saved GitHub tokens (`ghc_...`) |
 | | `POST /api/git/credentials/:id/{default,test}` | Set default token or test token access |
 | | `GET /api/git/repos` | List accessible GitHub repositories |
-| **Approvals & Audit** | `GET /api/approvals` | List approval requests |
-| | `POST /api/approvals/:id/{approve,reject}` | Approve or reject a pending AI request |
+| **Approvals & Audit** | `GET /api/approvals` | List approval requests of this server. Long ones are cut and have `truncated: true` |
+| | `GET /api/approvals/:id` | One request in full |
+| | `POST /api/approvals/:id/{approve,reject}` | Approve or reject a pending AI request. A cut request needs `expectedPayloadSha256` from the full one, or `reviewedInFull: true` only if it has none. Otherwise the answer is 409 `full_review_required` |
 | | `GET /api/audit` | Search activity & audit history |
 | **MCP & Passes** | `POST` / `GET` / `DELETE /mcp` | Streamable HTTP Remote MCP Gateway |
-| | `GET` / `POST` / `DELETE /api/mcp/tokens` | List, create, or revoke AI Visitor Passes |
+| | `GET` / `POST /api/mcp/tokens`, `DELETE /api/mcp/tokens/:id` | List, create, or revoke AI Visitor Passes. `serverAccess` is `"main"` (default), `"all"` or a list of server ids |
 | | `GET /api/mcp/snippets` | Get Claude Code, Cursor, and Codex snippets |
 | | `POST /api/mcp/test` | Run a live MCP connection test |
 | **Alerts & Backups** | `GET` / `PUT /api/notifications` | Read or update instant alert settings |
@@ -228,3 +279,40 @@ All `/api/*` endpoints (except `/api/health`, `/api/auth/session`, `/api/setup/c
 | **Updates** | `GET /api/system/update/status` | Current version & update check status |
 | | `POST /api/system/update/check` | Check GitHub Releases / branch for updates |
 | | `POST /api/system/update/apply` | Download, verify SHA-256, and apply update |
+
+### Several Servers
+
+These run on the main server:
+
+| Method & Path | Purpose |
+| :--- | :--- |
+| `ANY /api/servers/:serverId/<rest>` | Run `/api/<rest>` on a managed server. Only a fixed list of actions is allowed; others return 403 `not_allowed` |
+| `GET /api/fleet/servers` | All servers with connection, version and use |
+| `GET /api/fleet/apps` | Apps on all servers |
+| `GET /api/fleet/approvals` | Approval requests on all servers |
+| `GET /api/fleet/status` | This server's role, open invites and connection |
+| `POST /api/fleet/recommend` | Rank servers for a new app |
+| `POST /api/fleet/join-codes` | Start adding a server. Needs the password; returns the command once |
+| `POST /api/fleet/invites/:id/confirm`, `DELETE /api/fleet/invites/:id` | Confirm that the codes match, or cancel |
+| `PATCH /api/fleet/members/:serverId` | Rename a server |
+| `POST /api/fleet/members/:serverId/{pause,resume}`, `POST /api/fleet/local/{pause,resume}` | Pause or allow new apps on a managed server, or on the main server |
+| `POST /api/fleet/members/:serverId/revoke` | Disconnect a server. Needs the password |
+| `POST /api/fleet/members/:serverId/git-credentials` | Copy a saved GitHub access to a server |
+
+These run on a managed server, in its own dashboard:
+
+| Method & Path | Purpose |
+| :--- | :--- |
+| `POST /api/fleet/member/join` | Join with a `vpsjoin_` code. Needs the password |
+| `POST /api/fleet/member/confirm` | Finish joining after the codes match |
+| `POST /api/fleet/member/management` | Switch between `managed` and `monitor` (watch only). Needs the password |
+| `POST /api/fleet/member/rotate-key` | Renew the connection's security key. Needs the password |
+| `POST /api/fleet/member/revoke` | Disconnect from the main server. Needs the password |
+
+**Answers to know** when a request goes to a managed server:
+
+- **503** with a `code` (`server_offline` or `server_busy`): nothing was changed. You can try again.
+- **504 `outcome_unknown`:** the change may or may not have finished. Look before you try again.
+- **409 `watch_only`:** management is not turned on for that server.
+
+**Removed since 0.1.0:** everything under `/api/fleet/grants`, `/api/fleet/proposals` and `/api/fleet/member/proposals`, plus `POST /api/fleet/member/proposal-policy`, `POST /api/fleet/hub/enable`, `POST /api/fleet/invites` (now `join-codes`) and `POST /api/fleet/member/pair` (now `member/join`). Three old message routes under `/api/fleet/ingress/` still answer, only so that servers on 0.1.0 keep reporting.

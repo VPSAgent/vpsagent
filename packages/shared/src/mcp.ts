@@ -38,11 +38,19 @@ export function isHostAdminAction(action?: string): boolean {
   return Boolean(action && HOST_ADMIN_ACTIONS.has(action));
 }
 
+/** Servers a pass covers: the main server only, all servers, or these ids ("main" may be one). */
+export const PassServerAccessSchema = z.union([
+  z.enum(["main", "all"]),
+  z.array(z.string().min(1).max(64)).max(100),
+]);
+export type PassServerAccess = z.infer<typeof PassServerAccessSchema>;
+
 export const McpTokenRecordSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1).max(80),
   scope: McpTokenScopeSchema,
   allowedSlugs: z.array(z.string().min(2).max(48)).default([]),
+  serverAccess: PassServerAccessSchema.default("main"),
   tokenPrefix: z.string().min(6).max(24),
   createdAt: z.string(),
   expiresAt: z.string().nullable(),
@@ -61,6 +69,13 @@ export const CreateMcpTokenInputSchema = z.object({
     .optional()
     .default([])
     .transform((slugs) => Array.from(new Set(slugs.map((s) => validateAppSlug(s))))),
+  serverAccess: PassServerAccessSchema.optional()
+    .default("main")
+    .transform((access) => {
+      if (typeof access === "string") return access;
+      const ids = Array.from(new Set(access));
+      return ids.length === 1 && ids[0] === "main" ? "main" : ids;
+    }),
 });
 export type CreateMcpTokenInput = z.input<typeof CreateMcpTokenInputSchema>;
 

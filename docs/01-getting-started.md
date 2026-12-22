@@ -75,6 +75,9 @@ curl -fsSL https://raw.githubusercontent.com/VPSAgent/vpsagent/main/bootstrap/in
 | `--domain <host>` | Optional dashboard domain for automatic HTTPS (e.g. `vps.yourdomain.com`). |
 | `--email <email>` | Optional Let's Encrypt certificate notice email. |
 | `--tailscale` | Install Tailscale and configure private HTTPS (`*.ts.net`) without needing a domain. |
+| `--join <code>` | Add this server to your main dashboard. Copy the whole command from there (see [Add another server](#5-add-another-server)). Cannot be used with `--domain`. |
+| `--enable-host-admin` / `--disable-host-admin` | Turn [host administration](06-api-and-operations.md#turning-host-administration-on-or-off) on or off (default: off). |
+| `--no-swap` | Do not set up a swap file (disk space used as extra memory). |
 | `--force` | Overwrite existing config and systemd unit files during reinstall. |
 | `--help`, `-h` | Print installer options and exit. |
 
@@ -117,13 +120,82 @@ Choose a strong password (at least 8 characters). This locks your server so nobo
 Next, choose how you want to reach your dashboard and AI doorway (`POST /mcp`):
 
 - **Custom Domain:** Enter your domain (e.g. `vps.yourdomain.com`) and email. VPSAgent configures Caddy and checks that your live `https://` padlock certificate is active.
-- **Tailscale (No Domain):** Click **Connect Tailscale** (or turn on **Tailscale private HTTPS**) to get an instant `https://<machine>.<tailnet>.ts.net` address.
+- **Tailscale (No Domain):** Click **Sign in to Tailscale**, then **Turn on and finish**, to get an instant `https://<machine>.<tailnet>.ts.net` address.
 
-> **You can change or add either option later** inside **Settings → Domains & network** in the dashboard.
+> **You can change or add either option later** inside **Settings → Network** in the dashboard.
 
 ---
 
-## 5. What the Installer Places on Your Server
+## 5. Add Another Server
+
+You can manage several servers from one dashboard. The server where you sign in is the **main server**. The others are **managed servers**: they run apps, and you control them from the main server.
+
+> **Before you start:** the main server controls the apps on every server you add. Protect it well: turn on two-step login under **Settings → Account**. More in [Several servers](02-architecture-and-security.md#6-several-servers).
+
+### What you need
+
+- **An `https://` address on the main server**, through a domain or Tailscale. The other servers connect to it. Set it up under **Settings → Network** first.
+- **Another Ubuntu server.** It does not need its own domain, and it opens no extra port for management.
+- If the main server uses **Tailscale**, the new server must be in the same Tailscale network.
+
+### A new, empty server
+
+1. On the main server, choose **Add server**. Type a name, and confirm with your password (and 2FA code).
+2. Copy the command that is shown and run it on the new server as root. It looks like this:
+
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/VPSAgent/vpsagent/main/bootstrap/install.sh | sudo bash -s -- --join vpsjoin_...
+   ```
+
+   The command works once, for 60 minutes. Do not share it, also not with an AI chat.
+3. The installer shows a short **check code**. Your dashboard shows a code too. If they are the same, click **Codes match**. If not, click **They are different**.
+4. The new server connects by itself. You do not need a password for it.
+
+With Tailscale, the command ends in `--tailscale`. If the new server is not signed in to Tailscale yet, the installer stops and tells you what to do. You can also set `VPSAGENT_TAILSCALE_AUTHKEY` to sign in without a browser.
+
+If something goes wrong, nothing needs to be undone. Start again in the dashboard and run the new command.
+
+### A server that already has VPSAgent
+
+Update that server first if it runs version 0.1.0 or older. Its apps keep running.
+
+1. On the main server, choose **Add server**, type a name and confirm. Then click **This server already has VPSAgent** and copy the code.
+2. Open the dashboard of the other server. Choose **Add server**, then **Manage this server from there**. Paste the code and enter that server's password.
+3. Compare the codes. Click **Codes match** on the main server, then **Confirm and connect** on the other one.
+
+A server that manages others cannot be managed itself. Disconnect its servers first.
+
+### After adding
+
+- Existing AI access keys only cover the new server if you made them for **all servers**.
+- Private GitHub projects need GitHub access on that server. Copy it under **Settings → GitHub** with **Also use on**.
+- Daily backups are set up per server.
+- Keep the main server's web address. Managed servers remember the address they joined with. If you change it, they lose contact, and you must disconnect them and add them again. A server that had its own password must also be disconnected in its own dashboard.
+
+### Emergency access
+
+If the main server is broken, the apps on your other servers keep running. To control one of them directly:
+
+1. On your computer, run `ssh -L 3002:127.0.0.1:3002 root@SERVER_IP`.
+2. If the server had its own password before joining, open `http://localhost:3002`, choose **Emergency access** and sign in.
+3. If it joined with the installer, it has no password yet. Show its private setup token on that server:
+
+   ```bash
+   sudo grep '^VPSAGENT_CLAIM_TOKEN=' /var/lib/vpsagent/.env
+   ```
+
+   Open `http://localhost:3002/#claim=TOKEN`, choose a password, and skip the address step.
+
+### Removing a server
+
+- **From the main server:** open **Servers**, click **Disconnect** on its card, type its name and confirm with your password.
+- **From the server itself:** use emergency access, open **Main server connection** and click **Disconnect**. Then disconnect it on the main server too, so it leaves the list.
+
+Its apps, databases, addresses and backups stay as they are. After that you manage it from its own dashboard. If it joined with the installer, use the setup token from step 3 above to give it a password. GitHub push updates that you turned on while it was managed go through the main server, so turn them on again with a new link.
+
+---
+
+## 6. What the Installer Places on Your Server
 
 Everything lives cleanly in `/var/lib/vpsagent` and two systemd/Docker services:
 

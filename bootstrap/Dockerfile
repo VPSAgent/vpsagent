@@ -1,4 +1,4 @@
-# Multi-stage production image for VPSAgent v2 (Control API + Remote MCP + 4-Tab Dashboard)
+# Multi-stage production image for VPSAgent (Control API + Remote MCP + Dashboard)
 # Zero Docker socket exposure — talks exclusively to the host Runtime Bridge via Unix socket.
 
 FROM node:24-alpine AS builder

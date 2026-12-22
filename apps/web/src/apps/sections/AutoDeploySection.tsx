@@ -1,0 +1,203 @@
+import { useState } from "react";
+import type { AppRecord } from "../../api";
+import { useConfirm } from "../../components/ConfirmDialog";
+import { Check, Copy } from "../../components/Icons";
+import { buttonGhost, buttonSecondary } from "../../components/PageHeader";
+import { useCopy } from "../../components/useCopy";
+import { errorMessage } from "../../errors";
+import { formatFullTime } from "../../format";
+import { useApi } from "../../server/ServerScope";
+import type { SectionProps } from "../types";
+
+export interface WebhookSecret {
+  webhookUrl: string;
+  rawSecret: string;
+  branch: string;
+  publicDomainReady: boolean;
+}
+
+export function AutoDeploySection({
+  app,
+  secret,
+  onSecret,
+  onRefresh,
+  setError,
+  setNotice,
+}: SectionProps & {
+  app: AppRecord;
+  /** Shown once by the server, so the app page keeps it while you look around. */
+  secret: WebhookSecret | null;
+  onSecret: (secret: WebhookSecret | null) => void;
+}) {
+  const api = useApi();
+  const confirm = useConfirm();
+  const { copiedId, copy } = useCopy();
+  const [busy, setBusy] = useState(false);
+
+  const handleEnableWebhook = async () => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.enableAppWebhook(app.slug);
+      onSecret({
+        webhookUrl: res.webhookUrl,
+        rawSecret: res.rawSecret,
+        branch: res.branch,
+        publicDomainReady: res.publicDomainReady,
+      });
+      setNotice(
+        "Almost done. Copy the two values below into GitHub. The secret is shown only once.",
+      );
+      await onRefresh();
+    } catch (err) {
+      setError(errorMessage(err, "Could not turn this on."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDisableWebhook = async () => {
+    const ok = await confirm({
+      title: `Turn off automatic deploys for "${app.slug}"?`,
+      message: "Pushing to GitHub will no longer update this app.",
+      confirmLabel: "Turn off",
+    });
+    if (!ok) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api.disableAppWebhook(app.slug);
+      onSecret(null);
+      setNotice(`${app.slug} is no longer updated by itself.`);
+      await onRefresh();
+    } catch (err) {
+      setError(errorMessage(err, "Could not turn this off."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="surface-panel p-5 sm:p-6 space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2">
+            <h2 className="section-title">
+              Update automatically when the code changes
+            </h2>
+            <span
+              className={`inline-flex items-center rounded-full px-2 py-0.5 text-[12px] font-medium ${
+                app.webhookEnabled
+                  ? "bg-ok-soft text-ok"
+                  : "bg-fill text-muted"
+              }`}
+            >
+              {app.webhookEnabled ? "On" : "Off"}
+            </span>
+          </div>
+          <p className="text-[13px] text-muted mt-0.5">
+            Builds and starts a new version whenever the code on GitHub changes. Watched branch:{" "}
+            <code className="font-mono text-fg-2">
+              {app.gitBranch || "the default branch"}
+            </code>
+            .
+            {app.webhookLastTriggeredAt
+              ? ` Last time: ${formatFullTime(app.webhookLastTriggeredAt)}.`
+              : ""}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleEnableWebhook()}
+            className={buttonSecondary}
+          >
+            {app.webhookEnabled
+              ? "New secret"
+              : "Turn on"}
+          </button>
+          {app.webhookEnabled && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                void handleDisableWebhook()
+              }
+              className={`${buttonGhost} hover:text-bad`}
+            >
+              Turn off
+            </button>
+          )}
+        </div>
+      </div>
+
+      {secret && (
+        <div className="surface-well rounded-lg p-4 space-y-3 text-[13px]">
+          {!secret.publicDomainReady && (
+            <p className="text-warn">
+              GitHub can only reach this server if your dashboard has a public web address. A Tailscale address is not enough.
+            </p>
+          )}
+          <p className="text-fg-2">
+            In GitHub, open your repository{" "}
+            <strong>Settings → Webhooks → Add webhook</strong>, choose{" "}
+            <code className="font-mono">application/json</code>, select{" "}
+            <strong>Just the push event</strong>, and paste:
+          </p>
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2 rounded-md border border-line bg-canvas px-3 py-2">
+              <div className="min-w-0">
+                <span className="text-[12px] text-subtle block">
+                  Payload URL
+                </span>
+                <code className="font-mono text-fg break-all">
+                  {secret.webhookUrl}
+                </code>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  void copy("url", secret.webhookUrl)
+                }
+                className={buttonSecondary}
+              >
+                {copiedId === "url" ? (
+                  <Check className="h-3.5 w-3.5 text-ok" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                Copy
+              </button>
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-md border border-line bg-canvas px-3 py-2">
+              <div className="min-w-0">
+                <span className="text-[12px] text-subtle block">
+                  Secret (shown once)
+                </span>
+                <code className="font-mono text-fg break-all">
+                  {secret.rawSecret}
+                </code>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  void copy("secret", secret.rawSecret)
+                }
+                className={buttonSecondary}
+              >
+                {copiedId === "secret" ? (
+                  <Check className="h-3.5 w-3.5 text-ok" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                Copy
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

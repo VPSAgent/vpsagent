@@ -238,12 +238,12 @@ export const ResourceChartPanel = memo(function ResourceChartPanel({
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 min-h-[64px] py-3">
         <div className="flex items-center gap-2.5">
-          <h2 className="text-[17px] font-semibold tracking-[-0.025em] text-fg">
+          <h2 className="section-title">
             <span className="hidden sm:inline">Server resources</span>
             <span className="sm:hidden">Resources</span>
           </h2>
           {rangeLoading && (
-            <span className="text-xs text-muted">Loading…</span>
+            <span className="text-[13px] text-muted">Loading…</span>
           )}
         </div>
 
@@ -305,12 +305,12 @@ export const ResourceChartPanel = memo(function ResourceChartPanel({
                 disabled={isBarMode}
                 aria-pressed={isBarMode ? undefined : visible}
                 onClick={() => toggleSeries(metric.id)}
-                className={`group flex flex-col items-start justify-center gap-1 text-left min-w-0 transition-opacity ${
+                className={`group flex flex-col items-start justify-start md:justify-center gap-1 text-left min-w-0 transition-opacity ${
                   isBarMode
                     ? "cursor-default opacity-100"
                     : visible
                       ? "cursor-pointer opacity-100"
-                      : "cursor-pointer opacity-55 hover:opacity-100"
+                      : "cursor-pointer opacity-80 hover:opacity-100"
                 }`}
               >
                 <span className="flex items-center gap-2 text-[13px] sm:text-[14px] text-fg-2 group-hover:text-fg transition-colors">
@@ -328,7 +328,7 @@ export const ResourceChartPanel = memo(function ResourceChartPanel({
                   {metric.label}
                 </span>
 
-                <span className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5 leading-tight">
+                <span className={`flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5 leading-tight ${isBarMode ? "" : "max-md:flex-col"}`}>
                   <b className="text-[22px] sm:text-[28px] font-medium tracking-[-0.04em] text-fg tabular-nums">
                     {metric.current}%
                   </b>

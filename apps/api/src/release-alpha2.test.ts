@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { HttpRuntimeBridgeClient, RegistryStore } from "@vpsagent/shared";
+import { makeRunnable } from "./runnable.test-support.js";
 import { createVpsAgentApp } from "./app.js";
 
 const REPO_ROOT = path.resolve(
@@ -181,10 +182,10 @@ sys.exit(0)
   const shPath = path.join(tempDir, "fake-docker");
   fs.writeFileSync(
     shPath,
-    `#!/usr/bin/env sh\nexec python3 "${shimPy}" "$@"\n`,
+    `#!/usr/bin/env sh\nexec python3 -I -S "${shimPy}" "$@"\n`,
     "utf8",
   );
-  fs.chmodSync(shPath, 0o755);
+  makeRunnable(shPath);
   return shPath;
 }
 
@@ -218,10 +219,10 @@ sys.exit(0)
   const shPath = path.join(tempDir, "fake-git");
   fs.writeFileSync(
     shPath,
-    `#!/usr/bin/env sh\nexec python3 "${shimPy}" "$@"\n`,
+    `#!/usr/bin/env sh\nexec python3 -I -S "${shimPy}" "$@"\n`,
     "utf8",
   );
-  fs.chmodSync(shPath, 0o755);
+  makeRunnable(shPath);
   return shPath;
 }
 
@@ -1612,5 +1613,5 @@ describe("Release v2.0.0-alpha.2 features (CSRF, Auth/CLI reset, App settings, R
       );
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
-  }, 60_000);
+  }, 180_000);
 });

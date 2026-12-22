@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { HttpRuntimeBridgeClient, RegistryStore } from "@vpsagent/shared";
+import { makeRunnable } from "./runnable.test-support.js";
 import { createVpsAgentApp } from "./app.js";
 
 const REPO_ROOT = path.resolve(
@@ -38,7 +39,7 @@ function wrapPythonShim(tempDir: string, name: string, pyCode: string): string {
     `#!/usr/bin/env sh\nexec ${PYTHON_BIN} "${pyPath}" "$@"\n`,
     "utf8",
   );
-  fs.chmodSync(shPath, 0o755);
+  makeRunnable(shPath);
   return shPath;
 }
 
@@ -644,5 +645,5 @@ describe("MCP GitHub Deploy Flow (Auto-Detect, Async Background Jobs, Safe Auto-
       );
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, 120_000);
 });

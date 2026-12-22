@@ -15,3 +15,4 @@ export * from "./self-healing.js";
 export * from "./store.js";
 export * from "./totp.js";
 export * from "./types.js";
+export * from "./relay.js";

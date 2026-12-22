@@ -34,7 +34,7 @@
   --color-fg: #f5f6f8;
   --color-fg-2: #c5c8cf;
   --color-muted: #999fa9;
-  --color-subtle: #7c828d;
+  --color-subtle: #8a909b;
   --color-faint: #585d66;
 
   /* Primary actions */
@@ -117,10 +117,150 @@
 }
 
 @layer components {
+  /* Rows of tabs: they still scroll, without a bar on top of the line. */
+  .no-scrollbar {
+    scrollbar-width: none;
+  }
+
   .font-brand {
     font-family: var(--font-brand);
     font-weight: 600;
     letter-spacing: 0.04em;
+  }
+
+  .section-title {
+    font-size: 17px;
+    font-weight: 600;
+    letter-spacing: -0.025em;
+    line-height: 1.35;
+    color: var(--color-fg);
+  }
+
+  .button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    min-height: 38px;
+    padding: 6px 14px;
+    border-radius: 8px;
+    font-size: 14px;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .dialog-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 0.5rem;
+    padding-top: 0.25rem;
+  }
+
+  .field-label {
+    display: block;
+    margin-bottom: 6px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--color-fg-2);
+  }
+
+  /* A big radio button with a title and an explanation */
+  .choice-card {
+    display: flex;
+    gap: 12px;
+    padding: 14px 16px;
+    border: 1px solid var(--color-line-strong);
+    border-radius: 10px;
+    background-color: var(--color-surface);
+    cursor: pointer;
+    transition: border-color 140ms ease;
+  }
+
+  .choice-card:hover {
+    border-color: var(--color-muted);
+  }
+
+  .choice-card:has(input:checked) {
+    border-color: var(--color-ram);
+    background-color: var(--color-info-soft);
+  }
+
+  .choice-card:has(input:disabled) {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .choice-card input {
+    flex-shrink: 0;
+    width: 18px;
+    height: 18px;
+    margin-top: 2px;
+    accent-color: var(--color-ram);
+  }
+
+  .tick {
+    flex-shrink: 0;
+    width: 18px;
+    height: 18px;
+    accent-color: var(--color-ram);
+  }
+
+  .switch {
+    appearance: none;
+    position: relative;
+    flex-shrink: 0;
+    width: 46px;
+    height: 26px;
+    border-radius: 13px;
+    background-color: var(--color-line-strong);
+    cursor: pointer;
+    transition: background-color 140ms ease;
+  }
+
+  .switch::before {
+    content: "";
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background-color: var(--color-fg);
+    transition: transform 140ms var(--ease-ui);
+  }
+
+  .switch:checked {
+    background-color: #2f8f69;
+  }
+
+  .switch:checked::before {
+    transform: translateX(20px);
+  }
+
+  .skip-link {
+    position: absolute;
+    left: 12px;
+    top: -60px;
+    z-index: 50;
+    padding: 10px 16px;
+    border-radius: 8px;
+    background-color: var(--color-primary);
+    color: var(--color-on-primary);
+    font-weight: 600;
+  }
+
+  .skip-link:focus {
+    top: 12px;
+  }
+
+  .message-in {
+    animation: messageIn 200ms var(--ease-ui);
   }
 
   .surface-panel {
@@ -145,6 +285,12 @@
 
   .btn-press:active:not(:disabled) {
     transform: scale(0.985);
+  }
+
+  /* Controls switched off because their server cannot be reached */
+  .action-gate:disabled :is(button, input, select, textarea) {
+    opacity: 0.5;
+    cursor: not-allowed;
   }
 
   .row-interactive {
@@ -180,8 +326,13 @@
     color: var(--color-subtle);
   }
 
+  .field-input {
+    min-height: 42px;
+  }
+
   .field-input:focus {
-    outline: none;
+    outline: 2px solid var(--color-ram);
+    outline-offset: -1px;
     border-color: var(--color-ram);
   }
 
@@ -259,17 +410,37 @@
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .btn-press,
-  .meter-fill,
-  .row-interactive,
+@keyframes messageIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+/* Fingers need more room than a mouse, and iPhones zoom in on small text fields. */
+@media (max-width: 1023px) {
+  .button,
   .field-input {
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 639px) {
+  .field-input {
+    font-size: 16px !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+
   .btn-press:active {
     transform: none !important;
-  }
-  .skeleton-bar {
-    animation: none;
   }
 }

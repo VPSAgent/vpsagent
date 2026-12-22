@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -11,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 
@@ -1310,6 +1313,551 @@ start_core_stack
         self.assertIn("Skipped app network vpsagent-paused-app_app_net (app is not running).", proc.stdout)
         self.assertIn("Warning: could not re-attach Caddy to vpsagent-flaky_app_net", proc.stdout)
         self.assertNotIn("vpsagent-blog_app_net", proc.stdout)
+
+
+JOIN_ORIGIN = "https://main.example.com"
+JOIN_SECRET = "A1B2-C3D4-E5F6-A7B8-C9D0-E1F2-A3B4-C5D6-E7F8-A9B0"
+CLAIM_SECRET = "claimsecret00112233445566778899aabbcc"
+
+
+def make_join_code(**overrides: object) -> str:
+    payload: dict[str, object] = {
+        "v": 1, "o": JOIN_ORIGIN, "i": "inv_0123456789abcdef0123", "c": JOIN_SECRET,
+    }
+    payload.update(overrides)
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    return "vpsjoin_" + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+class FakeCore:
+    """Loopback stand-in for the core's setup listener."""
+
+    def __init__(self) -> None:
+        self.session: dict[str, object] = {"claimed": False}
+        self.health_failures = 0
+        self.join_reply: tuple[int, object] = (200, {"checkCode": "4821-7730", "mainServer": JOIN_ORIGIN})
+        # Replies are used in order; the last one repeats.
+        self.status_replies: list[tuple[int, object]] = [(200, {"state": "connected"})]
+        self.link_states: list[str] = ["connected"]
+        self.link_states_after_join: list[str] | None = None
+        self.managed_after_status: str | None = None
+        self.requests: list[tuple[str, str, object]] = []
+        core = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args: object) -> None:
+                pass
+
+            def _reply(self, status: int, body: object) -> None:
+                raw = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                core.requests.append(("GET", self.path, None))
+                if self.path == "/api/health":
+                    if core.health_failures > 0:
+                        core.health_failures -= 1
+                        self._reply(503, {"error": "starting"})
+                    else:
+                        self._reply(200, {"ok": True})
+                elif self.path == "/api/auth/session":
+                    self._reply(200, core.session)
+                elif self.path == "/api/setup/link":
+                    states = core.link_states
+                    state = states.pop(0) if len(states) > 1 else states[0]
+                    if state == "not_linked":
+                        core.session = {"claimed": core.session["claimed"], "managedBy": None}
+                    self._reply(200, {"state": state})
+                else:
+                    self._reply(404, {"error": "not found"})
+
+            def do_POST(self) -> None:
+                assert self.headers["Content-Type"] == "application/json"
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                core.requests.append(("POST", self.path, body))
+                if self.path == "/api/setup/join":
+                    if core.link_states_after_join:
+                        core.link_states = core.link_states_after_join
+                    self._reply(*core.join_reply)
+                elif self.path == "/api/setup/join/status":
+                    if core.managed_after_status:
+                        core.session = {"claimed": False, "managedBy": {"origin": core.managed_after_status}}
+                    replies = core.status_replies
+                    self._reply(*(replies.pop(0) if len(replies) > 1 else replies[0]))
+                else:
+                    self._reply(404, {"error": "not found"})
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True)
+        self.thread.start()
+
+    def posts(self, path: str) -> list[object]:
+        return [body for method, p, body in self.requests if method == "POST" and p == path]
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+
+
+class TestInstallScriptJoin(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="vpsagent-install-join-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.root = Path(self.tmp) / "root"
+        self.root.mkdir()
+        self.bin_dir = Path(self.tmp) / "bin"
+        self.bin_dir.mkdir()
+        self.calls = Path(self.tmp) / "calls.log"
+        self.calls.touch()
+        # Real curl and python3, with every command line and environment recorded.
+        for name in ("curl", "python3"):
+            self._stub(name, f'exec "{shutil.which(name)}" "$@"', log_env=True)
+        self._stub("tailscale", f'cat "{self.tmp}/tailscale.json" 2>/dev/null || true')
+        self._stub("ufw", "exit 0")
+        self.core = FakeCore()
+        self.addCleanup(self.core.close)
+        self.code = make_join_code()
+
+    def _stub(self, name: str, body: str, *, log_env: bool = False) -> None:
+        env_line = f'/usr/bin/env >> "{self.calls}"\n' if log_env else ""
+        path = self.bin_dir / name
+        path.write_text(
+            f"#!/bin/bash\nprintf '%s\\n' \"{name} $*\" >> \"{self.calls}\"\n{env_line}{body}\n",
+            encoding="utf-8",
+        )
+        os.chmod(path, 0o755)
+
+    def _tailscale(self, state: str, dns: str = "", peers: tuple[str, ...] = ()) -> None:
+        (Path(self.tmp) / "tailscale.json").write_text(
+            json.dumps({
+                "BackendState": state,
+                "Self": {"DNSName": dns},
+                "Peer": {str(i): {"DNSName": p} for i, p in enumerate(peers)},
+            }),
+            encoding="utf-8",
+        )
+
+    def _run(self, body: str, *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        script = f"""
+set -euo pipefail
+export PATH="{self.bin_dir}:$PATH"
+export VPSAGENT_ROOT="{self.root}"
+export VPSAGENT_INSTALL_LIBRARY_ONLY=true
+source "{INSTALL_SH}"
+SETUP_BASE_URL="{self.core.url}"
+CORE_HEALTH_WAIT_SECONDS=5
+JOIN_POLL_SECONDS=0.05
+JOIN_WAIT_SECONDS=20
+LINK_WAIT_SECONDS=20
+CLAIM_TOKEN="{CLAIM_SECRET}"
+{body}
+"""
+        clean_env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG") if k in os.environ}
+        return subprocess.run(
+            ["bash", "-c", script], capture_output=True, text=True, check=False,
+            env={**clean_env, **(env or {})}, timeout=60,
+        )
+
+    def _join(self, body: str = "finish_install", *, code: str | None = None, extra: str = "",
+              env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        proc = self._run(
+            f"parse_args --join '{code or self.code}' {extra}\nvalidate_join_options\n{body}", env=env
+        )
+        self._assert_no_secrets(proc, code or self.code)
+        return proc
+
+    def _assert_no_secrets(self, proc: subprocess.CompletedProcess[str], code: str) -> None:
+        recorded = self.calls.read_text(encoding="utf-8")
+        for secret in (code, JOIN_SECRET, CLAIM_SECRET):
+            self.assertNotIn(secret, proc.stdout)
+            self.assertNotIn(secret, proc.stderr)
+            # Not assertNotIn: a failure must not dump the recorded environment into CI logs.
+            self.assertFalse(secret in recorded, "a secret reached a command line or environment")
+
+    # --- join code checks -------------------------------------------------
+
+    def test_good_codes_are_accepted_and_origin_is_normalized(self) -> None:
+        for origin, expected in (
+            (JOIN_ORIGIN, JOIN_ORIGIN),
+            ("https://Main.Example.com:443/", JOIN_ORIGIN),
+            ("https://main.example.com:8443", "https://main.example.com:8443"),
+            ("https://hub.tail99.ts.net", "https://hub.tail99.ts.net"),
+            ("https://203.0.113.9", "https://203.0.113.9"),
+            ("https://[2001:db8::1]", "https://[2001:db8::1]"),
+        ):
+            with self.subTest(origin=origin):
+                proc = self._join('printf "ORIGIN=%s\\n" "$JOIN_ORIGIN"', code=make_join_code(o=origin))
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn(f"ORIGIN={expected}\n", proc.stdout)
+        self.assertEqual(self.core.requests, [])
+
+    def test_bad_codes_fail_clearly_before_any_change(self) -> None:
+        good = self.code
+        cases = {
+            "should start with vpsjoin_": ["hello-this-is-wrong", good[len("vpsjoin_"):]],
+            "incomplete or damaged": [
+                good[:-1], good[:-20], good[:20], "vpsjoin_%%%%", good + "=",
+                "vpsjoin_W10", make_join_code(v=True), make_join_code(v="1"), make_join_code(o=5),
+                make_join_code(i="short"), make_join_code(i="bad id with spaces"),
+                make_join_code(c="tiny"), make_join_code(c="x" * 129), make_join_code(c='"quote"-1234567890'),
+            ],
+            "newer version of VPSAgent": [make_join_code(v=2)],
+            "usable https:// address": [
+                make_join_code(o=o) for o in (
+                    "http://main.example.com", "https://user:pw@main.example.com",
+                    "https://main.example.com/path", "https://main.example.com?x=1",
+                    "https://main.example.com#x", "https://localhost", "https://app.localhost",
+                    "https://127.0.0.1", "https://127.1", "https://0.0.0.0", "https://[::1]",
+                    "https://[::ffff:127.0.0.1]", "https://169.254.169.254", "https://intranet",
+                    "https://main.example.com:0", "https://main.example.com:99999",
+                    "https://main.example.com\n", "https://", "",
+                )
+            ],
+        }
+        for expected, codes in cases.items():
+            for code in codes:
+                with self.subTest(expected=expected, code=code):
+                    proc = self._join("echo REACHED", code=code)
+                    self.assertEqual(proc.returncode, 1)
+                    self.assertIn(expected, proc.stderr)
+                    self.assertNotIn("REACHED", proc.stdout)
+        proc = self._run("parse_args --join vpsjoin_\nvalidate_join_options")
+        self.assertIn("incomplete or damaged", proc.stderr)
+        self.assertEqual(self.core.requests, [])
+
+    def test_option_mistakes_are_explained_without_echoing_the_code(self) -> None:
+        for args, expected in (
+            ("--join", "--join needs the join code"),
+            ("--join --tailscale", "--join needs the join code"),
+            (f"--join '{self.code[:40]}' '{self.code[40:]}'", "unexpected extra word"),
+            (f"'{self.code}'", "unexpected extra word"),
+            (f"--join '{self.code}' --domain vps.example.com", "--join and --domain cannot be used together"),
+        ):
+            with self.subTest(expected=expected, args=args[:12]):
+                proc = self._run(f"parse_args {args}\nvalidate_join_options\necho REACHED")
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(expected, proc.stderr)
+                self.assertNotIn("REACHED", proc.stdout)
+                self.assertNotIn(self.code[40:], proc.stdout + proc.stderr)
+        proc = self._run("parse_args --bogus")
+        self.assertIn("Unknown option: --bogus", proc.stderr)
+
+    def test_env_var_code_works_and_is_not_inherited_by_child_processes(self) -> None:
+        proc = self._run(
+            "parse_args\nvalidate_join_options\nfinish_install",
+            env={"VPSAGENT_JOIN_CODE": f" {self.code}\n", "ARG_JOIN_CODE": "exported"},
+        )
+        self._assert_no_secrets(proc, self.code)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.core.posts("/api/setup/join")[0]["joinCode"], self.code)
+
+    # --- join, wait, finish -----------------------------------------------
+
+    def test_join_waits_for_health_shows_check_code_and_finishes(self) -> None:
+        self.core.health_failures = 1
+        self.core.status_replies = [
+            (200, {"state": "waiting"}), (503, "not json"), (200, {"state": "waiting"}),
+            (200, {"state": "connected"}),
+        ]
+        proc = self._join()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            self.core.posts("/api/setup/join"), [{"claimToken": CLAIM_SECRET, "joinCode": self.code}]
+        )
+        self.assertEqual(self.core.posts("/api/setup/join/status"), [{"claimToken": CLAIM_SECRET}] * 4)
+        self.assertIn("Check code:   4821-7730", proc.stdout)
+        self.assertIn("click Codes match", proc.stdout)
+        self.assertEqual(proc.stdout.count("Waiting for you to click"), 1)
+        self.assertIn(f"This server is now managed from {JOIN_ORIGIN}", proc.stdout)
+        self.assertIn("ssh -L 3002:127.0.0.1:3002", proc.stdout)
+        self.assertIn(f"sudo grep '^VPSAGENT_CLAIM_TOKEN=' {self.root}/.env", proc.stdout)
+        self.assertNotIn("first-time setup", proc.stdout)
+        self.assertNotIn("tailscale", self.calls.read_text(encoding="utf-8"))
+
+    def test_join_failures_exit_nonzero_with_next_steps(self) -> None:
+        ok_join = self.core.join_reply
+        for name, join_reply, status_replies, expected in (
+            ("refused", (410, {"error": f"Code expired. {self.code} {CLAIM_SECRET}\x1b[31m"}), [], "Code expired. [hidden] [hidden]"),
+            ("crash", (500, "oops"), [], "did not answer the join request (status 500)"),
+            ("no check code", (200, {}), [], "did not return a check code"),
+            ("rejected", ok_join, [(200, {"state": "waiting"}), (200, {"state": "failed", "message": "Owner said no."})], "Owner said no."),
+            ("status refused", ok_join, [(401, {"error": "Setup token refused."})], "Setup token refused."),
+        ):
+            with self.subTest(name=name):
+                self.core.join_reply = join_reply
+                self.core.status_replies = status_replies
+                proc = self._join()
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(expected, proc.stderr)
+                self.assertNotIn("\x1b", proc.stderr)
+                self.assertIn("Running it again is safe", proc.stderr)
+                self.assertNotIn("now managed", proc.stdout)
+
+        # The very same server can then join with a fresh code.
+        self.core.join_reply = ok_join
+        self.core.status_replies = [(200, {"state": "connected"})]
+        proc = self._join(code=make_join_code(i="inv_ffffffffffffffffffff"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_join_times_out_when_nobody_confirms(self) -> None:
+        self.core.status_replies = [(200, {"state": "waiting"})]
+        proc = self._join("JOIN_WAIT_SECONDS=1\nfinish_install")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Nobody confirmed the check code", proc.stderr)
+        self.assertIn("You can still click Codes match", proc.stderr)
+        self.assertIn("connects by itself", proc.stderr)
+        self.assertIn("run the same command again", proc.stderr)
+        self.assertNotIn("has not joined", proc.stderr)
+
+        # The same command again shows the same code and can still finish.
+        self.core.status_replies = [(200, {"state": "connected"})]
+        proc = self._join("check_join_possible\nfinish_install")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Check code:   4821-7730", proc.stdout)
+        joins = self.core.posts("/api/setup/join")
+        self.assertEqual(len(joins), 2)
+        self.assertEqual(joins[0], joins[1])
+
+    def test_setup_token_retired_on_connect_still_counts_as_success(self) -> None:
+        self.core.status_replies = [(401, {"error": "Setup is finished."})]
+        self.core.managed_after_status = JOIN_ORIGIN
+        proc = self._join()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("now managed from", proc.stdout)
+
+    def test_unhealthy_core_fails_join_but_only_warns_otherwise(self) -> None:
+        self.core.health_failures = 1000
+        proc = self._join("CORE_HEALTH_WAIT_SECONDS=1\nfinish_install")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("did not start in time", proc.stderr)
+        self.assertEqual(self.core.posts("/api/setup/join"), [])
+
+        proc = self._run("CORE_HEALTH_WAIT_SECONDS=1\nfinish_install")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("taking longer than usual", proc.stdout)
+        self.assertIn("installed and running", proc.stdout)
+
+    # --- reruns and servers with their own password -------------------------
+
+    def test_rerun_without_join_keeps_link_and_skips_setup_banner_and_serve(self) -> None:
+        self.core.session = {"claimed": False, "managedBy": {"origin": JOIN_ORIGIN}}
+        self._tailscale("Running", "vps.tail99.ts.net.")
+        proc = self._run("parse_args --tailscale\ncheck_join_possible\nfinish_install")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(f"now managed from {JOIN_ORIGIN}", proc.stdout)
+        self.assertNotIn("first-time setup", proc.stdout)
+        self.assertNotIn("tailscale serve", self.calls.read_text(encoding="utf-8"))
+        self.assertFalse(any(method == "POST" for method, _, _ in self.core.requests))
+
+        # The answer from before the rebuild is kept if the core is slow to come back.
+        self.core.health_failures = 1000
+        proc = self._run(
+            "check_join_possible\nSETUP_BASE_URL=http://127.0.0.1:1\nCORE_HEALTH_WAIT_SECONDS=0\nfinish_install"
+        )
+        self.assertIn(f"now managed from {JOIN_ORIGIN}", proc.stdout)
+        self.assertNotIn("first-time setup", proc.stdout)
+
+    def test_unjoined_server_still_gets_the_setup_banner(self) -> None:
+        for session in ({"claimed": False}, {"claimed": False, "managedBy": None}):
+            self.core.session = session
+            proc = self._run("check_join_possible\nfinish_install")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("first-time setup link", proc.stdout)
+
+    def test_join_on_already_joined_server(self) -> None:
+        self.core.session = {"claimed": True, "managedBy": {"origin": JOIN_ORIGIN}}
+        proc = self._join("check_join_possible\nfinish_install")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("already connected, so the join code was not used", proc.stdout)
+        self.assertIn("now managed from", proc.stdout)
+
+        self.core.session = {"claimed": False, "managedBy": {"origin": "https://other.example.com"}}
+        proc = self._join("check_join_possible\necho REACHED")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("already managed from https://other.example.com", proc.stderr)
+        self.assertIn("disconnect this server there first", proc.stderr)
+        self.assertNotIn("REACHED", proc.stdout)
+        self.assertEqual(self.core.posts("/api/setup/join"), [])
+
+    def test_leaves_a_main_server_that_does_not_answer(self) -> None:
+        other = {"origin": "https://other.example.com"}
+        steps = "LINK_WAIT_SECONDS=1\ncheck_join_possible\necho REACHED\nfinish_install"
+        self.core.session = {"claimed": False, "managedBy": other}
+        self.core.link_states = ["connecting"]
+        self.core.link_states_after_join = ["connected"]
+        proc = self._join(steps)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.count("https://other.example.com does not answer any more"), 1)
+        self.assertEqual(
+            self.core.posts("/api/setup/join"),
+            [{"claimToken": CLAIM_SECRET, "joinCode": self.code, "replaceLostLink": True}],
+        )
+        self.assertIn(f"now managed from {JOIN_ORIGIN}", proc.stdout)
+
+        # With its own password, or without a clear answer, nothing is changed.
+        for claimed, states, expected in (
+            (True, ["connecting"], "choose Main server connection, disconnect it"),
+            (False, [""], "did not say if that connection still works"),
+        ):
+            self.core.session = {"claimed": claimed, "managedBy": other}
+            self.core.link_states = states
+            proc = self._join(steps)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn(expected, proc.stderr)
+            self.assertNotIn("REACHED", proc.stdout)
+        self.assertEqual(len(self.core.posts("/api/setup/join")), 1)
+
+    def test_joins_a_main_server_that_was_set_up_again_at_the_same_address(self) -> None:
+        self.core.session = {"claimed": False, "managedBy": {"origin": JOIN_ORIGIN}}
+        self.core.link_states = ["connecting"]
+        self.core.link_states_after_join = ["connected"]
+        proc = self._join("LINK_WAIT_SECONDS=1\ncheck_join_possible\nfinish_install")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(self.core.posts("/api/setup/join")[0]["replaceLostLink"])
+        self.assertIn("Check code:   4821-7730", proc.stdout)
+
+    def test_join_code_is_used_when_the_old_link_turns_out_to_be_removed(self) -> None:
+        self.core.session = {"claimed": False, "managedBy": {"origin": JOIN_ORIGIN}}
+        self.core.link_states = ["connecting", "not_linked", "connecting", "connected"]
+        proc = self._join("check_join_possible\nfinish_install")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(self.core.posts("/api/setup/join")), 1)
+        self.assertIn("Check code:   4821-7730", proc.stdout)
+        self.assertIn(f"now managed from {JOIN_ORIGIN}", proc.stdout)
+
+        # With its own password, the code belongs in this server's own dashboard.
+        self.core.session = {"claimed": True, "managedBy": {"origin": JOIN_ORIGIN}}
+        self.core.link_states = ["not_linked"]
+        proc = self._join()
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("choose Add server, then Manage this server from there", proc.stderr)
+
+    def test_no_success_without_a_live_connection(self) -> None:
+        self.core.link_states = ["connecting"]
+        ok_join = self.core.join_reply
+        for session, expected in (
+            ({"claimed": False, "managedBy": {"origin": JOIN_ORIGIN}}, f"cannot reach {JOIN_ORIGIN} right now"),
+            ({"claimed": False}, "connection between them does not work yet"),
+        ):
+            self.core.session = session
+            # Joining again cannot work either while the main server is down.
+            if "managedBy" in session:
+                self.core.join_reply = (502, {"error": "Main server is down."})
+            else:
+                self.core.join_reply = ok_join
+            proc = self._join("LINK_WAIT_SECONDS=1\nfinish_install")
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn(expected, proc.stderr)
+            self.assertNotIn("now managed", proc.stdout)
+
+    def test_claimed_server_must_join_from_its_own_dashboard(self) -> None:
+        self.core.session = {"claimed": True}
+        for body in ("check_join_possible\necho REACHED", "finish_install"):
+            proc = self._join(body)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("choose Add server, then Manage this server from there", proc.stderr)
+            self.assertNotIn("REACHED", proc.stdout)
+        self.assertEqual(self.core.posts("/api/setup/join"), [])
+
+    def test_join_creates_a_missing_claim_token_and_keeps_an_existing_one(self) -> None:
+        self._stub("chown", "exit 0")
+        self._stub("curl", "printf '203.0.113.10'")
+        env_file = self.root / ".env"
+        body = f"parse_args --join '{self.code}'\nvalidate_join_options\nprepare_state_and_secrets"
+        tokens = []
+        env_file.write_text("VPSAGENT_CLAIM_TOKEN=\n", encoding="utf-8")
+        for _ in range(2):
+            proc = self._run(body)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            lines = env_file.read_text(encoding="utf-8").splitlines()
+            tokens.append([line for line in lines if line.startswith("VPSAGENT_CLAIM_TOKEN=")])
+            self.assertNotIn(self.code, "\n".join(lines))
+        self.assertRegex(tokens[0][0], r"^VPSAGENT_CLAIM_TOKEN=[0-9a-f]{36}$")
+        self.assertEqual(tokens[0], tokens[1])
+
+    # --- Tailscale and firewall -------------------------------------------
+
+    def test_private_main_server_needs_the_same_tailscale_network(self) -> None:
+        code = make_join_code(o="https://hub.tail99.ts.net")
+        steps = "check_join_possible\nensure_join_tailscale\necho REACHED"
+
+        self._tailscale("NeedsLogin")
+        proc = self._join(steps, code=code)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("with --tailscale added", proc.stderr)
+
+        proc = self._join(steps, code=code, extra="--tailscale")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("sudo tailscale up", proc.stderr)
+        self.assertIn("VPSAGENT_TAILSCALE_AUTHKEY", proc.stderr)
+
+        self._tailscale("Running", "vps.tail11.ts.net.")
+        proc = self._join(steps, code=code, extra="--tailscale")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("different Tailscale network", proc.stderr)
+
+        for dns, peers in (("vps.tail99.ts.net.", ()), ("vps.tail11.ts.net.", ("hub.tail99.ts.net.",))):
+            self._tailscale("Running", dns, peers)
+            for extra in ("", "--tailscale"):
+                proc = self._join(steps, code=code, extra=extra)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("REACHED", proc.stdout)
+
+    def test_auth_key_signs_in_hands_free_without_leaking(self) -> None:
+        key = "tskey-auth-kJoinSecret12345678"
+        self._stub(
+            "tailscale",
+            f"""if [[ "$1" == "up" ]]; then
+  file="${{2#--auth-key=file:}}"
+  [[ "$(cat "$file")" == "{key}" && "$(stat -c %a "$file")" == "600" ]] || exit 1
+  touch "{self.tmp}/up"
+elif [[ -f "{self.tmp}/up" ]]; then
+  echo '{{"BackendState":"Running","Self":{{"DNSName":"vps.tail99.ts.net."}}}}'
+fi""",
+        )
+        for origin in ("https://hub.tail99.ts.net", JOIN_ORIGIN):
+            Path(self.tmp, "up").unlink(missing_ok=True)
+            proc = self._join(
+                f"VPSAGENT_TAILSCALE_AUTHKEY={key}\nensure_join_tailscale\nfinish_install",
+                code=make_join_code(o=origin), extra="--tailscale",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(Path(self.tmp, "up").exists())
+            self.assertNotIn(key, proc.stdout + proc.stderr + self.calls.read_text(encoding="utf-8"))
+        self.assertNotIn("tailscale serve", self.calls.read_text(encoding="utf-8"))
+
+    def test_firewall_opens_only_ssh_and_web_for_managed_servers(self) -> None:
+        def ufw_allows() -> list[str]:
+            lines = self.calls.read_text(encoding="utf-8").splitlines()
+            self.calls.write_text("", encoding="utf-8")
+            return [line for line in lines if line.startswith("ufw allow")]
+
+        def assert_ssh_and_web_only(allows: list[str]) -> None:
+            self.assertEqual(len(allows), 3)
+            self.assertRegex(allows[0], r"^ufw allow \d+/tcp$")
+            self.assertEqual(allows[1:], ["ufw allow 80/tcp", "ufw allow 443/tcp"])
+
+        self._join("configure_firewall", extra="--tailscale")
+        assert_ssh_and_web_only(ufw_allows())
+        self._run(f"CORE_MANAGED_BY={JOIN_ORIGIN}\nconfigure_firewall")
+        assert_ssh_and_web_only(ufw_allows())
+        self._run("configure_firewall")
+        self.assertIn("ufw allow in on tailscale0", ufw_allows())
+
+    def test_main_runs_join_checks_before_changes(self) -> None:
+        steps = INSTALL_SH.read_text(encoding="utf-8").split("\nmain() {", 1)[1]
+        order = [
+            "validate_join_options", "require_root", "check_join_possible", "ensure_packages",
+            "ensure_tailscale\n", "ensure_join_tailscale", "configure_firewall",
+            "start_core_stack", "finish_install",
+        ]
+        positions = [steps.index(step) for step in order]
+        self.assertEqual(positions, sorted(positions))
 
 
 if __name__ == "__main__":

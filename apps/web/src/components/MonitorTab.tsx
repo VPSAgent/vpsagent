@@ -6,33 +6,31 @@ import {
   useRef,
   useState,
 } from "react";
-import {
-  api,
-  type ContainerResourceStat,
-  type PerformanceInsight,
-  type PerformanceResponse,
-  type TelemetryRange,
+import type {
+  ContainerResourceStat,
+  PerformanceInsight,
+  PerformanceResponse,
+  TelemetryRange,
 } from "../api";
+import { errorMessage } from "../errors";
+import { formatMb } from "../format";
 import {
   clampPercent,
   mapServerTelemetryToResourceSamples,
   resolveCpuPercent,
 } from "../resource-display";
+import { useServerScope } from "../server/ServerScope";
 import { AppIcon } from "./AppIcon";
 import { RefreshCw } from "./Icons";
 import { buttonPrimary, buttonSecondary } from "./PageHeader";
 import { ResourceChartPanel } from "./ResourceChartPanel";
 
-interface MonitorTabProps {
-  onOpenApp?: (slug: string) => void;
-}
-
 const PERFORMANCE_FRESH_MS = 4_000;
-let lastPerformanceLoad: {
-  range: TelemetryRange;
-  at: number;
-  data: PerformanceResponse;
-} | null = null;
+/** Last answer per server, so going back to this page shows it at once. */
+const lastLoads = new Map<
+  string,
+  { range: TelemetryRange; at: number; data: PerformanceResponse }
+>();
 
 const ROLE_LABELS: Record<ContainerResourceStat["role"], string> = {
   app: "App",
@@ -40,11 +38,6 @@ const ROLE_LABELS: Record<ContainerResourceStat["role"], string> = {
   core: "VPSAgent",
   other: "Other",
 };
-
-function formatMb(mb: number): string {
-  if (!Number.isFinite(mb)) return "0 MB";
-  return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`;
-}
 
 function formatRateKb(kbps: number | null | undefined): string {
   if (kbps === null || kbps === undefined || !Number.isFinite(kbps)) return "—";
@@ -109,8 +102,8 @@ const DualMiniChart = memo(function DualMiniChart({
 
   if (!hasData) {
     return (
-      <div className="mt-3 flex h-[96px] items-center justify-center rounded-[8px] border border-dashed border-line bg-well text-xs text-muted">
-        No throughput samples recorded yet.
+      <div className="mt-3 flex h-[96px] items-center justify-center rounded-[8px] border border-dashed border-line bg-well text-[13px] text-muted">
+        Nothing measured yet.
       </div>
     );
   }
@@ -154,7 +147,7 @@ function InsightBanner({
   onOpenApp,
 }: {
   insights: PerformanceInsight[];
-  onOpenApp?: (slug: string) => void;
+  onOpenApp: (slug: string) => void;
 }) {
   const alerts = insights.filter((i) => i.severity !== "ok");
   if (alerts.length === 0) {
@@ -165,7 +158,7 @@ function InsightBanner({
           <span className="h-2 w-2 shrink-0 rounded-full bg-cpu" />
           <p className="text-[14px] text-fg-2">
             <span className="font-medium text-fg">
-              {ok?.title ?? "No active bottlenecks detected"}
+              {ok?.title ?? "Nothing is slowing the server down"}
             </span>
             {ok?.detail ? (
               <span className="text-muted"> — {ok.detail}</span>
@@ -194,11 +187,11 @@ function InsightBanner({
                 <span
                   className={
                     isHigh
-                      ? "rounded-[5px] bg-bad/20 px-2 py-0.5 text-[11px] font-semibold text-bad uppercase tracking-wide"
-                      : "rounded-[5px] bg-[#383024] px-2 py-0.5 text-[11px] font-medium text-warn uppercase tracking-wide"
+                      ? "rounded-[5px] bg-bad/20 px-2 py-0.5 text-[12px] font-semibold text-bad uppercase tracking-wide"
+                      : "rounded-[5px] bg-[#383024] px-2 py-0.5 text-[12px] font-medium text-warn uppercase tracking-wide"
                   }
                 >
-                  {isHigh ? "Bottleneck" : "Watch"}
+                  {isHigh ? "Slows down" : "Watch"}
                 </span>
                 <p className="text-[14px] font-medium text-fg">
                   {insight.title}
@@ -208,13 +201,13 @@ function InsightBanner({
                 {insight.detail}
               </p>
             </div>
-            {insight.appSlug && onOpenApp && (
+            {insight.appSlug && (
               <button
                 type="button"
                 onClick={() => onOpenApp(insight.appSlug!)}
                 className={buttonSecondary}
               >
-                Inspect {insight.appSlug}
+                Open {insight.appSlug}
               </button>
             )}
           </div>
@@ -239,13 +232,16 @@ function MonitorSkeleton() {
   );
 }
 
-export function MonitorTab({ onOpenApp }: MonitorTabProps) {
+export function MonitorTab() {
+  const { api, server, nav, reachable } = useServerScope();
   const [range, setRange] = useState<TelemetryRange>("1h");
   const [live, setLive] = useState(true);
   const [ioView, setIoView] = useState<"network" | "disk">("network");
   const [containerSort, setContainerSort] = useState<"memory" | "cpu">("memory");
-  const [data, setData] = useState<PerformanceResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState<PerformanceResponse | null>(
+    () => (reachable ? null : (lastLoads.get(server.id)?.data ?? null)),
+  );
+  const [loading, setLoading] = useState(reachable);
   const [error, setError] = useState<string | null>(null);
   const requestSeqRef = useRef(0);
 
@@ -256,31 +252,24 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
       try {
         const res = await api.getPerformance(selectedRange);
         if (requestId !== requestSeqRef.current) return;
-        lastPerformanceLoad = {
-          range: selectedRange,
-          at: Date.now(),
-          data: res,
-        };
+        lastLoads.set(server.id, { range: selectedRange, at: Date.now(), data: res });
         setData(res);
         setError(null);
       } catch (err) {
         if (requestId !== requestSeqRef.current) return;
-        setError(
-          err instanceof Error
-            ? err.message
-            : "Could not load performance telemetry.",
-        );
+        setError(errorMessage(err, "Could not load the usage."));
       } finally {
         if (requestId === requestSeqRef.current) {
           setLoading(false);
         }
       }
     },
-    [],
+    [api, server.id],
   );
 
   useEffect(() => {
-    const cached = lastPerformanceLoad;
+    if (!reachable) return;
+    const cached = lastLoads.get(server.id);
     if (
       cached &&
       cached.range === range &&
@@ -298,10 +287,10 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
     return () => {
       requestSeqRef.current += 1;
     };
-  }, [range, loadPerformance]);
+  }, [range, loadPerformance, reachable, server.id]);
 
   useEffect(() => {
-    if (!live) return;
+    if (!live || !reachable) return;
     let timer: number | null = null;
     const start = () => {
       if (timer !== null || document.hidden) return;
@@ -329,7 +318,7 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
       stop();
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [live, range, loadPerformance]);
+  }, [live, range, loadPerformance, reachable]);
 
   const sortedContainers = useMemo(() => {
     if (!data) return [];
@@ -395,12 +384,13 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
 
   if (!data) {
     if (loading) return <MonitorSkeleton />;
+    if (!reachable) return null;
     return (
       <div className="surface-panel p-8 text-center space-y-3">
         <p className="text-sm font-medium text-fg">
-          Couldn’t load performance data.
+          Could not load the usage.
         </p>
-        <p className="text-xs text-muted">
+        <p className="text-[13px] text-muted">
           {error ?? "Check that VPSAgent is running, then try again."}
         </p>
         <button
@@ -429,16 +419,16 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
       {error && (
         <div
           role="alert"
-          className="rounded-[10px] border border-warn-line bg-warn-soft px-4 py-3 text-xs text-warn"
+          className="rounded-[10px] border border-warn-line bg-warn-soft px-4 py-3 text-[13px] text-warn"
         >
-          Couldn’t refresh live metrics: {error}
+          Could not refresh: {error}
         </div>
       )}
 
       {/* Unified Server Resources Chart */}
       <ResourceChartPanel
         cpuPercent={cpuPct}
-        cpuDetail={`${metrics.cpuCount} vCPU${metrics.cpuCount === 1 ? "" : "s"}`}
+        cpuDetail={`${metrics.cpuCount} ${metrics.cpuCount === 1 ? "core" : "cores"}`}
         memoryPercent={metrics.memoryUsagePercent}
         memoryDetail={`${formatMb(metrics.memoryUsedMb)} / ${formatMb(metrics.memoryTotalMb)}`}
         diskPercent={disk.usedPercent}
@@ -447,7 +437,7 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
         displayMode="chart"
         range={range}
         onRangeChange={(next) => {
-          lastPerformanceLoad = null;
+          lastLoads.delete(server.id);
           setRange(next);
         }}
         rangeLoading={loading}
@@ -468,15 +458,15 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
                   live ? "bg-cpu" : "bg-faint"
                 }`}
               />
-              {live ? "Live · 10s" : "Paused"}
+              {live ? "Live" : "Paused"}
             </button>
             <button
               type="button"
               onClick={() => {
-                lastPerformanceLoad = null;
+                lastLoads.delete(server.id);
                 void loadPerformance(range, false);
               }}
-              disabled={loading}
+              disabled={loading || !reachable}
               aria-label="Refresh performance data"
               className="btn-press inline-flex h-[34px] w-[34px] items-center justify-center rounded-[7px] border border-line bg-well text-muted hover:bg-surface-2 hover:text-fg disabled:opacity-50 cursor-pointer"
             >
@@ -489,14 +479,14 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
       />
 
       {/* Health Diagnosis */}
-      <InsightBanner insights={insights} onOpenApp={onOpenApp} />
+      <InsightBanner insights={insights} onOpenApp={nav.openApp} />
 
-      {/* Split Grid: App Usage + (Network/Disk I/O & Server Health) */}
-      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.3fr)_minmax(290px,1fr)] gap-5 items-start">
+      {/* Split Grid: App Usage + (Network/Disk & Server Health) */}
+      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.3fr)_minmax(290px,1fr)] gap-5">
         {/* App & Container Usage */}
-        <section className="surface-panel overflow-hidden">
+        <section className="surface-panel flex flex-col overflow-hidden">
           <div className="flex items-center justify-between gap-3 px-4 sm:px-6 min-h-[64px]">
-            <h2 className="text-[17px] font-semibold tracking-[-0.025em] text-fg">
+            <h2 className="section-title">
               App usage
             </h2>
             <select
@@ -514,15 +504,15 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
 
           {!data.dockerStatsAvailable ? (
             <div className="border-t border-rule px-6 py-10 text-center text-[13px] text-muted">
-              Per-container resource metrics are unavailable right now.
+              Usage per app is not available right now.
             </div>
           ) : sortedContainers.length === 0 ? (
             <div className="border-t border-rule px-6 py-10 text-center">
               <h3 className="text-[15px] font-semibold text-fg">
-                No running containers
+                No app is running
               </h3>
               <p className="mt-1 text-[13px] text-muted">
-                Start an app to see live CPU and memory usage here.
+                Start an app to see what it uses.
               </p>
             </div>
           ) : (
@@ -548,7 +538,7 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
                         <span className="truncate text-[14px] font-medium text-fg">
                           {c.appSlug ?? c.name}
                         </span>
-                        <span className="shrink-0 rounded-[4px] bg-surface-2 px-1.5 py-0.5 text-[11px] text-muted">
+                        <span className="shrink-0 rounded-[4px] bg-surface-2 px-1.5 py-0.5 text-[12px] text-muted">
                           {ROLE_LABELS[c.role]}
                         </span>
                       </span>
@@ -571,12 +561,12 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
                   </>
                 );
 
-                if (c.appSlug && onOpenApp) {
+                if (c.appSlug) {
                   return (
                     <button
                       key={c.id}
                       type="button"
-                      onClick={() => onOpenApp(c.appSlug!)}
+                      onClick={() => nav.openApp(c.appSlug!)}
                       className="btn-press grid gap-2 text-left rounded-[8px] -mx-2 px-2 py-1.5 hover:bg-surface-2/60 cursor-pointer"
                     >
                       {inner}
@@ -593,23 +583,24 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
             </div>
           )}
 
-          <p className="px-4 sm:px-6 py-4 text-[13px] text-muted">
+          <p className="mt-auto px-4 sm:px-6 py-4 text-[13px] text-muted">
             {containerSort === "memory"
-              ? "Memory used per container, relative to its limit."
-              : "Share of host CPU used per container."}
+              ? "Memory each part uses, compared to its limit."
+              : "How much of the processor each part uses."}
           </p>
         </section>
 
         {/* Right Stack: Network/Disk Throughput + Server Health */}
-        <div className="grid gap-5 min-w-0">
+        <div className="grid content-start gap-5 min-w-0">
           <section className="surface-panel p-5 sm:p-6">
             <div className="flex items-center justify-between gap-2">
-              <h2 className="text-[17px] font-semibold tracking-[-0.025em] text-fg">
+              <h2 className="section-title">
                 {ioView === "network" ? "Network traffic" : "Disk activity"}
               </h2>
               <div className="inline-flex rounded-[7px] border border-line bg-well p-0.5">
                 <button
                   type="button"
+                  aria-pressed={ioView === "network"}
                   onClick={() => setIoView("network")}
                   className={`btn-press rounded-[5px] px-2.5 py-1 text-[12px] font-medium cursor-pointer ${
                     ioView === "network"
@@ -621,6 +612,7 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
                 </button>
                 <button
                   type="button"
+                  aria-pressed={ioView === "disk"}
                   onClick={() => setIoView("disk")}
                   className={`btn-press rounded-[5px] px-2.5 py-1 text-[12px] font-medium cursor-pointer ${
                     ioView === "disk"
@@ -628,7 +620,7 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
                       : "text-muted hover:text-fg"
                   }`}
                 >
-                  Disk I/O
+                  Disk
                 </button>
               </div>
             </div>
@@ -671,12 +663,12 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
           </section>
 
           <section className="surface-panel p-5 sm:p-6">
-            <h2 className="text-[17px] font-semibold tracking-[-0.025em] text-fg mb-2">
+            <h2 className="section-title mb-2">
               Server health
             </h2>
             <div className="divide-y divide-line text-[14px]">
               <div className="flex items-center justify-between gap-3 py-3">
-                <span className="text-muted">Load average (1m)</span>
+                <span className="text-muted">Work in line (load, 1 and 5 min)</span>
                 <b className="font-medium text-fg tabular-nums">
                   {metrics.loadAverage1m.toFixed(2)}
                   {metrics.loadAverage5m !== undefined
@@ -699,7 +691,7 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
               {breakdown && (
                 <>
                   <div className="flex items-center justify-between gap-3 py-3">
-                    <span className="text-muted">Disk wait</span>
+                    <span className="text-muted">Time spent waiting for the disk</span>
                     <b
                       className={`font-medium tabular-nums ${
                         breakdown.iowaitPercent >= 15
@@ -712,7 +704,7 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
                   </div>
                   {breakdown.stealPercent >= 0.5 && (
                     <div className="flex items-center justify-between gap-3 py-3">
-                      <span className="text-muted">Host CPU steal</span>
+                      <span className="text-muted">Processor time taken by other customers</span>
                       <b
                         className={`font-medium tabular-nums ${
                           breakdown.stealPercent >= 10
@@ -728,7 +720,7 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
               )}
               {swapTotal > 0 && (
                 <div className="flex items-center justify-between gap-3 py-3">
-                  <span className="text-muted">Swap</span>
+                  <span className="text-muted">Memory moved to disk (swap)</span>
                   <b className="font-medium text-fg tabular-nums">
                     {formatMb(swapUsed)} / {formatMb(swapTotal)}
                   </b>
@@ -736,7 +728,7 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
               )}
               {metrics.pressure?.cpu && (
                 <div className="flex items-center justify-between gap-3 py-3">
-                  <span className="text-muted">CPU wait pressure (PSI)</span>
+                  <span className="text-muted">Time spent waiting for the processor</span>
                   <b className="font-medium text-fg tabular-nums">
                     {metrics.pressure.cpu.someAvg10.toFixed(1)}%
                   </b>
@@ -750,8 +742,8 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
       {/* Busiest System Processes */}
       <section className="surface-panel overflow-hidden">
         <div className="flex items-center justify-between gap-3 px-4 sm:px-6 min-h-[64px]">
-          <h2 className="text-[17px] font-semibold tracking-[-0.025em] text-fg">
-            Busiest system processes
+          <h2 className="section-title">
+            Busiest programs on the server
           </h2>
           <span className="text-[12px] text-muted tabular-nums">
             Updated {formatTimeShort(data.collectedAt)}
@@ -760,7 +752,7 @@ export function MonitorTab({ onOpenApp }: MonitorTabProps) {
 
         {topProcesses.length === 0 ? (
           <div className="border-t border-rule px-6 py-8 text-center text-[13px] text-muted">
-            Process list unavailable.
+            The list is not available.
           </div>
         ) : (
           <div className="divide-y divide-rule border-t border-rule">

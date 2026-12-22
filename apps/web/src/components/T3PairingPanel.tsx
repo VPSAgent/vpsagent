@@ -1,6 +1,10 @@
 import { useState } from "react";
 import { Loader2 } from "./Icons";
-import { api, type AppRecord } from "../api";
+import type { AppRecord } from "../api";
+import { errorMessage } from "../errors";
+import { formatFullTime } from "../format";
+import { useApi } from "../server/ServerScope";
+import { useCopy } from "./useCopy";
 import { buttonPrimary, buttonSecondary } from "./PageHeader";
 
 interface T3PairingPanelProps {
@@ -16,6 +20,7 @@ interface T3PairingPanelProps {
  * it is never saved, logged, or sent to AI agents.
  */
 export function T3PairingPanel({ app, onError, onClearError }: T3PairingPanelProps) {
+  const api = useApi();
   const [ttlMinutes, setTtlMinutes] = useState(15);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{
@@ -24,38 +29,28 @@ export function T3PairingPanel({ app, onError, onClearError }: T3PairingPanelPro
     expiresAt: string;
     expiresInMinutes: number;
   } | null>(null);
-  const [copied, setCopied] = useState<"url" | "token" | null>(null);
+  const { copiedId, copy } = useCopy();
 
   const handleCreate = async () => {
     setBusy(true);
-    setCopied(null);
     onClearError?.();
     try {
       setResult(await api.createT3PairingLink(app.slug, ttlMinutes));
       onClearError?.();
     } catch (err) {
       setResult(null);
-      onError?.(err instanceof Error ? err.message : "Could not create a pairing link.");
+      onError?.(errorMessage(err, "Could not create a pairing link."));
     } finally {
       setBusy(false);
     }
   };
 
-  const copy = async (value: string, which: "url" | "token") => {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopied(which);
-    } catch {
-      setCopied(null);
-    }
-  };
-
   return (
     <div className="space-y-6">
-      <section className="surface-panel rounded-xl p-5 space-y-4">
+      <section className="surface-panel p-5 sm:p-6 space-y-4">
         <div>
-          <h3 className="text-sm font-medium text-fg">Connect your T3 Code app</h3>
-          <p className="text-xs text-muted mt-1">
+          <h3 className="section-title">Connect your T3 Code app</h3>
+          <p className="text-[13px] text-muted mt-1">
             Devices signed in to your T3 account reach this server through T3 Connect (your AI
             agent sets that up). For any other device, create a one-time pairing link here. Only
             you see it: it is never saved or shared with AI agents, and it stops working after the
@@ -65,7 +60,7 @@ export function T3PairingPanel({ app, onError, onClearError }: T3PairingPanelPro
 
         <div className="flex flex-wrap items-end gap-3">
           <div>
-            <label className="block text-xs font-medium text-muted mb-1" htmlFor="t3-pair-ttl">
+            <label className="block text-[13px] font-medium text-muted mb-1" htmlFor="t3-pair-ttl">
               Link works for
             </label>
             <select
@@ -94,41 +89,40 @@ export function T3PairingPanel({ app, onError, onClearError }: T3PairingPanelPro
           </button>
         </div>
         {app.status !== "running" && (
-          <p className="text-xs text-muted">Start the app first to create a pairing link.</p>
+          <p className="text-[13px] text-muted">Start the app first to create a pairing link.</p>
         )}
 
         {result && (
           <div className="rounded-lg border border-line-strong bg-surface-2 p-4 space-y-3">
-            <p className="text-xs text-muted">
+            <p className="text-[13px] text-muted">
               Open this link on the device you want to connect, or paste the code into T3 Code.
-              It expires in {result.expiresInMinutes} minutes (at{" "}
-              {new Date(result.expiresAt).toLocaleTimeString()}).
+              It expires in {result.expiresInMinutes} minutes ({formatFullTime(result.expiresAt)}).
             </p>
             {result.pairingUrl && (
               <div className="flex flex-wrap items-center gap-2">
-                <code className="min-w-0 flex-1 break-all rounded bg-surface px-2 py-1.5 text-xs font-mono">
+                <code className="min-w-0 flex-1 break-all rounded bg-surface px-2 py-1.5 text-[13px] font-mono">
                   {result.pairingUrl}
                 </code>
                 <button
                   type="button"
-                  onClick={() => void copy(result.pairingUrl!, "url")}
+                  onClick={() => void copy("url", result.pairingUrl)}
                   className={buttonSecondary}
                 >
-                  {copied === "url" ? "Copied" : "Copy link"}
+                  {copiedId === "url" ? "Copied" : "Copy link"}
                 </button>
               </div>
             )}
             {result.token && (
               <div className="flex flex-wrap items-center gap-2">
-                <code className="min-w-0 flex-1 break-all rounded bg-surface px-2 py-1.5 text-xs font-mono">
+                <code className="min-w-0 flex-1 break-all rounded bg-surface px-2 py-1.5 text-[13px] font-mono">
                   {result.token}
                 </code>
                 <button
                   type="button"
-                  onClick={() => void copy(result.token!, "token")}
+                  onClick={() => void copy("token", result.token)}
                   className={buttonSecondary}
                 >
-                  {copied === "token" ? "Copied" : "Copy code"}
+                  {copiedId === "token" ? "Copied" : "Copy code"}
                 </button>
               </div>
             )}

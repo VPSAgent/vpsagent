@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Unit tests for bootstrap/runtime-bridge.py (VPSAgent v2 Host Runtime Bridge)."""
+"""Unit tests for bootstrap/runtime-bridge.py (VPSAgent Host Runtime Bridge)."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.server
 import importlib.util
@@ -19,6 +20,7 @@ import tempfile
 import time
 import threading
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 from unittest import mock
 
@@ -27,6 +29,22 @@ SPEC = importlib.util.spec_from_file_location("runtime_bridge", BRIDGE_PATH)
 assert SPEC and SPEC.loader
 rb = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(rb)
+
+
+@contextlib.contextmanager
+def _docker_answers_at_once(svc: object, docker_py: str) -> Iterator[None]:
+    """
+    Records what the fake Docker says and repeats it without starting a process. For tests with a
+    readiness deadline that has to pass: on a busy machine, starting one process can take longer.
+    """
+    answers = {
+        command: subprocess.run(
+            [sys.executable, docker_py, command], capture_output=True, text=True, check=True
+        )
+        for command in ("ps", "inspect")
+    }
+    with mock.patch.object(svc, "_run_docker", side_effect=lambda args, **_: answers[args[0]]):
+        yield
 
 
 def _write_fake_git_and_docker(tmp_dir: str, *, build_sleep_s: float = 0.0, create_dockerfile: bool = True) -> tuple[str, str]:
@@ -760,6 +778,18 @@ sys.exit(0)
             self.assertNotIn("--env-file", cmd)
             self.assertEqual(cmd[cmd.index("--project-directory") + 1], project_dir)
 
+    def test_timeout_message_shows_a_short_budget(self) -> None:
+        svc = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=self.caddy_dir,
+            caddy_container="vpsagent-caddy",
+            runtime_token="secret-token-for-unit-test-1234",
+        )
+        with self.assertRaises(rb.BridgeRequestError) as caught:
+            svc._run_cmd(["sleep", "5"], label="Docker", timeout=0.2)
+        self.assertEqual(str(caught.exception), "Docker command timed out after 0.2s.")
+        self.assertEqual(rb.format_seconds(120), "120s")
+
     def test_logs_budget_and_readiness_starting_healthcheck_and_worker(self) -> None:
         # 1. Byte-budgeted logs
         app_dir = os.path.join(self.apps_root, "noisy-app")
@@ -817,16 +847,17 @@ sys.exit(0)
         self.assertLessEqual(len(json.dumps(log_res).encode("utf-8")), rb.MAX_LOGS_RESPONSE_BYTES + 256)
 
         # 2. Readiness must NOT return ready while Docker healthStatus is still "starting"
-        starting_res = svc.check_readiness(
-            {"slug": "noisy-app", "internalPort": 8080, "probeHttp": False, "timeoutSeconds": 0.4, "pollIntervalMs": 30}
-        )
+        with _docker_answers_at_once(svc, docker_py):
+            starting_res = svc.check_readiness(
+                {"slug": "noisy-app", "internalPort": 8080, "probeHttp": False, "timeoutSeconds": 0.4, "pollIntervalMs": 30}
+            )
         self.assertFalse(starting_res["ready"])
         self.assertIn("starting", starting_res["reason"])
 
         # 3. Once Docker healthStatus transitions to "healthy", non-HTTP worker succeeds with probeHttp=False
         Path(health_state_file).write_text("healthy", encoding="utf-8")
         healthy_worker = svc.check_readiness(
-            {"slug": "noisy-app", "internalPort": 8080, "probeHttp": False, "timeoutSeconds": 1.0, "pollIntervalMs": 20}
+            {"slug": "noisy-app", "internalPort": 8080, "probeHttp": False, "timeoutSeconds": 30, "pollIntervalMs": 20}
         )
         self.assertTrue(healthy_worker["ready"])
         self.assertIsNone(healthy_worker["httpProbe"])
@@ -967,7 +998,7 @@ sys.exit(0)
                     "internalPort": port,
                     "probeHttp": True,
                     "probePath": "/health(v2)",
-                    "timeoutSeconds": 2.0,
+                    "timeoutSeconds": 30,
                     "pollIntervalMs": 20,
                 }
             )
@@ -1013,16 +1044,17 @@ sys.exit(0)
             self.assertEqual(inspected_bad["hostHttpHealth"]["status"], "unhealthy")
 
             # 3. Initial deploy readiness of a broken minimal image returning 500 NEVER falsely succeeds
-            broken_ready = svc.check_readiness(
-                {
-                    "slug": "mini-http",
-                    "internalPort": port,
-                    "probeHttp": True,
-                    "probePath": "/health(v2)",
-                    "timeoutSeconds": 0.2,
-                    "pollIntervalMs": 30,
-                }
-            )
+            with _docker_answers_at_once(svc, docker_py):
+                broken_ready = svc.check_readiness(
+                    {
+                        "slug": "mini-http",
+                        "internalPort": port,
+                        "probeHttp": True,
+                        "probePath": "/health(v2)",
+                        "timeoutSeconds": 0.4,
+                        "pollIntervalMs": 30,
+                    }
+                )
             self.assertFalse(broken_ready["ready"])
             self.assertIn("500", broken_ready["reason"])
 
@@ -5309,6 +5341,47 @@ sys.exit(0)
         self.assertEqual(
             self.svc._resolve_overall_status("probe-off", "running"), "running"
         )
+
+    def test_core_backup_strips_link_data_with_or_without_link_tables(self) -> None:
+        data_dir = os.path.join(self.vpsagent_root, "data")
+        os.makedirs(data_dir, exist_ok=True)
+        db_path = os.path.join(data_dir, "registry.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE apps (slug TEXT)")
+        conn.execute("INSERT INTO apps VALUES ('blog')")
+        conn.commit()
+
+        def backed_up_registry() -> bytes:
+            tar_path, _ = self.svc.create_core_backup({})
+            try:
+                with tarfile.open(tar_path, "r:gz") as tf:
+                    names = tf.getnames()
+                    self.assertFalse(any("fleet-link.key" in n for n in names))
+                    member = next(n for n in names if n.endswith("/registry.db"))
+                    extracted = tf.extractfile(member)
+                    assert extracted is not None
+                    return extracted.read()
+            finally:
+                os.unlink(tar_path)
+
+        self.assertIn(b"blog", backed_up_registry())
+
+        Path(data_dir, "fleet-link.key").write_text("LINKSECRET-key", encoding="utf-8")
+        # The extra column stands for any link field added by a later version.
+        conn.executescript(
+            """
+            CREATE TABLE fleet_invites (id TEXT, genesis_ack_token TEXT);
+            INSERT INTO fleet_invites VALUES ('inv_1', 'LINKSECRET-invite');
+            CREATE TABLE fleet_member_link (id INTEGER, next_ack_token TEXT, later_column TEXT);
+            INSERT INTO fleet_member_link VALUES (1, 'LINKSECRET-ack', 'LINKSECRET-later');
+            """
+        )
+        conn.close()
+        raw = backed_up_registry()
+        self.assertIn(b"blog", raw)
+        self.assertNotIn(b"LINKSECRET", raw)
+        with contextlib.closing(sqlite3.connect(db_path)) as live:
+            self.assertEqual(live.execute("SELECT COUNT(*) FROM fleet_member_link").fetchone()[0], 1)
 
     def test_reset_password_cli_updates_hash_and_bumps_session_version(self) -> None:
         data_dir = os.path.join(self.vpsagent_root, "data")

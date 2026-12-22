@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-VPSAgent v2 Host Runtime Bridge (`vpsagent-runtime`).
+VPSAgent Host Runtime Bridge (`vpsagent-runtime`).
 
 Runs on the Ubuntu host as a privileged systemd daemon listening exclusively on a
 permission-scoped Unix domain socket (/var/lib/vpsagent/run/runtime.sock) mounted into
@@ -507,6 +507,11 @@ class BridgeRequestError(Exception):
             redact_secrets(line)[:MAX_LOG_LINE_CHARS]
             for line in (build_log_tail or [])
         ][-MAX_BUILD_LOG_LINES:]
+
+
+def format_seconds(seconds: float) -> str:
+    """"120s", or "0.4s" for a short remaining budget, which must not read as "0s"."""
+    return f"{round(seconds, 2):g}s"
 
 
 def redact_secrets(text: str) -> str:
@@ -5089,7 +5094,7 @@ class RuntimeService:
             ) from exc
         except subprocess.TimeoutExpired as exc:
             raise BridgeRequestError(
-                504, f"{label} command timed out after {int(timeout)}s."
+                504, f"{label} command timed out after {format_seconds(timeout)}."
             ) from exc
 
         if check and proc.returncode != 0:
@@ -8609,7 +8614,7 @@ class RuntimeService:
             t_out.join(timeout=2)
             t_err.join(timeout=2)
             raise BridgeRequestError(
-                504, f"{label} command timed out after {int(timeout)}s."
+                504, f"{label} command timed out after {format_seconds(timeout)}."
             ) from exc
 
         t_out.join(timeout=2)
@@ -10241,7 +10246,7 @@ class RuntimeService:
             ) from exc
         except subprocess.TimeoutExpired as exc:
             raise BridgeRequestError(
-                504, f"git command timed out after {int(timeout)}s."
+                504, f"git command timed out after {format_seconds(timeout)}."
             ) from exc
 
     def _resolve_release_repo(self, repo_info: dict[str, Any]) -> str | None:
@@ -13162,7 +13167,7 @@ def set_host_admin_in_env(env_path: str, enabled: bool) -> dict[str, Any]:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="VPSAgent v2 Host Runtime Bridge")
+    parser = argparse.ArgumentParser(description="VPSAgent Host Runtime Bridge")
     parser.add_argument(
         "--socket",
         default=os.environ.get(

@@ -40,7 +40,7 @@ flowchart LR
     You["You (Browser)"] -->|HTTPS| Edge["Caddy 2 Auto-TLS<br/>or Tailscale (*.ts.net)"]
     AI["AI Agent (Claude, Cursor, Codex)"] -->|HTTPS + vpsmcp_ Pass| Edge
     Edge --> Core["vpsagent-core<br/>Dashboard + Control API + POST /mcp"]
-    Core -->|Unix Socket (No Docker Socket)| Bridge["vpsagent-runtime.service"]
+    Core -->|"Unix Socket (No Docker Socket)"| Bridge["vpsagent-runtime.service"]
     Bridge --> App1["Locked Apartment: App 1<br/>+ Optional Postgres / Redis"]
     Bridge --> App2["Locked Apartment: App 2"]
 ```
@@ -51,7 +51,8 @@ flowchart LR
 
 - **Zero Docker Socket & Host Admin Off by Default** — Core containers never mount `/var/run/docker.sock` or `/var/lib/vpsagent/.env`. Host-level admin actions (host shell commands, file writes/deletes, service changes, and Docker clean-up) are disabled inside the host Runtime Bridge by default and can only be turned on from the server itself over SSH (`--enable-host-admin`). See [Architecture & Security Model](docs/02-architecture-and-security.md) for the exact security boundaries.
 - **Scoped AI Visitor Passes** — Start with `approval-required` (every app change waits for your **Approve** click showing the exact unredacted command with SHA-256 verification; unanswered requests expire after 24 hours) or grant `safe-auto-deploy` for trusted apps, optionally locked to specific app slugs.
-- **32 MCP Tools & 3 Resources** — Native Streamable HTTP Remote MCP (`POST /mcp`) for deploying from GitHub, attaching Postgres/Redis, inspecting logs, managing domains, and rolling back releases.
+- **One Dashboard for All Your Servers** — One dashboard, one approvals list and one AI connection cover every server. [Add another server](#add-another-server) with one command.
+- **45 MCP Tools & 4 Resources** — Native Streamable HTTP Remote MCP (`POST /mcp`) for deploying from GitHub, attaching Postgres/Redis, inspecting logs, managing domains, and rolling back releases.
 - **Auto-Build & GitHub Webhooks** — Deploys public or private GitHub repos (`Dockerfile`, Next.js, Vite, Node.js, Python, Static HTML) with push-to-deploy webhooks and one-click rollback.
 - **Encrypted Secrets & Scrubbed Logs** — App environment secrets are encrypted at rest with `AES-256-GCM`, masked in the UI, and automatically redacted from logs and MCP responses.
 - **Built-in Operations** — One-click backups, instant alerts (Discord, Slack, Telegram, webhook), Tailscale private HTTPS, and one-click SHA-256 verified updates.
@@ -97,9 +98,26 @@ sudo bash "$HOME/vpsagent/bootstrap/install.sh"
 
 ---
 
+## Add Another Server
+
+Your first server is the **main server**. You manage all the others from its dashboard.
+
+1. Give the main server an `https://` address (a domain or Tailscale).
+2. In the dashboard, choose **Add server** and give it a name.
+3. Run the command you get on the new Ubuntu server.
+4. Compare the short code on both sides and click **Codes match**.
+
+The new server needs no login or domain of its own, and opens no port for management.
+
+> **Good to know:** whoever controls the main server controls the apps on all of them. Turn on two-step login there. See [Several Servers](docs/02-architecture-and-security.md#6-several-servers).
+
+Already have VPSAgent on the other server, or updating from 0.1.0? See [Getting Started](docs/01-getting-started.md#5-add-another-server) and the [upgrade notes](docs/06-api-and-operations.md#moving-from-version-010-with-several-servers).
+
+---
+
 ## Connect Your AI Agent
 
-After the 2-step setup in the dashboard, create a **Visitor Pass** (`vpsmcp_...`) under **Settings → AI Keys** and paste the generated config into your client:
+After the 2-step setup in the dashboard, create a **Visitor Pass** (`vpsmcp_...`) under **Access keys** and paste the generated config into your client:
 
 ```json
 {
@@ -127,12 +145,13 @@ Ask your agent to run `deploy_app({ "template": "t3-code", "slug": "t3" })`. VPS
 
 | Guide | What You'll Learn |
 | :--- | :--- |
-| **[1. Getting Started & Install](docs/01-getting-started.md)** | Prerequisites, 4 install options (Domain, SSH Tunnel, Tailscale, Public 1-liner), and 2-step first-time setup. |
-| **[2. Architecture & Security Model](docs/02-architecture-and-security.md)** | Zero-Root Safety Wall, Locked Apartment rules, 5 AI Visitor Pass scopes, AES-256-GCM secret encryption, and log redaction. |
-| **[3. Dashboard User Guide](docs/03-dashboard-guide.md)** | Walkthrough of the sidebar dashboard: Overview, Apps, Approvals, and Settings (AI access, alerts, backups, updates). |
+| **[1. Getting Started & Install](docs/01-getting-started.md)** | Prerequisites, 4 install options (Domain, SSH Tunnel, Tailscale, Public 1-liner), 2-step first-time setup, and adding more servers. |
+| **[2. Architecture & Security Model](docs/02-architecture-and-security.md)** | Zero-Root Safety Wall, Locked Apartment rules, 5 AI Visitor Pass scopes, AES-256-GCM secret encryption, log redaction, and how several servers trust each other. |
+| **[3. Dashboard User Guide](docs/03-dashboard-guide.md)** | Every page: Home, Apps, Approvals, Servers, Access keys, Activity and Settings. |
 | **[4. Connecting Your AI Agent](docs/04-connecting-ai-agents.md)** | Creating Visitor Passes, copy-paste configs for Claude Code, Cursor, and Codex, and the AI deploy workflow. |
-| **[5. MCP Tools & Resources Reference](docs/05-mcp-reference.md)** | MCP tools and **3 MCP resources** with parameters, defaults, and permission rules. |
+| **[5. MCP Tools & Resources Reference](docs/05-mcp-reference.md)** | **45 MCP tools** and **4 MCP resources** with parameters, defaults, and permission rules. |
 | **[6. Operations, Upgrades & API](docs/06-api-and-operations.md)** | One-click SHA-256 updates, backups, Tailscale troubleshooting, `.env` variables, and REST API endpoints. |
+| **[7. Several Servers: Design](docs/07-multi-vps-design.md)** | Technical details of how the main server and managed servers work together. |
 
 ---
 

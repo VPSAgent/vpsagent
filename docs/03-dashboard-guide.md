@@ -1,75 +1,198 @@
 # Dashboard User Guide
 
-VPSAgent's web dashboard is organized around a clean sidebar (`Overview`, `Apps`, `Approvals`, `Settings`) and dedicated per-app pages — built so you can check server health, deploy and adjust apps, review AI requests, get instant alerts, and take backups in seconds.
+This guide follows the pages of the dashboard. If you have one server, you see a simple menu for that server. As soon as you add a second one, the same dashboard shows all of them.
 
 ---
 
-## 1. Overview
+## 1. Finding Your Way
 
-The **Overview** page is your at-a-glance health check:
+### With one server
 
-- **Server Resources:** Live CPU cores & 1-minute load average, memory (RAM) usage, disk space, and server uptime.
-- **HTTPS & Domain Status:** Shows whether your public domain (`https://...`) or Tailscale private HTTPS (`https://*.ts.net`) is active.
-- **Quick App Summary:** Running vs. stopped apps, plus a direct jump to any waiting AI approval requests.
-
----
-
-## 2. Apps
-
-The **Apps** page lists every isolated "Locked Apartment" app on your server.
-
-### Deploying a New App
-
-Click **New app** to launch either:
-
-1. **GitHub Repository (Public or Private):**
-   - Paste any `https://github.com/...` URL or pick directly from your connected GitHub repositories.
-   - **Auto-detection:** If your repo has a `Dockerfile`, VPSAgent uses it. Otherwise, VPSAgent automatically detects **Next.js, Vite static sites, Node.js, Python (FastAPI/Uvicorn, Gunicorn, Flask), or Static HTML**, chooses the right port, and builds a non-root container image.
-   - **Auto-subdomain:** If you set a default **Apps Base Domain** (e.g. `apps.yourdomain.com`), new apps automatically get `https://<slug>.apps.yourdomain.com` unless you specify another domain or mark the app private.
-2. **Docker Image:**
-   - Enter any Docker image reference (e.g. `nginxinc/nginx-unprivileged:alpine` or `ghcr.io/your-org/app:latest`), internal port, and optional domain.
-
-### Companion Databases (Postgres & Redis)
-
-You can attach private **Postgres 16** (`postgres:16-alpine`) or **Redis 7** (`redis:7-alpine`) companions when deploying or later in the app's **Settings** tab:
-- They run on the app's private `vpsagent-<slug>_app_net` network (never exposed to the internet).
-- VPSAgent generates strong random passwords and injects `DATABASE_URL` / `REDIS_URL` into your app's encrypted `.env` file automatically.
-
-### Per-App Page
-
-Click any app card to open its full page with quick action buttons (**Start / Stop**, **Restart**, **Rebuild**, **Rollback** when a previous working version is saved, and **Delete**) plus 6 sections:
-
-| Section | What You Can Do |
+| Menu part | Pages |
 | :--- | :--- |
-| **Deploys** | Watch live build phases (`queued` → `cloning` → `building` → `starting` → `verifying` → `succeeded`), view commit SHA, detected runtime, and redacted build logs. |
-| **Logs** | Read recent container logs (passwords and tokens are automatically scrubbed). |
-| **Address** | Connect a custom `https://` domain (Caddy provisions the TLS certificate automatically) or disconnect it to keep the app private. |
-| **Variables** | Add, update, or remove environment variables. Values marked as secrets are encrypted with AES-256-GCM and shown as `••••••••`. |
-| **Health** | Inspect live container health, Docker liveness vs. host HTTP probe results, and verify **Locked Apartment** isolation (`cap_drop: ALL`, `no-new-privileges`, CPU/RAM limits, no Docker socket). |
-| **Settings** | Edit display name, CPU/RAM caps, internal port, HTTP health check path, Git branch/Dockerfile/image, or attach/detach Postgres & Redis; turn on **GitHub push auto-deploy**; or **Download app backup (`.tar.gz`)**. |
+| **Server** | Overview, Monitor, Apps |
+| **AI agents** | Approvals, Access keys, Activity |
+| **At the bottom** | Add server, Settings |
+
+Server names and server choices stay hidden, because there is nothing to choose.
+
+### With several servers
+
+At the top of the menu is the **server switcher**. It decides what the menu below it shows:
+
+- **All servers:** Home, Apps, Approvals, Servers, Access keys, Activity and Settings. These pages cover everything at once.
+- **One server:** Overview, Monitor, Apps, Activity and Settings of that server. Its name is shown on the page, so you always know where you are.
+
+The first server, where you sign in, is called **Main server**. The others are managed from it.
+
+If a server cannot be reached, it stays in the list. You see its last known data, when it was last in contact, and changes are switched off until it is back. Its apps may still be running.
 
 ---
 
-## 3. Approvals
+## 2. Home and Overview
 
-Whenever an AI agent with an `approval-required` pass (or a `safe-auto-deploy` pass requesting `delete_app`, or a non-`host-admin` pass requesting a host action when host administration is enabled) requests a change, it appears in **Approvals**:
+**Home** (several servers) starts with what needs your attention:
 
-- **One-Click Decision:** Review the plain-English summary, the exact command or file content that will run (with a SHA-256 fingerprint verified when you click Approve), risk level (`low`, `medium`, `high`), and target app, then click **Approve** or **Reject** (with an optional note).
-- **Searchable Activity History:** Browse or search the full audit log of every action taken by you, your AI agents, or the system.
+- requests waiting for your approval
+- a server that cannot be reached, or is **blocked for safety** because two servers used the same identity
+- apps with a problem
+- a server that is running low on memory, disk or processor time
+- alerts that are not set up or do not arrive
+- a server with an older version of VPSAgent
+
+Below that you see every server and your apps.
+
+**Overview** (one server) shows its live processor, memory and disk use, its apps, waiting requests and recent activity.
+
+**Monitor** shows up to 24 hours of history for one server, what each app uses, and what is slowing the server down.
 
 ---
 
-## 4. Settings
+## 3. Apps
 
-The **Settings** area has 7 sections along the top bar:
+With several servers, the **Apps** page lists all apps together, each with the name of its server. You can search, and filter by server or state. Apps on a watch-only server are not listed.
 
-1. **AI access:** Create or revoke `vpsmcp_...` Visitor Passes (`read-only`, `approval-required`, `safe-auto-deploy`, `auto-approve`, plus `host-admin` when host administration is enabled over SSH), lock a pass to specific apps, copy ready-to-paste configs for **Claude Code**, **Cursor**, **Codex**, or **T3 Code / Antigravity**, and run **Test Connection**.
-2. **Domains & network:** Update your dashboard domain, re-check TLS certificate status, set a default `appsBaseDomain`, or connect **Tailscale Private HTTPS**.
-3. **GitHub:** Save encrypted GitHub Personal Access Tokens so both you and your AI can browse and deploy private repos without pasting tokens into chat.
-4. **Alerts:** Connect **Discord**, **Slack**, **Telegram**, or a **Custom HTTPS Webhook** (all secrets encrypted at rest) to get instant alerts for pending AI approvals, offline/recovered apps, or failed builds/rollbacks.
-5. **Backups:** Download a full server backup (`.tar.gz`) containing your SQLite registry snapshot, Caddy routes, app blueprints, and optionally app data + live Postgres dumps (`.env` secrets are excluded for safety).
-6. **Account:** Change your login password (automatically signs out older sessions), click **Sign out all devices**, or copy the one-line server CLI recovery command if you ever get locked out.
-7. **Updates:** Check GitHub Releases (with SHA-256 checksum verification) or your repository branch, and click **Update** for a one-click zero-data-loss upgrade.
+### Launching a New App
+
+Click **New app**. With several servers you first choose where it should run. VPSAgent suggests the server with the most room and tells you why another one may not fit. You can still choose yourself. An app cannot be moved to another server with one click later.
+
+Then choose what to launch:
+
+1. **A GitHub project (public or private).** Paste a link or pick one of your connected projects.
+   - If the project has a `Dockerfile` (a build recipe), VPSAgent uses it. Otherwise it recognizes **Next.js, Vite, Node.js, Python or plain web pages** and builds a safe image itself.
+   - If you set a base domain for apps (for example `apps.yourdomain.com`), a new app gets `https://<name>.apps.yourdomain.com` unless you choose another address or none. Each server has its own base domain.
+   - Private projects need GitHub access on the server that builds them. If only the main server has it, the form offers to copy it.
+2. **A Docker image** (a ready-made app), for example `ghcr.io/your-org/app:latest`.
+
+You can add a private **Postgres** database or **Redis** storage. Neither is reachable from the internet, and VPSAgent creates the passwords.
+
+### The Page of an App
+
+At the top: **Start / Stop**, **Restart**, **Rebuild**, **Go back a version** (when an earlier working version is saved) and **Delete**.
+
+| Section | What you can do |
+| :--- | :--- |
+| **Versions** | Follow a build step by step and read earlier build logs. |
+| **Previews** | Try out a branch of a GitHub app at a temporary address. It deletes itself after the time you choose. |
+| **Pairing** | Only for T3 Code apps: create a one-time link to connect a device. |
+| **Logs** | Read recent messages from the app. Passwords and tokens are removed. |
+| **Address** | Connect your own domain with automatic `https://`, or remove it to keep the app private. |
+| **Variables** | Add or change settings and secrets of the app. Secrets are stored encrypted. |
+| **Health** | See whether the app answers and is safely separated from others. Turn **Restart automatically** on or off. |
+| **Settings** | Change limits, port, branch or image, add a database, turn on updates after every GitHub push, and save, check or restore **recovery points**. |
+
+An app's download backup is only available on the main server for now. On other servers, use recovery points (see [Backups](06-api-and-operations.md#2-backups-restore--password-recovery)).
+
+---
+
+## 4. Approvals
+
+When your AI wants to do something that needs your say, it waits here. There is **one list for all servers**. Each request shows:
+
+- which server and app it is for, and which access key asked
+- how risky it is
+- the exact command or file content that will run
+
+Click **Approve** or **Reject**. The name of the server is on the Approve button. Requests you do not answer expire after 24 hours.
+
+**Long requests must be opened first.** The list shows only the beginning of a long request. **Approve** stays off until you click **Read the full request**. VPSAgent then checks that what you read is what will run. You can always reject without opening it.
+
+**If a server is not reachable**, you cannot decide its requests. Nothing is saved up to run later.
+
+**If the connection is lost while you approve**, the page says the change may or may not have finished. Click **Check what happened** before you try anything again. VPSAgent never repeats a change by itself.
+
+---
+
+## 5. Servers
+
+Each card shows a server's state, use, apps and version. From here you can:
+
+- **Open** the server.
+- **Rename** it. Only the name in this dashboard changes.
+- **Pause new apps**, so it is not suggested for new ones. Running apps are not touched.
+- **Update this server**, when an older version is found.
+- **Disconnect** it. You type its name and your password. Its apps, databases, addresses and backups stay as they are.
+
+| State | Meaning |
+| :--- | :--- |
+| **Connected** | You can manage it from here. |
+| **Watch only** | You see its health, but cannot change anything. |
+| **Not reachable** | No contact right now. |
+| **Restarting**, **Starting its apps**, **Updating** | It is busy and should come back by itself. |
+| **Blocked for safety** | Two servers used the same identity, usually after copying a server. Disconnect it and add it again. |
+
+To turn a **Watch only** server into a managed one, sign in on its own dashboard, open **Main server connection** in the menu and turn on **Let the main server manage this server**. For servers from version 0.1.0, see [Upgrade notes](06-api-and-operations.md#moving-from-version-010-with-several-servers).
+
+### Add Server
+
+**Add server** leads you through four steps: give it a name, run one command, compare a code, done. If the window on the new server closes too early, run the same command there again: it shows the same code. You can confirm the code as long as it is valid. See [Add another server](01-getting-started.md#5-add-another-server).
+
+---
+
+## 6. Access Keys
+
+An access key lets your AI tool connect. These guides also call it a **Visitor Pass**. All keys are made on the main server, and your AI uses one address for all servers.
+
+For each key you choose:
+
+- **How long it works:** 1 hour, 1 day, 1 week, or until you turn it off.
+- **Which servers it can use** (only shown with several servers): **This main server only** (the default), **All servers** (also ones you add later), or **Chosen servers**.
+- **What it may do:** Read only, Ask first, Deploy freely, Trusted, or Full admin. The form starts with **Deploy freely**, the quickest way to start. **Ask first** is the safest way to start: every change waits for your approval.
+- **Only for certain apps,** if you like. This is possible when the key works on exactly one server.
+
+The key is shown once. Below it you find ready-made instructions for your AI tool and a **Check connection** button. **Turn off** stops a key on every server and cancels its waiting requests.
+
+See [Connecting Your AI Agent](04-connecting-ai-agents.md) for details.
+
+---
+
+## 7. Activity
+
+A searchable record of what you, your AI and VPSAgent did. Each server keeps its own record, so with several servers you choose one first.
+
+---
+
+## 8. Settings
+
+With one server, all settings are in one list. With several, they are split in two places:
+
+| Setting | What it is for | Where, with several servers |
+| :--- | :--- | :--- |
+| **Account** | Password, two-step login (2FA), sign out all devices | All servers |
+| **Alerts** | Messages through Discord, Slack, Telegram or a webhook | All servers |
+| **GitHub** | Access to private projects | All servers, plus a copy on each server that needs it |
+| **Access keys** | Opens the page described above | All servers |
+| **General** | Chart display, overload protection, restart the server | Each server |
+| **Network** | Address of the dashboard, Tailscale, base domain for apps | Each server. On managed servers only the base domain for apps |
+| **Backups** | Daily encrypted backups to your own storage | Each server. The download of a whole-server backup is on the main server only |
+| **Updates** | New versions of VPSAgent | Each server |
+
+**Restart server** only works when host administration is switched on for that server over SSH.
+
+### Changing the Address of the Main Server
+
+Managed servers remember the address they joined with. If you change or remove it under **Network** (your domain or the Tailscale address), they lose contact. The page tells you how many servers this affects and asks you to confirm.
+
+It is easiest to disconnect those servers first, then change the address, then add them again. If you change the address first, disconnect each one under **Servers** and add it again. A server that has its own password must also be disconnected in its own dashboard, under **Main server connection**. Their apps keep running.
+
+### Alerts
+
+You set up alerts once, on the main server. They cover all managed servers and start with the server's name. You can be told when:
+
+- your AI asks for approval
+- an app goes down or is back
+- a managed server has been out of reach for about 5 minutes, or is back
+- a new version of an app fails, or a backup fails
+
+If one server sends more than 30 alerts in 10 minutes, the rest are held back and you get one message about it. Click **Send test alert** after setting it up. Watch-only servers do not send their alerts here.
+
+---
+
+## 9. Opening a Managed Server Directly
+
+You normally never need this. It is for when the main server is broken, or when you want to change the connection itself. Through an SSH tunnel you first see a link to your main dashboard, with **Emergency access** below it. If the server has its own web address, you can also sign in there as before. A bar at the top reminds you that you are signed in directly on a managed server. See [Emergency access](01-getting-started.md#emergency-access).
+
+**Main server connection** in the menu shows the connection and its state: **Managed**, **Watch only**, **Not finished yet** or **Blocked**. There you can turn management on or off, or disconnect. If the connection is blocked, the page lists the steps to connect again.
 
 ---
 

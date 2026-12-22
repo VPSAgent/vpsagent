@@ -10,7 +10,7 @@ import {
   validateT3PairingLink,
 } from "@vpsagent/shared";
 import { AppExecutor, DeployAppInputSchema } from "./executor.js";
-import { MCP_SERVER_INSTRUCTIONS } from "./mcp-gateway.js";
+import { MCP_SERVER_INSTRUCTIONS } from "./mcp-clients.js";
 
 function createFakeBridge(options?: {
   version?: string;
