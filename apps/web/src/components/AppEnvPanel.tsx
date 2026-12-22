@@ -480,7 +480,7 @@ export function AppEnvPanel({
 
       <div className="rounded-xl border border-line bg-canvas p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="inline-flex rounded-lg border border-line bg-surface-1 p-0.5 text-xs">
+          <div className="inline-flex rounded-lg border border-line bg-surface p-0.5 text-xs">
             <button
               type="button"
               onClick={() => setEntryMode("bulk")}
@@ -519,7 +519,7 @@ export function AppEnvPanel({
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="btn-press inline-flex items-center gap-1.5 rounded-md border border-line bg-surface-1 px-2.5 py-1 text-xs text-muted hover:text-fg cursor-pointer"
+                className="btn-press inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 py-1 text-xs text-muted hover:text-fg cursor-pointer"
               >
                 <FileUp className="h-3.5 w-3.5" />
                 Import .env file
@@ -576,7 +576,7 @@ export function AppEnvPanel({
                   {bulkParsed.vars.slice(0, 12).map((entry) => (
                     <span
                       key={entry.key}
-                      className="inline-flex items-center gap-1 rounded border border-line bg-surface-1 px-2 py-0.5 text-[11px] font-mono text-fg"
+                      className="inline-flex items-center gap-1 rounded border border-line bg-surface px-2 py-0.5 text-[11px] font-mono text-fg"
                     >
                       {entry.key}
                       {entry.isBuildTime && (
@@ -698,7 +698,7 @@ export function AppEnvPanel({
                 type="button"
                 disabled={busy || !singleKey.trim() || !singleVal}
                 onClick={(e) => void handleSingleSave(e, true)}
-                className="btn-press rounded-lg border border-line bg-surface-1 px-3 py-2 text-xs font-medium text-fg hover:bg-surface-2 cursor-pointer disabled:opacity-50"
+                className="btn-press rounded-lg border border-line bg-surface px-3 py-2 text-xs font-medium text-fg hover:bg-surface-2 cursor-pointer disabled:opacity-50"
               >
                 Save &amp; Rebuild
               </button>

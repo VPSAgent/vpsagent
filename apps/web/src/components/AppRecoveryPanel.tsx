@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { Loader2, RotateCcw } from "./Icons";
-import { api, type RecoveryPointRecord } from "../api";
+import type { RecoveryPointRecord } from "../api";
+import { errorMessage } from "../errors";
+import { useApi } from "../server/ServerScope";
+import { useConfirm } from "./ConfirmDialog";
 import { buttonPrimary, buttonSecondary } from "./PageHeader";
 
 const backupTime = new Intl.DateTimeFormat(undefined, {
@@ -27,6 +30,8 @@ export function AppRecoveryPanel({
   onNotice,
   onRestored,
 }: AppRecoveryPanelProps) {
+  const api = useApi();
+  const confirm = useConfirm();
   const [points, setPoints] = useState<RecoveryPointRecord[]>([]);
   const [configured, setConfigured] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -58,7 +63,7 @@ export function AppRecoveryPanel({
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [slug, retry]);
+  }, [api, slug, retry]);
 
   const handleCreate = async () => {
     setCreating(true);
@@ -71,9 +76,7 @@ export function AppRecoveryPanel({
         `Saved and verified an encrypted recovery point for "${slug}" (${Math.max(1, Math.round(res.recoveryPoint.sizeBytes / 1024))} KB).`,
       );
     } catch (err) {
-      onError(
-        err instanceof Error ? err.message : "Could not create recovery point.",
-      );
+      onError(errorMessage(err, "Could not create recovery point."));
     } finally {
       setCreating(false);
     }
@@ -95,20 +98,20 @@ export function AppRecoveryPanel({
       }
     } catch (err) {
       if (signal?.aborted) return;
-      onError(err instanceof Error ? err.message : "Could not check recovery point.");
+      onError(errorMessage(err, "Could not check recovery point."));
     } finally {
       setCheckingId(null);
     }
   };
 
   const handleRestore = async (rp: RecoveryPointRecord) => {
-    if (
-      !window.confirm(
-        `Restore "${slug}" to the backup from ${formatBackupTime(rp.createdAt)}?\n\nThe app will pause briefly while its files${rp.includesPostgres ? " and Postgres database" : ""} are restored. If anything fails, VPSAgent automatically puts the current version back.`,
-      )
-    ) {
-      return;
-    }
+    const ok = await confirm({
+      title: `Restore "${slug}" to the backup from ${formatBackupTime(rp.createdAt)}?`,
+      message: `The app will pause briefly while its files${rp.includesPostgres ? " and Postgres database" : ""} are restored. If anything fails, VPSAgent automatically puts the current version back.`,
+      confirmLabel: "Restore",
+      danger: true,
+    });
+    if (!ok) return;
     const signal = panelSignal.current;
     setRestoringId(rp.id);
     onError(null);
@@ -125,22 +128,20 @@ export function AppRecoveryPanel({
       if (signal?.aborted) return;
       // A rejected restore may have updated the stored integrity check.
       setRetry((n) => n + 1);
-      onError(
-        err instanceof Error ? err.message : "Could not restore recovery point.",
-      );
+      onError(errorMessage(err, "Could not restore recovery point."));
     } finally {
       setRestoringId(null);
     }
   };
 
   const handleDelete = async (rp: RecoveryPointRecord) => {
-    if (
-      !window.confirm(
-        `Delete the recovery point from ${formatBackupTime(rp.createdAt)}? This removes the encrypted backup from external storage.`,
-      )
-    ) {
-      return;
-    }
+    const ok = await confirm({
+      title: `Delete the recovery point from ${formatBackupTime(rp.createdAt)}?`,
+      message: "This removes the encrypted backup from external storage.",
+      confirmLabel: "Delete recovery point",
+      danger: true,
+    });
+    if (!ok) return;
     setDeletingId(rp.id);
     onError(null);
     try {
@@ -148,9 +149,7 @@ export function AppRecoveryPanel({
       setPoints(res.recoveryPoints);
       onNotice("Recovery point deleted.");
     } catch (err) {
-      onError(
-        err instanceof Error ? err.message : "Could not delete recovery point.",
-      );
+      onError(errorMessage(err, "Could not delete recovery point."));
     } finally {
       setDeletingId(null);
     }

@@ -1,6 +1,9 @@
 import { useState } from "react";
 import { Loader2 } from "./Icons";
-import { api, type AppRecord } from "../api";
+import type { AppRecord } from "../api";
+import { errorMessage } from "../errors";
+import { useApi } from "../server/ServerScope";
+import { useCopy } from "./useCopy";
 import { buttonPrimary, buttonSecondary } from "./PageHeader";
 
 interface T3PairingPanelProps {
@@ -16,6 +19,7 @@ interface T3PairingPanelProps {
  * it is never saved, logged, or sent to AI agents.
  */
 export function T3PairingPanel({ app, onError, onClearError }: T3PairingPanelProps) {
+  const api = useApi();
   const [ttlMinutes, setTtlMinutes] = useState(15);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{
@@ -24,29 +28,19 @@ export function T3PairingPanel({ app, onError, onClearError }: T3PairingPanelPro
     expiresAt: string;
     expiresInMinutes: number;
   } | null>(null);
-  const [copied, setCopied] = useState<"url" | "token" | null>(null);
+  const { copiedId, copy } = useCopy();
 
   const handleCreate = async () => {
     setBusy(true);
-    setCopied(null);
     onClearError?.();
     try {
       setResult(await api.createT3PairingLink(app.slug, ttlMinutes));
       onClearError?.();
     } catch (err) {
       setResult(null);
-      onError?.(err instanceof Error ? err.message : "Could not create a pairing link.");
+      onError?.(errorMessage(err, "Could not create a pairing link."));
     } finally {
       setBusy(false);
-    }
-  };
-
-  const copy = async (value: string, which: "url" | "token") => {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopied(which);
-    } catch {
-      setCopied(null);
     }
   };
 
@@ -111,10 +105,10 @@ export function T3PairingPanel({ app, onError, onClearError }: T3PairingPanelPro
                 </code>
                 <button
                   type="button"
-                  onClick={() => void copy(result.pairingUrl!, "url")}
+                  onClick={() => void copy("url", result.pairingUrl)}
                   className={buttonSecondary}
                 >
-                  {copied === "url" ? "Copied" : "Copy link"}
+                  {copiedId === "url" ? "Copied" : "Copy link"}
                 </button>
               </div>
             )}
@@ -125,10 +119,10 @@ export function T3PairingPanel({ app, onError, onClearError }: T3PairingPanelPro
                 </code>
                 <button
                   type="button"
-                  onClick={() => void copy(result.token!, "token")}
+                  onClick={() => void copy("token", result.token)}
                   className={buttonSecondary}
                 >
-                  {copied === "token" ? "Copied" : "Copy code"}
+                  {copiedId === "token" ? "Copied" : "Copy code"}
                 </button>
               </div>
             )}

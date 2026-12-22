@@ -1,5 +1,6 @@
 import { memo, useMemo, useState } from "react";
 import type { AuditEvent } from "../api";
+import { useServerScope } from "../server/ServerScope";
 import { formatFullTime, formatRelativeTime } from "../format";
 import {
   CircleStop,
@@ -50,6 +51,11 @@ export function humanizeAuditAction(action: string): string {
   return words ? words.charAt(0).toUpperCase() + words.slice(1) : action;
 }
 
+export function describeActor(actor: AuditEvent["actor"]): string {
+  if (actor === "agent") return "AI agent";
+  return actor === "user" ? "Admin" : "System";
+}
+
 export const EventStamp = memo(function EventStamp({
   kind,
   icon: Icon,
@@ -75,7 +81,6 @@ export const EventStamp = memo(function EventStamp({
 interface ActivityTabProps {
   events: AuditEvent[];
   onSearchAudit: (query?: string) => Promise<void>;
-  onOpenApp?: (slug: string) => void;
 }
 
 const CATEGORIES: ActivityCategory[] = [
@@ -90,8 +95,8 @@ const CATEGORIES: ActivityCategory[] = [
 export function ActivityTab({
   events,
   onSearchAudit,
-  onOpenApp,
 }: ActivityTabProps) {
+  const { nav, reachable } = useServerScope();
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<ActivityCategory>("All");
 
@@ -116,7 +121,7 @@ export function ActivityTab({
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          void onSearchAudit(query.trim() || undefined);
+          if (reachable) void onSearchAudit(query.trim() || undefined);
         }}
         className="flex flex-wrap items-center justify-between gap-3"
       >
@@ -162,12 +167,7 @@ export function ActivityTab({
           <ol className="divide-y divide-rule">
             {filtered.map((ev) => {
               const meta = classifyAuditEvent(ev.action);
-              const actorLabel =
-                ev.actor === "agent"
-                  ? "AI agent"
-                  : ev.actor === "user"
-                    ? "Admin"
-                    : "System";
+              const actorLabel = describeActor(ev.actor);
               return (
                 <li
                   key={ev.id}
@@ -184,19 +184,13 @@ export function ActivityTab({
                       {ev.targetSlug && (
                         <>
                           <span> &middot; </span>
-                          {onOpenApp ? (
-                            <button
-                              type="button"
-                              onClick={() => onOpenApp(ev.targetSlug!)}
-                              className="font-mono text-fg-2 hover:text-fg hover:underline cursor-pointer"
-                            >
-                              {ev.targetSlug}
-                            </button>
-                          ) : (
-                            <span className="font-mono text-fg-2">
-                              {ev.targetSlug}
-                            </span>
-                          )}
+                          <button
+                            type="button"
+                            onClick={() => nav.openApp(ev.targetSlug!)}
+                            className="font-mono text-fg-2 hover:text-fg hover:underline cursor-pointer"
+                          >
+                            {ev.targetSlug}
+                          </button>
                         </>
                       )}
                     </p>

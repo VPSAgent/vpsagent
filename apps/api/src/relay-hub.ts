@@ -1,0 +1,474 @@
+import crypto from "node:crypto";
+import {
+  FLEET_MAX_CLOCK_SKEW_MS,
+  type FleetMemberRecord,
+  RELAY_MAX_BATCH,
+  RELAY_MAX_BATCH_BYTES,
+  RELAY_MAX_QUEUED_REQUESTS,
+  RELAY_MAX_RESPONSE_BYTES,
+  RELAY_NO_SESSION,
+  RELAY_POLL_HOLD_MS,
+  RELAY_PROTOCOL_VERSION,
+  type RegistryStore,
+  type RelayEvent,
+  RelayEventSchema,
+  type RelayMemberEnvelope,
+  type RelayOp,
+  RelayOpenBodySchema,
+  type RelayRequest,
+  type RelayResponse,
+  RelayResponseSchema,
+  decodeRelayMemberHeader,
+  generateRandomNonce,
+  relayEnvelopeDigest,
+  sha256Base64Url,
+  signRelayHubHeader,
+  verifyRelayMember,
+} from "@vpsagent/shared";
+import type { FleetService, FleetSigningIdentity } from "./fleet-service.js";
+import { FleetServiceError } from "./fleet-transport.js";
+import { SlidingWindowRateLimiter } from "./rate-limiter.js";
+
+const OFFLINE_GRACE_MS = 10_000;
+/** After this long without a poll, a sent request is reported as "may have finished". */
+const SESSION_LOST_MS = 60_000;
+const NONCE_WINDOW_MS = 2 * FLEET_MAX_CLOCK_SKEW_MS;
+const MAX_NONCES = 5_000;
+const MAX_QUEUED_BYTES = 16 * 1024 * 1024;
+const MAX_INBOUND_BYTES = 24 * 1024 * 1024;
+const REQUEST_OVERHEAD_BYTES = 256;
+
+const BODY_LIMITS: Record<RelayOp, number> = {
+  relay_open: 1024,
+  relay_poll: 1024,
+  relay_respond: RELAY_MAX_RESPONSE_BYTES,
+  relay_event: 16 * 1024,
+};
+
+type WithoutEnvelope<T> = T extends unknown ? Omit<T, "id" | "timeoutMs"> : never;
+export type RelayCall = WithoutEnvelope<RelayRequest>;
+
+/** The three outcomes a caller must tell apart; only `not_sent` is safe to retry. */
+export type RelayOutcome =
+  | { kind: "answered"; response: RelayResponse }
+  | {
+      kind: "not_sent";
+      code: "server_offline" | "server_busy" | "request_too_large";
+      message: string;
+    }
+  | { kind: "unknown" };
+
+const OFFLINE: RelayOutcome = {
+  kind: "not_sent",
+  code: "server_offline",
+  message: "This server is not connected right now. Nothing was changed. Try again shortly.",
+};
+const BUSY: RelayOutcome = {
+  kind: "not_sent",
+  code: "server_busy",
+  message: "This server is busy with other requests. Nothing was changed. Try again shortly.",
+};
+
+interface PendingCall {
+  id: string;
+  /** Dropped once sent. */
+  call: RelayCall | null;
+  bytes: number;
+  deadlineMs: number;
+  timer: NodeJS.Timeout;
+  resolve: (outcome: RelayOutcome) => void;
+}
+
+interface Session {
+  id: string;
+  serverId: string;
+  generation: number;
+  online: boolean;
+  nonces: NonceWindow;
+  pending: Map<string, PendingCall>;
+  parked: ((result: string | FleetServiceError) => void) | null;
+  offlineTimer: NodeJS.Timeout | null;
+}
+
+export interface RelayIngress {
+  header: string | undefined;
+  contentLength: string | undefined;
+  readBody: (maxBytes: number) => Promise<Buffer | null>;
+  sourceKey: string;
+  signal: AbortSignal;
+}
+
+class NonceWindow {
+  private readonly seen = new Map<string, number>();
+
+  has(nonce: string): boolean {
+    return this.seen.has(nonce);
+  }
+
+  /** False when full: refusing is safer than forgetting a nonce that is still replayable. */
+  add(nonce: string, nowMs: number): boolean {
+    for (const [old, atMs] of this.seen) {
+      if (nowMs - atMs <= NONCE_WINDOW_MS) break;
+      this.seen.delete(old);
+    }
+    if (this.seen.size >= MAX_NONCES) return false;
+    this.seen.set(nonce, nowMs);
+    return true;
+  }
+}
+
+const sessionUnknown = () =>
+  new FleetServiceError(401, "session_unknown", "Relay session is not active.");
+
+/** Main-server side of the relay: one session per managed server, each with a waiting poll. */
+export class RelayHub {
+  private readonly sessions = new Map<string, Session>();
+  private readonly openNonces = new NonceWindow();
+  private readonly limiter = new SlidingWindowRateLimiter();
+  private readonly eventListeners = new Set<(serverId: string, event: RelayEvent) => void>();
+  private readonly changeListeners = new Set<(serverId: string) => void>();
+  private readonly offlineGraceMs: number;
+  private queuedBytes = 0;
+  private inboundBytes = 0;
+  private closed = false;
+
+  constructor(
+    private readonly fleet: FleetService,
+    private readonly store: RegistryStore,
+    options: { offlineGraceMs?: number | undefined } = {},
+  ) {
+    this.offlineGraceMs = options.offlineGraceMs ?? OFFLINE_GRACE_MS;
+    fleet.onMemberChanged((serverId) => this.closeSession(serverId));
+  }
+
+  isConnected(serverId: string): boolean {
+    return this.sessions.get(serverId)?.online === true;
+  }
+
+  /** Alerts and "changed" hints from managed servers. Their text is untrusted. */
+  onEvent(listener: (serverId: string, event: RelayEvent) => void): void {
+    this.eventListeners.add(listener);
+  }
+
+  /** Fires when a server connects, disconnects or is dropped. */
+  onConnectionChange(listener: (serverId: string) => void): void {
+    this.changeListeners.add(listener);
+  }
+
+  send(serverId: string, call: RelayCall, timeoutMs: number): Promise<RelayOutcome> {
+    const session = this.sessions.get(serverId);
+    if (this.closed || !session?.online) return Promise.resolve(OFFLINE);
+    if (session.pending.size >= RELAY_MAX_QUEUED_REQUESTS) return Promise.resolve(BUSY);
+    const bytes = Buffer.byteLength(JSON.stringify(call), "utf8") + REQUEST_OVERHEAD_BYTES;
+    if (bytes > RELAY_MAX_BATCH_BYTES - REQUEST_OVERHEAD_BYTES) {
+      return Promise.resolve({
+        kind: "not_sent",
+        code: "request_too_large",
+        message: "This request is too large to pass on to the other server.",
+      });
+    }
+    if (this.queuedBytes + bytes > MAX_QUEUED_BYTES) return Promise.resolve(BUSY);
+
+    return new Promise((resolve) => {
+      const id = generateRandomNonce(18);
+      const pending: PendingCall = {
+        id,
+        call,
+        bytes,
+        deadlineMs: Date.now() + timeoutMs,
+        timer: setTimeout(() => {
+          this.settle(session, id, pending.call ? OFFLINE : { kind: "unknown" });
+        }, timeoutMs),
+        resolve,
+      };
+      pending.timer.unref();
+      this.queuedBytes += bytes;
+      session.pending.set(id, pending);
+      this.flush(session);
+    });
+  }
+
+  /** Runs one signed member message. Throws `FleetServiceError` for anything refused. */
+  async handle(op: RelayOp, ingress: RelayIngress): Promise<{ header: string; body: string }> {
+    const nowMs = this.fleet.nowMs();
+    const signed = decodeRelayMemberHeader(ingress.header);
+    if (!signed || signed.envelope.op !== op) {
+      throw new FleetServiceError(400, "invalid_envelope", "Invalid relay message.");
+    }
+    const { envelope } = signed;
+    const hub = this.fleet.getHubIdentity();
+    if (this.closed || !hub || envelope.hubServerId !== hub.serverId) {
+      throw new FleetServiceError(403, "relay_unavailable", "Relay is not available here.");
+    }
+    if (Math.abs(nowMs - envelope.issuedAtMs) > FLEET_MAX_CLOCK_SKEW_MS) {
+      throw new FleetServiceError(401, "clock_skew_exceeded", "Relay message is too old.");
+    }
+
+    let session: Session | null = null;
+    if (op === "relay_open") {
+      if (!this.limiter.check(`open:${ingress.sourceKey}`, 60, 60_000, nowMs)) {
+        throw new FleetServiceError(429, "rate_limited", "Too many relay attempts.", 30);
+      }
+    } else {
+      session = this.sessions.get(envelope.memberServerId) ?? null;
+      if (!session || session.id !== envelope.sessionId) throw sessionUnknown();
+    }
+    const nonces = session?.nonces ?? this.openNonces;
+    if (nonces.has(envelope.nonce)) {
+      throw new FleetServiceError(409, "replay_rejected", "Repeated relay message.");
+    }
+    const member = this.requireLiveMember(envelope);
+    if (!verifyRelayMember(envelope, signed.signature, member.memberPublicKey)) {
+      throw new FleetServiceError(401, "invalid_signature", "Invalid relay signature.");
+    }
+    if (!nonces.add(envelope.nonce, nowMs)) {
+      throw new FleetServiceError(429, "rate_limited", "Too many relay messages.", 30);
+    }
+
+    const body = await this.readBody(op, envelope, ingress);
+    // The link or session may have been closed while the body was arriving.
+    this.requireLiveMember(envelope);
+    if (session && this.sessions.get(session.serverId) !== session) throw sessionUnknown();
+
+    if (!session) return this.open(hub, envelope, body);
+    let answer = "{}";
+    if (op === "relay_poll") answer = await this.poll(session, ingress.signal);
+    else if (op === "relay_respond") this.respond(session, body);
+    else this.receiveEvent(session, body);
+    return this.sign(hub, envelope, session.id, answer);
+  }
+
+  closeSession(serverId: string): void {
+    const session = this.sessions.get(serverId);
+    if (!session) return;
+    this.sessions.delete(serverId);
+    session.online = false;
+    if (session.offlineTimer) clearTimeout(session.offlineTimer);
+    session.parked?.(sessionUnknown());
+    for (const pending of [...session.pending.values()]) {
+      this.settle(session, pending.id, pending.call ? OFFLINE : { kind: "unknown" });
+    }
+    this.emitConnectionChange(serverId);
+  }
+
+  close(): void {
+    this.closed = true;
+    for (const serverId of [...this.sessions.keys()]) this.closeSession(serverId);
+  }
+
+  private requireLiveMember(envelope: RelayMemberEnvelope): FleetMemberRecord {
+    const member = this.store.fleet.getMember(envelope.memberServerId);
+    if (!member || (member.status !== "active" && member.status !== "paused")) {
+      throw new FleetServiceError(403, "link_inactive", "This server's link is not active.");
+    }
+    if (member.pairingGeneration !== envelope.pairingGeneration) {
+      throw new FleetServiceError(403, "generation_mismatch", "Stale pairing generation.");
+    }
+    return member;
+  }
+
+  private async readBody(
+    op: RelayOp,
+    envelope: RelayMemberEnvelope,
+    ingress: RelayIngress,
+  ): Promise<string> {
+    const limit = BODY_LIMITS[op];
+    const declared = Number.parseInt(ingress.contentLength ?? "", 10);
+    const reserve = Number.isFinite(declared) && declared >= 0 ? declared : limit;
+    if (reserve > limit) {
+      throw new FleetServiceError(413, "payload_too_large", "Relay message is too large.");
+    }
+    if (this.inboundBytes + reserve > MAX_INBOUND_BYTES) {
+      throw new FleetServiceError(503, "hub_busy", "Main server is busy.", 1);
+    }
+    this.inboundBytes += reserve;
+    try {
+      const raw = await ingress.readBody(reserve);
+      if (!raw) {
+        throw new FleetServiceError(413, "payload_too_large", "Relay message is too large.");
+      }
+      if (sha256Base64Url(raw) !== envelope.bodyDigest) {
+        throw new FleetServiceError(400, "digest_mismatch", "Relay body digest mismatch.");
+      }
+      return raw.toString("utf8");
+    } finally {
+      this.inboundBytes -= reserve;
+    }
+  }
+
+  private parse<T>(
+    schema: { safeParse: (value: unknown) => { success: boolean; data?: T } },
+    body: string,
+  ): T {
+    let value: unknown;
+    try {
+      value = JSON.parse(body);
+    } catch {
+      value = undefined;
+    }
+    const parsed = schema.safeParse(value);
+    if (!parsed.success) {
+      throw new FleetServiceError(400, "invalid_body", "Invalid relay message body.");
+    }
+    return parsed.data as T;
+  }
+
+  private sign(
+    hub: FleetSigningIdentity,
+    request: RelayMemberEnvelope,
+    sessionId: string,
+    body: string,
+  ): { header: string; body: string } {
+    return {
+      header: signRelayHubHeader(
+        {
+          v: RELAY_PROTOCOL_VERSION,
+          hubServerId: hub.serverId,
+          memberServerId: request.memberServerId,
+          pairingGeneration: request.pairingGeneration,
+          sessionId,
+          op: request.op,
+          issuedAtMs: this.fleet.nowMs(),
+          bodyDigest: sha256Base64Url(body),
+          requestDigest: relayEnvelopeDigest(request),
+        },
+        hub.privateKeyB64,
+      ),
+      body,
+    };
+  }
+
+  private open(
+    hub: FleetSigningIdentity,
+    envelope: RelayMemberEnvelope,
+    body: string,
+  ): { header: string; body: string } {
+    if (envelope.sessionId !== RELAY_NO_SESSION) {
+      throw new FleetServiceError(400, "invalid_envelope", "Invalid relay message.");
+    }
+    const info = this.parse(RelayOpenBodySchema, body);
+    const serverId = envelope.memberServerId;
+    this.closeSession(serverId);
+    const session: Session = {
+      id: crypto.randomBytes(24).toString("base64url"),
+      serverId,
+      generation: envelope.pairingGeneration,
+      online: true,
+      nonces: new NonceWindow(),
+      pending: new Map(),
+      parked: null,
+      offlineTimer: null,
+    };
+    this.sessions.set(serverId, session);
+    this.awaitNextPoll(session);
+    this.store.fleet.recordRelayOpened(
+      serverId,
+      info,
+      new Date(this.fleet.nowMs()).toISOString(),
+    );
+    this.emitConnectionChange(serverId);
+    return this.sign(hub, envelope, session.id, "{}");
+  }
+
+  private async poll(session: Session, signal: AbortSignal): Promise<string> {
+    session.parked?.(EMPTY_BATCH);
+    if (signal.aborted) return EMPTY_BATCH;
+    if (session.offlineTimer) clearTimeout(session.offlineTimer);
+    session.offlineTimer = null;
+    if (!session.online) {
+      session.online = true;
+      this.emitConnectionChange(session.serverId);
+    }
+    const result = await new Promise<string | FleetServiceError>((resolve) => {
+      const release = () => finish(EMPTY_BATCH);
+      const finish = (value: string | FleetServiceError) => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", release);
+        if (session.parked === finish) session.parked = null;
+        resolve(value);
+      };
+      const timer = setTimeout(release, RELAY_POLL_HOLD_MS);
+      timer.unref();
+      signal.addEventListener("abort", release, { once: true });
+      session.parked = finish;
+      this.flush(session);
+    });
+    if (typeof result !== "string") throw result;
+    if (!session.parked && this.sessions.get(session.serverId) === session) {
+      this.awaitNextPoll(session);
+    }
+    return result;
+  }
+
+  private flush(session: Session): void {
+    if (!session.parked) return;
+    const batch: string[] = [];
+    let bytes = REQUEST_OVERHEAD_BYTES;
+    for (const pending of session.pending.values()) {
+      if (!pending.call) continue;
+      const timeoutMs = pending.deadlineMs - Date.now();
+      // Too late to finish: leave it queued so it ends as "never sent".
+      if (timeoutMs < 1_000) continue;
+      if (batch.length >= RELAY_MAX_BATCH || bytes + pending.bytes > RELAY_MAX_BATCH_BYTES) {
+        break;
+      }
+      batch.push(JSON.stringify({ ...pending.call, id: pending.id, timeoutMs }));
+      bytes += pending.bytes;
+      this.queuedBytes -= pending.bytes;
+      pending.call = null;
+    }
+    if (batch.length > 0) session.parked(`{"requests":[${batch.join(",")}]}`);
+  }
+
+  private respond(session: Session, body: string): void {
+    const response = this.parse(RelayResponseSchema, body);
+    const pending = session.pending.get(response.id);
+    // A late or repeated answer is acknowledged and ignored so the member stops retrying.
+    if (pending && !pending.call) {
+      this.settle(session, response.id, { kind: "answered", response });
+    }
+  }
+
+  private receiveEvent(session: Session, body: string): void {
+    if (!this.limiter.check(`event:${session.serverId}`, 120, 60_000, this.fleet.nowMs())) {
+      throw new FleetServiceError(429, "rate_limited", "Too many relay events.", 30);
+    }
+    const event = this.parse(RelayEventSchema, body);
+    if (event.type === "management_off") {
+      this.store.fleet.clearRelayOpened(session.serverId);
+      this.closeSession(session.serverId);
+    }
+    for (const listener of this.eventListeners) listener(session.serverId, event);
+  }
+
+  private settle(session: Session, id: string, outcome: RelayOutcome): void {
+    const pending = session.pending.get(id);
+    if (!pending) return;
+    session.pending.delete(id);
+    clearTimeout(pending.timer);
+    if (pending.call) this.queuedBytes -= pending.bytes;
+    pending.resolve(outcome);
+  }
+
+  private awaitNextPoll(session: Session): void {
+    if (session.offlineTimer) clearTimeout(session.offlineTimer);
+    session.offlineTimer = setTimeout(() => {
+      session.online = false;
+      for (const pending of [...session.pending.values()]) {
+        if (pending.call) this.settle(session, pending.id, OFFLINE);
+      }
+      this.emitConnectionChange(session.serverId);
+      session.offlineTimer = setTimeout(() => {
+        if (this.sessions.get(session.serverId) === session) this.closeSession(session.serverId);
+      }, SESSION_LOST_MS - OFFLINE_GRACE_MS);
+      session.offlineTimer.unref();
+    }, this.offlineGraceMs);
+    session.offlineTimer.unref();
+  }
+
+  private emitConnectionChange(serverId: string): void {
+    for (const listener of this.changeListeners) listener(serverId);
+  }
+}
+
+const EMPTY_BATCH = '{"requests":[]}';

@@ -1,0 +1,291 @@
+import { setTimeout as sleep } from "node:timers/promises";
+import {
+  type FleetMemberLinkRecord,
+  RELAY_MAX_BATCH_BYTES,
+  RELAY_MAX_CONCURRENT_REQUESTS,
+  RELAY_MAX_RESPONSE_BYTES,
+  RELAY_NO_SESSION,
+  RELAY_POLL_HOLD_MS,
+  RELAY_PROTOCOL_VERSION,
+  type RelayEvent,
+  type RelayMemberEnvelope,
+  type RelayOp,
+  type RelayOpenBody,
+  RelayPollBatchSchema,
+  type RelayRequest,
+  type StoreChange,
+  decodeRelayHubHeader,
+  generateRandomNonce,
+  relayEnvelopeDigest,
+  sha256Base64Url,
+  signRelayMemberHeader,
+  verifyRelayHub,
+} from "@vpsagent/shared";
+import type { FleetService, FleetSigningIdentity } from "./fleet-service.js";
+import type { RelayResult } from "./relay-executor.js";
+
+const CALL_TIMEOUT_MS = 15_000;
+const RESPOND_TIMEOUT_MS = 60_000;
+const MAX_BACKOFF_MS = 30_000;
+const MAX_REMEMBERED_IDS = 1_000;
+const CHANGE_DEBOUNCE_MS = 1_000;
+const RESPOND_RETRY_DELAYS_MS = [500, 2_000, 5_000];
+
+class RelayCallError extends Error {
+  constructor(readonly code: string) {
+    super(`Relay call failed (${code}).`);
+  }
+}
+
+/** Managed-server side of the relay: keeps one poll waiting and runs what comes back. */
+export class RelayClient {
+  private running: AbortController | null = null;
+  private sessionId: string | null = null;
+  private active = 0;
+  private waiting: Array<{ request: RelayRequest; deadlineMs: number }> = [];
+  private readonly seenIds = new Set<string>();
+  private readonly changed = new Set<StoreChange>();
+  private changeTimer: NodeJS.Timeout | null = null;
+
+  constructor(
+    private readonly options: {
+      fleet: FleetService;
+      describe: () => Promise<RelayOpenBody>;
+      execute: (request: RelayRequest) => Promise<RelayResult>;
+    },
+  ) {}
+
+  /** Starts or stops to match the link: runs only while it is active and managed. */
+  sync(): void {
+    if (this.options.fleet.getManagedIdentity()) this.start();
+    else this.stop();
+  }
+
+  stop(): void {
+    this.running?.abort();
+    this.running = null;
+    this.sessionId = null;
+    this.waiting = [];
+    this.changed.clear();
+    if (this.changeTimer) clearTimeout(this.changeTimer);
+    this.changeTimer = null;
+  }
+
+  notifyChanged(what: StoreChange): void {
+    if (!this.sessionId) return;
+    this.changed.add(what);
+    if (this.changeTimer) return;
+    this.changeTimer = setTimeout(() => {
+      this.changeTimer = null;
+      const pending = [...this.changed];
+      this.changed.clear();
+      for (const item of pending) void this.sendEvent({ type: "changed", what: item });
+    }, CHANGE_DEBOUNCE_MS);
+    this.changeTimer.unref();
+  }
+
+  /** Best effort. False when the main server did not take the event. */
+  async sendEvent(event: RelayEvent): Promise<boolean> {
+    try {
+      const identity = this.options.fleet.getManagedIdentity();
+      if (!identity || !this.sessionId) return false;
+      await this.exchange(
+        identity,
+        this.sessionId,
+        "relay_event",
+        JSON.stringify(event),
+        CALL_TIMEOUT_MS,
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private start(): void {
+    if (this.running) return;
+    this.running = new AbortController();
+    void this.loop(this.running).catch(() => {
+      // Only reached when the store is closed during shutdown.
+      this.stop();
+    });
+  }
+
+  private async loop(run: AbortController): Promise<void> {
+    const { signal } = run;
+    let failures = 0;
+    while (!signal.aborted) {
+      const identity = this.options.fleet.getManagedIdentity();
+      if (!identity) {
+        this.stop();
+        return;
+      }
+      try {
+        if (!this.sessionId) {
+          const opened = await this.exchange(
+            identity,
+            RELAY_NO_SESSION,
+            "relay_open",
+            JSON.stringify(await this.options.describe()),
+            CALL_TIMEOUT_MS,
+            signal,
+          );
+          if (signal.aborted) return;
+          this.sessionId = opened.sessionId;
+        }
+        const startedAt = Date.now();
+        const { body } = await this.exchange(
+          identity,
+          this.sessionId,
+          "relay_poll",
+          "{}",
+          RELAY_POLL_HOLD_MS + 10_000,
+          signal,
+        );
+        if (signal.aborted) return;
+        failures = 0;
+        const { requests } = RelayPollBatchSchema.parse(JSON.parse(body));
+        this.accept(requests);
+        if (requests.length === 0 && Date.now() - startedAt < 1_000) {
+          await sleep(500, undefined, { ref: false, signal });
+        }
+      } catch (err) {
+        if (signal.aborted) return;
+        failures += 1;
+        if (err instanceof RelayCallError) {
+          this.sessionId = null;
+          // The main server restarted or the key was rotated: reopen straight away once.
+          if (err.code === "session_unknown" && failures === 1) continue;
+        }
+        const backoff = Math.min(MAX_BACKOFF_MS, 1_000 * 2 ** Math.min(failures - 1, 5));
+        await sleep(backoff * (0.5 + Math.random() / 2), undefined, {
+          ref: false,
+          signal,
+        }).catch(() => {});
+      }
+    }
+  }
+
+  private accept(requests: RelayRequest[]): void {
+    for (const request of requests) {
+      if (this.seenIds.has(request.id)) continue;
+      this.seenIds.add(request.id);
+      if (this.seenIds.size > MAX_REMEMBERED_IDS) {
+        this.seenIds.delete(this.seenIds.values().next().value!);
+      }
+      this.waiting.push({ request, deadlineMs: Date.now() + request.timeoutMs });
+    }
+    this.pump();
+  }
+
+  private pump(): void {
+    while (this.active < RELAY_MAX_CONCURRENT_REQUESTS) {
+      const next = this.waiting.shift();
+      if (!next) return;
+      if (Date.now() >= next.deadlineMs) continue;
+      this.active += 1;
+      void this.run(next.request).finally(() => {
+        this.active -= 1;
+        this.pump();
+      });
+    }
+  }
+
+  private async run(request: RelayRequest): Promise<void> {
+    let result: RelayResult;
+    try {
+      result = await this.options.execute(request);
+    } catch {
+      result = {
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "The server could not run this request." }),
+      };
+    }
+    let body = JSON.stringify({ id: request.id, ...result });
+    if (Buffer.byteLength(body, "utf8") > RELAY_MAX_RESPONSE_BYTES) {
+      body = JSON.stringify({
+        id: request.id,
+        status: 502,
+        contentType: "application/json",
+        body: JSON.stringify({
+          code: "response_too_large",
+          error: "The server ran this, but its answer was too large to pass on.",
+        }),
+      });
+    }
+    for (const delayMs of [0, ...RESPOND_RETRY_DELAYS_MS]) {
+      if (delayMs) await sleep(delayMs, undefined, { ref: false });
+      try {
+        const identity = this.options.fleet.getManagedIdentity();
+        if (!identity || !this.sessionId) return;
+        await this.exchange(
+          identity,
+          this.sessionId,
+          "relay_respond",
+          body,
+          RESPOND_TIMEOUT_MS,
+        );
+        return;
+      } catch {
+        // Sending the answer again is safe: the hub takes one answer per request id.
+      }
+    }
+  }
+
+  private async exchange(
+    { link, key }: { link: FleetMemberLinkRecord; key: FleetSigningIdentity },
+    sessionId: string,
+    op: RelayOp,
+    body: string,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<{ sessionId: string; body: string }> {
+    const envelope: RelayMemberEnvelope = {
+      v: RELAY_PROTOCOL_VERSION,
+      hubServerId: link.hubServerId,
+      memberServerId: key.serverId,
+      pairingGeneration: link.pairingGeneration,
+      sessionId,
+      op,
+      nonce: generateRandomNonce(18),
+      issuedAtMs: this.options.fleet.nowMs(),
+      bodyDigest: sha256Base64Url(body),
+    };
+    const res = await this.options.fleet.postToHub(link, {
+      path: `/api/fleet/ingress/${op.replace("_", "-")}`,
+      body,
+      timeoutMs,
+      relayHeader: signRelayMemberHeader(envelope, key.privateKeyB64),
+      ...(op === "relay_poll"
+        ? { maxResponseBytes: RELAY_MAX_BATCH_BYTES + 64 * 1024 }
+        : {}),
+      ...(signal ? { signal } : {}),
+    });
+    if (res.status !== 200) {
+      let code = `http_${res.status}`;
+      try {
+        const parsed = JSON.parse(res.bodyText) as { code?: unknown };
+        if (typeof parsed.code === "string") code = parsed.code;
+      } catch {
+        // keep the generic code
+      }
+      throw new RelayCallError(code);
+    }
+    const answer = decodeRelayHubHeader(res.relayHeader);
+    if (
+      !answer ||
+      answer.envelope.hubServerId !== link.hubServerId ||
+      answer.envelope.memberServerId !== key.serverId ||
+      answer.envelope.pairingGeneration !== link.pairingGeneration ||
+      answer.envelope.op !== op ||
+      (op !== "relay_open" && answer.envelope.sessionId !== sessionId) ||
+      answer.envelope.requestDigest !== relayEnvelopeDigest(envelope) ||
+      answer.envelope.bodyDigest !== sha256Base64Url(res.bodyText) ||
+      !verifyRelayHub(answer.envelope, answer.signature, link.hubPublicKey)
+    ) {
+      throw new RelayCallError("invalid_hub_answer");
+    }
+    return { sessionId: answer.envelope.sessionId, body: res.bodyText };
+  }
+}

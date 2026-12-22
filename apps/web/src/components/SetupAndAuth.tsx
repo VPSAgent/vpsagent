@@ -8,17 +8,18 @@ import {
   Lock,
   RefreshCw,
 } from "./Icons";
-import { api, type SessionInfo, type TailscaleStatus } from "../api";
-import { describeTailscaleConflict } from "../tailscale-conflict";
+import type { SessionInfo, TailscaleStatus } from "../api";
+import { errorMessage } from "../errors";
+import { useMainApi } from "../server/ServersProvider";
+import { describeTailscaleConflict, TAILSCALE_INSTALL_CMD } from "../tailscale-conflict";
 import { Logo } from "../brand/Logo";
+import { Notice } from "./Notice";
+import { useCopy } from "./useCopy";
 
 interface SetupAndAuthProps {
   session: SessionInfo;
   onAuthenticated: () => Promise<void>;
 }
-
-const TAILSCALE_INSTALL_CMD =
-  "curl -fsSL https://tailscale.com/install.sh | sudo sh && sudo tailscale up";
 
 function extractClaimFromHash(): string {
   const hash = window.location.hash || "";
@@ -27,6 +28,7 @@ function extractClaimFromHash(): string {
 }
 
 export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
+  const api = useMainApi();
   const [step, setStep] = useState<1 | 2>(session.claimed ? 2 : 1);
   const [claimToken, setClaimToken] = useState(() => extractClaimFromHash());
   const [passphrase, setPassphrase] = useState("");
@@ -46,7 +48,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
   const [tsBridgeSupported, setTsBridgeSupported] = useState(true);
   const [tsLoading, setTsLoading] = useState(false);
   const [tsLoginUrl, setTsLoginUrl] = useState<string | null>(null);
-  const [tsCopied, setTsCopied] = useState(false);
+  const { copiedId, copy } = useCopy();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -87,7 +89,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
     } finally {
       setTsLoading(false);
     }
-  }, [session.setup.domain]);
+  }, [api, session.setup.domain]);
 
   useEffect(() => {
     if (step === 2) {
@@ -109,7 +111,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
         }
         await onAuthenticated();
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Could not sign in.");
+        setError(errorMessage(err, "Could not sign in."));
       } finally {
         setBusy(false);
       }
@@ -126,9 +128,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
         setTwoFactorCode("");
         await onAuthenticated();
       } catch (err) {
-        setError(
-          err instanceof Error ? err.message : "Invalid authentication code.",
-        );
+        setError(errorMessage(err, "Invalid authentication code."));
       } finally {
         setBusy(false);
       }
@@ -168,11 +168,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                 </p>
               </div>
 
-              {error && (
-                <div className="rounded-lg border border-bad-line bg-bad-soft px-3.5 py-2.5 text-xs text-bad">
-                  {error}
-                </div>
-              )}
+              <Notice tone="bad" size="sm">{error}</Notice>
 
               <button
                 type="submit"
@@ -212,11 +208,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                 />
               </div>
 
-              {error && (
-                <div className="rounded-lg border border-bad-line bg-bad-soft px-3.5 py-2.5 text-xs text-bad">
-                  {error}
-                </div>
-              )}
+              <Notice tone="bad" size="sm">{error}</Notice>
 
               <button
                 type="submit"
@@ -248,7 +240,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
       await api.claimSetup(claimToken, passphrase);
       setStep(2);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not claim server.");
+      setError(errorMessage(err, "Could not claim server."));
     } finally {
       setBusy(false);
     }
@@ -266,7 +258,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
       }
       await onAuthenticated();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not save domain.");
+      setError(errorMessage(err, "Could not save domain."));
     } finally {
       setBusy(false);
     }
@@ -280,9 +272,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
       setTsStatus(res.status);
       setTsLoginUrl(res.loginUrl ?? res.status.loginUrl);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Could not start Tailscale sign-in.",
-      );
+      setError(errorMessage(err, "Could not start Tailscale sign-in."));
     } finally {
       setBusy(false);
     }
@@ -296,11 +286,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
       setTsStatus(res.status);
       await onAuthenticated();
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Could not enable Tailscale private HTTPS.",
-      );
+      setError(errorMessage(err, "Could not enable Tailscale private HTTPS."));
       void refreshTailscaleStatus();
     } finally {
       setBusy(false);
@@ -308,12 +294,6 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
   };
 
   const tsConflict = tsStatus ? describeTailscaleConflict(tsStatus) : null;
-
-  const copyInstallCmd = async () => {
-    await navigator.clipboard.writeText(TAILSCALE_INSTALL_CMD);
-    setTsCopied(true);
-    setTimeout(() => setTsCopied(false), 2000);
-  };
 
   return (
     <div className="min-h-screen flex items-center justify-center p-6 bg-canvas">
@@ -395,11 +375,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
               />
             </div>
 
-            {error && (
-              <div className="rounded-lg border border-line-strong px-3.5 py-2.5 text-xs text-muted hover:text-bad">
-                {error}
-              </div>
-            )}
+            <Notice tone="bad" size="sm">{error}</Notice>
 
             <button
               type="submit"
@@ -495,11 +471,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                   />
                 </div>
 
-                {error && (
-                  <div className="rounded-lg border border-line-strong px-3.5 py-2.5 text-xs text-muted hover:text-bad">
-                    {error}
-                  </div>
-                )}
+                <Notice tone="bad" size="sm">{error}</Notice>
 
                 <div className="flex gap-3 pt-1">
                   <button
@@ -625,8 +597,8 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                         <p className="text-[11px] text-warn">
                           Setup leaves your existing port 443 routes untouched.
                           Move those services and click Refresh, or continue to
-                          the dashboard and confirm the exact changes in AI Keys
-                          &amp; Settings &rarr; Tailscale private access.
+                          the dashboard and confirm the exact changes in Settings
+                          &rarr; Domains.
                         </p>
                       </div>
                     )}
@@ -683,15 +655,15 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                       </code>
                       <button
                         type="button"
-                        onClick={() => void copyInstallCmd()}
+                        onClick={() => void copy("tailscale", TAILSCALE_INSTALL_CMD)}
                         className="btn-press inline-flex items-center gap-1 rounded-md border border-line-strong bg-surface px-2.5 py-2 text-xs font-medium text-fg hover:bg-surface-2 cursor-pointer shrink-0"
                       >
-                        {tsCopied ? (
+                        {copiedId ? (
                           <Check className="h-3.5 w-3.5 text-ok" />
                         ) : (
                           <Copy className="h-3.5 w-3.5" />
                         )}
-                        {tsCopied ? "Copied" : "Copy"}
+                        {copiedId ? "Copied" : "Copy"}
                       </button>
                     </div>
                     <button
@@ -708,11 +680,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                   </div>
                 )}
 
-                {error && (
-                  <div className="rounded-lg border border-line-strong px-3.5 py-2.5 text-xs text-muted hover:text-bad">
-                    {error}
-                  </div>
-                )}
+                <Notice tone="bad" size="sm">{error}</Notice>
 
                 <div className="flex gap-3 pt-1">
                   {tsStatus?.serveEnabled ? (

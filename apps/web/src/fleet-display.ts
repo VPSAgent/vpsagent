@@ -1,6 +1,5 @@
 /**
- * Pure display, safety, sorting, and server-switch state helpers for the Multi-VPS
- * Servers view (PR 4). Zero DOM dependencies so every invariant is unit-tested directly
+ * Pure display, safety and sorting helpers for the Servers page. Zero DOM dependencies so every invariant is unit-tested directly
  * under `node --test`.
  */
 
@@ -48,7 +47,7 @@ const PRESSURE_BADGE_MAP: Readonly<Record<string, string>> = {
  * Validates that an "Open server" URL is a safe, exact `https://` origin with no
  * embedded credentials, paths, query strings, fragments, or unsafe schemes.
  */
-export function isSafeExternalDashboardOrigin(
+function isSafeExternalDashboardOrigin(
   rawOrigin: string | null | undefined,
 ): rawOrigin is string {
   if (!rawOrigin || typeof rawOrigin !== "string") return false;
@@ -200,48 +199,4 @@ export function matchesDisconnectConfirmation(
   const expected = expectedServerLabel.trim();
   if (!expected) return false;
   return typedValue.trim() === expected;
-}
-
-export interface ServerSelectionState {
-  selectedServerId: string | null;
-  requestGeneration: number;
-  editLabel: string;
-  editOrigin: string;
-  disconnectConfirmName: string;
-  actionError: string | null;
-  actionNotice: string | null;
-}
-
-/**
- * Transitions selection to a new server, clearing stale forms, errors, and notices,
- * and bumping `requestGeneration` so any late response for the old server is ignored.
- */
-export function selectServerAndClearForms(
-  prev: ServerSelectionState,
-  nextServer: Pick<FleetServerDisplayItem, "serverId" | "label" | "dashboardOrigin"> | null,
-): ServerSelectionState {
-  return {
-    selectedServerId: nextServer?.serverId ?? null,
-    requestGeneration: prev.requestGeneration + 1,
-    editLabel: nextServer?.label ?? "",
-    editOrigin: nextServer?.dashboardOrigin ?? "",
-    disconnectConfirmName: "",
-    actionError: null,
-    actionNotice: null,
-  };
-}
-
-/**
- * Returns true ONLY if an async response matches both the currently selected server
- * AND the active selection generation (prevents late responses from clobbering UI state).
- */
-export function shouldApplyServerResponse(
-  state: Pick<ServerSelectionState, "selectedServerId" | "requestGeneration">,
-  responseServerId: string,
-  responseGeneration: number,
-): boolean {
-  return (
-    state.selectedServerId === responseServerId &&
-    state.requestGeneration === responseGeneration
-  );
 }

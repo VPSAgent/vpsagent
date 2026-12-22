@@ -370,6 +370,8 @@ function maskEnvValue(plaintext: string, isSecret: boolean): string {
   return `${plaintext.slice(0, 2)}••••${plaintext.slice(-2)}`;
 }
 
+export type StoreChange = "apps" | "approvals";
+
 /**
  * SQLite WAL-backed Registry Store for VPSAgent v2.
  * Uses Node.js built-in `node:sqlite` with WAL mode and foreign keys enabled.
@@ -395,6 +397,8 @@ export class RegistryStore {
     string,
     Set<(approval: ApprovalRequest) => void>
   >();
+  private readonly dataListeners = new Set<(what: StoreChange) => void>();
+  private auditNote: () => string | null = () => null;
   private readonly approvalTtlMs: number;
 
   constructor(dbPath: string, options?: RegistryStoreOptions) {
@@ -1061,6 +1065,27 @@ export class RegistryStore {
     }
   }
 
+  /** Subscribes to "something changed" hints for the app list and the approvals list. */
+  onDataChanged(listener: (what: StoreChange) => void): () => void {
+    this.dataListeners.add(listener);
+    return () => this.dataListeners.delete(listener);
+  }
+
+  private emitDataChanged(what: StoreChange): void {
+    for (const listener of this.dataListeners) {
+      try {
+        listener(what);
+      } catch {
+        // Listener errors must never disrupt store writes
+      }
+    }
+  }
+
+  /** Lets the API say where an owner action came from when it was not this dashboard. */
+  setAuditNote(note: () => string | null): void {
+    this.auditNote = note;
+  }
+
   private getDataVersion(): number {
     const row = this.stmt("PRAGMA data_version").get() as
       | { data_version: number }
@@ -1248,6 +1273,7 @@ export class RegistryStore {
         record.updatedAt,
       );
 
+    this.emitDataChanged("apps");
     return record;
   }
 
@@ -1273,6 +1299,7 @@ export class RegistryStore {
     if (res.changes === 0) {
       return null;
     }
+    this.emitDataChanged("apps");
     return this.getApp(slug);
   }
 
@@ -1301,6 +1328,7 @@ export class RegistryStore {
     if (res.changes === 0) {
       return null;
     }
+    this.emitDataChanged("apps");
     return this.getApp(slug);
   }
 
@@ -1355,6 +1383,7 @@ export class RegistryStore {
         now,
         slug,
       );
+    this.emitDataChanged("apps");
     return this.getApp(slug);
   }
 
@@ -1366,6 +1395,7 @@ export class RegistryStore {
     if (deleted) {
       this.pruneOrphanedCompletedDeployments();
     }
+    this.emitDataChanged("apps");
     return deleted;
   }
 
@@ -1424,6 +1454,7 @@ export class RegistryStore {
        SET preview_of_slug = ?, preview_branch = ?, preview_expires_at = ?, updated_at = ?
        WHERE slug = ?`,
     ).run(nextParent, nextBranch, nextExpires, now, slug);
+    this.emitDataChanged("apps");
     return this.getApp(slug);
   }
 
@@ -2170,6 +2201,7 @@ export class RegistryStore {
         .run(id, encrypted, now);
     }
 
+    this.emitDataChanged("approvals");
     return this.getApproval(id)!;
   }
 
@@ -2296,6 +2328,7 @@ export class RegistryStore {
         if (row) this.emitApprovalUpdated(this.mapApprovalRow(row));
       }
     }
+    this.emitDataChanged("approvals");
     return stale.length;
   }
 
@@ -2408,6 +2441,7 @@ export class RegistryStore {
     }
     const updated = this.getApproval(id);
     this.emitApprovalUpdated(updated);
+    this.emitDataChanged("approvals");
     return updated;
   }
 
@@ -2466,6 +2500,7 @@ export class RegistryStore {
     }
     const updated = this.getApproval(id);
     this.emitApprovalUpdated(updated);
+    this.emitDataChanged("approvals");
     return updated;
   }
 
@@ -2513,7 +2548,10 @@ export class RegistryStore {
   }): AuditEvent {
     const id = `aud_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const createdAt = new Date().toISOString();
-    const safeSummary = redactSecrets(input.summary).slice(0, 500);
+    const note = input.actor === "user" ? this.auditNote() : null;
+    const suffix = note ? ` (${note})` : "";
+    const safeSummary =
+      redactSecrets(input.summary).slice(0, 500 - suffix.length) + suffix;
     const event = AuditEventSchema.parse({
       id,
       actor: input.actor,
@@ -2759,9 +2797,6 @@ export class RegistryStore {
       }
       revoked = true;
 
-      // Revoke any fleet grants bound to this visitor pass atomically in the same transaction.
-      this.fleet.revokeGrantsForToken(id, now);
-
       const pendingRows = this.stmt(
         "SELECT id, action, target_slug FROM approval_requests WHERE token_id = ? AND status = 'pending'",
       ).all(id) as Array<{
@@ -2815,6 +2850,7 @@ export class RegistryStore {
     for (const approval of notifications) {
       this.emitApprovalUpdated(approval);
     }
+    this.emitDataChanged("approvals");
 
     return revoked;
   }

@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { Check, DatabaseBackup, Loader2 } from "./Icons";
-import {
-  api,
-  type BackupRunRecord,
-  type BackupStorageSettings,
-} from "../api";
+import type { BackupRunRecord, BackupStorageSettings } from "../api";
+import { errorMessage } from "../errors";
+import { useApi } from "../server/ServerScope";
 import { buttonPrimary, buttonSecondary } from "./PageHeader";
 
 interface ScheduledBackupsPanelProps {
@@ -16,6 +14,7 @@ export function ScheduledBackupsPanel({
   onError,
   onNotice,
 }: ScheduledBackupsPanelProps) {
+  const api = useApi();
   const [config, setConfig] = useState<BackupStorageSettings | null>(null);
   const [runs, setRuns] = useState<BackupRunRecord[]>([]);
   const [enabled, setEnabled] = useState(false);
@@ -59,7 +58,7 @@ export function ScheduledBackupsPanel({
     return () => {
       cancelled = true;
     };
-  }, [applySettings]);
+  }, [api, applySettings]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -92,9 +91,7 @@ export function ScheduledBackupsPanel({
           : "External backup storage settings saved.",
       );
     } catch (err) {
-      onError(
-        err instanceof Error ? err.message : "Could not save backup settings.",
-      );
+      onError(errorMessage(err, "Could not save backup settings."));
     } finally {
       setSaving(false);
     }
@@ -119,11 +116,7 @@ export function ScheduledBackupsPanel({
         "Connection verified. VPSAgent can write, read and delete files in your bucket.",
       );
     } catch (err) {
-      onError(
-        err instanceof Error
-          ? err.message
-          : "Could not connect to external backup storage.",
-      );
+      onError(errorMessage(err, "Could not connect to external backup storage."));
     } finally {
       setTesting(false);
     }
@@ -138,7 +131,7 @@ export function ScheduledBackupsPanel({
       applySettings(res.settings, res.runs);
       onNotice(res.run.summary || "Backup run finished.");
     } catch (err) {
-      onError(err instanceof Error ? err.message : "Backup run failed.");
+      onError(errorMessage(err, "Backup run failed."));
     } finally {
       setRunningNow(false);
     }

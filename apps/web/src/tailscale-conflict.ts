@@ -140,3 +140,6 @@ export function describeTailscaleConflict(
     confirmButtonLabel: "Replace port 443 route with VPSAgent",
   };
 }
+
+export const TAILSCALE_INSTALL_CMD =
+  "curl -fsSL https://tailscale.com/install.sh | sudo sh && sudo tailscale up";

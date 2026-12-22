@@ -23,7 +23,7 @@ export function PageHeader({
         )}
       </div>
       {actions && (
-        <div className="flex shrink-0 flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
           {actions}
         </div>
       )}
@@ -57,3 +57,6 @@ export const buttonSecondary =
 
 export const buttonGhost =
   "btn-press inline-flex items-center justify-center gap-1.5 min-h-[36px] rounded-[7px] px-2.5 py-1.5 text-[13px] font-medium text-muted hover:text-fg hover:bg-surface-2 disabled:opacity-50 whitespace-nowrap cursor-pointer";
+
+export const buttonDanger =
+  "btn-press inline-flex items-center justify-center gap-2 min-h-[36px] rounded-[7px] border border-bad-line bg-bad-soft px-3.5 py-1.5 text-[13px] font-semibold text-bad hover:bg-bad/20 disabled:opacity-40 cursor-pointer";

@@ -7,6 +7,8 @@ set -euo pipefail
 #   sudo bash "$HOME/vpsagent/bootstrap/install.sh" [--domain vps.yourdomain.com --email you@yourdomain.com]
 # Usage (when repository or release asset is public):
 #   curl -fsSL https://raw.githubusercontent.com/VPSAgent/vpsagent/main/bootstrap/install.sh | sudo bash
+# Usage (add this server to your main dashboard; copy the command from Servers -> Add server):
+#   curl -fsSL .../install.sh | sudo bash -s -- --join vpsjoin_...
 
 VPSAGENT_ROOT="${VPSAGENT_ROOT:-/var/lib/vpsagent}"
 VPSAGENT_REPO_URL="${VPSAGENT_REPO_URL:-https://github.com/VPSAgent/vpsagent.git}"
@@ -23,6 +25,20 @@ ARG_EMAIL=""
 ARG_TAILSCALE="false"
 ARG_NO_SWAP="${VPSAGENT_SKIP_SWAP:-false}"
 ARG_HOST_ADMIN=""
+# Read the one-time join code, then drop it from the environment so no child process inherits it.
+ARG_JOIN_CODE="${VPSAGENT_JOIN_CODE:-}"
+export -n ARG_JOIN_CODE
+unset VPSAGENT_JOIN_CODE
+JOIN_ORIGIN=""
+JOIN_HOST=""
+SETUP_BASE_URL="http://127.0.0.1:3002"
+CORE_HEALTH_WAIT_SECONDS=180
+JOIN_POLL_SECONDS=3
+JOIN_WAIT_SECONDS=1200
+CORE_HTTP_STATUS=""
+CORE_HTTP_BODY=""
+CORE_CLAIMED=""
+CORE_MANAGED_BY=""
 APT_BASE_DEPS_READY="${APT_BASE_DEPS_READY:-false}"
 
 SWAPFILE_PATH="${VPSAGENT_SWAPFILE:-/swapfile}"
@@ -49,6 +65,11 @@ log() {
   printf '[vpsagent-install] %s\n' "$1"
 }
 
+die() {
+  printf 'Error: %s\n' "$1" >&2
+  exit 1
+}
+
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -63,6 +84,13 @@ parse_args() {
       --tailscale)
         ARG_TAILSCALE="true"
         shift
+        ;;
+      --join)
+        if [[ -z "${2:-}" || "${2:-}" == --* ]]; then
+          die "--join needs the join code after it. Copy the whole command from your main dashboard under Servers -> Add server."
+        fi
+        ARG_JOIN_CODE="$2"
+        shift 2
         ;;
       --force)
         FORCE_OVERWRITE="true"
@@ -97,6 +125,9 @@ Options:
   --email <email>       Optional Let's Encrypt notice email
   --tailscale           Install Tailscale and configure private HTTPS without needing a domain
                         (optional env var VPSAGENT_TAILSCALE_AUTHKEY for headless sign-in)
+  --join <code>         Add this server to your main dashboard (get the code there under
+                        Servers -> Add server). To keep the code out of your shell history, set
+                        the env var VPSAGENT_JOIN_CODE instead. Cannot be used with --domain.
   --enable-host-admin   Allow host-level admin actions (host shell commands, file writes/deletes,
                         service changes, Docker cleanup). Off by default.
   --disable-host-admin  Turn off host-level admin actions (default). Re-running without either
@@ -108,11 +139,139 @@ EOF
         exit 0
         ;;
       *)
+        # A join code broken over two lines arrives as an extra word: never echo it.
+        if [[ -n "${ARG_JOIN_CODE}" || "$1" == *vpsjoin_* ]]; then
+          die "there is an unexpected extra word in the command. If you pasted a join code, make sure it is in one piece right after --join."
+        fi
         echo "Unknown option: $1" >&2
         exit 1
         ;;
     esac
   done
+}
+
+# Checks the join code before anything on this server is changed. Never prints the code.
+validate_join_options() {
+  if [[ -z "${ARG_JOIN_CODE}" ]]; then
+    return 0
+  fi
+  if [[ -n "${ARG_DOMAIN}" ]]; then
+    die "--join and --domain cannot be used together. A server you add to your main dashboard does not need its own dashboard address. Run the command again without --domain. (You can still give each app its own domain later.)"
+  fi
+  ARG_JOIN_CODE="${ARG_JOIN_CODE//[[:space:]]/}"
+  if [[ "${ARG_JOIN_CODE}" != vpsjoin_* ]]; then
+    die "this is not a VPSAgent join code (it should start with vpsjoin_). Copy the whole command from your main dashboard under Servers -> Add server."
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    return 0 # Checked in full by main() as soon as python3 is installed.
+  fi
+
+  local parsed="" result=""
+  parsed="$(printf '%s' "${ARG_JOIN_CODE}" | python3 -c '
+import base64, ipaddress, json, re, sys
+from urllib.parse import urlsplit
+
+
+def stop(kind):
+    print(kind)
+    raise SystemExit(0)
+
+
+raw = sys.stdin.read()[len("vpsjoin_"):]
+if len(raw) > 4096 or not re.fullmatch(r"[A-Za-z0-9_-]+", raw):
+    stop("damaged")
+try:
+    data = json.loads(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8"))
+except (ValueError, RecursionError):
+    stop("damaged")
+if not isinstance(data, dict):
+    stop("damaged")
+version = data.get("v")
+if type(version) is int and version > 1:
+    stop("version")
+origin, invite_id, code = data.get("o"), data.get("i"), data.get("c")
+if type(version) is not int or version != 1:
+    stop("damaged")
+if not all(isinstance(value, str) for value in (origin, invite_id, code)):
+    stop("damaged")
+if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", invite_id):
+    stop("damaged")
+if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", code):
+    stop("damaged")
+
+# Exactly https://host[:port], where host is a name or a bracketed IPv6 address.
+match = re.fullmatch(
+    r"https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::([0-9]{1,5}))?/?", origin
+)
+if not match:
+    stop("origin")
+host = match.group(1).lower().rstrip(".")
+port = int(match.group(2) or 443)
+if not 1 <= port <= 65535:
+    stop("origin")
+try:
+    address = ipaddress.ip_address(host.strip("[]"))
+except ValueError:
+    address = None
+if address is not None:
+    address = getattr(address, "ipv4_mapped", None) or address
+    if address.is_loopback or address.is_unspecified or address.is_link_local:
+        stop("origin")
+elif (
+    "." not in host
+    or host.endswith(".localhost")
+    or host.rsplit(".", 1)[-1].isdigit()
+    or host.startswith("[")
+):
+    stop("origin")
+print("ok")
+print(f"https://{host}" + ("" if port == 443 else f":{port}"))
+print(host)
+' 2>/dev/null || true)"
+  { IFS= read -r result; IFS= read -r JOIN_ORIGIN; IFS= read -r JOIN_HOST; } <<< "${parsed}" || true
+  case "${result}" in
+    ok) ;;
+    version)
+      die "this join code was made by a newer version of VPSAgent. Update this installer (or use the exact command shown by your main dashboard) and try again."
+      ;;
+    origin)
+      die "this join code does not contain a usable https:// address for your main server. Set up HTTPS on the main server first, then create a new code under Servers -> Add server."
+      ;;
+    *)
+      die "this join code is incomplete or damaged. Part of it was probably cut off when copying. Copy the whole command again from your main dashboard under Servers -> Add server."
+      ;;
+  esac
+}
+
+join_needs_tailscale() {
+  [[ -n "${ARG_JOIN_CODE}" && "${JOIN_HOST}" == *.ts.net ]]
+}
+
+# Stops before any change when joining cannot work: no --tailscale for a private main server,
+# or this server already has its own password or another main server.
+check_join_possible() {
+  refresh_core_state
+  if [[ -z "${ARG_JOIN_CODE}" ]]; then
+    return 0
+  fi
+  assert_join_allowed
+  if join_needs_tailscale && [[ "${ARG_TAILSCALE}" != "true" ]]; then
+    detect_tailscale_info
+    if [[ "${TAILSCALE_BACKEND_STATE}" != "Running" ]]; then
+      die "your main server (${JOIN_ORIGIN}) is only reachable over Tailscale, and this server is not connected to Tailscale. Run the same command again with --tailscale added at the end."
+    fi
+  fi
+}
+
+assert_join_allowed() {
+  if [[ -n "${CORE_MANAGED_BY}" ]]; then
+    if [[ "${CORE_MANAGED_BY}" != "${JOIN_ORIGIN}" ]]; then
+      print_emergency_access >&2
+      die "this server is already managed from ${CORE_MANAGED_BY}. Disconnect it first (open its own dashboard as shown above, then Servers), then run this command again with a new code."
+    fi
+  elif [[ "${CORE_CLAIMED}" == "true" ]]; then
+    die "this server already has its own dashboard and password, so the installer cannot add it for you. Sign in to this server's own dashboard, open Servers, and paste the join code there. Nothing was changed by the join code."
+  fi
 }
 
 require_root() {
@@ -213,6 +372,65 @@ ensure_tailscale() {
     log "Tailscale is already installed."
   fi
   systemctl enable --now tailscaled || true
+}
+
+# Prints one word: ok, signed-out, or other-network.
+join_tailscale_state() {
+  { tailscale status --json 2>/dev/null || true; } | python3 -c '
+import json, sys
+
+host = sys.argv[1]
+try:
+    status = json.load(sys.stdin)
+    running = status.get("BackendState") == "Running"
+except (ValueError, AttributeError):
+    running = False
+if not running:
+    print("signed-out")
+    raise SystemExit(0)
+
+
+def name(node):
+    return str((node or {}).get("DNSName") or "").rstrip(".").lower()
+
+
+own_network = name(status.get("Self")).partition(".")[2]
+# A main server shared from another Tailscale network shows up as a peer.
+peers = {name(peer) for peer in (status.get("Peer") or {}).values()}
+print("ok" if host.partition(".")[2] == own_network or host in peers else "other-network")
+' "${JOIN_HOST}"
+}
+
+# A *.ts.net main server is private: this server must be on the same Tailscale network.
+# Runs before the slow build, and before the core container copies the host DNS settings.
+ensure_join_tailscale() {
+  if [[ -z "${ARG_JOIN_CODE}" ]] || { ! join_needs_tailscale && [[ "${ARG_TAILSCALE}" != "true" ]]; }; then
+    return 0
+  fi
+  local state=""
+  state="$(join_tailscale_state)"
+  if [[ "${state}" == "signed-out" && -n "${VPSAGENT_TAILSCALE_AUTHKEY:-}" ]]; then
+    tailscale_up_with_authkey || log "Note: Tailscale sign-in with the provided key did not finish."
+    state="$(join_tailscale_state)"
+  fi
+  if ! join_needs_tailscale; then
+    return 0 # Tailscale was asked for, but this main server is reachable without it.
+  fi
+  case "${state}" in
+    ok)
+      log "Connected to the same Tailscale network as your main server."
+      ;;
+    other-network)
+      die "this server is signed in to a different Tailscale network than your main server (${JOIN_ORIGIN}). Run 'sudo tailscale logout', then 'sudo tailscale up' and sign in with the account your main server uses. Then run the same install command again."
+      ;;
+    *)
+      die "this server is not signed in to Tailscale yet, so it cannot reach your main server (${JOIN_ORIGIN}).
+  1. Run: sudo tailscale up
+  2. Open the link it shows and sign in with the same Tailscale account as your main server.
+  3. Run the same install command again (if the code has expired, get a new one).
+  Hands-free way: create an auth key in the Tailscale admin page and set VPSAGENT_TAILSCALE_AUTHKEY when you run the installer."
+      ;;
+  esac
 }
 
 cleanup_apt_cache() {
@@ -323,7 +541,9 @@ configure_firewall() {
   ufw allow "${ssh_port}/tcp"
   ufw allow 80/tcp
   ufw allow 443/tcp
-  if [[ "${ARG_TAILSCALE}" == "true" ]] || command -v tailscale >/dev/null 2>&1; then
+  # A managed server only calls out to its main server, so it needs no private dashboard access.
+  if [[ -z "${ARG_JOIN_CODE}" && -z "${CORE_MANAGED_BY}" ]] \
+    && { [[ "${ARG_TAILSCALE}" == "true" ]] || command -v tailscale >/dev/null 2>&1; }; then
     ufw allow in on tailscale0 || true
   fi
   ufw --force enable
@@ -433,6 +653,10 @@ EOF
     # launching this installer so vpsagent-core rebuilds from the current revision,
     # and backfill any newly added non-secret keys.
     CLAIM_TOKEN="$(awk -F= '/^VPSAGENT_CLAIM_TOKEN=/{print $2; exit}' "${ENV_FILE}" || true)"
+    if [[ -z "${CLAIM_TOKEN}" && -n "${ARG_JOIN_CODE}" ]]; then
+      CLAIM_TOKEN="$(openssl rand -hex 18)"
+      upsert_env_var "${ENV_FILE}" "VPSAGENT_CLAIM_TOKEN" "${CLAIM_TOKEN}"
+    fi
     upsert_env_var "${ENV_FILE}" "VPSAGENT_REPO_DIR" "${REPO_ROOT}"
     if ! grep -q '^VPSAGENT_CADDY_CORE_DIR=' "${ENV_FILE}"; then
       upsert_env_var "${ENV_FILE}" "VPSAGENT_CADDY_CORE_DIR" "${VPSAGENT_ROOT}/caddy/core.d"
@@ -587,10 +811,10 @@ detect_tailscale_info() {
   local status_json=""
   local serve_json=""
   status_json="$(tailscale status --json 2>/dev/null || true)"
-  serve_json="$(tailscale serve status --json 2>/dev/null || true)"
   if [[ -z "${status_json}" ]]; then
     return
   fi
+  serve_json="$(tailscale serve status --json 2>/dev/null || true)"
 
   local parsed_lines=""
   parsed_lines="$(
@@ -822,6 +1046,18 @@ PY
   fi
 }
 
+# Signs in with VPSAGENT_TAILSCALE_AUTHKEY; the key travels in a private temp file.
+tailscale_up_with_authkey() {
+  local tmp_key result=0
+  log "Signing server into Tailscale with provided auth key..."
+  tmp_key="$(mktemp)"
+  chmod 600 "${tmp_key}"
+  printf '%s' "${VPSAGENT_TAILSCALE_AUTHKEY}" > "${tmp_key}"
+  tailscale up --auth-key="file:${tmp_key}" --timeout=30s >/dev/null 2>&1 || result=1
+  rm -f "${tmp_key}"
+  return "${result}"
+}
+
 configure_tailscale() {
   detect_tailscale_info
   if [[ "${ARG_TAILSCALE}" != "true" ]]; then
@@ -829,15 +1065,9 @@ configure_tailscale() {
   fi
 
   if [[ "${TAILSCALE_BACKEND_STATE}" != "Running" && -n "${VPSAGENT_TAILSCALE_AUTHKEY:-}" ]]; then
-    log "Signing server into Tailscale with provided auth key..."
-    local tmp_key
-    tmp_key="$(mktemp)"
-    chmod 600 "${tmp_key}"
-    printf '%s' "${VPSAGENT_TAILSCALE_AUTHKEY}" > "${tmp_key}"
-    if ! tailscale up --auth-key="file:${tmp_key}" --timeout=30s >/dev/null 2>&1; then
+    if ! tailscale_up_with_authkey; then
       log "Note: Tailscale sign-in did not finish automatically. You can finish signing in from the VPSAgent dashboard."
     fi
-    rm -f "${tmp_key}"
     detect_tailscale_info
   fi
 
@@ -877,6 +1107,183 @@ configure_tailscale() {
   fi
 }
 
+# Prints one text or true/false field (dotted path) from JSON on stdin, safe for a terminal.
+json_field() {
+  python3 -c '
+import json, sys
+
+try:
+    value = json.load(sys.stdin)
+    for key in sys.argv[1].split("."):
+        value = value[key]
+except (ValueError, KeyError, TypeError, IndexError, RecursionError):
+    raise SystemExit(0)
+if isinstance(value, bool):
+    print(str(value).lower())
+elif isinstance(value, str):
+    print("".join(ch if ch.isprintable() else " " for ch in value)[:400])
+' "$1" 2>/dev/null || true
+}
+
+json_escape() {
+  local value="${1//\\/\\\\}"
+  printf '%s' "${value//\"/\\\"}"
+}
+
+# core_request <path> <max seconds> [json body]: talks to the loopback-only setup listener.
+# The body goes through stdin because process command lines are visible to other users.
+core_request() {
+  local response=""
+  local -a args=(-sS --noproxy '*' --max-time "$2" -w '\n%{http_code}')
+  if [[ $# -ge 3 ]]; then
+    args+=(-X POST -H 'Content-Type: application/json' --data-binary @-)
+  fi
+  response="$(printf '%s' "${3:-}" | curl "${args[@]}" "${SETUP_BASE_URL}$1" 2>/dev/null || true)"
+  CORE_HTTP_STATUS="${response##*$'\n'}"
+  CORE_HTTP_BODY="${response%$'\n'*}"
+  if [[ ! "${CORE_HTTP_STATUS}" =~ ^[1-5][0-9][0-9]$ ]]; then
+    CORE_HTTP_STATUS="000"
+    CORE_HTTP_BODY=""
+  fi
+}
+
+# Learns whether this server has a password and which main server manages it.
+# Keeps the last known answer when the core is not reachable.
+refresh_core_state() {
+  if ! command -v curl >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+    return 0
+  fi
+  core_request /api/auth/session 5
+  if [[ "${CORE_HTTP_STATUS}" == "200" ]]; then
+    CORE_CLAIMED="$(json_field claimed <<< "${CORE_HTTP_BODY}")"
+    CORE_MANAGED_BY="$(json_field managedBy.origin <<< "${CORE_HTTP_BODY}")"
+  fi
+}
+
+wait_for_core_health() {
+  local deadline=$((SECONDS + CORE_HEALTH_WAIT_SECONDS))
+  log "Waiting for VPSAgent to finish starting..."
+  while true; do
+    core_request /api/health 5
+    if [[ "${CORE_HTTP_STATUS}" == "200" ]]; then
+      return 0
+    fi
+    if (( SECONDS >= deadline )); then
+      return 1
+    fi
+    sleep 1
+  done
+}
+
+print_emergency_access() {
+  printf '  Emergency access (only if your main server is unavailable):\n'
+  printf '    1. On your computer, run:\n'
+  printf '         ssh -L 3002:127.0.0.1:3002 root@%s\n' "${PUBLIC_IP:-<YOUR_SERVER_IP>}"
+  printf '    2. On this server, show its private setup token:\n'
+  printf "         sudo grep '^VPSAGENT_CLAIM_TOKEN=' %s/.env\n" "${VPSAGENT_ROOT}"
+  printf '    3. In your browser, open this with the token at the end:\n'
+  printf '         http://localhost:3002/#claim=<token>\n'
+  printf '    If this server had its own password before joining, use that instead.\n'
+}
+
+print_managed_banner() {
+  printf '\n=================================================================\n'
+  printf '  This server is now managed from %s\n' "$1"
+  printf '=================================================================\n'
+  printf '  You are done here. Use your main dashboard for everything;\n'
+  printf '  this server needs no other login.\n\n'
+  print_emergency_access
+  printf '=================================================================\n\n'
+}
+
+# join_failed <reason>: explains the next step. The server stays installed.
+join_failed() {
+  local reason="${1:-Unknown problem.}"
+  reason="${reason//"${ARG_JOIN_CODE}"/[hidden]}"
+  if [[ -n "${CLAIM_TOKEN:-}" ]]; then
+    reason="${reason//"${CLAIM_TOKEN}"/[hidden]}"
+  fi
+  {
+    printf '\n=================================================================\n'
+    printf '  This server has not joined your main dashboard yet\n'
+    printf '=================================================================\n'
+    printf '  Reason: %s\n\n' "${reason}"
+    printf '  VPSAgent is installed here, and nothing needs to be undone.\n'
+    printf '  What to do next:\n'
+    printf '    1. In your main dashboard, open Servers -> Add server and\n'
+    printf '       copy the new command.\n'
+    printf '    2. Run it on this server. Running it again is safe and quicker.\n'
+    printf '=================================================================\n\n'
+  } >&2
+  exit 1
+}
+
+join_main_server() {
+  refresh_core_state
+  assert_join_allowed
+  if [[ -n "${CORE_MANAGED_BY}" ]]; then
+    log "This server was already joined, so the join code was not used."
+    print_managed_banner "${CORE_MANAGED_BY}"
+    return 0
+  fi
+
+  local token_json="" check_code="" message=""
+  token_json="\"claimToken\":\"$(json_escape "${CLAIM_TOKEN}")\""
+  log "Contacting your main server at ${JOIN_ORIGIN}..."
+  core_request /api/setup/join 90 "{${token_json},\"joinCode\":\"${ARG_JOIN_CODE}\"}"
+  if [[ "${CORE_HTTP_STATUS}" != "200" ]]; then
+    message="$(json_field error <<< "${CORE_HTTP_BODY}")"
+    join_failed "${message:-VPSAgent on this server did not answer the join request (status ${CORE_HTTP_STATUS}).}"
+  fi
+  check_code="$(json_field checkCode <<< "${CORE_HTTP_BODY}")"
+  if [[ -z "${check_code}" ]]; then
+    join_failed "VPSAgent on this server did not return a check code."
+  fi
+
+  printf '\n=================================================================\n'
+  printf '  Check code:   %s\n' "${check_code}"
+  printf '=================================================================\n'
+  printf '  Open your main dashboard -> Servers, compare this code, and\n'
+  printf '  click Codes match.\n'
+  printf '    %s\n\n' "${JOIN_ORIGIN}"
+  wait_for_join_approval "{${token_json}}"
+  print_managed_banner "${JOIN_ORIGIN}"
+}
+
+# wait_for_join_approval <status request body>: returns once connected, otherwise exits.
+wait_for_join_approval() {
+  local started="${SECONDS}" last_minute=-1 minute=0 state="" message=""
+  while true; do
+    core_request /api/setup/join/status 15 "$1"
+    state="$(json_field state <<< "${CORE_HTTP_BODY}")"
+    if [[ "${CORE_HTTP_STATUS}" == "200" && "${state}" == "connected" ]]; then
+      return 0
+    fi
+    if [[ "${CORE_HTTP_STATUS}" == "200" && "${state}" == "failed" ]]; then
+      message="$(json_field message <<< "${CORE_HTTP_BODY}")"
+      join_failed "${message:-The main server did not accept this server.}"
+    fi
+    if [[ "${CORE_HTTP_STATUS}" == 4* && "${CORE_HTTP_STATUS}" != "408" && "${CORE_HTTP_STATUS}" != "429" ]]; then
+      message="$(json_field error <<< "${CORE_HTTP_BODY}")"
+      # The setup token may stop working the moment the link becomes active.
+      refresh_core_state
+      if [[ "${CORE_MANAGED_BY}" == "${JOIN_ORIGIN}" ]]; then
+        return 0
+      fi
+      join_failed "${message:-VPSAgent on this server refused the status check.}"
+    fi
+    if (( SECONDS - started >= JOIN_WAIT_SECONDS )); then
+      join_failed "Nobody confirmed the check code within $((JOIN_WAIT_SECONDS / 60)) minutes."
+    fi
+    minute=$(((SECONDS - started) / 60))
+    if (( minute != last_minute && minute % 5 == 0 )); then
+      log "Waiting for you to click Codes match (${minute} of $((JOIN_WAIT_SECONDS / 60)) minutes)..."
+    fi
+    last_minute="${minute}"
+    sleep "${JOIN_POLL_SECONDS}"
+  done
+}
+
 print_ready_banner() {
   local token_display="${CLAIM_TOKEN:-<see /var/lib/vpsagent/.env>}"
   printf '\n=================================================================\n'
@@ -909,11 +1316,19 @@ print_ready_banner() {
 
 main() {
   parse_args "$@"
+  validate_join_options
   require_root
   require_ubuntu
+  check_join_possible
   ensure_packages
+  if [[ -n "${ARG_JOIN_CODE}" && -z "${JOIN_ORIGIN}" ]]; then
+    # python3 was missing on the first pass.
+    validate_join_options
+    check_join_possible
+  fi
   ensure_docker
   ensure_tailscale
+  ensure_join_tailscale
   cleanup_apt_cache
   ensure_repo_checkout
   ensure_swap
@@ -921,6 +1336,26 @@ main() {
   prepare_state_and_secrets
   configure_runtime_bridge_service
   start_core_stack
+  finish_install
+}
+
+finish_install() {
+  if ! wait_for_core_health; then
+    if [[ -n "${ARG_JOIN_CODE}" ]]; then
+      join_failed "VPSAgent did not start in time on this server. To see why, run: sudo docker logs --tail 50 vpsagent-core"
+    fi
+    log "Warning: VPSAgent is taking longer than usual to start. To see why, run: sudo docker logs --tail 50 vpsagent-core"
+  fi
+  if [[ -n "${ARG_JOIN_CODE}" ]]; then
+    join_main_server
+    return 0
+  fi
+  refresh_core_state
+  if [[ -n "${CORE_MANAGED_BY}" ]]; then
+    # Managed servers have no first-time setup and do not publish their own dashboard.
+    print_managed_banner "${CORE_MANAGED_BY}"
+    return 0
+  fi
   configure_tailscale
   print_ready_banner
 }

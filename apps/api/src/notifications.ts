@@ -47,7 +47,7 @@ export interface NotificationMessageEvent {
   linkPath?: string | null | undefined;
 }
 
-function buildActiveDashboardBaseUrl(store: RegistryStore): string | null {
+export function buildActiveDashboardBaseUrl(store: RegistryStore): string | null {
   const setup = store.getSetupState();
   if (setup.domain && setup.httpsActive && setup.tlsStatus === "active") {
     return `https://${setup.domain}`;

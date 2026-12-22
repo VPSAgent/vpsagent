@@ -1,23 +1,23 @@
 import { useCallback, useMemo, useState } from "react";
-import {
-  api,
-  type AppRecord,
-  type AuditEvent,
-  type OverviewResponse,
-  type TelemetryRange,
+import type {
+  AppRecord,
+  AuditEvent,
+  OverviewResponse,
+  TelemetryRange,
 } from "../api";
-import { formatFullTime, formatRelativeTime } from "../format";
+import { formatFullTime, formatMb, formatRelativeTime } from "../format";
 import {
   mapServerTelemetryToResourceSamples,
   resolveCpuPercent,
   type ResourceDisplayMode,
   type ResourceSample,
 } from "../resource-display";
-import type { TabId } from "../App";
-import { AppStatus } from "./AppCard";
+import { ActionGate, useServerScope } from "../server/ServerScope";
+import { AppStatus } from "./AppStatus";
 import { AppIcon } from "./AppIcon";
 import {
   classifyAuditEvent,
+  describeActor,
   EventStamp,
   humanizeAuditAction,
 } from "./ActivityTab";
@@ -36,14 +36,10 @@ import { ServerTower } from "./ServerTower";
 interface OverviewTabProps {
   data: OverviewResponse | null;
   loading: boolean;
-  resourceDisplay?: ResourceDisplayMode;
-  resourceHistory?: ResourceSample[];
-  recentEvents?: AuditEvent[];
+  resourceDisplay: ResourceDisplayMode;
+  resourceHistory: ResourceSample[];
+  recentEvents: AuditEvent[];
   onRefresh: () => void;
-  onNavigateTab: (tab: TabId) => void;
-  onOpenAccessSettings?: () => void;
-  onOpenApp?: (slug: string) => void;
-  onNewApp?: () => void;
 }
 
 function formatUptime(seconds: number): string {
@@ -53,10 +49,6 @@ function formatUptime(seconds: number): string {
   if (days > 0) return `${days}d ${hours}h`;
   if (hours > 0) return `${hours}h ${mins}m`;
   return `${mins}m`;
-}
-
-function formatMb(mb: number): string {
-  return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`;
 }
 
 const ATTENTION_ORDER: Record<AppRecord["status"], number> = {
@@ -92,15 +84,12 @@ function OverviewSkeleton() {
 export function OverviewTab({
   data,
   loading,
-  resourceDisplay = "chart",
-  resourceHistory = [],
-  recentEvents = [],
+  resourceDisplay,
+  resourceHistory,
+  recentEvents,
   onRefresh,
-  onNavigateTab,
-  onOpenAccessSettings,
-  onOpenApp,
-  onNewApp,
 }: OverviewTabProps) {
+  const { api, nav, reachable } = useServerScope();
   const [range, setRange] = useState<TelemetryRange>("1h");
   const [rangeSamples, setRangeSamples] = useState<ResourceSample[] | null>(
     null,
@@ -122,7 +111,7 @@ export function OverviewTab({
     } finally {
       setRangeLoading(false);
     }
-  }, []);
+  }, [api]);
 
   const rawApps = data?.apps;
   const { running, apps } = useMemo(() => {
@@ -137,16 +126,10 @@ export function OverviewTab({
     return { running: runningCount, apps: sorted };
   }, [rawApps]);
 
-  const handleOpenAppRow = useCallback(
-    (slug: string) => {
-      if (onOpenApp) onOpenApp(slug);
-      else onNavigateTab("apps");
-    },
-    [onOpenApp, onNavigateTab],
-  );
-
   if (!data) {
     if (loading) return <OverviewSkeleton />;
+    // The message above the page already says the server is away.
+    if (!reachable) return null;
     return (
       <div className="mt-6 surface-panel p-8 text-center space-y-3">
         <p className="text-sm font-medium text-fg">
@@ -189,9 +172,15 @@ export function OverviewTab({
               <h2 className="truncate text-[26px] sm:text-[32px] font-medium tracking-[-0.04em] leading-[1.2] text-fg">
                 {metrics.hostname}
               </h2>
-              <span className="inline-flex items-center gap-[7px] rounded-[6px] bg-ok-soft px-2.5 py-[3px] text-[13px] font-medium text-cpu whitespace-nowrap">
-                <span className="h-[7px] w-[7px] rounded-full bg-cpu" />
-                Online
+              <span
+                className={`inline-flex items-center gap-[7px] rounded-[6px] px-2.5 py-[3px] text-[13px] font-medium whitespace-nowrap ${
+                  reachable ? "bg-ok-soft text-cpu" : "bg-bad-soft text-bad"
+                }`}
+              >
+                <span
+                  className={`h-[7px] w-[7px] rounded-full ${reachable ? "bg-cpu" : "bg-bad"}`}
+                />
+                {reachable ? "Online" : "Not reachable"}
               </span>
             </div>
 
@@ -215,7 +204,7 @@ export function OverviewTab({
         {/* Approval callout card */}
         <button
           type="button"
-          onClick={() => onNavigateTab("approvals")}
+          onClick={() => nav.go("approvals")}
           className={`btn-press flex items-center gap-3 rounded-[10px] border px-4 py-3.5 text-left leading-[1.45] md:min-w-[276px] cursor-pointer ${
             data.pendingApprovals > 0
               ? "border-warn-line bg-warn-soft text-warn hover:border-warn"
@@ -265,7 +254,7 @@ export function OverviewTab({
           </div>
           <button
             type="button"
-            onClick={() => onNavigateTab("monitor")}
+            onClick={() => nav.go("monitor")}
             className={buttonSecondary}
           >
             Inspect performance
@@ -286,11 +275,7 @@ export function OverviewTab({
           </span>
           <button
             type="button"
-            onClick={() =>
-              onOpenAccessSettings
-                ? onOpenAccessSettings()
-                : onNavigateTab("keys")
-            }
+            onClick={() => nav.openSettings("network")}
             className="text-xs font-medium text-fg hover:underline cursor-pointer"
           >
             Check network settings
@@ -328,7 +313,7 @@ export function OverviewTab({
             </div>
             <button
               type="button"
-              onClick={() => onNavigateTab("apps")}
+              onClick={() => nav.go("apps")}
               className="btn-press inline-flex items-center gap-1.5 text-[13px] text-muted hover:text-fg cursor-pointer"
             >
               <span>View all</span>
@@ -342,14 +327,16 @@ export function OverviewTab({
               <p className="mt-1 text-[13px] text-muted">
                 Deploy a GitHub repo or Docker image, or ask your AI agent to do it.
               </p>
-              <button
-                type="button"
-                onClick={() => (onNewApp ? onNewApp() : onNavigateTab("apps"))}
-                className={`${buttonPrimary} mt-4`}
-              >
-                <Plus className="h-4 w-4" />
-                Deploy an app
-              </button>
+              <ActionGate>
+                <button
+                  type="button"
+                  onClick={nav.newApp}
+                  className={`${buttonPrimary} mt-4`}
+                >
+                  <Plus className="h-4 w-4" />
+                  Deploy an app
+                </button>
+              </ActionGate>
             </div>
           ) : (
             <div>
@@ -357,7 +344,7 @@ export function OverviewTab({
                 <button
                   key={app.slug}
                   type="button"
-                  onClick={() => handleOpenAppRow(app.slug)}
+                  onClick={() => nav.openApp(app.slug)}
                   className="btn-press grid w-full grid-cols-[minmax(0,1fr)_auto_16px] sm:grid-cols-[minmax(0,1fr)_96px_78px_16px] items-center gap-3 sm:gap-4 min-h-[72px] border-t border-rule px-4 sm:px-6 py-2.5 text-left hover:bg-surface-2 cursor-pointer"
                 >
                   <span className="flex items-center gap-3 min-w-0">
@@ -405,7 +392,7 @@ export function OverviewTab({
             </h2>
             <button
               type="button"
-              onClick={() => onNavigateTab("activity")}
+              onClick={() => nav.go("activity")}
               className="btn-press inline-flex items-center gap-1.5 text-[13px] text-muted hover:text-fg cursor-pointer"
             >
               <span>View all</span>
@@ -421,20 +408,15 @@ export function OverviewTab({
             <div className="border-t border-rule">
               {recentEvents.slice(0, 4).map((ev) => {
                 const meta = classifyAuditEvent(ev.action);
-                const actorLabel =
-                  ev.actor === "agent"
-                    ? "AI agent"
-                    : ev.actor === "user"
-                      ? "Admin"
-                      : "System";
+                const actorLabel = describeActor(ev.actor);
                 return (
                   <button
                     key={ev.id}
                     type="button"
                     onClick={() =>
-                      ev.targetSlug && onOpenApp
-                        ? onOpenApp(ev.targetSlug)
-                        : onNavigateTab("activity")
+                      ev.targetSlug
+                        ? nav.openApp(ev.targetSlug)
+                        : nav.go("activity")
                     }
                     className="btn-press timeline-row flex w-full items-center gap-3 min-h-[72px] px-4 sm:px-6 py-2.5 text-left hover:bg-surface-2 cursor-pointer"
                   >

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.server
 import importlib.util
@@ -5309,6 +5310,47 @@ sys.exit(0)
         self.assertEqual(
             self.svc._resolve_overall_status("probe-off", "running"), "running"
         )
+
+    def test_core_backup_strips_link_data_with_or_without_link_tables(self) -> None:
+        data_dir = os.path.join(self.vpsagent_root, "data")
+        os.makedirs(data_dir, exist_ok=True)
+        db_path = os.path.join(data_dir, "registry.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE apps (slug TEXT)")
+        conn.execute("INSERT INTO apps VALUES ('blog')")
+        conn.commit()
+
+        def backed_up_registry() -> bytes:
+            tar_path, _ = self.svc.create_core_backup({})
+            try:
+                with tarfile.open(tar_path, "r:gz") as tf:
+                    names = tf.getnames()
+                    self.assertFalse(any("fleet-link.key" in n for n in names))
+                    member = next(n for n in names if n.endswith("/registry.db"))
+                    extracted = tf.extractfile(member)
+                    assert extracted is not None
+                    return extracted.read()
+            finally:
+                os.unlink(tar_path)
+
+        self.assertIn(b"blog", backed_up_registry())
+
+        Path(data_dir, "fleet-link.key").write_text("LINKSECRET-key", encoding="utf-8")
+        # The extra column stands for any link field added by a later version.
+        conn.executescript(
+            """
+            CREATE TABLE fleet_invites (id TEXT, genesis_ack_token TEXT);
+            INSERT INTO fleet_invites VALUES ('inv_1', 'LINKSECRET-invite');
+            CREATE TABLE fleet_member_link (id INTEGER, next_ack_token TEXT, later_column TEXT);
+            INSERT INTO fleet_member_link VALUES (1, 'LINKSECRET-ack', 'LINKSECRET-later');
+            """
+        )
+        conn.close()
+        raw = backed_up_registry()
+        self.assertIn(b"blog", raw)
+        self.assertNotIn(b"LINKSECRET", raw)
+        with contextlib.closing(sqlite3.connect(db_path)) as live:
+            self.assertEqual(live.execute("SELECT COUNT(*) FROM fleet_member_link").fetchone()[0], 1)
 
     def test_reset_password_cli_updates_hash_and_bumps_session_version(self) -> None:
         data_dir = os.path.join(self.vpsagent_root, "data")

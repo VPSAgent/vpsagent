@@ -6,11 +6,11 @@ import {
   Lock,
   ShieldCheck,
 } from "./Icons";
-import {
-  api,
-  type TwoFactorSetupStartResponse,
-  type TwoFactorStatus,
-} from "../api";
+import type { TwoFactorSetupStartResponse, TwoFactorStatus } from "../api";
+import { errorMessage } from "../errors";
+import { useMainApi } from "../server/ServersProvider";
+import { buttonPrimary, buttonSecondary } from "./PageHeader";
+import { useCopy } from "./useCopy";
 
 const DISABLE_2FA_CMD =
   "sudo python3 /var/lib/vpsagent/runtime-bridge.py --disable-2fa";
@@ -21,6 +21,7 @@ interface TwoFactorPanelProps {
 }
 
 export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
+  const api = useMainApi();
   const [status, setStatus] = useState<TwoFactorStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -38,16 +39,14 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
   const [mode, setMode] = useState<"idle" | "disable" | "regenerate">("idle");
   const [currentPassword, setCurrentPassword] = useState("");
   const [verifyCode, setVerifyCode] = useState("");
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const { copiedId, copy: copyText } = useCopy();
 
   const loadStatus = async () => {
     try {
       const res = await api.getTwoFactorStatus();
       setStatus(res.status);
     } catch (err) {
-      onError?.(
-        err instanceof Error ? err.message : "Could not load 2FA status.",
-      );
+      onError?.(errorMessage(err, "Could not load 2FA status."));
     } finally {
       setLoading(false);
     }
@@ -57,12 +56,6 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
     void loadStatus();
   }, []);
 
-  const copyText = async (id: string, value: string) => {
-    await navigator.clipboard.writeText(value);
-    setCopiedId(id);
-    setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 2000);
-  };
-
   const handleStartSetup = async () => {
     setBusy(true);
     try {
@@ -71,9 +64,7 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
       setConfirmCode("");
       setFreshRecoveryCodes(null);
     } catch (err) {
-      onError?.(
-        err instanceof Error ? err.message : "Could not start 2FA setup.",
-      );
+      onError?.(errorMessage(err, "Could not start 2FA setup."));
     } finally {
       setBusy(false);
     }
@@ -92,9 +83,7 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
         "Two-factor authentication is now enabled. Save your backup recovery codes somewhere safe.",
       );
     } catch (err) {
-      onError?.(
-        err instanceof Error ? err.message : "Could not verify 6-digit code.",
-      );
+      onError?.(errorMessage(err, "Could not verify 6-digit code."));
     } finally {
       setBusy(false);
     }
@@ -117,9 +106,7 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
         "Two-factor authentication disabled and older sessions signed out.",
       );
     } catch (err) {
-      onError?.(
-        err instanceof Error ? err.message : "Could not disable 2FA.",
-      );
+      onError?.(errorMessage(err, "Could not disable 2FA."));
     } finally {
       setBusy(false);
     }
@@ -142,20 +129,11 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
         "Generated 8 fresh backup recovery codes. Older recovery codes no longer work.",
       );
     } catch (err) {
-      onError?.(
-        err instanceof Error
-          ? err.message
-          : "Could not regenerate recovery codes.",
-      );
+      onError?.(errorMessage(err, "Could not regenerate recovery codes."));
     } finally {
       setBusy(false);
     }
   };
-
-  const buttonPrimary =
-    "btn-press inline-flex items-center justify-center gap-1.5 rounded-lg bg-primary px-4 py-2 text-xs font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 cursor-pointer";
-  const buttonSecondary =
-    "inline-flex items-center justify-center gap-1.5 rounded-lg border border-line bg-surface-2 px-3.5 py-2 text-xs font-medium text-fg hover:border-line-strong disabled:opacity-50 cursor-pointer";
 
   return (
     <section className="surface-panel rounded-xl p-6 space-y-4">
@@ -260,7 +238,7 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
                   Or enter this setup key manually:
                 </p>
               </div>
-              <div className="flex items-center justify-between gap-2 rounded-lg border border-line bg-surface-1 px-3 py-2 text-xs">
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-line bg-surface px-3 py-2 text-xs">
                 <code className="font-mono text-fg break-all">
                   {setupData.formattedSecret}
                 </code>

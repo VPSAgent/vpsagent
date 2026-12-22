@@ -147,6 +147,12 @@
     transform: scale(0.985);
   }
 
+  /* Controls switched off because their server cannot be reached */
+  .action-gate:disabled :is(button, input, select, textarea) {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
   .row-interactive {
     transition: background-color 140ms ease;
   }

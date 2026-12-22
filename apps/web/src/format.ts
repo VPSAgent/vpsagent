@@ -44,3 +44,9 @@ export function formatTimeLeft(iso: string, now: number = Date.now()): string {
 export function formatFullTime(iso: string): string {
   return fullDateTimeFormatter.format(new Date(iso));
 }
+
+/** "512 MB" or "1.5 GB". */
+export function formatMb(mb: number): string {
+  if (!Number.isFinite(mb)) return "0 MB";
+  return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`;
+}

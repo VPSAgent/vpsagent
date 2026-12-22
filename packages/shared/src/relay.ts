@@ -1,4 +1,11 @@
 import { z } from "zod";
+import {
+  FleetServerIdSchema,
+  canonicalJson,
+  sha256Base64Url,
+  signFleetValue,
+  verifyFleetValue,
+} from "./fleet.js";
 
 /** Wire contract between the main server (hub) and managed servers (members). See docs/07. */
 
@@ -9,6 +16,8 @@ export const RELAY_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 export const RELAY_MAX_QUEUED_REQUESTS = 32;
 export const RELAY_MAX_CONCURRENT_REQUESTS = 8;
 export const RELAY_MAX_BATCH = 16;
+/** One poll answer never carries more than this; the rest waits for the next poll. */
+export const RELAY_MAX_BATCH_BYTES = 4 * 1024 * 1024;
 /** Public API id of the server the dashboard itself runs on. */
 export const MAIN_SERVER_ID = "main" as const;
 
@@ -94,6 +103,8 @@ export type RelayResponse = z.infer<typeof RelayResponseSchema>;
 /** Hints and alerts sent by a member. Text is untrusted: bound it, never render it as HTML. */
 export const RelayEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("changed"), what: z.enum(["approvals", "apps"]) }).strict(),
+  /** The member's owner switched management off there; the hub shows it as watch-only. */
+  z.object({ type: z.literal("management_off") }).strict(),
   z
     .object({
       type: z.literal("alert"),
@@ -118,7 +129,158 @@ export const RelayOpenBodySchema = z
   .strict();
 export type RelayOpenBody = z.infer<typeof RelayOpenBodySchema>;
 
-export type RelayOp = "relay_open" | "relay_poll" | "relay_respond" | "relay_event";
+export const RelayPollBatchSchema = z
+  .object({ requests: z.array(RelayRequestSchema).max(RELAY_MAX_BATCH) })
+  .strict();
+
+export const RelayOpSchema = z.enum([
+  "relay_open",
+  "relay_poll",
+  "relay_respond",
+  "relay_event",
+]);
+export type RelayOp = z.infer<typeof RelayOpSchema>;
+
+/**
+ * Signed envelopes travel in this header and the body stays raw, so the hub can reject a
+ * message before reading its body, and large bodies are not escaped twice.
+ */
+export const RELAY_HEADER = "x-vpsagent-relay";
+/** `sessionId` used by `relay_open`, which has no session yet. */
+export const RELAY_NO_SESSION = "none";
+
+const RelayEnvelopeBase = {
+  v: z.literal(RELAY_PROTOCOL_VERSION),
+  hubServerId: FleetServerIdSchema,
+  memberServerId: FleetServerIdSchema,
+  pairingGeneration: z.number().int().min(1),
+  sessionId: z.string().regex(/^[A-Za-z0-9_-]{4,64}$/),
+  op: RelayOpSchema,
+  issuedAtMs: z.number().int().positive(),
+  bodyDigest: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+};
+
+export const RelayMemberEnvelopeSchema = z
+  .object({
+    ...RelayEnvelopeBase,
+    nonce: z.string().regex(/^[A-Za-z0-9_-]{16,64}$/),
+  })
+  .strict();
+export type RelayMemberEnvelope = z.infer<typeof RelayMemberEnvelopeSchema>;
+
+/** `requestDigest` ties an answer to the one member envelope it answers. */
+export const RelayHubEnvelopeSchema = z
+  .object({
+    ...RelayEnvelopeBase,
+    requestDigest: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+  })
+  .strict();
+export type RelayHubEnvelope = z.infer<typeof RelayHubEnvelopeSchema>;
+
+const MEMBER_DOMAIN = "vpsagent-relay-req-v1";
+const HUB_DOMAIN = "vpsagent-relay-res-v1";
+const MAX_HEADER_CHARS = 4096;
+
+export function relayEnvelopeDigest(envelope: RelayMemberEnvelope): string {
+  return sha256Base64Url(canonicalJson(envelope));
+}
+
+function encodeHeader(domain: string, envelope: unknown, privateKeyB64: string): string {
+  return Buffer.from(
+    JSON.stringify({
+      envelope,
+      signature: signFleetValue(domain, envelope, privateKeyB64),
+    }),
+    "utf8",
+  ).toString("base64url");
+}
+
+function decodeHeader<T>(
+  schema: z.ZodType<T>,
+  header: string | null | undefined,
+): { envelope: T; signature: string } | null {
+  if (!header || header.length > MAX_HEADER_CHARS) return null;
+  try {
+    const parsed = z
+      .object({ envelope: schema, signature: z.string().min(40).max(256) })
+      .strict()
+      .safeParse(JSON.parse(Buffer.from(header, "base64url").toString("utf8")));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+export const signRelayMemberHeader = (
+  envelope: RelayMemberEnvelope,
+  privateKeyB64: string,
+): string => encodeHeader(MEMBER_DOMAIN, envelope, privateKeyB64);
+
+export const signRelayHubHeader = (
+  envelope: RelayHubEnvelope,
+  privateKeyB64: string,
+): string => encodeHeader(HUB_DOMAIN, envelope, privateKeyB64);
+
+/** Decoding does not check the signature; callers do cheap checks first, then verify. */
+export const decodeRelayMemberHeader = (header: string | null | undefined) =>
+  decodeHeader(RelayMemberEnvelopeSchema, header);
+
+export const decodeRelayHubHeader = (header: string | null | undefined) =>
+  decodeHeader(RelayHubEnvelopeSchema, header);
+
+export const verifyRelayMember = (
+  envelope: RelayMemberEnvelope,
+  signature: string,
+  publicKeyB64: string,
+): boolean => verifyFleetValue(MEMBER_DOMAIN, envelope, signature, publicKeyB64);
+
+export const verifyRelayHub = (
+  envelope: RelayHubEnvelope,
+  signature: string,
+  publicKeyB64: string,
+): boolean => verifyFleetValue(HUB_DOMAIN, envelope, signature, publicKeyB64);
+
+// --- Join code: `vpsjoin_` + base64url(JSON {v,o,i,c}) ---
+
+const JOIN_CODE_PREFIX = "vpsjoin_";
+const JoinCodeSchema = z
+  .object({
+    v: z.literal(1),
+    o: z.string().min(8).max(255),
+    i: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/),
+    c: z.string().min(16).max(128),
+  })
+  .strict();
+
+export interface JoinCode {
+  hubOrigin: string;
+  inviteId: string;
+  inviteCode: string;
+}
+
+export function encodeJoinCode(code: JoinCode): string {
+  return `${JOIN_CODE_PREFIX}${Buffer.from(
+    JSON.stringify({ v: 1, o: code.hubOrigin, i: code.inviteId, c: code.inviteCode }),
+    "utf8",
+  ).toString("base64url")}`;
+}
+
+export function decodeJoinCode(raw: string): JoinCode {
+  const trimmed = raw.trim();
+  try {
+    if (!trimmed.startsWith(JOIN_CODE_PREFIX) || trimmed.length > 1024) throw new Error();
+    const parsed = JoinCodeSchema.parse(
+      JSON.parse(
+        Buffer.from(trimmed.slice(JOIN_CODE_PREFIX.length), "base64url").toString("utf8"),
+      ),
+    );
+    return { hubOrigin: parsed.o, inviteId: parsed.i, inviteCode: parsed.c };
+  } catch {
+    throw new Error(
+      "Invalid join code. Copy the whole code again from your main server's dashboard.",
+    );
+  }
+}
 
 /** Per-server state attached to every aggregated answer. */
 export type ServerDataState = "ok" | "stale" | "unavailable";

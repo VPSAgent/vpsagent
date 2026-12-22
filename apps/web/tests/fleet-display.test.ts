@@ -8,8 +8,6 @@ import {
   getServerHealthBadge,
   getVerifiedOpenServerUrl,
   matchesDisconnectConfirmation,
-  selectServerAndClearForms,
-  shouldApplyServerResponse,
   sortFleetServersProblemsFirst,
   type FleetServerDisplayItem,
 } from "../src/fleet-display.ts";
@@ -31,7 +29,7 @@ function makeDisplayServer(
   };
 }
 
-describe("PR 4 fleet display & safety helpers", () => {
+describe("server display & safety helpers", () => {
   it("validates exact https:// origins for Open server links and blocks unsafe URLs", () => {
     assert.equal(
       getVerifiedOpenServerUrl("https://paris.example.com"),
@@ -146,37 +144,7 @@ describe("PR 4 fleet display & safety helpers", () => {
     );
   });
 
-  it("clears stale forms on server switch, ignores late responses, and requires exact disconnect confirmation", () => {
-    const initial = {
-      selectedServerId: "srv_paris",
-      requestGeneration: 1,
-      editLabel: "Paris Edited",
-      editOrigin: "https://paris.example.com",
-      disconnectConfirmName: "Paris",
-      actionError: "Old error",
-      actionNotice: "Old notice",
-    };
-
-    const switched = selectServerAndClearForms(initial, {
-      serverId: "srv_london",
-      label: "London - Production",
-      dashboardOrigin: "https://london.example.com",
-    });
-
-    assert.equal(switched.selectedServerId, "srv_london");
-    assert.equal(switched.requestGeneration, 2);
-    assert.equal(switched.editLabel, "London - Production");
-    assert.equal(switched.editOrigin, "https://london.example.com");
-    assert.equal(switched.disconnectConfirmName, "");
-    assert.equal(switched.actionError, null);
-    assert.equal(switched.actionNotice, null);
-
-    // Late response for old server or old generation is ignored
-    assert.equal(shouldApplyServerResponse(switched, "srv_paris", 1), false);
-    assert.equal(shouldApplyServerResponse(switched, "srv_london", 1), false);
-    assert.equal(shouldApplyServerResponse(switched, "srv_london", 2), true);
-
-    // Named disconnect confirmation must match exact server label
+  it("requires exact disconnect confirmation", () => {
     assert.equal(
       matchesDisconnectConfirmation("London", "London - Production"),
       false,

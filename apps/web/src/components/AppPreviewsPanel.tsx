@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import { ExternalLink, Loader2 } from "./Icons";
-import { api, type AppRecord } from "../api";
-import { AppStatus } from "./AppCard";
+import type { AppRecord } from "../api";
+import { errorMessage } from "../errors";
+import { useApi } from "../server/ServerScope";
+import { useConfirm } from "./ConfirmDialog";
+import { AppStatus } from "./AppStatus";
 import { buttonPrimary, buttonSecondary } from "./PageHeader";
 
 interface AppPreviewsPanelProps {
@@ -37,6 +40,8 @@ export function AppPreviewsPanel({
   onMessage,
   onError,
 }: AppPreviewsPanelProps) {
+  const api = useApi();
+  const confirm = useConfirm();
   const [previews, setPreviews] = useState<AppRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
@@ -53,13 +58,11 @@ export function AppPreviewsPanel({
       const res = await api.listAppPreviews(parentApp.slug);
       setPreviews(res.previews);
     } catch (err) {
-      onError?.(
-        err instanceof Error ? err.message : "Could not load previews.",
-      );
+      onError?.(errorMessage(err, "Could not load previews."));
     } finally {
       setLoading(false);
     }
-  }, [parentApp.slug, onError]);
+  }, [api, parentApp.slug, onError]);
 
   useEffect(() => {
     void loadPreviews();
@@ -85,9 +88,7 @@ export function AppPreviewsPanel({
           : `Preview "${res.app.slug}" created.`,
       );
     } catch (err) {
-      onError?.(
-        err instanceof Error ? err.message : "Could not create preview.",
-      );
+      onError?.(errorMessage(err, "Could not create preview."));
     } finally {
       setCreating(false);
     }
@@ -100,22 +101,19 @@ export function AppPreviewsPanel({
       await Promise.all([loadPreviews(), onRefreshApps()]);
       onMessage?.(`Extended preview "${slug}" by 24 hours.`);
     } catch (err) {
-      onError?.(
-        err instanceof Error ? err.message : "Could not extend preview.",
-      );
+      onError?.(errorMessage(err, "Could not extend preview."));
     } finally {
       setBusySlug(null);
     }
   };
 
   const handlePromote = async (preview: AppRecord) => {
-    if (
-      !window.confirm(
-        `Promote branch "${preview.previewBranch}" to live app "${parentApp.name}" and rebuild it?`,
-      )
-    ) {
-      return;
-    }
+    const ok = await confirm({
+      title: `Make "${preview.previewBranch}" the live version?`,
+      message: `This puts the branch live in "${parentApp.name}" and rebuilds the app.`,
+      confirmLabel: "Promote & rebuild",
+    });
+    if (!ok) return;
     setBusySlug(preview.slug);
     try {
       await api.promotePreview(preview.slug, false);
@@ -124,25 +122,26 @@ export function AppPreviewsPanel({
         `Promoted "${preview.previewBranch}" to "${parentApp.name}" and rebuilt live app.`,
       );
     } catch (err) {
-      onError?.(
-        err instanceof Error ? err.message : "Could not promote preview.",
-      );
+      onError?.(errorMessage(err, "Could not promote preview."));
     } finally {
       setBusySlug(null);
     }
   };
 
   const handleDelete = async (slug: string) => {
-    if (!window.confirm(`Delete temporary preview "${slug}" now?`)) return;
+    const ok = await confirm({
+      title: `Delete the temporary preview "${slug}"?`,
+      confirmLabel: "Delete preview",
+      danger: true,
+    });
+    if (!ok) return;
     setBusySlug(slug);
     try {
       await api.deleteApp(slug);
       await Promise.all([loadPreviews(), onRefreshApps()]);
       onMessage?.(`Deleted preview "${slug}".`);
     } catch (err) {
-      onError?.(
-        err instanceof Error ? err.message : "Could not delete preview.",
-      );
+      onError?.(errorMessage(err, "Could not delete preview."));
     } finally {
       setBusySlug(null);
     }

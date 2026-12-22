@@ -67,6 +67,11 @@ export function getSocketPeerIp(
   return defaultPeerIp?.trim() || null;
 }
 
+/** Address used to count attempts per visitor. The proxy in front sets the header. */
+export function getClientKey(c: Context): string {
+  return c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || "local";
+}
+
 export function getRequestHost(c: Context, trustProxy: boolean): string {
   if (trustProxy) {
     const fwdHost = c.req.header("x-forwarded-host")?.split(",")[0]?.trim();

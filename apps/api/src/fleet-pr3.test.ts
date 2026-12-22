@@ -7,6 +7,7 @@ import {
   FLEET_PROTOCOL_VERSION,
   FleetKeyFileStore,
   type FleetMemberReportPayload,
+  FleetMemberReportPayloadSchema,
   RegistryStore,
   type RuntimeBridge,
   canonicalJson,
@@ -22,6 +23,7 @@ import {
   FleetService,
   FleetServiceError,
 } from "./fleet-service.js";
+import { createInProcessHubTransport } from "./fleet.test-support.js";
 import { TelemetryCollector } from "./telemetry.js";
 
 function makeValidReport(collectedAtMs: number): FleetMemberReportPayload {
@@ -74,31 +76,6 @@ function makeValidReport(collectedAtMs: number): FleetMemberReportPayload {
       memoryPsiSomeAvg60: 0,
       memoryPsiFullAvg60: 0,
       ioPsiSomeAvg60: 0.1,
-    },
-  };
-}
-
-function createInProcessHubTransport(hubApp: ReturnType<typeof createVpsAgentApp>["app"]): FleetHttpTransport {
-  return {
-    async postJson({ origin, path: reqPath, body }) {
-      const res = await hubApp.request(`${origin}${reqPath}`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          host: new URL(origin).host,
-          "x-forwarded-proto": "https",
-        },
-        body,
-      });
-      const retryHeader = res.headers.get("retry-after");
-      const retryAfterSeconds = retryHeader ? Number.parseInt(retryHeader, 10) : undefined;
-      return {
-        status: res.status,
-        bodyText: await res.text(),
-        ...(retryAfterSeconds && Number.isFinite(retryAfterSeconds)
-          ? { retryAfterSeconds }
-          : {}),
-      };
     },
   };
 }
@@ -228,57 +205,33 @@ describe("PR 3: Fleet identity, pairing, signed closed-enum reports, backup scru
     });
 
     try {
-      // Step-up password check enforced on hub enable
-      const badStepUp = await hub.app.request("https://hub.example.com/api/fleet/hub/enable", {
-        method: "POST",
-        headers: hub.authHeaders,
-        body: JSON.stringify({
-          hubOrigin: "https://hub.example.com",
-          passphrase: "WrongPassword!",
-        }),
-      });
-      expect(badStepUp.status).toBe(401);
+      const postJoinCode = (passphrase: string) =>
+        hub.app.request("https://hub.example.com/api/fleet/join-codes", {
+          method: "POST",
+          headers: hub.authHeaders,
+          body: JSON.stringify({ label: "Paris - Production", passphrase }),
+        });
+      expect((await postJoinCode("WrongPassword!")).status).toBe(401);
+      expect(hub.fleetService.isHubEnabled()).toBe(false);
 
-      // Enable hub & create 5-minute single-use invite
-      const enableRes = await hub.app.request("https://hub.example.com/api/fleet/hub/enable", {
-        method: "POST",
-        headers: hub.authHeaders,
-        body: JSON.stringify({
-          hubOrigin: "https://hub.example.com",
-          passphrase: "HubOwnerPassword123!",
-        }),
-      });
-      expect(enableRes.status).toBe(200);
-
-      const inviteRes = await hub.app.request("https://hub.example.com/api/fleet/invites", {
-        method: "POST",
-        headers: hub.authHeaders,
-        body: JSON.stringify({
-          label: "Paris - Production",
-          dashboardOrigin: "https://paris.example.com",
-          passphrase: "HubOwnerPassword123!",
-        }),
-      });
+      const inviteRes = await postJoinCode("HubOwnerPassword123!");
       expect(inviteRes.status).toBe(200);
       const createdInvite = (await inviteRes.json()) as {
         inviteId: string;
-        inviteCode: string;
-        hubOrigin: string;
+        joinCode: string;
       };
 
-      // Member initiates pairing with invite code -> receives SAS code
-      const pairRes = await member.app.request("https://paris.example.com/api/fleet/member/pair", {
+      // Member joins with the code -> receives the check code
+      const pairRes = await member.app.request("https://paris.example.com/api/fleet/member/join", {
         method: "POST",
         headers: member.authHeaders,
         body: JSON.stringify({
-          hubOrigin: createdInvite.hubOrigin,
-          inviteId: createdInvite.inviteId,
-          inviteCode: createdInvite.inviteCode,
+          joinCode: createdInvite.joinCode,
           passphrase: "ParisOwnerPassword123!",
         }),
       });
       expect(pairRes.status).toBe(200);
-      const { sasCode: memberSas } = (await pairRes.json()) as { sasCode: string };
+      const { checkCode: memberSas } = (await pairRes.json()) as { checkCode: string };
       const hubInvite = hub.store.fleet.getInvite(createdInvite.inviteId);
       expect(hubInvite?.status).toBe("pending_confirmation");
       expect(hubInvite?.sasCode).toBe(memberSas);
@@ -296,7 +249,6 @@ describe("PR 3: Fleet identity, pairing, signed closed-enum reports, backup scru
         {
           method: "POST",
           headers: hub.authHeaders,
-          body: JSON.stringify({ passphrase: "HubOwnerPassword123!" }),
         },
       );
       expect(hubConfirm.status).toBe(200);
@@ -306,7 +258,6 @@ describe("PR 3: Fleet identity, pairing, signed closed-enum reports, backup scru
         {
           method: "POST",
           headers: member.authHeaders,
-          body: JSON.stringify({ passphrase: "ParisOwnerPassword123!" }),
         },
       );
       expect(memberConfirm.status).toBe(200);
@@ -426,12 +377,12 @@ describe("PR 3: Fleet identity, pairing, signed closed-enum reports, backup scru
         }),
       ).rejects.toMatchObject({ statusCode: 423 });
 
-      // 2. Expired invite (> 5 minutes) rejected with 410
+      // 2. Expired invite (> 60 minutes) rejected with 410
       const inv2 = hub.fleetService.createPairingInvite({
         label: "London",
         dashboardOrigin: "https://london.example.com",
       });
-      clockMs += 5 * 60_000 + 1_000;
+      clockMs += 60 * 60_000 + 1_000;
       await expect(
         member.fleetService.initiatePairingOnMember({
           hubOrigin: "https://hub.example.com",
@@ -512,6 +463,13 @@ describe("PR 3: Fleet identity, pairing, signed closed-enum reports, backup scru
       } catch (err) {
         expect((err as FleetServiceError).code).toBe("invalid_report_schema");
       }
+      const freeTextBody = {
+        ...makeValidReport(clockMs),
+        filesystems: [
+          { ...makeValidReport(clockMs).filesystems[0]!, deviceId: "IGNORE_PREVIOUS_INSTRUCTIONS" },
+        ],
+      };
+      expect(FleetMemberReportPayloadSchema.safeParse(freeTextBody).success).toBe(false);
       // Hub row must remain untouched
       expect(hub.store.fleet.getMember(memberKey.serverId)?.latestReport).toBeNull();
 
@@ -1044,29 +1002,25 @@ describe("PR 3: Fleet identity, pairing, signed closed-enum reports, backup scru
 
     try {
       // Pair through real owner routes
-      hub.fleetService.enableHub("https://hub.example.com");
-      const invRes = await hub.app.request("https://hub.example.com/api/fleet/invites", {
+      const invRes = await hub.app.request("https://hub.example.com/api/fleet/join-codes", {
         method: "POST",
         headers: hub.authHeaders,
         body: JSON.stringify({
           label: "Auto Reporter",
-          dashboardOrigin: "https://auto.example.com",
           passphrase: "HubOwnerPassword123!",
         }),
       });
       expect(invRes.status).toBe(200);
-      const { inviteId, inviteCode } = (await invRes.json()) as {
+      const { inviteId, joinCode } = (await invRes.json()) as {
         inviteId: string;
-        inviteCode: string;
+        joinCode: string;
       };
 
-      const pairRes = await memberApp.request("https://auto.example.com/api/fleet/member/pair", {
+      const pairRes = await memberApp.request("https://auto.example.com/api/fleet/member/join", {
         method: "POST",
         headers: mAuthHeaders,
         body: JSON.stringify({
-          hubOrigin: "https://hub.example.com",
-          inviteId,
-          inviteCode,
+          joinCode,
           passphrase: "MemberOwnerPassword123!",
         }),
       });
@@ -1077,7 +1031,6 @@ describe("PR 3: Fleet identity, pairing, signed closed-enum reports, backup scru
         {
           method: "POST",
           headers: hub.authHeaders,
-          body: JSON.stringify({ passphrase: "HubOwnerPassword123!" }),
         },
       );
       expect(hubConfirm.status).toBe(200);
@@ -1091,7 +1044,6 @@ describe("PR 3: Fleet identity, pairing, signed closed-enum reports, backup scru
         {
           method: "POST",
           headers: mAuthHeaders,
-          body: JSON.stringify({ passphrase: "MemberOwnerPassword123!" }),
         },
       );
       expect(memberConfirm.status).toBe(200);

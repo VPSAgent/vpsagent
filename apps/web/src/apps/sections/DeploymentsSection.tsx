@@ -1,0 +1,154 @@
+import type { AppRecord, DeploymentRecord } from "../../api";
+import { CheckCircle2, Loader2 } from "../../components/Icons";
+import { formatFullTime, formatRelativeTime } from "../../format";
+import { deploymentToneClass } from "../deployment-status";
+
+const STATUS_RANK: Record<DeploymentRecord["status"], number> = {
+  queued: 0,
+  cloning: 1,
+  building: 2,
+  starting: 3,
+  verifying: 4,
+  succeeded: 5,
+  failed: 2,
+};
+
+export function DeploymentsSection({
+  app,
+  deployments,
+  onReload,
+}: {
+  app: AppRecord;
+  deployments: DeploymentRecord[];
+  onReload: () => void;
+}) {
+  const latest = deployments[0];
+  const steps = [
+    { key: "queued", label: "Queued", rank: 0 },
+    { key: "cloning", label: app.sourceType === "image" ? "Pulled" : "Cloned", rank: 1 },
+    { key: "building", label: "Built", rank: 2 },
+    { key: "starting", label: "Started", rank: 3 },
+    { key: "verifying", label: "Verified", rank: 4 },
+  ];
+
+  return (
+    <div className="space-y-5">
+      {latest && (
+        <section className="surface-panel overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-5 min-h-[58px]">
+            <h3 className="text-[16px] font-semibold tracking-[-0.02em] text-fg">
+              Last deployment
+            </h3>
+            <span
+              className={`text-[13px] font-medium capitalize ${deploymentToneClass(latest.status)}`}
+            >
+              {latest.status} &middot;{" "}
+              {formatRelativeTime(latest.createdAt)}
+            </span>
+          </div>
+          <div className="flex border-t border-line px-3 sm:px-6 py-5">
+            {steps.map((step) => {
+              const curRank =
+                STATUS_RANK[latest.status] ?? 0;
+              const done =
+                latest.status === "succeeded" ||
+                curRank > step.rank;
+              const activeStep =
+                latest.status !== "succeeded" &&
+                latest.status !== "failed" &&
+                curRank === step.rank;
+              return (
+                <div
+                  key={step.key}
+                  data-done={done ? "true" : "false"}
+                  className="pipeline-step grid justify-items-center gap-2 text-[12px] sm:text-[13px] text-fg-2"
+                >
+                  <span className="relative z-10 flex h-[21px] w-[21px] items-center justify-center rounded-full bg-surface">
+                    {activeStep ? (
+                      <Loader2 className="h-[18px] w-[18px] animate-spin text-warn" />
+                    ) : (
+                      <CheckCircle2
+                        className={`h-[20px] w-[20px] ${
+                          done
+                            ? "text-cpu"
+                            : "text-line-strong"
+                        }`}
+                      />
+                    )}
+                  </span>
+                  <span>{step.label}</span>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+      <div className="flex items-center justify-between">
+        <span className="text-xs text-muted">
+          Recent builds &amp; deployments (secrets are
+          automatically scrubbed)
+        </span>
+        <button
+          type="button"
+          onClick={onReload}
+          className="btn-press text-xs font-medium link cursor-pointer"
+        >
+          Refresh
+        </button>
+      </div>
+      {deployments.length === 0 ? (
+        <p className="text-xs text-subtle">
+          No tracked deployments yet.
+        </p>
+      ) : (
+        <div className="divide-y divide-line border-t border-line">
+          {deployments.map((dep) => (
+            <div key={dep.id} className="cv-auto py-3.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={`font-medium capitalize ${deploymentToneClass(dep.status)}`}
+                  >
+                    {dep.status}
+                  </span>
+                  <span className="font-mono text-fg-2">
+                    {dep.action}
+                  </span>
+                  {dep.detectedRuntime && (
+                    <span className="text-muted">
+                      {dep.detectedRuntime}
+                      {dep.usedAutoDockerfile ? " (auto)" : ""}
+                    </span>
+                  )}
+                  {dep.commitSha && (
+                    <span className="font-mono text-subtle">
+                      @{dep.commitSha.slice(0, 7)}
+                    </span>
+                  )}
+                </div>
+                <span className="text-subtle tabular-nums">
+                  {formatFullTime(dep.createdAt)}
+                </span>
+              </div>
+              {dep.phaseDetail && (
+                <p className="text-xs text-muted">
+                  {dep.phaseDetail}
+                </p>
+              )}
+              {dep.error && (
+                <p className="text-xs text-bad">
+                  {dep.error}
+                </p>
+              )}
+              {dep.buildLogs.length > 0 && (
+                <pre className="max-h-40 overflow-auto rounded-lg border border-line bg-canvas p-3 text-[11px] font-mono text-fg-2 whitespace-pre-wrap">
+                  {dep.buildLogs.join("\n")}
+                </pre>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

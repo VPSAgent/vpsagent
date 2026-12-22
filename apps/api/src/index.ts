@@ -18,7 +18,13 @@ export * from "./fleet-service.js";
 export * from "./github.js";
 export * from "./mcp-gateway.js";
 export * from "./notifications.js";
+export * from "./relay-client.js";
+export * from "./relay-executor.js";
+export * from "./relay-hub.js";
+export * from "./server-directory.js";
 export * from "./telemetry.js";
+
+const SHUTDOWN_GRACE_MS = 5_000;
 
 function startServerFromEnv(): void {
   const port = Number.parseInt(process.env.PORT ?? "3001", 10);
@@ -102,6 +108,9 @@ function startServerFromEnv(): void {
     backupScheduler,
     admissionController,
     fleetService,
+    relayHub,
+    relayClient,
+    serverDirectory,
     generatedClaimToken,
   } = createVpsAgentApp({
     store,
@@ -124,10 +133,10 @@ function startServerFromEnv(): void {
   executor.restartRecovery.resume();
   void admissionController.reconcileOnStartup().catch(() => {});
   fleetService.markHubRestartStale();
-  fleetService.reconcileMemberProposalsOnStartup();
   if (store.fleet.getMemberLink()?.status === "active") {
     fleetService.startMemberReporter();
   }
+  relayClient.sync();
   if (process.env.VPSAGENT_ALERT_POLL_MS !== "0") {
     healthAlerter.start();
   }
@@ -149,9 +158,9 @@ function startServerFromEnv(): void {
     );
   }
 
-  serve({ fetch: app.fetch, port }, (info) => {
+  const servers = [serve({ fetch: app.fetch, port }, (info) => {
     console.log(`[vpsagent-api] Primary server listening on :${info.port}`);
-  });
+  })];
 
   // 2. Dedicated loopback-only local setup listener (published ONLY on host 127.0.0.1:3002)
   // Shares sessions, deploy locks, MCP session store, and static cache to avoid duplicate RAM.
@@ -175,14 +184,42 @@ function startServerFromEnv(): void {
       backupScheduler,
       admissionController,
       fleetService,
-      shared: { sessions, executor, mcpSessions, assetCache },
+      shared: {
+        sessions,
+        executor,
+        mcpSessions,
+        assetCache,
+        relayHub,
+        relayClient,
+        serverDirectory,
+      },
     });
-    serve({ fetch: localApp.fetch, port: localSetupPort }, (info) => {
-      console.log(
-        `[vpsagent-api] Local-only SSH-tunnel setup listener on :${info.port}`,
-      );
-    });
+    servers.push(
+      serve({ fetch: localApp.fetch, port: localSetupPort }, (info) => {
+        console.log(
+          `[vpsagent-api] Local-only SSH-tunnel setup listener on :${info.port}`,
+        );
+      }),
+    );
   }
+
+  // Release waiting relay polls at once so managed servers reconnect without a long wait,
+  // and give running requests a moment to answer.
+  const shutdown = () => {
+    relayClient.stop();
+    relayHub.close();
+    fleetService.stopMemberReporter();
+    setTimeout(() => process.exit(0), SHUTDOWN_GRACE_MS).unref();
+    let open = servers.length;
+    for (const server of servers) {
+      server.close(() => {
+        open -= 1;
+        if (open === 0) process.exit(0);
+      });
+    }
+  };
+  process.once("SIGTERM", shutdown);
+  process.once("SIGINT", shutdown);
 }
 
 const isEntrypoint =
