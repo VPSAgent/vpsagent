@@ -28,7 +28,7 @@ import {
   generateMcpToken,
   hashMcpToken,
 } from "./mcp.js";
-import type { RelayPass } from "./relay.js";
+import { MAIN_SERVER_ID, type RelayPass } from "./relay.js";
 import {
   collectScrubbableSecretValues,
   formatGitTokenHint,
@@ -305,6 +305,11 @@ const APPROVAL_SELECT = `SELECT a.*, t.expires_at AS token_expires_at
 /** Mirrored passes belong to the main server. Their ids can never equal a local pass id. */
 const MIRRORED_PASS_ORIGIN = "main";
 const mirroredPassId = (id: string) => `${MIRRORED_PASS_ORIGIN}:${id}`;
+/**
+ * Put before the token hash of a pass that does not cover the main server. Version 0.1.0 does not
+ * know which servers a pass covers; after a rollback it must not accept such a pass at all.
+ */
+const NOT_MAIN_HASH_PREFIX = "not-main:";
 const ACTIVE_TOKEN_SQL = "revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)";
 
 const DEFAULT_SETUP_STATE: SetupState = {
@@ -2705,7 +2710,9 @@ export class RegistryStore {
         input.scope,
         JSON.stringify(allowedSlugs),
         JSON.stringify(serverAccess),
-        tokenHash,
+        typeof serverAccess === "string" || serverAccess.includes(MAIN_SERVER_ID)
+          ? tokenHash
+          : `${NOT_MAIN_HASH_PREFIX}${tokenHash}`,
         tokenPrefix,
         now,
         expiresAt,
@@ -2835,8 +2842,8 @@ export class RegistryStore {
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
     const row = this.stmt(
-      `SELECT * FROM mcp_tokens WHERE token_hash = ? AND origin IS NULL AND ${ACTIVE_TOKEN_SQL}`,
-    ).get(hash, now) as McpTokenRow | undefined;
+      `SELECT * FROM mcp_tokens WHERE token_hash IN (?, ?) AND origin IS NULL AND ${ACTIVE_TOKEN_SQL}`,
+    ).get(hash, `${NOT_MAIN_HASH_PREFIX}${hash}`, now) as McpTokenRow | undefined;
     if (!row) {
       return null;
     }

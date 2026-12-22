@@ -3,10 +3,12 @@ import { buttonGhost, buttonPrimary, buttonSecondary } from "../components/PageH
 import type { TailscaleStatus } from "../api";
 import { Check, ChevronDown, ChevronUp, Copy, ExternalLink, RefreshCw } from "../components/Icons";
 import { useCopy } from "../components/useCopy";
+import { useSession } from "../data/SessionProvider";
 import { errorMessage } from "../errors";
 import { useMainApi } from "../server/ServersProvider";
 import { describeTailscaleConflict, TAILSCALE_INSTALL_CMD } from "../tailscale-conflict";
 import type { PaneProps } from "./types";
+import { useAddressGuard } from "./useAddressGuard";
 
 export function TailscaleSection({
   onRefresh,
@@ -14,6 +16,8 @@ export function TailscaleSection({
   setNotice,
 }: PaneProps & { onRefresh: () => Promise<void> }) {
   const api = useMainApi();
+  const { setup } = useSession().session;
+  const { check, accept } = useAddressGuard();
   const { copiedId, copy } = useCopy();
   const [tailscaleStatus, setTailscaleStatus] =
     useState<TailscaleStatus | null>(null);
@@ -83,6 +87,10 @@ export function TailscaleSection({
   };
 
   const handleToggleTailscaleServe = async (enabled: boolean, force = false) => {
+    const cutOff = enabled
+      ? null
+      : check(setup.tailscaleDomain ?? tailscaleStatus?.dnsName ?? null, null);
+    if (cutOff && !(await accept(cutOff, "Turn it off anyway"))) return;
     setTailscaleBusy(true);
     setError(null);
     setNotice(null);
@@ -92,7 +100,9 @@ export function TailscaleSection({
       setNotice(
         enabled
           ? `The private address is on: ${res.status.serveUrl || "see below"}`
-          : "The private address is off.",
+          : cutOff
+            ? "The private address is off. Now disconnect your other servers and add them again."
+            : "The private address is off.",
       );
       await onRefresh();
     } catch (err) {

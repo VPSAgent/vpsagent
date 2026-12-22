@@ -1,7 +1,9 @@
+import type { FleetMemberLinkSafeRecord } from "../api";
 import { Logo } from "../brand/Logo";
 import { ExternalLink } from "../components/Icons";
 import { buttonPrimary } from "../components/PageHeader";
 import { getVerifiedOpenServerUrl } from "../fleet-display";
+import { mainLinkKind } from "../servers/main-link";
 
 /** First page of a server that is managed from another one, before signing in. */
 export function ManagedServerPage({
@@ -42,6 +44,45 @@ export function ManagedServerPage({
         </div>
       </div>
     </main>
+  );
+}
+
+/**
+ * This server has a main server that cannot manage it. Without this line nothing on the
+ * page would say so, or where to change it.
+ */
+export function MainLinkBanner({
+  link,
+  overview,
+}: {
+  link: FleetMemberLinkSafeRecord;
+  /** Watching only is a valid choice, so it is mentioned on the first page only. */
+  overview: boolean;
+}) {
+  const kind = mainLinkKind(link);
+  if (kind === "managed" || (kind === "watch-only" && !overview)) return null;
+  const url = getVerifiedOpenServerUrl(link.hubOrigin);
+  const host = url ? new URL(url).host : "your main server";
+  const [text, action] = {
+    "watch-only": [
+      `${host} can only watch this server. You can let it manage this server too.`,
+      "Change this",
+    ],
+    waiting: [`Connecting to ${host} is not finished yet.`, "Continue"],
+    blocked: [`The connection to ${host} is blocked. Your apps keep running.`, "See what to do"],
+  }[kind];
+  return (
+    <div
+      role="status"
+      className={`mt-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 rounded-[10px] border px-4 py-2.5 text-[13px] text-fg ${
+        kind === "watch-only" ? "border-info-line bg-info-soft" : "border-warn-line bg-warn-soft"
+      }`}
+    >
+      <span className="min-w-0 break-words">{text}</span>
+      <a href="#join-main-server" className="link font-medium">
+        {action}
+      </a>
+    </div>
   );
 }
 

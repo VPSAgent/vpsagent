@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import {
   ALREADY_CONNECTED_MESSAGE,
@@ -81,6 +82,8 @@ const DEFAULT_REPORT_INTERVAL_MS = 30_000;
 const DEFAULT_REPORT_JITTER_MS = 3_000;
 const DEFAULT_HTTP_TIMEOUT_MS = 5_000;
 const MAX_BACKOFF_MS = 5 * 60_000;
+const JOIN_RETRY_MS = 2_000;
+const MAX_JOIN_RETRY_MS = 15_000;
 
 /**
  * Version 0.1.0 could ask its main server for app restarts. Such a server repeats an
@@ -92,6 +95,21 @@ const LEGACY_PROPOSAL_ANSWERS = {
   proposal_status: { acknowledged: true },
 } as const;
 export type LegacyProposalOperation = keyof typeof LEGACY_PROPOSAL_ANSWERS;
+/** The main server knows the exact end of a join code. This server only knows it is not later. */
+const joinDeadline = (startedAtMs: number) =>
+  new Date(startedAtMs + FLEET_INVITE_TTL_MS).toISOString();
+
+/**
+ * True for an answer that ends a join. Anything else can still work out by itself, also an
+ * answer that does not come from VPSAgent, such as an error page during an update.
+ */
+export const isFinalJoinError = (err: unknown): err is FleetServiceError =>
+  err instanceof FleetServiceError &&
+  err.code !== "awaiting_hub_confirmation" &&
+  err.code !== "activation_failed" &&
+  err.statusCode < 500 &&
+  err.statusCode !== 429;
+
 /** It may have 50 old results to hand in at once. */
 const LEGACY_RATE_PER_MIN = 60;
 
@@ -146,6 +164,20 @@ export class FleetService {
   private consecutiveFailures = 0;
   private memberExchangeChain: Promise<unknown> = Promise.resolve();
   private readonly memberChangeListeners = new Set<(serverId: string) => void>();
+  private readonly linkActivatedListeners = new Set<() => void>();
+
+  /** Last pairing hello, so that running the join again after a lost answer sends the same one. */
+  private lastHello: {
+    inviteId: string;
+    hubOrigin: string;
+    key: FleetSigningIdentity;
+    memberNonce: string;
+  } | null = null;
+  private confirming: {
+    inviteId: string | null;
+    result: Promise<FleetMemberLinkRecord>;
+  } | null = null;
+  private isFinishingJoin = false;
 
   constructor(options: FleetServiceOptions) {
     this.store = options.store;
@@ -197,6 +229,11 @@ export class FleetService {
 
   private emitMemberChanged(serverId: string): void {
     for (const listener of this.memberChangeListeners) listener(serverId);
+  }
+
+  /** Managed server: fires when a join is complete and the link can be used. */
+  onLinkActivated(listener: () => void): void {
+    this.linkActivatedListeners.add(listener);
   }
 
   getHubIdentity(): FleetSigningIdentity | null {
@@ -446,7 +483,13 @@ export class FleetService {
         `Pairing invite was locked after ${FLEET_INVITE_MAX_ATTEMPTS} failed attempts. Create a new invite.`,
       );
     }
-    if (invite.status !== "open") {
+    // The answer to the first hello got lost and the same server asks again.
+    const isRepeated =
+      invite.status === "pending_confirmation" &&
+      invite.memberServerId === hello.memberServerId &&
+      invite.memberPublicKey === hello.memberPublicKey &&
+      invite.memberNonce === hello.memberNonce;
+    if (invite.status !== "open" && !isRepeated) {
       throw new FleetServiceError(
         409,
         "invite_unavailable",
@@ -500,13 +543,15 @@ export class FleetService {
       memberNonce: hello.memberNonce,
     });
 
-    const updated = this.store.fleet.markInvitePendingConfirmation({
-      id: invite.id,
-      memberServerId: hello.memberServerId,
-      memberPublicKey: hello.memberPublicKey,
-      memberNonce: hello.memberNonce,
-      sasCode,
-    });
+    const updated =
+      isRepeated ||
+      this.store.fleet.markInvitePendingConfirmation({
+        id: invite.id,
+        memberServerId: hello.memberServerId,
+        memberPublicKey: hello.memberPublicKey,
+        memberNonce: hello.memberNonce,
+        sasCode,
+      });
     if (!updated) {
       throw new FleetServiceError(
         409,
@@ -1215,6 +1260,9 @@ export class FleetService {
    * Member owner enters an invite ID + code from the hub dashboard and initiates pairing.
    * Validates hub origin & DNS (blocking SSRF/metadata/loopback), generates an isolated
    * Ed25519 keypair in `fleet-link.key`, and returns the SAS verification code to compare.
+   *
+   * The same code again continues the waiting join. Nothing stored here changes until the main
+   * server has accepted a new code, so a failed attempt leaves an existing link as it was.
    */
   async initiatePairingOnMember(params: {
     hubOrigin: string;
@@ -1222,6 +1270,10 @@ export class FleetService {
     inviteCode: string;
     managementMode?: FleetManagementMode;
     allowApprovedPrivateEndpoint?: boolean;
+    /** Confirm in the background, because the installer that started this may stop at any time. */
+    finishByItself?: boolean;
+    /** The caller made sure that the active link no longer works. */
+    replaceActiveLink?: boolean;
   }): Promise<{
     link: FleetMemberLinkRecord;
     sasCode: string;
@@ -1230,26 +1282,48 @@ export class FleetService {
       allowTailscaleCgnat: true,
       allowApprovedPrivateEndpoint: params.allowApprovedPrivateEndpoint === true,
     });
-    const existingLink = this.store.fleet.getMemberLink();
-    if (existingLink && existingLink.status === "active") {
-      throw new FleetServiceError(
+    const alreadyPaired = () =>
+      new FleetServiceError(
         409,
         "already_paired",
         "This server is already paired with a hub. Disconnect the active link before pairing with a new hub.",
       );
-    }
+    const existingLink = this.store.fleet.getMemberLink();
+    const replacesActive =
+      existingLink?.status === "active" && params.replaceActiveLink === true;
+    if (existingLink?.status === "active" && !replacesActive) throw alreadyPaired();
     if (params.managementMode === "managed") this.assertHasNoMembers();
-    // Always generate a fresh dedicated Ed25519 keypair when pairing a member
-    const existingRing = this.keyStore.read();
-    const pair = generateFleetKeypair();
-    const memberKey = {
-      serverId: existingRing.member?.serverId ?? generateServerId(),
-      publicKeyB64: pair.publicKeyB64,
-      privateKeyB64: pair.privateKeyB64,
-    };
-    this.keyStore.write({ ...existingRing, member: memberKey, pendingMember: null });
+    const existingKey = this.keyStore.read().member ?? null;
+    if (
+      existingKey &&
+      existingLink?.status === "pending_confirmation" &&
+      existingLink.inviteId === params.inviteId &&
+      existingLink.hubOrigin === validatedOrigin &&
+      existingLink.sasCode
+    ) {
+      this.store.fleet.setMemberAutoConfirmUntil(
+        params.finishByItself ? joinDeadline(Date.parse(existingLink.updatedAt)) : null,
+      );
+      this.finishJoinInBackground();
+      return { link: this.store.fleet.getMemberLink()!, sasCode: existingLink.sasCode };
+    }
 
-    const memberNonce = generateRandomNonce(24);
+    if (
+      this.lastHello?.inviteId !== params.inviteId ||
+      this.lastHello.hubOrigin !== validatedOrigin
+    ) {
+      // Always a fresh dedicated Ed25519 keypair for a new pairing
+      this.lastHello = {
+        inviteId: params.inviteId,
+        hubOrigin: validatedOrigin,
+        key: {
+          serverId: existingKey?.serverId ?? generateServerId(),
+          ...generateFleetKeypair(),
+        },
+        memberNonce: generateRandomNonce(24),
+      };
+    }
+    const { key: memberKey, memberNonce } = this.lastHello;
     const memberProofSignature = signPairingHelloProof(
       {
         inviteId: params.inviteId,
@@ -1328,32 +1402,99 @@ export class FleetService {
       );
     }
 
-    const nowIso = new Date(this.nowFn()).toISOString();
-    const link = this.store.fleet.saveMemberLink({
-      hubServerId: helloRes.hubServerId,
-      hubOrigin: validatedOrigin,
-      hubPublicKey: helloRes.hubPublicKey,
-      pairingGeneration: 1,
-      status: "pending_confirmation",
-      managementMode: params.managementMode ?? "monitor",
-      inviteId: params.inviteId,
-      sasCode: localSas,
-      memberNonce,
-      hubNonce: helloRes.hubNonce,
-      lastSeq: 0,
-      nextAckToken: null,
-      allowPrivateEndpoint: params.allowApprovedPrivateEndpoint === true,
-      createdAt: nowIso,
-      updatedAt: nowIso,
+    // Not while a report over the old link is on its way: its answer must not end the new link.
+    const link = await this.withMemberExchangeLock(async () => {
+      const isActive = this.store.fleet.getMemberLink()?.status === "active";
+      // An earlier join was completed in the meantime.
+      if (isActive && !replacesActive) throw alreadyPaired();
+      const nowMs = this.nowFn();
+      const nowIso = new Date(nowMs).toISOString();
+      if (isActive) this.endMemberLink("revoked", nowIso);
+      this.keyStore.write({
+        ...this.keyStore.read(),
+        member: memberKey,
+        pendingMember: null,
+      });
+      return this.store.fleet.saveMemberLink({
+        hubServerId: helloRes.hubServerId,
+        hubOrigin: validatedOrigin,
+        hubPublicKey: helloRes.hubPublicKey,
+        pairingGeneration: 1,
+        status: "pending_confirmation",
+        managementMode: params.managementMode ?? "monitor",
+        inviteId: params.inviteId,
+        sasCode: localSas,
+        memberNonce,
+        hubNonce: helloRes.hubNonce,
+        autoConfirmUntil: params.finishByItself ? joinDeadline(nowMs) : null,
+        lastSeq: 0,
+        nextAckToken: null,
+        allowPrivateEndpoint: params.allowApprovedPrivateEndpoint === true,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
     });
-
+    this.lastHello = null;
+    this.finishJoinInBackground();
     return { link, sasCode: localSas };
   }
 
   /**
-   * Member owner confirms the matching SAS code and completes activation with the hub.
+   * Keeps trying to complete a join that the installer started, so that the owner may click
+   * "Codes match" after the installer has stopped. Does nothing for other joins. Also called
+   * when this process starts.
    */
-  async confirmPairingOnMember(): Promise<FleetMemberLinkRecord> {
+  finishJoinInBackground(): void {
+    if (this.isFinishingJoin) return;
+    this.isFinishingJoin = true;
+    void this.finishJoin()
+      .catch(() => {
+        // Only reached when the store is closed during shutdown.
+      })
+      .finally(() => {
+        this.isFinishingJoin = false;
+      });
+  }
+
+  private async finishJoin(): Promise<void> {
+    for (let attempt = 0; ; attempt += 1) {
+      const link = this.store.fleet.getMemberLink();
+      if (link?.status !== "pending_confirmation" || !link.autoConfirmUntil) return;
+      let isOver = Date.parse(link.autoConfirmUntil) <= this.nowFn();
+      if (!isOver) {
+        await sleep(Math.min(MAX_JOIN_RETRY_MS, JOIN_RETRY_MS * 2 ** Math.min(attempt, 5)), undefined, {
+          ref: false,
+        });
+        const current = this.store.fleet.getMemberLink();
+        if (current?.inviteId !== link.inviteId || !current.autoConfirmUntil) continue;
+        try {
+          await this.confirmPairingOnMember();
+          return;
+        } catch (err) {
+          isOver = isFinalJoinError(err);
+        }
+      }
+      if (isOver && this.store.fleet.getMemberLink()?.inviteId === link.inviteId) {
+        this.store.fleet.setMemberAutoConfirmUntil(null);
+      }
+    }
+  }
+
+  /**
+   * Member owner confirms the matching SAS code and completes activation with the hub.
+   * The installer and the background can ask at the same time; both get the same outcome.
+   */
+  confirmPairingOnMember(): Promise<FleetMemberLinkRecord> {
+    const inviteId = this.store.fleet.getMemberLink()?.inviteId ?? null;
+    if (this.confirming?.inviteId === inviteId) return this.confirming.result;
+    const result = this.activateMemberLink().finally(() => {
+      if (this.confirming?.result === result) this.confirming = null;
+    });
+    this.confirming = { inviteId, result };
+    return result;
+  }
+
+  private async activateMemberLink(): Promise<FleetMemberLinkRecord> {
     const link = this.store.fleet.getMemberLink();
     if (!link || link.status !== "pending_confirmation" || !link.inviteId) {
       throw new FleetServiceError(
@@ -1362,6 +1503,8 @@ export class FleetService {
         "No pending pairing to confirm on this server.",
       );
     }
+    // It can have become a main server since the join was started.
+    if (link.managementMode === "managed") this.assertHasNoMembers();
     const memberKey = this.keyStore.read().member ?? null;
     if (!memberKey) {
       this.endMemberLink(
@@ -1429,16 +1572,26 @@ export class FleetService {
       );
     }
 
-    const nowIso = new Date(nowMs).toISOString();
-    return this.store.fleet.saveMemberLink({
+    const current = this.store.fleet.getMemberLink();
+    if (current?.status !== "pending_confirmation" || current.inviteId !== link.inviteId) {
+      throw new FleetServiceError(
+        409,
+        "join_replaced",
+        "This join was cancelled or replaced on this server.",
+      );
+    }
+    const active = this.store.fleet.saveMemberLink({
       ...link,
       pairingGeneration: signedRes.response.pairingGeneration,
       status: "active",
       inviteId: null,
+      autoConfirmUntil: null,
       lastSeq: 0,
       nextAckToken: signedRes.response.nextAckToken,
-      updatedAt: nowIso,
+      updatedAt: new Date(nowMs).toISOString(),
     });
+    for (const listener of this.linkActivatedListeners) listener();
+    return active;
   }
 
   /**

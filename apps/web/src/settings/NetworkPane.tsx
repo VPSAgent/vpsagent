@@ -1,11 +1,14 @@
 import { useState } from "react";
+import { Notice } from "../components/Notice";
 import { buttonPrimary } from "../components/PageHeader";
 import { useSession } from "../data/SessionProvider";
 import { errorMessage } from "../errors";
 import { useMainApi } from "../server/ServersProvider";
+import { afterCutOff, describeCutOff } from "./address-change";
 import { AppsDomainForm } from "./AppsDomainForm";
 import { TailscaleSection } from "./TailscaleSection";
 import type { PaneProps } from "./types";
+import { useAddressGuard } from "./useAddressGuard";
 
 /** Domains and private access of the main server. */
 export function NetworkPane({
@@ -20,17 +23,35 @@ export function NetworkPane({
   const [acmeEmail, setAcmeEmail] = useState(setup.acmeEmail ?? "");
   const [busy, setBusy] = useState(false);
 
+  const { check, accept } = useAddressGuard();
+  const newDomain = domain.trim() || null;
+  const cutOff = check(setup.domain, newDomain);
+
   const handleUpdateDomain = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setNotice(null);
+    if (cutOff && !(await accept(cutOff, newDomain ? "Change it anyway" : "Remove it anyway"))) {
+      return;
+    }
     setBusy(true);
     try {
       await api.updateSetupDomain(
-        domain.trim() || null,
+        newDomain,
         acmeEmail.trim() || null,
       );
-      setNotice("Saved.");
+      setNotice(
+        cutOff ? (
+          <>
+            Saved. Now disconnect your other servers and add them again.{" "}
+            <a href="#servers" className="link font-medium">
+              Open Servers
+            </a>
+          </>
+        ) : (
+          "Saved."
+        ),
+      );
       await onRefresh();
     } catch (err) {
       setError(errorMessage(err, "Could not save the web address."));
@@ -79,10 +100,18 @@ export function NetworkPane({
           <button
             type="submit"
             disabled={busy}
-            className={`${buttonPrimary} min-h-[42px]`}
+            className={`${buttonPrimary} min-h-[42px] md:justify-self-start md:px-6`}
           >
             Save
           </button>
+          {cutOff && (
+            <div className="md:col-span-3">
+              <Notice tone="warn">
+                <p className="font-semibold">{describeCutOff(cutOff)}</p>
+                <p className="mt-1 text-fg-2">{afterCutOff(cutOff)}</p>
+              </Notice>
+            </div>
+          )}
         </form>
 
         <div className="border-t border-line pt-5">

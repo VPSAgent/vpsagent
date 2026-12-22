@@ -305,7 +305,7 @@ export const ResourceChartPanel = memo(function ResourceChartPanel({
                 disabled={isBarMode}
                 aria-pressed={isBarMode ? undefined : visible}
                 onClick={() => toggleSeries(metric.id)}
-                className={`group flex flex-col items-start justify-center gap-1 text-left min-w-0 transition-opacity ${
+                className={`group flex flex-col items-start justify-start md:justify-center gap-1 text-left min-w-0 transition-opacity ${
                   isBarMode
                     ? "cursor-default opacity-100"
                     : visible
@@ -328,7 +328,7 @@ export const ResourceChartPanel = memo(function ResourceChartPanel({
                   {metric.label}
                 </span>
 
-                <span className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5 leading-tight">
+                <span className={`flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5 leading-tight ${isBarMode ? "" : "max-md:flex-col"}`}>
                   <b className="text-[22px] sm:text-[28px] font-medium tracking-[-0.04em] text-fg tabular-nums">
                     {metric.current}%
                   </b>

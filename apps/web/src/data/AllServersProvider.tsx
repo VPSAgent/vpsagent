@@ -7,13 +7,19 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { ApprovalRequest, NotificationSettings } from "../api";
+import type {
+  ApprovalRequest,
+  FleetMemberLinkSafeRecord,
+  NotificationSettings,
+} from "../api";
 import { serverErrorMessage } from "../errors";
+import { currentLink } from "../servers/main-link";
 import { useMainApi, useServers } from "../server/ServersProvider";
 import { Poller, type PollState } from "./poller";
 import {
   readableApps,
   readableApprovals,
+  withDecision,
   type AllApprovals,
   type AllApps,
 } from "./readable-rows";
@@ -23,12 +29,14 @@ const APPS_POLL_MS = 20_000;
 const APPROVALS_POLL_MS = 15_000;
 const ALERTS_FRESH_MS = 60_000;
 const VERSION_FRESH_MS = 10 * 60_000;
+const MAIN_LINK_POLL_MS = 60_000;
 
 interface AllServersContextValue {
   apps: Poller<AllApps>;
   approvals: Poller<AllApprovals>;
   alerts: Poller<NotificationSettings>;
   latestVersion: Poller<string | null>;
+  mainLink: Poller<{ link: FleetMemberLinkSafeRecord | null }>;
 }
 
 const AllServersContext = createContext<AllServersContextValue | null>(null);
@@ -53,6 +61,12 @@ export function AllServersProvider({ children }: { children: ReactNode }) {
       intervalMs: null,
       describeError: (err) => serverErrorMessage(err, "Could not load the alert settings."),
     }),
+    mainLink: new Poller<{ link: FleetMemberLinkSafeRecord | null }>({
+      load: async () => ({ link: currentLink((await api.getFleetStatus()).memberLink) }),
+      // The main server can block or end the connection at any time.
+      intervalMs: (data) => (data?.link ? MAIN_LINK_POLL_MS : null),
+      describeError: (err) => serverErrorMessage(err, "Could not check the connection."),
+    }),
     latestVersion: new Poller({
       load: async () => (await api.getSystemUpdateStatus()).status.latestVersion,
       intervalMs: null,
@@ -62,6 +76,7 @@ export function AllServersProvider({ children }: { children: ReactNode }) {
 
   // The number of waiting requests is always in the menu.
   usePoller(value.approvals, several);
+  usePoller(value.mainLink, true);
 
   return <AllServersContext.Provider value={value}>{children}</AllServersContext.Provider>;
 }
@@ -92,16 +107,7 @@ export function useAllApprovals() {
       refresh: approvals.refresh,
       /** Shows a decision at once, before the list is loaded again. */
       applyDecision: (serverId: string, decided: ApprovalRequest) =>
-        approvals.update((data) => {
-          const rows = data.approvals.map((row) =>
-            row.serverId === serverId && row.id === decided.id ? { ...row, ...decided } : row,
-          );
-          return {
-            ...data,
-            approvals: rows,
-            pendingApprovals: rows.filter((r) => r.status === "pending").length,
-          };
-        }),
+        approvals.update((data) => withDecision(data, serverId, decided)),
     }),
     [approvals],
   );
@@ -125,6 +131,18 @@ export function useAlertSettings(needed: boolean) {
     [alerts],
   );
   return { settings: data, error, refresh: alerts.refresh, show };
+}
+
+/** The connection of this very server to a main server above it. Null when there is none. */
+export function useMainServerLink() {
+  const { mainLink } = useAllServers();
+  const { data } = usePoller(mainLink, false);
+  const show = useCallback(
+    (link: FleetMemberLinkSafeRecord | null) =>
+      mainLink.update(() => ({ link: currentLink(link) })),
+    [mainLink],
+  );
+  return { link: data?.link ?? null, show };
 }
 
 /** The newest VPSAgent version the main server knows about. */

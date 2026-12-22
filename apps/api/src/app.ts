@@ -64,7 +64,7 @@ import {
 } from "./admission-controller.js";
 import {
   getOwnerApproval,
-  isShortenedInLists,
+  needsFullReview,
   listOwnerApprovals,
 } from "./approval-list.js";
 import { buildLocalCapacitySummary } from "./capacity-summary.js";
@@ -743,7 +743,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   const passSync = options.shared?.passSync ?? new PassSync(store, relayHub);
   const managedAlerts = options.shared?.relayHub
     ? null
-    : new ManagedServerAlerts(store, relayHub, notifier, {
+    : new ManagedServerAlerts(store, relayHub, fleetService, notifier, {
         offlineAfterMs: options.serverOfflineAlertMs,
         offlineRetryMs: options.serverOfflineAlertRetryMs,
       });
@@ -773,6 +773,13 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     });
     store.onDataChanged((what) => client.notifyChanged(what));
     store.setAuditNote(currentAuditNote);
+    // Restarted, because after joining another main server they may still wait for the old one.
+    fleetService.onLinkActivated(() => {
+      fleetService.stopMemberReporter();
+      fleetService.startMemberReporter();
+      client.stop();
+      client.sync();
+    });
     return client;
   };
   const relayClient: RelayClient = options.shared?.relayClient ?? createRelayClient();
@@ -3095,7 +3102,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         expectedPayloadSha256 = parsed.expectedPayloadSha256;
         reviewedInFull = parsed.reviewedInFull === true;
       }
-      if (!expectedPayloadSha256 && !reviewedInFull && isShortenedInLists(store, id)) {
+      if (!expectedPayloadSha256 && needsFullReview(store, id, reviewedInFull)) {
         return c.json(
           {
             code: "full_review_required",

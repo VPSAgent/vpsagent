@@ -482,9 +482,9 @@ export function MonitorTab() {
       <InsightBanner insights={insights} onOpenApp={nav.openApp} />
 
       {/* Split Grid: App Usage + (Network/Disk & Server Health) */}
-      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.3fr)_minmax(290px,1fr)] gap-5 items-start">
+      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.3fr)_minmax(290px,1fr)] gap-5">
         {/* App & Container Usage */}
-        <section className="surface-panel overflow-hidden">
+        <section className="surface-panel flex flex-col overflow-hidden">
           <div className="flex items-center justify-between gap-3 px-4 sm:px-6 min-h-[64px]">
             <h2 className="section-title">
               App usage
@@ -583,7 +583,7 @@ export function MonitorTab() {
             </div>
           )}
 
-          <p className="px-4 sm:px-6 py-4 text-[13px] text-muted">
+          <p className="mt-auto px-4 sm:px-6 py-4 text-[13px] text-muted">
             {containerSort === "memory"
               ? "Memory each part uses, compared to its limit."
               : "How much of the processor each part uses."}
@@ -591,7 +591,7 @@ export function MonitorTab() {
         </section>
 
         {/* Right Stack: Network/Disk Throughput + Server Health */}
-        <div className="grid gap-5 min-w-0">
+        <div className="grid content-start gap-5 min-w-0">
           <section className="surface-panel p-5 sm:p-6">
             <div className="flex items-center justify-between gap-2">
               <h2 className="section-title">

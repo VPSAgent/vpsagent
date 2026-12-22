@@ -121,11 +121,11 @@ Each card shows a server's state, use, apps and version. From here you can:
 | **Restarting**, **Starting its apps**, **Updating** | It is busy and should come back by itself. |
 | **Blocked for safety** | Two servers used the same identity, usually after copying a server. Disconnect it and add it again. |
 
-To turn a **Watch only** server into a managed one, see [Upgrade notes](06-api-and-operations.md#moving-from-version-010-with-several-servers).
+To turn a **Watch only** server into a managed one, sign in on its own dashboard, open **Main server connection** in the menu and turn on **Let the main server manage this server**. For servers from version 0.1.0, see [Upgrade notes](06-api-and-operations.md#moving-from-version-010-with-several-servers).
 
 ### Add Server
 
-**Add server** leads you through four steps: give it a name, run one command, compare a code, done. See [Add another server](01-getting-started.md#5-add-another-server).
+**Add server** leads you through four steps: give it a name, run one command, compare a code, done. If the window on the new server closes too early, run the same command there again: it shows the same code. You can confirm the code as long as it is valid. See [Add another server](01-getting-started.md#5-add-another-server).
 
 ---
 
@@ -137,7 +137,7 @@ For each key you choose:
 
 - **How long it works:** 1 hour, 1 day, 1 week, or until you turn it off.
 - **Which servers it can use** (only shown with several servers): **This main server only** (the default), **All servers** (also ones you add later), or **Chosen servers**.
-- **What it may do:** Read only, Ask first, Deploy freely, Trusted, or Full admin. The form starts with **Deploy freely**. Choose **Ask first** if you want to approve every change.
+- **What it may do:** Read only, Ask first, Deploy freely, Trusted, or Full admin. The form starts with **Deploy freely**, the quickest way to start. **Ask first** is the safest way to start: every change waits for your approval.
 - **Only for certain apps,** if you like. This is possible when the key works on exactly one server.
 
 The key is shown once. Below it you find ready-made instructions for your AI tool and a **Check connection** button. **Turn off** stops a key on every server and cancels its waiting requests.
@@ -169,6 +169,12 @@ With one server, all settings are in one list. With several, they are split in t
 
 **Restart server** only works when host administration is switched on for that server over SSH.
 
+### Changing the Address of the Main Server
+
+Managed servers remember the address they joined with. If you change or remove it under **Network** (your domain or the Tailscale address), they lose contact. The page tells you how many servers this affects and asks you to confirm.
+
+It is easiest to disconnect those servers first, then change the address, then add them again. If you change the address first, disconnect each one under **Servers** and add it again. A server that has its own password must also be disconnected in its own dashboard, under **Main server connection**. Their apps keep running.
+
 ### Alerts
 
 You set up alerts once, on the main server. They cover all managed servers and start with the server's name. You can be told when:
@@ -185,6 +191,8 @@ If one server sends more than 30 alerts in 10 minutes, the rest are held back an
 ## 9. Opening a Managed Server Directly
 
 You normally never need this. It is for when the main server is broken, or when you want to change the connection itself. Through an SSH tunnel you first see a link to your main dashboard, with **Emergency access** below it. If the server has its own web address, you can also sign in there as before. A bar at the top reminds you that you are signed in directly on a managed server. See [Emergency access](01-getting-started.md#emergency-access).
+
+**Main server connection** in the menu shows the connection and its state: **Managed**, **Watch only**, **Not finished yet** or **Blocked**. There you can turn management on or off, or disconnect. If the connection is blocked, the page lists the steps to connect again.
 
 ---
 

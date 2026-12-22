@@ -1,5 +1,5 @@
 import { LoadFailed } from "../components/LoadFailed";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import type { FleetMemberLinkSafeRecord } from "../api";
 import { useConfirm } from "../components/ConfirmDialog";
 import { Notice } from "../components/Notice";
@@ -11,12 +11,14 @@ import {
 import { Switch } from "../components/Switch";
 import { TextField } from "../components/TextField";
 import { useMessages } from "../components/useMessages";
+import { useMainServerLink } from "../data/AllServersProvider";
 import { useSession } from "../data/SessionProvider";
 import { serverErrorMessage } from "../errors";
 import { getVerifiedOpenServerUrl } from "../fleet-display";
 import { useMainApi, useServers } from "../server/ServersProvider";
 import { PageFallback } from "../shell/PageFallback";
 import { Badge } from "./Badge";
+import { MAIN_LINK_STATES, currentLink, mainLinkKind } from "./main-link";
 import { useLinkStatus } from "./useLinkStatus";
 import { useOwnerCheck } from "./useOwnerCheck";
 
@@ -31,6 +33,13 @@ export function JoinMainServerPage() {
   );
   const messages = useMessages();
   const [busy, setBusy] = useState(false);
+
+  // The menu shows the same connection.
+  const { show } = useMainServerLink();
+  const link = data?.memberLink;
+  useEffect(() => {
+    if (link !== undefined) show(link);
+  }, [link, show]);
 
   const run: Run = async (fallback, task) => {
     setBusy(true);
@@ -54,8 +63,7 @@ export function JoinMainServerPage() {
     );
   }
 
-  const link = data.memberLink;
-  const linked = link && link.status !== "revoked" ? link : null;
+  const linked = currentLink(data.memberLink);
   return (
     <div className="max-w-[680px] space-y-5">
       {messages.view}
@@ -63,7 +71,13 @@ export function JoinMainServerPage() {
         linked.status === "pending_confirmation" ? (
           <ConfirmCard link={linked} busy={busy} run={run} />
         ) : (
-          <LinkedCard key={linked.managementMode} link={linked} busy={busy} run={run} />
+          <LinkedCard
+            key={linked.managementMode}
+            link={linked}
+            managesOthers={servers.length > 1}
+            busy={busy}
+            run={run}
+          />
         )
       ) : servers.length > 1 ? (
         <Panel title="This is a main server itself">
@@ -219,23 +233,28 @@ function ConfirmCard({
 
 function LinkedCard({
   link,
+  managesOthers,
   busy,
   run,
 }: {
   link: FleetMemberLinkSafeRecord;
+  /** A server that manages others cannot be managed itself. */
+  managesOthers: boolean;
   busy: boolean;
   run: Run;
 }) {
   const api = useMainApi();
   const owner = useOwnerCheck();
   const confirm = useConfirm();
-  const active = link.status === "active";
-  const managed = link.managementMode !== "monitor";
+  const kind = mainLinkKind(link);
+  const active = kind !== "blocked";
+  const managed = kind === "managed";
+  const { tone, label } = MAIN_LINK_STATES[kind];
   const [wanted, setWanted] = useState(managed);
   const url = getVerifiedOpenServerUrl(link.hubOrigin);
 
   return (
-    <Panel title="Connection to your main server">
+    <Panel title="Your main server">
       <div className="surface-well flex flex-wrap items-center justify-between gap-3 rounded-[10px] px-4 py-3.5">
         <span className="min-w-0 text-[14px] font-medium text-fg break-words">
           {url ? (
@@ -246,35 +265,47 @@ function LinkedCard({
             link.hubOrigin
           )}
         </span>
-        <Badge
-          tone={active ? "ok" : "bad"}
-          label={active ? "Connected" : "Connection lost"}
-        />
+        <Badge tone={tone} label={label} />
       </div>
       {!active && (
         <Notice tone="warn">
-          This connection cannot be repaired. Disconnect below, then connect again with a new code
-          from your main server.
+          <p className="font-semibold">Your main server no longer accepts this connection.</p>
+          <p className="mt-1 text-fg-2">
+            This is for safety. It happens when a server was copied, or when its connection key
+            is missing after restoring a backup. Your apps keep running. To connect again:
+          </p>
+          <ol className="mt-2 list-decimal space-y-1 pl-5 text-fg-2">
+            <li>Disconnect here, with the button below.</li>
+            <li>On your main server, open “Servers” and disconnect this server there too.</li>
+            <li>
+              Choose “Add server” there, then “This server already has VPSAgent”, and paste the
+              code here.
+            </li>
+          </ol>
         </Notice>
       )}
       {active && (
         <Switch
           checked={wanted}
-          disabled={busy}
+          disabled={busy || (managesOthers && !managed)}
           onChange={setWanted}
           label="Let the main server manage this server"
           hint={
-            wanted
-              ? "The main server can change apps and settings here, and approve AI requests."
-              : "The main server only sees the health of this server. It cannot change anything."
+            managesOthers && !managed
+              ? "Not possible while this server manages other servers itself. Disconnect those first."
+              : wanted
+                ? "The main server can change apps and settings here, and approve AI requests."
+                : "The main server only sees the health of this server. It cannot change anything."
           }
         />
       )}
       <div className="space-y-4 border-t border-line pt-5">
         <p className="text-[14px] text-fg-2">
-          {wanted === managed
-            ? "Enter your password to change something about this connection."
-            : "Enter your password to save this change."}
+          {!active
+            ? "Enter your password to disconnect."
+            : wanted === managed
+              ? "Enter your password to change something about this connection."
+              : "Enter your password to save this change."}
         </p>
         {owner.fields}
         <div className="flex flex-wrap items-center gap-2.5">

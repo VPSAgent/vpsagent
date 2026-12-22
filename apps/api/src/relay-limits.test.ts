@@ -14,7 +14,7 @@ import {
   sha256Base64Url,
   signRelayMemberHeader,
 } from "@vpsagent/shared";
-import { shortenApproval } from "./approval-list.js";
+import { needsFullReview, shortenApproval } from "./approval-list.js";
 import {
   type TestNode,
   addApp,
@@ -150,6 +150,52 @@ describe("lists from a managed server", () => {
     const opened = await main.call("GET", `/api/servers/${id}/approvals/${file.id}`);
     expect(opened.body.approval.executionReview.text).toBe(content);
     expect((await main.call("GET", `/api/servers/${id}/approvals/apr_nope`)).status).toBe(404);
+  });
+
+  it("needs the checksum when only the details of a request were cut", async () => {
+    const execInApp = vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "" }));
+    const main = await createMain();
+    const { member, id } = await connect(main, "london", {
+      execInApp,
+    } as unknown as Partial<RuntimeBridge>);
+    addApp(member, "blog");
+    const payload = { slug: "blog", command: "echo short", reason: "r".repeat(5_000) };
+    const ask = (action: "exec_in_app" | "restart_app") =>
+      member.store.createApproval({
+        action,
+        targetSlug: "blog",
+        summary: "Do something",
+        payload,
+        ...(action === "exec_in_app" ? { executionPayload: payload } : {}),
+        requestedBy: "Cursor",
+        tokenScope: "approval-required",
+      });
+    const command = ask("exec_in_app");
+    const { approvals } = (await main.call("GET", "/api/fleet/approvals")).body;
+    expect(approvals.find((a: any) => a.id === command.id)).toMatchObject({
+      truncated: true,
+      executionReview: { text: "echo short", payloadSha256: "" },
+    });
+    const path = `/api/servers/${id}/approvals/${command.id}`;
+    for (const proof of [{}, { reviewedInFull: true }]) {
+      expect(await main.call("POST", `${path}/approve`, proof)).toMatchObject({
+        status: 409,
+        body: { code: "full_review_required" },
+      });
+    }
+    expect(
+      (await main.call("POST", `${path}/approve`, { expectedPayloadSha256: "0".repeat(64) })).status,
+    ).toBe(409);
+    expect(execInApp).not.toHaveBeenCalled();
+    const { payloadSha256 } = (await main.call("GET", path)).body.approval.executionReview;
+    expect(
+      (await main.call("POST", `${path}/approve`, { expectedPayloadSha256: payloadSha256 })).status,
+    ).toBe(200);
+
+    // A request without a checksum can only be confirmed as read.
+    const plain = ask("restart_app").id;
+    expect(needsFullReview(member.store, plain, false)).toBe(true);
+    expect(needsFullReview(member.store, plain, true)).toBe(false);
   });
 
   it("cuts long details the same way twice and leaves short ones alone", () => {

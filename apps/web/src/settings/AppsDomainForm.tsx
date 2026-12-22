@@ -82,7 +82,7 @@ export function AppsDomainForm({
         <button
           type="submit"
           disabled={busy}
-          className={`${buttonPrimary} min-h-[42px]`}
+          className={`${buttonPrimary} min-h-[42px] md:justify-self-start md:px-6`}
         >
           Save
         </button>

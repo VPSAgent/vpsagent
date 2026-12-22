@@ -57,7 +57,7 @@ login and, where possible, private Tailscale access. These limits remain:
 
 ## Joining
 
-1. **Servers -> Add server** on the main server. Owner types a name and confirms
+1. **Add server** on the main server. Owner types a name and confirms
    their password (and 2FA). Hub mode turns on by itself using the dashboard's
    active HTTPS address. Without HTTPS, explain that it is needed first.
 2. The dashboard shows one command, valid once, for 60 minutes:
@@ -70,8 +70,19 @@ login and, where possible, private Tailscale access. These limits remain:
 5. The installer waits up to 20 minutes for this. Then it checks that the main
    server really answers over the link (`GET /api/setup/link`) and finishes.
 
+The installer may stop at any time after step 3. The server itself then keeps
+asking the main server, every 15 seconds at most, also after a restart, until 60
+minutes after the join started (`auto_confirm_until`). So the owner can still
+click **Codes match**, and running the same command again shows the same check
+code. Joins started from a server's own dashboard are never finished this way.
+
+Nothing stored on the server changes until the main server has accepted a code. A
+failed attempt leaves a waiting or working link as it was.
+
 `--join` cannot be combined with `--domain`, and is refused on a server that
-already has a password.
+already has a password, or that is managed by another main server which still
+answers. If that one does not answer for a minute, the installer says so and
+joins the new one (`replaceLostLink`).
 
 An existing VPSAgent server joins by pasting the same `vpsjoin_` code into its
 own dashboard (password + 2FA required there, with the trade-off spelled out).
@@ -88,6 +99,7 @@ servers cover it, like any server that is added.
 
 The link stores the main server's address from the join code. It is not updated
 when the main server gets another address: those servers must join again.
+Disconnect them on the main server first if it still lists them.
 
 `vpsjoin_` + base64url(JSON `{v:1,o:<https origin>,i:<inviteId>,c:<inviteCode>}`).
 
@@ -172,10 +184,11 @@ request on an offline server is refused, never queued.
 
 Approval lists cut long commands, files and details (about 1.5 KB of command or
 file, 2 KB of details). Such a row has `truncated: true`, ends with a note, and
-its `executionReview.payloadSha256` is empty. `GET /api/approvals/:id` gives the
-full request, also through `/api/servers/:serverId/`. Approving a cut request
-without the checksum from the full one (`expectedPayloadSha256`), or
-`reviewedInFull: true` when it has none, is refused with `full_review_required`.
+its `executionReview.payloadSha256` is empty, whichever part was cut.
+`GET /api/approvals/:id` gives the full request, also through
+`/api/servers/:serverId/`. Approving a cut request needs the checksum from the full
+one (`expectedPayloadSha256`). `reviewedInFull: true` is accepted only for a request
+that has no checksum. Otherwise the answer is `full_review_required`.
 
 ## AI access
 
@@ -219,8 +232,8 @@ answer is lost can it arrive through both channels.
 Alert text from a managed server is untrusted. Main puts it on one line and
 breaks links and mentions; Discord and Slack markup is shown as plain text.
 
-An alert that a server cannot be reached is repeated every 5 minutes until it
-could be sent once.
+An alert that a server cannot be reached, or was blocked for safety, is tried
+again every 5 minutes until it could be sent once.
 
 ## Mixed versions
 
@@ -230,7 +243,13 @@ could be sent once.
 - **Managed server updated first:** it keeps reporting. If management is on, it
   tries to open a relay at least every 30 seconds until the main server is updated.
 
-Both cases are for the time of an update. Keep all servers on the same version.
+- **Going back to 0.1.0:** it does not know which servers a pass covers. The token
+  hash of a pass that does not cover the main server is stored with a prefix, so
+  0.1.0 refuses that pass. It also does not know about management. Management is
+  tied to one pairing (`managed_pairing`), so a link made by 0.1.0 is watch only
+  after the next update, also when it is to the same main server.
+
+These cases are for the time of an update. Keep all servers on the same version.
 
 ## Failure table
 
@@ -241,7 +260,7 @@ Both cases are for the time of an update. Keep all servers on the same version.
 | Connection lost during a change | Shown as "may or may not have finished", then refreshed on reconnect |
 | Managed server hacked | It can lie about itself. It cannot reach the main server's data or other servers |
 | Main server hacked | All managed servers' apps are at risk (see the trade-off) |
-| Copied server image | Clone detection quarantines the link and closes the relay. Home shows "blocked for safety"; no alert is sent |
+| Copied server image | Clone detection quarantines the link and closes the relay. Home shows "blocked for safety" and one alert is sent |
 | Backup restored elsewhere | Link keys are not in backups; it must join again |
 | Main server lost or rebuilt | Its keys are not in backups either; every managed server must join the new one |
 
@@ -250,4 +269,3 @@ Both cases are for the time of an update. Keep all servers on the same version.
 - Moving an app between servers, or choosing a new main server without joining
   again.
 - Backup downloads from managed servers through the main dashboard.
-- An alert when a link is quarantined.

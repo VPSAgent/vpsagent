@@ -80,6 +80,28 @@ export function readableApps(data: AllAppsResponse): AllApps {
   return { ...data, apps: rows, unreadable };
 }
 
+/**
+ * Shows a decision in the list. The answer comes from the server that ran it, so it is
+ * checked like a row, and it can never say that it belongs to another server.
+ */
+export function withDecision(
+  data: AllApprovals,
+  serverId: string,
+  decided: ApprovalRequest,
+): AllApprovals {
+  if (!isRequest(decided)) return data;
+  const approvals = data.approvals.map((row) =>
+    row.serverId === serverId && row.id === decided.id
+      ? { ...row, ...decided, serverId: row.serverId, serverName: row.serverName }
+      : row,
+  );
+  return {
+    ...data,
+    approvals,
+    pendingApprovals: approvals.filter((row) => row.status === "pending").length,
+  };
+}
+
 export function readableApprovals(data: AllApprovalsResponse): AllApprovals {
   const { rows, unreadable } = split(data.approvals, data.servers, isApproval);
   return {

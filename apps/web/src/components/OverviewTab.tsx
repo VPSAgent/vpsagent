@@ -196,9 +196,9 @@ export function OverviewTab({
               </span>
               <span className="h-[3px] w-[3px] rounded-full bg-[#666a72]" aria-hidden="true" />
               <span>{formatMb(metrics.memoryTotalMb)} memory</span>
-              <span className="h-[3px] w-[3px] rounded-full bg-[#666a72]" aria-hidden="true" />
+              <span className="max-sm:hidden h-[3px] w-[3px] rounded-full bg-[#666a72]" aria-hidden="true" />
               <span>{disk.totalGb} GB disk</span>
-              <span className="hidden sm:inline-block h-[3px] w-[3px] rounded-full bg-[#666a72]" aria-hidden="true" />
+              <span className="max-sm:hidden h-[3px] w-[3px] rounded-full bg-[#666a72]" aria-hidden="true" />
               <span className="inline-flex items-center gap-1.5">
                 <Clock3 className="h-4 w-4 text-muted" />
                 Up {formatUptime(metrics.uptimeSeconds)}

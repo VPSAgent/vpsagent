@@ -202,8 +202,8 @@ export function NewKeyForm({
                   <span>
                     <span className="block text-[14px] font-medium text-fg">
                       {option.title}
-                      {option.id === "safe-auto-deploy" && (
-                        <span className="font-normal text-muted"> · Recommended</span>
+                      {option.hint && (
+                        <span className="font-normal text-muted"> · {option.hint}</span>
                       )}
                     </span>
                     <span className="block text-[13px] text-muted">

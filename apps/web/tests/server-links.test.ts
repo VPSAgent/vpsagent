@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { FleetInviteSafeRecord } from "../src/api/types.ts";
+import type { FleetInviteSafeRecord, FleetMemberLinkSafeRecord } from "../src/api/types.ts";
 import { classifyDecisionFailure, decisionBlocker } from "../src/approvals/decision.ts";
 import { errorMessage, serverErrorMessage } from "../src/errors.ts";
 import type { DashboardServer } from "../src/server/server-list.ts";
 import { addServerStep, formatCountdown, unfinishedInvites } from "../src/servers/add-server.ts";
+import { describeCutOff, findCutOff } from "../src/settings/address-change.ts";
+import { currentLink, mainLinkKind } from "../src/servers/main-link.ts";
 import { covers, describeAccess, onlyServerId } from "../src/settings/access/coverage.ts";
 
 const NOW = Date.parse("2026-01-01T12:00:00Z");
@@ -118,5 +120,44 @@ describe("error messages", () => {
     assert.equal(serverErrorMessage(jargon, "Could not save."), "Could not save.");
     assert.equal(errorMessage(new Error("Docker Hub refused"), "x"), "Docker Hub refused");
     assert.match(errorMessage(new TypeError("Failed to fetch"), "x"), /internet connection/);
+  });
+});
+
+describe("the connection to a main server", () => {
+  const link = (status: string, managementMode?: string) =>
+    ({ status, managementMode }) as FleetMemberLinkSafeRecord;
+
+  it("is shown in every state except after it was ended", () => {
+    assert.equal(currentLink(null), null);
+    assert.equal(currentLink(link("revoked", "managed")), null);
+    assert.equal(mainLinkKind(currentLink(link("active", "monitor"))!), "watch-only");
+    assert.equal(mainLinkKind(link("active", "managed")), "managed");
+    assert.equal(mainLinkKind(link("active")), "watch-only");
+    assert.equal(mainLinkKind(link("repair_required", "managed")), "blocked");
+    assert.equal(mainLinkKind(link("pending_confirmation", "managed")), "waiting");
+  });
+});
+
+describe("changing the address of the main server", () => {
+  const main = { id: "main", name: "Main server", isMain: true } as DashboardServer;
+  const paris = { id: "p", name: "Paris", isMain: false } as DashboardServer;
+  const cutOff = (oldHost: string | null, newHost: string | null, servers = [main, paris]) =>
+    findCutOff({ oldHost, newHost, hubOrigin: "https://a.example.com", servers });
+
+  it("warns when servers joined with the address that goes away", () => {
+    assert.deepEqual(cutOff("a.example.com", "b.example.com"), {
+      host: "a.example.com",
+      names: ["Paris"],
+      certain: true,
+    });
+    assert.equal(cutOff("a.example.com", null)?.certain, true);
+    assert.equal(cutOff("main.tail.ts.net", null)?.certain, false);
+    assert.match(describeCutOff(cutOff("a.example.com", null)!), /^1 server will .*Paris/);
+  });
+
+  it("stays quiet when nobody is cut off", () => {
+    assert.equal(cutOff("a.example.com", " A.example.com "), null);
+    assert.equal(cutOff(null, "b.example.com"), null);
+    assert.equal(cutOff("a.example.com", null, [main]), null);
   });
 });

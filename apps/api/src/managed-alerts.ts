@@ -1,5 +1,6 @@
 import { type RegistryStore, type RelayAlert, redactSecrets, sha256Base64Url } from "@vpsagent/shared";
 import { serverPageHash } from "./dashboard-links.js";
+import type { FleetService } from "./fleet-service.js";
 import type { NotificationMessageEvent, NotificationResult, NotificationService } from "./notifications.js";
 import { SlidingWindowRateLimiter } from "./rate-limiter.js";
 import type { RelayHub } from "./relay-hub.js";
@@ -11,6 +12,8 @@ const REPEAT_WINDOW_MS = 60_000;
 const DEFAULT_OFFLINE_RETRY_MS = 5 * 60_000;
 /** Servers already reported as unreachable, so a restart of this server never repeats it. */
 const OFFLINE_SETTING = "fleet_offline_alerted";
+/** Servers already reported as blocked for safety. */
+const BLOCKED_SETTING = "fleet_blocked_alerted";
 /** Alerts already sent, so that a restart of this server never sends one twice. */
 const DELIVERED_SETTING = "fleet_alerts_delivered";
 const MAX_REMEMBERED_DELIVERIES = 300;
@@ -20,14 +23,16 @@ interface Delivered {
   atMs: number;
 }
 
-/** Main-server side of alerts: passes on those of managed servers and notices silent ones. */
+/** Main-server side of alerts: passes on those of managed servers, notices silent and blocked ones. */
 export class ManagedServerAlerts {
   private readonly limiter = new SlidingWindowRateLimiter();
   private readonly offlineTimers = new Map<string, NodeJS.Timeout>();
   /** Outcome of recent alerts, also while they are still being sent. */
   private readonly recent = new Map<string, { atMs: number; accepted: Promise<boolean> }>();
+  private readonly blockedTimers = new Map<string, NodeJS.Timeout>();
   /** Servers whose "cannot be reached" alert is being sent right now. */
   private readonly reporting = new Set<string>();
+  private readonly reportingBlocked = new Set<string>();
   private readonly offlineAfterMs: number;
   private readonly offlineRetryMs: number;
   private isStopped = false;
@@ -35,6 +40,7 @@ export class ManagedServerAlerts {
   constructor(
     private readonly store: RegistryStore,
     private readonly hub: RelayHub,
+    fleet: Pick<FleetService, "onMemberChanged">,
     private readonly notifier: NotificationService,
     options: { offlineAfterMs?: number | undefined; offlineRetryMs?: number | undefined } = {},
   ) {
@@ -42,18 +48,24 @@ export class ManagedServerAlerts {
     this.offlineRetryMs = options.offlineRetryMs ?? DEFAULT_OFFLINE_RETRY_MS;
     hub.onAlert((serverId, alert) => this.accept(serverId, alert));
     hub.onConnectionChange((serverId) => this.watch(serverId));
+    fleet.onMemberChanged((serverId) => this.watchBlocked(serverId));
   }
 
   /** After a restart every server gets the full time to reconnect before it counts as silent. */
   start(): void {
     this.isStopped = false;
-    for (const { serverId } of this.store.fleet.listMembers()) this.watch(serverId);
+    for (const { serverId } of this.store.fleet.listMembers()) {
+      this.watch(serverId);
+      this.watchBlocked(serverId);
+    }
   }
 
   stop(): void {
     this.isStopped = true;
-    for (const timer of this.offlineTimers.values()) clearTimeout(timer);
-    this.offlineTimers.clear();
+    for (const timers of [this.offlineTimers, this.blockedTimers]) {
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+    }
   }
 
   /** False when the alert was not passed on, so that the server can use its own channel. */
@@ -172,8 +184,46 @@ export class ManagedServerAlerts {
     }
   }
 
-  private alerted(): string[] {
-    return this.store.getSetting<string[]>(OFFLINE_SETTING) ?? [];
+  /** Sends one alert when a server gets blocked, also for a watch-only one. */
+  private watchBlocked(serverId: string): void {
+    clearTimeout(this.blockedTimers.get(serverId));
+    this.blockedTimers.delete(serverId);
+    const alerted = this.alerted(BLOCKED_SETTING);
+    if (this.store.fleet.getMember(serverId)?.status !== "quarantined") {
+      if (alerted.includes(serverId)) {
+        this.store.setSetting(
+          BLOCKED_SETTING,
+          alerted.filter((id) => id !== serverId),
+        );
+      }
+      return;
+    }
+    if (alerted.includes(serverId) || this.reportingBlocked.has(serverId)) return;
+    void this.reportBlocked(serverId).catch(() => {});
+  }
+
+  private async reportBlocked(serverId: string): Promise<void> {
+    const name = this.store.fleet.getMember(serverId)?.label ?? serverId;
+    this.reportingBlocked.add(serverId);
+    const result = await this.notifier.sendMessage({
+      kind: "server_blocked",
+      title: `[${name}] Server was blocked for safety`,
+      body: `Two servers used the identity of "${name}", usually because one is a copy or an old snapshot of the other. "${name}" can no longer be managed or watched from here. Its apps may still be running. Open Servers in the dashboard to see what to do.`,
+      linkPath: "/#servers",
+    }).finally(() => this.reportingBlocked.delete(serverId));
+    if (isHandled(result)) {
+      this.store.setSetting(BLOCKED_SETTING, [...this.alerted(BLOCKED_SETTING), serverId]);
+      // It may have been disconnected or joined again while the alert was on its way.
+      this.watchBlocked(serverId);
+    } else if (!this.isStopped) {
+      const timer = setTimeout(() => this.watchBlocked(serverId), this.offlineRetryMs);
+      timer.unref();
+      this.blockedTimers.set(serverId, timer);
+    }
+  }
+
+  private alerted(setting = OFFLINE_SETTING): string[] {
+    return this.store.getSetting<string[]>(setting) ?? [];
   }
 
   /** Null for servers that were removed, blocked or are watch only. */

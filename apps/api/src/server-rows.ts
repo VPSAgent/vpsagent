@@ -120,11 +120,8 @@ const ApprovalRow = z
     }).optional(),
     truncated: z.boolean(),
   })
-  .transform((row) => {
-    // Cut here too, whatever that server says about it.
-    const bounded = shortenApproval(row);
-    return { ...bounded, truncated: bounded.truncated || row.truncated };
-  });
+  // Cut here too, whatever that server says about it.
+  .transform((row) => shortenApproval(row));
 
 const PendingCount = z.number().int().min(0).max(100_000);
 

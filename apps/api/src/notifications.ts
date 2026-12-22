@@ -48,6 +48,7 @@ export interface NotificationMessageEvent {
     | "backup_failed"
     | "server_offline"
     | "server_back"
+    | "server_blocked"
     | "alerts_held_back";
   title: string;
   body: string;
@@ -277,6 +278,7 @@ export class NotificationService {
       kind === "test" ||
       kind === "server_offline" ||
       kind === "server_back" ||
+      kind === "server_blocked" ||
       kind === "alerts_held_back" ||
       !this.sendsToMainServer()
     ) {

@@ -132,7 +132,7 @@ export function ServersPage() {
                     rel="noopener noreferrer"
                     className={`${buttonSecondary} max-sm:col-span-2`}
                   >
-                    Open its own dashboard
+                    Its own dashboard
                     <ExternalLink className="h-3.5 w-3.5" />
                   </a>
                 )
@@ -163,7 +163,9 @@ export function ServersPage() {
                   type="button"
                   aria-label={`Disconnect ${server.name}`}
                   onClick={() => setDialog({ kind: "disconnect", entry })}
-                  className={`${buttonGhost} hover:text-bad sm:ml-auto`}
+                  className={`${buttonGhost} hover:text-bad sm:ml-auto ${
+                    server.connection === "watch-only" ? "max-sm:col-span-2" : ""
+                  }`}
                 >
                   Disconnect
                 </button>

@@ -1,7 +1,12 @@
 import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { ConfirmProvider } from "../components/ConfirmDialog";
 import { ErrorBoundary } from "../components/ErrorBoundary";
-import { useAllApps, useAllApprovals, usePendingApprovals } from "../data/AllServersProvider";
+import {
+  useAllApps,
+  useAllApprovals,
+  useMainServerLink,
+  usePendingApprovals,
+} from "../data/AllServersProvider";
 import { useSession } from "../data/SessionProvider";
 import { navigate, useRoute } from "../server/router";
 import {
@@ -14,7 +19,7 @@ import {
 } from "../server/routes";
 import { MAIN_SERVER_NAME, type DashboardServer } from "../server/server-list";
 import { useServers } from "../server/ServersProvider";
-import { ManagedServerBanner } from "./ManagedServer";
+import { MainLinkBanner, ManagedServerBanner } from "./ManagedServer";
 import { PageFallback } from "./PageFallback";
 import {
   AccessPage,
@@ -97,7 +102,9 @@ export function Dashboard() {
   }, [needsKeyCount, refreshKeys]);
 
   const address = formatRoute(route);
-  const title = pageTitle(route);
+  const { link: mainLink } = useMainServerLink();
+  const title =
+    route.serversView === "join" && mainLink ? "Main server connection" : pageTitle(route);
   const pageServer = onServerPage && several ? server : null;
   useEffect(() => {
     document.title = `${title}${pageServer ? ` · ${pageServer.name}` : ""} · VPSAgent`;
@@ -145,6 +152,9 @@ export function Dashboard() {
           style={{ paddingInline: "var(--gutter)" }}
         >
           {session.managedBy && <ManagedServerBanner origin={session.managedBy.origin} />}
+          {mainLink && !session.managedBy && route.serversView !== "join" && (
+            <MainLinkBanner link={mainLink} overview={route.page === "overview"} />
+          )}
           {canOpen && (
             <ErrorBoundary
               key={server.id}

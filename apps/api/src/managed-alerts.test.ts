@@ -283,6 +283,51 @@ describe("alerts from managed servers", () => {
     expect(onMain.sent.map((m) => m.event)).toEqual(["server_offline", "server_back"]);
   });
 
+  it("report a server that was blocked for safety once, also after a restart of main", async () => {
+    const onMain = recorder();
+    let failures = 1;
+    const main = await startMain({
+      ...onMain.app,
+      serverOfflineAlertRetryMs: 30,
+      notificationFetchFn: (async (url: string, init: RequestInit) => {
+        if (failures > 0) {
+          failures -= 1;
+          throw new Error("network down");
+        }
+        return onMain.app.notificationFetchFn(url, init);
+      }) as unknown as typeof fetch,
+    });
+    enable(main);
+    const { id } = await addServer(main, "London");
+    const changed = () =>
+      (
+        main.fleetService as unknown as { emitMemberChanged: (id: string) => void }
+      ).emitMemberChanged(id);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 150));
+    main.store.fleet.quarantineMember(id, "clone_detected", "test");
+    changed();
+    changed();
+    await waitFor(() => onMain.sent.length === 1);
+    expect(onMain.sent[0]).toMatchObject({
+      event: "server_blocked",
+      title: "[London] Server was blocked for safety",
+      dashboardUrl: "https://main.example.com/#servers",
+    });
+    main.managedAlerts!.stop();
+    main.managedAlerts!.start();
+    changed();
+    await settle();
+    expect(onMain.sent).toHaveLength(1);
+
+    // It is news again after the server was removed or joined again.
+    main.fleetService.revokeMemberOnHub(id);
+    await settle();
+    expect(onMain.sent).toHaveLength(1);
+    main.store.fleet.quarantineMember(id, "clone_detected", "test");
+    changed();
+    await waitFor(() => onMain.sent.length === 2);
+  });
+
   it("cannot carry links, extra lines, pings or formatting from a hacked server", async () => {
     const onMain = recorder();
     const main = await startMain(onMain.app);

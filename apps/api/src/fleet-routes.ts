@@ -18,7 +18,7 @@ import {
 } from "./auth.js";
 import { FLEET_PLACEMENT_PAUSED_SETTING } from "./capacity-summary.js";
 import { buildActiveDashboardBaseUrl } from "./dashboard-links.js";
-import type { FleetService } from "./fleet-service.js";
+import { type FleetService, isFinalJoinError } from "./fleet-service.js";
 import { FleetServiceError } from "./fleet-transport.js";
 import { SlidingWindowRateLimiter } from "./rate-limiter.js";
 import type { RelayClient } from "./relay-client.js";
@@ -85,14 +85,13 @@ export function registerFleetRoutes(app: Hono, deps: FleetRouteDeps): void {
       return handler(c, body);
     });
 
-  const startLinkedWork = () => {
-    fleet.startMemberReporter();
-    relayClient.sync();
-  };
-
-  const joinWithCode = async (joinCode: string) => {
+  const joinWithCode = async (
+    joinCode: string,
+    options: { finishByItself?: boolean; replaceActiveLink?: boolean } = {},
+  ) => {
     const { link, sasCode } = await fleet.initiatePairingOnMember({
       ...decodeJoinCode(joinCode),
+      ...options,
       managementMode: "managed",
     });
     return { checkCode: sasCode, mainServer: link.hubOrigin };
@@ -330,7 +329,6 @@ export function registerFleetRoutes(app: Hono, deps: FleetRouteDeps): void {
     "/api/fleet/member/confirm",
     route(async (c) => {
       const link = await fleet.confirmPairingOnMember();
-      startLinkedWork();
       return c.json({ status: link.status, pairingGeneration: link.pairingGeneration });
     }),
   );
@@ -447,7 +445,12 @@ export function registerFleetRoutes(app: Hono, deps: FleetRouteDeps): void {
     "/api/setup/join",
     route(async (c) => {
       const body = z
-        .object({ claimToken: ClaimToken, joinCode: z.string().min(1).max(1024) })
+        .object({
+          claimToken: ClaimToken,
+          joinCode: z.string().min(1).max(1024),
+          /** Join even if there is an active link, provided that it does not work. */
+          replaceLostLink: z.boolean().optional(),
+        })
         .strict()
         .parse(await c.req.json());
       requireInstaller(c, body.claimToken);
@@ -456,7 +459,27 @@ export function registerFleetRoutes(app: Hono, deps: FleetRouteDeps): void {
       }
       joinInProgress = true;
       try {
-        return c.json(await joinWithCode(body.joinCode));
+        const old = body.replaceLostLink ? fleet.getManagedIdentity()?.link : undefined;
+        if (old && (await relayClient.confirmConnection())) {
+          throw new FleetServiceError(
+            409,
+            "link_works",
+            `This server is still connected to ${old.hubOrigin}. Disconnect it there first.`,
+          );
+        }
+        const joined = await joinWithCode(body.joinCode, {
+          finishByItself: true,
+          replaceActiveLink: old !== undefined,
+        });
+        if (old) {
+          store.recordAudit({
+            actor: "user",
+            action: "fleet.link_replaced",
+            summary: `Left ${old.hubOrigin}, which did not answer, to join ${joined.mainServer}`,
+            riskLevel: "high",
+          });
+        }
+        return c.json(joined);
       } finally {
         joinInProgress = false;
       }
@@ -484,7 +507,6 @@ export function registerFleetRoutes(app: Hono, deps: FleetRouteDeps): void {
           message: "This server has not started joining, or it was disconnected.",
         });
       }
-      startLinkedWork();
       return c.json({ state: "connected" });
     }),
   );
@@ -496,7 +518,7 @@ function joinFailure(err: unknown): { state: "waiting" | "failed"; message?: str
     return { state: "waiting", message: "Cannot reach the main server yet. Still trying." };
   }
   if (err.code === "awaiting_hub_confirmation") return { state: "waiting" };
-  if (err.statusCode >= 500 || err.statusCode === 429) {
+  if (!isFinalJoinError(err)) {
     return { state: "waiting", message: "The main server is busy. Still trying." };
   }
   return { state: "failed", message: err.message };

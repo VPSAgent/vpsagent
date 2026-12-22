@@ -115,7 +115,9 @@ export function AddServerPage() {
           />
         );
       case "compare":
-        return <CompareStep invite={invite!} onConfirmed={refresh} onCancelled={startOver} />;
+        return (
+          <CompareStep invite={invite!} now={now} onConfirmed={refresh} onCancelled={startOver} />
+        );
       case "finishing":
         return <FinishingStep label={label} />;
       case "connected":
@@ -342,7 +344,7 @@ function CommandStep({
       <>
         <StepTitle title={`Waiting for ${invite.label}`}>
           The command was shown once and is gone after reloading the page. If you already ran it,
-          keep this page open: the next step appears by itself. If not, cancel and start again.
+          the next step appears here by itself. If not, cancel and start again.
         </StepTitle>
         <Waiting until={invite.expiresAt} now={now} />
         <div className="flex flex-wrap gap-2">
@@ -377,7 +379,10 @@ function CommandStep({
       )}
       <Waiting until={invite.expiresAt} now={now} />
       <p className="text-[13px] text-muted">
-        Works once. Do not share it with anyone, also not with an AI chat.
+        {hasVpsAgent
+          ? "Works for one server only."
+          : "Works for one server only. If the window closes before you are done, run the same command there again."}{" "}
+        Do not share it with anyone, also not with an AI chat.
       </p>
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-4">
         <button
@@ -407,10 +412,12 @@ function Waiting({ until, now }: { until: string; now: number }) {
 
 function CompareStep({
   invite,
+  now,
   onConfirmed,
   onCancelled,
 }: {
   invite: FleetInviteSafeRecord;
+  now: number;
   onConfirmed: () => Promise<void>;
   onCancelled: (message: string | null) => void;
 }) {
@@ -463,6 +470,14 @@ function CompareStep({
           onCancelled={onCancelled}
         />
       </div>
+      <p className="border-t border-line pt-4 text-[13px] leading-relaxed text-muted">
+        Closed the window on the new server? Run the same command there again: it shows the same
+        code. You can still confirm as long as the code is valid:{" "}
+        <span className="text-fg-2 tabular-nums" aria-live="off">
+          {formatCountdown(invite.expiresAt, now)} left
+        </span>
+        . The server then connects by itself.
+      </p>
     </>
   );
 }
@@ -471,8 +486,9 @@ function FinishingStep({ label }: { label: string }) {
   return (
     <>
       <StepTitle title={`Connecting ${label}…`}>
-        This usually takes less than a minute. If you pasted the code in that server’s own
-        dashboard, choose “Confirm and connect” there now.
+        This usually takes less than a minute, also when the window on the new server is closed.
+        If you pasted the code in that server’s own dashboard, choose “Confirm and connect” there
+        now.
       </StepTitle>
       <p className="flex items-center gap-2.5 text-[14px] text-fg-2">
         <Loader2 className="h-4 w-4 animate-spin text-cpu" />

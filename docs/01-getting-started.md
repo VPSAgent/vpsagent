@@ -170,7 +170,7 @@ A server that manages others cannot be managed itself. Disconnect its servers fi
 - Existing AI access keys only cover the new server if you made them for **all servers**.
 - Private GitHub projects need GitHub access on that server. Copy it under **Settings → GitHub** with **Also use on**.
 - Daily backups are set up per server.
-- Keep the main server's web address. Managed servers remember the address they joined with. If you change it, they lose contact, and you must disconnect them and add them again.
+- Keep the main server's web address. Managed servers remember the address they joined with. If you change it, they lose contact, and you must disconnect them and add them again. A server that had its own password must also be disconnected in its own dashboard.
 
 ### Emergency access
 

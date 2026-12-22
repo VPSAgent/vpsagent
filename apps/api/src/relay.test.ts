@@ -6,6 +6,7 @@ import {
   type RuntimeBridge,
   decodeJoinCode,
   decodeRelayMemberHeader,
+  encodeJoinCode,
   encodeRelayResponse,
   generateFleetKeypair,
   sha256Base64Url,
@@ -76,6 +77,9 @@ const setupJoin = (
     headers: { "content-type": "application/json", host: new URL(url).host },
     body: JSON.stringify(body),
   });
+
+const idOfKey = (member: TestNode) =>
+  member.fleetService.getManagedIdentity()?.key.serverId ?? "";
 
 describe("joining", () => {
   it("joins from the installer end to end without using up the claim token", async () => {
@@ -177,6 +181,138 @@ describe("joining", () => {
     await waitFor(async () => (await linkState()) === "not_linked", 5_000);
     expect(member.store.fleet.getMemberLink()?.status).toBe("revoked");
     await join();
+  });
+
+  const installerJoin = async (member: TestNode, joinCode: string, extra: object = {}) => {
+    const res = await setupJoin(member.local, "/api/setup/join", {
+      claimToken: CLAIM_TOKEN,
+      joinCode,
+      ...extra,
+    });
+    return { status: res.status, body: (await res.json()) as Record<string, string> };
+  };
+  const linkKey = (member: TestNode) =>
+    (
+      member.fleetService as unknown as { keyStore: { read: () => { member: unknown } } }
+    ).keyStore.read().member;
+
+  it("continues an interrupted join with the same code, and finishes it without the installer", async () => {
+    const main = await createMain();
+    const member = await createMember(main, { claimed: false });
+    const { inviteId, joinCode } = await createJoinCode(main);
+    const first = await installerJoin(member, joinCode);
+    const key = linkKey(member);
+    expect(await installerJoin(member, joinCode)).toEqual(first);
+    expect(linkKey(member)).toEqual(key);
+
+    // Neither a wrong code nor another server that has the same code changes anything.
+    const { hubOrigin, inviteId: otherId } = decodeJoinCode((await createJoinCode(main)).joinCode);
+    const wrong = encodeJoinCode({ hubOrigin, inviteId: otherId, inviteCode: "x".repeat(40) });
+    expect((await installerJoin(member, wrong)).status).toBe(401);
+    expect(linkKey(member)).toEqual(key);
+    const other = await createMember(main, { name: "paris", claimed: false });
+    expect((await installerJoin(other, joinCode)).status).toBe(409);
+    expect(other.store.fleet.getMemberLink()).toBeNull();
+    expect(linkKey(other)).toBeFalsy();
+
+    // Nobody asks for the status any more: the installer was closed.
+    expect((await main.call("POST", `/api/fleet/invites/${inviteId}/confirm`)).status).toBe(200);
+    await waitFor(() => member.fleetService.getManagedIdentity() !== null);
+    await waitFor(() => main.relayHub.isConnected(memberId(member)));
+    expect(member.store.fleet.getMemberLink()?.autoConfirmUntil).toBeNull();
+    expect(linkKey(member)).toEqual(key);
+  });
+
+  it("stops finishing a join when its code ends, and never does it for a dashboard join", async () => {
+    const main = await createMain();
+    const member = await createMember(main, { claimed: false });
+    const { inviteId, joinCode } = await createJoinCode(main);
+    await installerJoin(member, joinCode);
+    expect(member.store.fleet.getMemberLink()?.autoConfirmUntil).toBeTruthy();
+    await main.call("DELETE", `/api/fleet/invites/${inviteId}`);
+    await waitFor(() => member.store.fleet.getMemberLink()?.autoConfirmUntil === null);
+
+    const paris = await createMember(main, { name: "paris" });
+    const second = await createJoinCode(main, "Paris");
+    await paris.call("POST", "/api/fleet/member/join", {
+      joinCode: second.joinCode,
+      passphrase: paris.passphrase,
+    });
+    await main.call("POST", `/api/fleet/invites/${second.inviteId}/confirm`);
+    paris.fleetService.finishJoinInBackground();
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    expect(paris.store.fleet.getMemberLink()?.status).toBe("pending_confirmation");
+    expect((await paris.call("POST", "/api/fleet/member/confirm")).status).toBe(200);
+  });
+
+  it("can repeat a join whose first answer was lost", async () => {
+    const main = await createMain();
+    const real = createInProcessHubTransport(main.app);
+    let losesAnswer = true;
+    const member = await createNode({
+      domain: "london.example.com",
+      claimed: false,
+      transport: {
+        postJson: async (message) => {
+          const answer = await real.postJson(message);
+          if (!losesAnswer) return answer;
+          losesAnswer = false;
+          throw new Error("socket hang up");
+        },
+      },
+    });
+    cleanups.push(member.close);
+    const { joinCode } = await createJoinCode(main);
+    expect((await installerJoin(member, joinCode)).status).not.toBe(200);
+    const { status, body } = await installerJoin(member, joinCode);
+    expect(status).toBe(200);
+    const { invites } = (await main.call("GET", "/api/fleet/status")).body;
+    expect(invites[0].sasCode).toBe(body.checkCode);
+  });
+
+  it("leaves a main server that is gone for a new one, but not one that answers", async () => {
+    const old = await createMain();
+    const next = await createNode({ domain: "next.example.com" });
+    cleanups.push(next.close);
+    let isOldGone = false;
+    const member = await createNode({
+      domain: "london.example.com",
+      claimed: false,
+      transport: {
+        postJson: async (message) => {
+          const isOld = message.origin === "https://main.example.com";
+          if (isOld && isOldGone) throw new Error("connect ECONNREFUSED");
+          return createInProcessHubTransport((isOld ? old : next).app).postJson(message);
+        },
+      },
+    });
+    cleanups.push(member.close);
+    const { inviteId, joinCode } = await createJoinCode(old);
+    await installerJoin(member, joinCode);
+    await old.call("POST", `/api/fleet/invites/${inviteId}/confirm`);
+    await waitFor(() => member.fleetService.getManagedIdentity() !== null);
+    await waitFor(() => member.relayClient.confirmConnection());
+    const link = () => member.store.fleet.getMemberLink();
+    const [oldLink, oldKey] = [link(), linkKey(member)];
+
+    const code = await createJoinCode(next);
+    const replace = { replaceLostLink: true };
+    expect((await installerJoin(member, code.joinCode)).body.code).toBe("already_paired");
+    expect((await installerJoin(member, code.joinCode, replace)).body.code).toBe("link_works");
+    isOldGone = true;
+    const wrong = encodeJoinCode({ ...decodeJoinCode(code.joinCode), inviteCode: "x".repeat(40) });
+    expect((await installerJoin(member, wrong, replace)).status).toBe(401);
+    expect(link()).toMatchObject({ status: "active", hubServerId: oldLink!.hubServerId });
+    expect(linkKey(member)).toEqual(oldKey);
+
+    expect((await installerJoin(member, code.joinCode, replace)).status).toBe(200);
+    expect(link()).toMatchObject({
+      status: "pending_confirmation",
+      hubOrigin: "https://next.example.com",
+    });
+    await next.call("POST", `/api/fleet/invites/${code.inviteId}/confirm`);
+    await waitFor(() => next.relayHub.isConnected(idOfKey(member)));
+    expect(link()).toMatchObject({ status: "active", hubOrigin: "https://next.example.com" });
   });
 
   it("stops guessing of the claim token and refuses a claimed server", async () => {

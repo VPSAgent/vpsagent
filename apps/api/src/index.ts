@@ -145,6 +145,7 @@ function startServerFromEnv(): void {
     fleetService.startMemberReporter();
   }
   relayClient.sync();
+  fleetService.finishJoinInBackground();
   managedAlerts?.start();
   if (process.env.VPSAGENT_ALERT_POLL_MS !== "0") {
     healthAlerter.start();

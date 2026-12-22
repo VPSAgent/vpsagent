@@ -343,11 +343,10 @@ export class RelayClient {
   ) {
     let body = answer;
     for (let attempt = 0; ; attempt += 1) {
+      // After any of these the main server has already given up on the request.
+      if (!sessionId || this.sessionId !== sessionId || Date.now() >= deadlineMs) return;
       const identity = this.options.fleet.getManagedIdentity();
-      // After either of these the main server has already given up on the request.
-      if (!identity || !sessionId || this.sessionId !== sessionId || Date.now() >= deadlineMs) {
-        return;
-      }
+      if (!identity) return;
       let delayMs = RESPOND_RETRY_DELAYS_MS[attempt] ?? RESPOND_RETRY_DELAYS_MS.at(-1)!;
       try {
         await this.exchange(identity, sessionId, "relay_respond", body, RESPOND_TIMEOUT_MS);

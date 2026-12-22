@@ -17,8 +17,8 @@ const MAX_LIST_JSON_BYTES = 480 * 1024;
 export interface OwnerApproval extends ApprovalRequest {
   executionReview?: ApprovalExecutionReview;
   /**
-   * True when a command, file or detail was cut. `executionReview.payloadSha256` is then empty,
-   * and approving needs the checksum (or `reviewedInFull`) from the full request.
+   * True when a command, file or detail was cut. `executionReview.payloadSha256` is then empty.
+   * Approving needs that checksum from the full request, or `reviewedInFull` if it has none.
    */
   truncated: boolean;
 }
@@ -65,17 +65,22 @@ function shortenPayload(payload: Record<string, unknown>): Record<string, unknow
 
 /** Bounds one request for a list and marks it when anything was cut. */
 export function shortenApproval<
-  T extends { payload: Record<string, unknown>; executionReview?: ApprovalExecutionReview | undefined },
+  T extends {
+    payload: Record<string, unknown>;
+    executionReview?: ApprovalExecutionReview | undefined;
+    truncated?: boolean | undefined;
+  },
 >(approval: T): T & { truncated: boolean } {
   const payload = shortenPayload(approval.payload);
   const review = approval.executionReview;
   const text = review ? shortenText(review.text, MAX_LISTED_REVIEW_BYTES) : "";
-  const isReviewCut = review !== undefined && text !== review.text;
+  const truncated =
+    approval.truncated === true || payload !== approval.payload || text !== (review?.text ?? "");
   return {
     ...approval,
     payload,
-    ...(isReviewCut ? { executionReview: { ...review, text, payloadSha256: "" } } : {}),
-    truncated: isReviewCut || payload !== approval.payload,
+    ...(review && truncated ? { executionReview: { ...review, text, payloadSha256: "" } } : {}),
+    truncated,
   };
 }
 
@@ -85,10 +90,19 @@ export function getOwnerApproval(store: RegistryStore, id: string): OwnerApprova
   return approval && { ...withReview(store, approval), truncated: false };
 }
 
-/** Whether lists show this request shortened, so approving needs proof that it was opened. */
-export function isShortenedInLists(store: RegistryStore, id: string): boolean {
+/**
+ * Whether approving without a checksum must be refused, because lists show this request
+ * shortened. `reviewedInFull` is only enough for a request that has no checksum to send.
+ */
+export function needsFullReview(
+  store: RegistryStore,
+  id: string,
+  reviewedInFull: boolean,
+): boolean {
   const approval = store.getApproval(id);
-  return approval?.status === "pending" && shortenApproval(withReview(store, approval)).truncated;
+  if (approval?.status !== "pending") return false;
+  const { truncated, executionReview } = shortenApproval(withReview(store, approval));
+  return truncated && !(reviewedInFull && !executionReview);
 }
 
 /** Waiting requests and recent decisions, small enough to poll and to pass between servers. */

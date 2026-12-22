@@ -1,6 +1,7 @@
 import { Logo } from "../brand/Logo";
-import { ChevronRight, LogOut, Plus, X, type IconComponent } from "../components/Icons";
+import { ChevronRight, Link2, LogOut, Plus, X, type IconComponent } from "../components/Icons";
 import { Modal } from "../components/Modal";
+import { useMainServerLink } from "../data/AllServersProvider";
 import { useSession } from "../data/SessionProvider";
 import {
   ALL_SERVERS,
@@ -10,6 +11,8 @@ import {
   type Route,
 } from "../server/routes";
 import type { DashboardServer } from "../server/server-list";
+import { MAIN_LINK_STATES, mainLinkKind } from "../servers/main-link";
+import type { Tone } from "../servers/server-facts";
 import { hasWebAddress } from "../servers/web-address";
 import { pageInfo } from "./pages";
 import { ServerSwitcher } from "./ServerSwitcher";
@@ -183,12 +186,62 @@ function NavSections(props: NavigationProps) {
   );
 }
 
+const STATE_TEXT: Record<Tone, string> = {
+  ok: "text-muted",
+  muted: "text-muted",
+  warn: "text-warn",
+  bad: "text-bad",
+};
+
 const footLink =
   "btn-press flex items-center gap-3 rounded-[7px] px-3 py-2 text-left leading-[1.45] group";
+
+function FootEntry({
+  href,
+  icon: Icon,
+  label,
+  state,
+  active,
+  onNavigate,
+}: {
+  href: string;
+  icon: IconComponent;
+  label: string;
+  state?: { label: string; tone: Tone };
+  active: boolean;
+  onNavigate?: () => void;
+}) {
+  return (
+    <a
+      href={href}
+      onClick={onNavigate}
+      aria-current={active ? "page" : undefined}
+      className={`btn-press flex min-h-[42px] items-center gap-3 rounded-[7px] px-3 text-[14px] font-medium max-lg:min-h-[44px] ${
+        state ? "py-1.5" : ""
+      } ${active ? "nav-item-active" : "text-fg-2 hover:bg-surface-2 hover:text-fg"}`}
+    >
+      <Icon
+        className={`h-[18px] w-[18px] shrink-0 ${active ? "text-cpu" : "text-muted"}`}
+        strokeWidth={1.75}
+      />
+      <span className="min-w-0">
+        <span className="block truncate">{label}</span>
+        {state && (
+          <span className={`block text-[13px] font-normal ${STATE_TEXT[state.tone]}`}>
+            {state.label}
+          </span>
+        )}
+      </span>
+    </a>
+  );
+}
 
 function SidebarFoot(props: NavigationProps) {
   const { session, keys, signOut } = useSession();
   const { several, route, server, summary, onNavigate } = props;
+  const { link: record } = useMainServerLink();
+  // The sign-in answer already says it when this server is managed.
+  const link = record ? mainLinkKind(record) : session.managedBy ? "managed" : null;
   const aiReady = hasWebAddress(session.setup);
   const updateScope = several ? server?.id : MAIN_SERVER_ID;
   return (
@@ -206,22 +259,30 @@ function SidebarFoot(props: NavigationProps) {
         </a>
       )}
 
-      {!several && (
+      {(!several || link) && (
         <div className="grid gap-1">
-          <a
-            href={session.managedBy ? "#join-main-server" : "#add-server"}
-            onClick={onNavigate}
-            aria-current={route.serversView ? "page" : undefined}
-            className={`btn-press flex min-h-[42px] items-center gap-3 rounded-[7px] px-3 text-[14px] font-medium ${
-              route.serversView
-                ? "nav-item-active"
-                : "text-muted hover:bg-surface-2 hover:text-fg"
-            }`}
-          >
-            <Plus className="h-[18px] w-[18px] shrink-0" strokeWidth={1.75} />
-            {session.managedBy ? "Main server connection" : "Add server"}
-          </a>
-          <NavLink item={navItem(props, "keys", MAIN_SERVER_ID)} onNavigate={onNavigate} />
+          {link && (
+            <FootEntry
+              href="#join-main-server"
+              icon={Link2}
+              label="Main server connection"
+              state={MAIN_LINK_STATES[link]}
+              active={route.serversView === "join"}
+              onNavigate={onNavigate}
+            />
+          )}
+          {!several && link !== "managed" && link !== "waiting" && (
+            <FootEntry
+              href="#add-server"
+              icon={Plus}
+              label="Add server"
+              active={route.serversView === "add" || (!link && route.serversView === "join")}
+              onNavigate={onNavigate}
+            />
+          )}
+          {!several && (
+            <NavLink item={navItem(props, "keys", MAIN_SERVER_ID)} onNavigate={onNavigate} />
+          )}
         </div>
       )}
 

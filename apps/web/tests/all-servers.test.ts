@@ -12,7 +12,7 @@ import { countApps } from "../src/all/app-counts.ts";
 import { buildAppRows, filterAppRows } from "../src/all/app-rows.ts";
 import { buildAttention } from "../src/all/attention.ts";
 import { buildServerChoices } from "../src/all/server-choice.ts";
-import { readableApprovals, readableApps } from "../src/data/readable-rows.ts";
+import { readableApprovals, readableApps, withDecision } from "../src/data/readable-rows.ts";
 import type { DashboardServer } from "../src/server/server-list.ts";
 import {
   compareVersions,
@@ -300,5 +300,39 @@ describe("rows sent by a broken server", () => {
     } as unknown as AllAppsResponse);
     assert.deepEqual(data.apps.map((a) => a.slug), ["shop"]);
     assert.deepEqual(data.unreadable, ["Bad"]);
+  });
+});
+
+describe("showing a decision before the list is loaded again", () => {
+  const list = () =>
+    readableApprovals({
+      approvals: [approval("paris", "a1"), approval("main", "a1")],
+      pendingApprovals: 2,
+      servers: [],
+    } as unknown as AllApprovalsResponse);
+  const decided = (o: object = {}) => approval("paris", "a1", { status: "executed", ...o }) as never;
+
+  it("changes only the request on that server", () => {
+    const next = withDecision(list(), "paris", decided());
+    assert.deepEqual(
+      next.approvals.map((r) => `${r.serverId}:${r.status}`),
+      ["paris:executed", "main:pending"],
+    );
+    assert.equal(next.pendingApprovals, 1);
+  });
+
+  it("never lets a server pass its request off as one of another server", () => {
+    const row = withDecision(
+      list(),
+      "paris",
+      decided({ serverId: "main", serverName: "Main server" }),
+    ).approvals[0]!;
+    assert.deepEqual([row.serverId, row.serverName], ["paris", "paris"]);
+  });
+
+  it("ignores an answer that cannot be shown", () => {
+    const before = list();
+    assert.equal(withDecision(before, "paris", decided({ summary: { x: 1 } })), before);
+    assert.equal(withDecision(before, "paris", null as never), before);
   });
 });

@@ -188,7 +188,9 @@ sudo rm -rf "$TMP_BAK_DIR"
   ```
 - **Custom Domain TLS still `pending`:** Verify your DNS `A` record points to your server's public IPv4 address and ports `80` and `443` are open in your cloud firewall. Then open **Access keys** and click **Check again**.
 - **A managed server shows "Not reachable":** check that it is running and has internet access, and that the main server's web address has not changed. With Tailscale, both servers must be signed in to the same network. Also check the clock with `timedatectl`: messages are refused if the clocks differ by more than a minute.
-- **A server shows "Blocked for safety":** two servers used the same identity, usually because one was copied. On the copy, open **Main server connection** or **Add server → Manage this server from there** and disconnect it. Then disconnect the blocked server on the main server and on itself, and add it again.
+- **Adding a server was interrupted** (the window closed or SSH dropped): click **Codes match** on the main server while the code is valid. The new server connects by itself. To see the check code again, run the same command again.
+- **The main server is gone or has a new address:** on each other server, run the command from **Add server** on the new main server. If the old connection no longer works, the installer replaces it. A server that has its own password is moved from its own dashboard: **Main server connection**, disconnect, then paste the join code.
+- **A server shows "Blocked for safety"** (you also get one alert): two servers used the same identity, usually because one was copied. On the copy, open **Main server connection** or **Add server → Manage this server from there** and disconnect it. Then disconnect the blocked server on the main server and on itself, and add it again.
 - **Check Runtime Bridge health:**
   ```bash
   sudo systemctl status vpsagent-runtime.service
@@ -262,7 +264,7 @@ All `/api/*` endpoints require an authenticated dashboard session cookie, except
 | | `GET /api/git/repos` | List accessible GitHub repositories |
 | **Approvals & Audit** | `GET /api/approvals` | List approval requests of this server. Long ones are cut and have `truncated: true` |
 | | `GET /api/approvals/:id` | One request in full |
-| | `POST /api/approvals/:id/{approve,reject}` | Approve or reject a pending AI request. A cut request needs `expectedPayloadSha256` from the full one, or `reviewedInFull: true` if it has none. Otherwise the answer is 409 `full_review_required` |
+| | `POST /api/approvals/:id/{approve,reject}` | Approve or reject a pending AI request. A cut request needs `expectedPayloadSha256` from the full one, or `reviewedInFull: true` only if it has none. Otherwise the answer is 409 `full_review_required` |
 | | `GET /api/audit` | Search activity & audit history |
 | **MCP & Passes** | `POST` / `GET` / `DELETE /mcp` | Streamable HTTP Remote MCP Gateway |
 | | `GET` / `POST /api/mcp/tokens`, `DELETE /api/mcp/tokens/:id` | List, create, or revoke AI Visitor Passes. `serverAccess` is `"main"` (default), `"all"` or a list of server ids |

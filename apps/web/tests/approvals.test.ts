@@ -59,6 +59,16 @@ describe("a request that the list shows shortened", () => {
     assert.deepEqual(approvalProof(cut, request(), true), { reviewedInFull: true });
   });
 
+  it("only claims it was read in full when there is no checksum to send", () => {
+    // Only a detail was cut: the checksum in the list is right, but must come from the full one.
+    const cutDetail = request({ truncated: true, executionReview: review() });
+    assert.equal(approvalProof(cutDetail, null, false), "unread");
+    for (const listed of [cut, cutDetail, request({ truncated: true })]) {
+      const proof = approvalProof(listed, request({ executionReview: review() }), false);
+      assert.deepEqual(proof, { expectedPayloadSha256: SHA });
+    }
+  });
+
   it("does not get in the way of short requests", () => {
     assert.equal(approvalProof(request(), null, false), null);
     assert.deepEqual(approvalProof(request({ executionReview: review() }), null, false), {

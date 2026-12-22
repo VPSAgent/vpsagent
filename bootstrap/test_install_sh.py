@@ -1339,6 +1339,7 @@ class FakeCore:
         # Replies are used in order; the last one repeats.
         self.status_replies: list[tuple[int, object]] = [(200, {"state": "connected"})]
         self.link_states: list[str] = ["connected"]
+        self.link_states_after_join: list[str] | None = None
         self.managed_after_status: str | None = None
         self.requests: list[tuple[str, str, object]] = []
         core = self
@@ -1378,6 +1379,8 @@ class FakeCore:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 core.requests.append(("POST", self.path, body))
                 if self.path == "/api/setup/join":
+                    if core.link_states_after_join:
+                        core.link_states = core.link_states_after_join
                     self._reply(*core.join_reply)
                 elif self.path == "/api/setup/join/status":
                     if core.managed_after_status:
@@ -1606,6 +1609,19 @@ CLAIM_TOKEN="{CLAIM_SECRET}"
         proc = self._join("JOIN_WAIT_SECONDS=1\nfinish_install")
         self.assertEqual(proc.returncode, 1)
         self.assertIn("Nobody confirmed the check code", proc.stderr)
+        self.assertIn("You can still click Codes match", proc.stderr)
+        self.assertIn("connects by itself", proc.stderr)
+        self.assertIn("run the same command again", proc.stderr)
+        self.assertNotIn("has not joined", proc.stderr)
+
+        # The same command again shows the same code and can still finish.
+        self.core.status_replies = [(200, {"state": "connected"})]
+        proc = self._join("check_join_possible\nfinish_install")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Check code:   4821-7730", proc.stdout)
+        joins = self.core.posts("/api/setup/join")
+        self.assertEqual(len(joins), 2)
+        self.assertEqual(joins[0], joins[1])
 
     def test_setup_token_retired_on_connect_still_counts_as_success(self) -> None:
         self.core.status_replies = [(401, {"error": "Setup is finished."})]
@@ -1664,8 +1680,46 @@ CLAIM_TOKEN="{CLAIM_SECRET}"
         proc = self._join("check_join_possible\necho REACHED")
         self.assertEqual(proc.returncode, 1)
         self.assertIn("already managed from https://other.example.com", proc.stderr)
+        self.assertIn("disconnect this server there first", proc.stderr)
         self.assertNotIn("REACHED", proc.stdout)
         self.assertEqual(self.core.posts("/api/setup/join"), [])
+
+    def test_leaves_a_main_server_that_does_not_answer(self) -> None:
+        other = {"origin": "https://other.example.com"}
+        steps = "LINK_WAIT_SECONDS=1\ncheck_join_possible\necho REACHED\nfinish_install"
+        self.core.session = {"claimed": False, "managedBy": other}
+        self.core.link_states = ["connecting"]
+        self.core.link_states_after_join = ["connected"]
+        proc = self._join(steps)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.count("https://other.example.com does not answer any more"), 1)
+        self.assertEqual(
+            self.core.posts("/api/setup/join"),
+            [{"claimToken": CLAIM_SECRET, "joinCode": self.code, "replaceLostLink": True}],
+        )
+        self.assertIn(f"now managed from {JOIN_ORIGIN}", proc.stdout)
+
+        # With its own password, or without a clear answer, nothing is changed.
+        for claimed, states, expected in (
+            (True, ["connecting"], "choose Main server connection, disconnect it"),
+            (False, [""], "did not say if that connection still works"),
+        ):
+            self.core.session = {"claimed": claimed, "managedBy": other}
+            self.core.link_states = states
+            proc = self._join(steps)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn(expected, proc.stderr)
+            self.assertNotIn("REACHED", proc.stdout)
+        self.assertEqual(len(self.core.posts("/api/setup/join")), 1)
+
+    def test_joins_a_main_server_that_was_set_up_again_at_the_same_address(self) -> None:
+        self.core.session = {"claimed": False, "managedBy": {"origin": JOIN_ORIGIN}}
+        self.core.link_states = ["connecting"]
+        self.core.link_states_after_join = ["connected"]
+        proc = self._join("LINK_WAIT_SECONDS=1\ncheck_join_possible\nfinish_install")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(self.core.posts("/api/setup/join")[0]["replaceLostLink"])
+        self.assertIn("Check code:   4821-7730", proc.stdout)
 
     def test_join_code_is_used_when_the_old_link_turns_out_to_be_removed(self) -> None:
         self.core.session = {"claimed": False, "managedBy": {"origin": JOIN_ORIGIN}}
@@ -1681,15 +1735,21 @@ CLAIM_TOKEN="{CLAIM_SECRET}"
         self.core.link_states = ["not_linked"]
         proc = self._join()
         self.assertEqual(proc.returncode, 1)
-        self.assertIn("paste the join code there", proc.stderr)
+        self.assertIn("choose Add server, then Manage this server from there", proc.stderr)
 
     def test_no_success_without_a_live_connection(self) -> None:
         self.core.link_states = ["connecting"]
+        ok_join = self.core.join_reply
         for session, expected in (
             ({"claimed": False, "managedBy": {"origin": JOIN_ORIGIN}}, f"cannot reach {JOIN_ORIGIN} right now"),
             ({"claimed": False}, "connection between them does not work yet"),
         ):
             self.core.session = session
+            # Joining again cannot work either while the main server is down.
+            if "managedBy" in session:
+                self.core.join_reply = (502, {"error": "Main server is down."})
+            else:
+                self.core.join_reply = ok_join
             proc = self._join("LINK_WAIT_SECONDS=1\nfinish_install")
             self.assertEqual(proc.returncode, 1)
             self.assertIn(expected, proc.stderr)
@@ -1700,7 +1760,7 @@ CLAIM_TOKEN="{CLAIM_SECRET}"
         for body in ("check_join_possible\necho REACHED", "finish_install"):
             proc = self._join(body)
             self.assertEqual(proc.returncode, 1)
-            self.assertIn("paste the join code there", proc.stderr)
+            self.assertIn("choose Add server, then Manage this server from there", proc.stderr)
             self.assertNotIn("REACHED", proc.stdout)
         self.assertEqual(self.core.posts("/api/setup/join"), [])
 

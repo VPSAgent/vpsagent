@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# VPSAgent v2 — Lean One-Command Ubuntu LTS Installer
+# VPSAgent — Lean One-Command Ubuntu LTS Installer
 # Usage (from an authenticated clone as a standard Ubuntu user — works for private repos):
 #   git clone git@github.com:VPSAgent/vpsagent.git "$HOME/vpsagent"
 #   sudo bash "$HOME/vpsagent/bootstrap/install.sh" [--domain vps.yourdomain.com --email you@yourdomain.com]
 # Usage (when repository or release asset is public):
 #   curl -fsSL https://raw.githubusercontent.com/VPSAgent/vpsagent/main/bootstrap/install.sh | sudo bash
-# Usage (add this server to your main dashboard; copy the command from Servers -> Add server):
+# Usage (add this server to your main dashboard; copy the command from Add server):
 #   curl -fsSL .../install.sh | sudo bash -s -- --join vpsjoin_...
 
 VPSAGENT_ROOT="${VPSAGENT_ROOT:-/var/lib/vpsagent}"
@@ -40,6 +40,8 @@ CORE_HTTP_STATUS=""
 CORE_HTTP_BODY=""
 CORE_CLAIMED=""
 CORE_MANAGED_BY=""
+# True once the link to the earlier main server turned out not to work.
+CORE_LINK_LOST="false"
 APT_BASE_DEPS_READY="${APT_BASE_DEPS_READY:-false}"
 
 SWAPFILE_PATH="${VPSAGENT_SWAPFILE:-/swapfile}"
@@ -88,7 +90,7 @@ parse_args() {
         ;;
       --join)
         if [[ -z "${2:-}" || "${2:-}" == --* ]]; then
-          die "--join needs the join code after it. Copy the whole command from your main dashboard under Servers -> Add server."
+          die "--join needs the join code after it. Copy the whole command from your main dashboard under Add server."
         fi
         ARG_JOIN_CODE="$2"
         shift 2
@@ -119,7 +121,7 @@ parse_args() {
         ;;
       --help|-h)
         cat <<'EOF'
-VPSAgent v2 — One-Command Ubuntu Installer
+VPSAgent — One-Command Ubuntu Installer
 
 Options:
   --domain <host>       Optional dashboard domain for automatic HTTPS (e.g. vps.yourdomain.com)
@@ -127,7 +129,7 @@ Options:
   --tailscale           Install Tailscale and configure private HTTPS without needing a domain
                         (optional env var VPSAGENT_TAILSCALE_AUTHKEY for headless sign-in)
   --join <code>         Add this server to your main dashboard (get the code there under
-                        Servers -> Add server). To keep the code out of your shell history, set
+                        Add server). To keep the code out of your shell history, set
                         the env var VPSAGENT_JOIN_CODE instead. Cannot be used with --domain.
   --enable-host-admin   Allow host-level admin actions (host shell commands, file writes/deletes,
                         service changes, Docker cleanup). Off by default.
@@ -161,7 +163,7 @@ validate_join_options() {
   fi
   ARG_JOIN_CODE="${ARG_JOIN_CODE//[[:space:]]/}"
   if [[ "${ARG_JOIN_CODE}" != vpsjoin_* ]]; then
-    die "this is not a VPSAgent join code (it should start with vpsjoin_). Copy the whole command from your main dashboard under Servers -> Add server."
+    die "this is not a VPSAgent join code (it should start with vpsjoin_). Copy the whole command from your main dashboard under Add server."
   fi
   if ! command -v python3 >/dev/null 2>&1; then
     return 0 # Checked in full by main() as soon as python3 is installed.
@@ -236,10 +238,10 @@ print(host)
       die "this join code was made by a newer version of VPSAgent. Update this installer (or use the exact command shown by your main dashboard) and try again."
       ;;
     origin)
-      die "this join code does not contain a usable https:// address for your main server. Set up HTTPS on the main server first, then create a new code under Servers -> Add server."
+      die "this join code does not contain a usable https:// address for your main server. Set up HTTPS on the main server first, then create a new code under Add server."
       ;;
     *)
-      die "this join code is incomplete or damaged. Part of it was probably cut off when copying. Copy the whole command again from your main dashboard under Servers -> Add server."
+      die "this join code is incomplete or damaged. Part of it was probably cut off when copying. Copy the whole command again from your main dashboard under Add server."
       ;;
   esac
 }
@@ -266,13 +268,37 @@ check_join_possible() {
 
 assert_join_allowed() {
   if [[ -n "${CORE_MANAGED_BY}" ]]; then
-    if [[ "${CORE_MANAGED_BY}" != "${JOIN_ORIGIN}" ]]; then
-      print_emergency_access >&2
-      die "this server is already managed from ${CORE_MANAGED_BY}. Disconnect it first (open its own dashboard as shown above, then Servers), then run this command again with a new code."
+    if [[ "${CORE_MANAGED_BY}" != "${JOIN_ORIGIN}" && "${CORE_LINK_LOST}" != "true" ]]; then
+      check_other_main_server
     fi
   elif [[ "${CORE_CLAIMED}" == "true" ]]; then
-    die "this server already has its own dashboard and password, so the installer cannot add it for you. Sign in to this server's own dashboard, open Servers, and paste the join code there. Nothing was changed by the join code."
+    die "this server already has its own dashboard and password, so the installer cannot add it for you. Sign in to this server's own dashboard, choose Add server, then Manage this server from there, and paste the join code. Nothing was changed by the join code."
   fi
+}
+
+# Another main server manages this one. Goes on only if that connection does not work any more.
+check_other_main_server() {
+  local link=0
+  log "This server is managed from ${CORE_MANAGED_BY}. Checking if that still works..."
+  wait_for_live_link || link=$?
+  if (( link == 1 )); then
+    CORE_MANAGED_BY=""
+    assert_join_allowed
+    return 0
+  fi
+  if (( link == 0 )); then
+    print_emergency_access >&2
+    die "this server is already managed from ${CORE_MANAGED_BY}, and that connection works. To leave, disconnect this server there first. (Or open its own dashboard as shown above and choose Main server connection.) Then run this command again."
+  fi
+  if (( link == 3 )); then
+    die "this server is managed from ${CORE_MANAGED_BY}, and VPSAgent here did not say if that connection still works. Wait a minute and run this command again. Nothing was changed by the join code."
+  fi
+  if [[ "${CORE_CLAIMED}" == "true" ]]; then
+    print_emergency_access >&2
+    die "this server is managed from ${CORE_MANAGED_BY}, which does not answer, and it has its own password. Open its own dashboard as shown above, choose Main server connection, disconnect it, and paste the join code there."
+  fi
+  CORE_LINK_LOST="true"
+  log "Note: ${CORE_MANAGED_BY} does not answer any more, so this server will leave it and join ${JOIN_ORIGIN}."
 }
 
 require_root() {
@@ -709,7 +735,7 @@ configure_runtime_bridge_service() {
   log "Installing and starting host Runtime Bridge daemon (${unit_file})..."
   cat > "${unit_file}" <<EOF
 [Unit]
-Description=VPSAgent v2 Host Runtime Bridge
+Description=VPSAgent Host Runtime Bridge
 After=network-online.target docker.service
 Requires=docker.service
 
@@ -1198,7 +1224,8 @@ print_managed_banner() {
 }
 
 # Asks the core whether the main server answers over the link right now.
-# Returns 0 when it does, 1 when this server has no link (any more), 2 when neither is known in time.
+# Returns 0 when it does, 1 when this server has no link (any more), 2 when the link did not work
+# in time, 3 when the core gave no answer about it.
 wait_for_live_link() {
   local started="${SECONDS}" state=""
   while true; do
@@ -1212,7 +1239,10 @@ wait_for_live_link() {
       not_linked) return 1 ;;
     esac
     if (( SECONDS - started >= LINK_WAIT_SECONDS )); then
-      return 2
+      if [[ "${state}" == "connecting" ]]; then
+        return 2
+      fi
+      return 3
     fi
     sleep "${JOIN_POLL_SECONDS}"
   done
@@ -1232,9 +1262,28 @@ join_failed() {
     printf '  Reason: %s\n\n' "${reason}"
     printf '  VPSAgent is installed here, and nothing needs to be undone.\n'
     printf '  What to do next:\n'
-    printf '    1. In your main dashboard, open Servers -> Add server and\n'
-    printf '       copy the new command.\n'
+    printf '    1. In your main dashboard, choose Add server and copy the\n'
+    printf '       new command.\n'
     printf '    2. Run it on this server. Running it again is safe and quicker.\n'
+    printf '=================================================================\n\n'
+  } >&2
+  exit 1
+}
+
+# The installer stops waiting, but the core on this server does not.
+join_not_confirmed() {
+  {
+    printf '\n=================================================================\n'
+    printf '  Still waiting for you to click Codes match\n'
+    printf '=================================================================\n'
+    printf '  Nobody confirmed the check code within %s minutes, so this\n' "$((JOIN_WAIT_SECONDS / 60))"
+    printf '  installer stops here. VPSAgent is installed on this server.\n\n'
+    printf '  You can still click Codes match in your main dashboard while the\n'
+    printf '  code is valid (60 minutes after you created it). This server then\n'
+    printf '  connects by itself within a minute.\n\n'
+    printf '  To see the check code again, run the same command again. If the\n'
+    printf '  code has expired, choose Add server in your main dashboard and\n'
+    printf '  use the new command.\n'
     printf '=================================================================\n\n'
   } >&2
   exit 1
@@ -1243,8 +1292,8 @@ join_failed() {
 join_main_server() {
   refresh_core_state
   assert_join_allowed
-  local token_json="" check_code="" message="" link=0
-  if [[ -n "${CORE_MANAGED_BY}" ]]; then
+  local token_json="" check_code="" message="" link=0 replace_json="" old_main=""
+  if [[ -n "${CORE_MANAGED_BY}" && "${CORE_LINK_LOST}" != "true" ]]; then
     log "This server was joined before. Checking its connection to ${CORE_MANAGED_BY}..."
     wait_for_live_link || link=$?
     if (( link == 0 )); then
@@ -1252,19 +1301,31 @@ join_main_server() {
       print_managed_banner "${CORE_MANAGED_BY}"
       return 0
     fi
-    if (( link != 1 )); then
+    if (( link == 1 )); then
+      log "The earlier connection was removed. Joining again..."
+      refresh_core_state
+      assert_join_allowed
+    elif (( link == 3 )) || [[ "${CORE_CLAIMED}" == "true" ]]; then
       join_failed "This server was joined before, but it cannot reach ${CORE_MANAGED_BY} right now. Check that your main server is running, then try again."
+    else
+      # The main server may have been set up again at the same address.
+      log "The earlier connection does not work. Trying to join again..."
+      CORE_LINK_LOST="true"
     fi
-    log "The earlier connection was removed. Joining again..."
-    refresh_core_state
-    assert_join_allowed
+  fi
+  if [[ "${CORE_LINK_LOST}" == "true" && -n "${CORE_MANAGED_BY}" ]]; then
+    old_main="${CORE_MANAGED_BY}"
+    replace_json=",\"replaceLostLink\":true"
   fi
 
   token_json="\"claimToken\":\"$(json_escape "${CLAIM_TOKEN}")\""
   log "Contacting your main server at ${JOIN_ORIGIN}..."
-  core_request /api/setup/join 90 "{${token_json},\"joinCode\":\"${ARG_JOIN_CODE}\"}"
+  core_request /api/setup/join 90 "{${token_json},\"joinCode\":\"${ARG_JOIN_CODE}\"${replace_json}}"
   if [[ "${CORE_HTTP_STATUS}" != "200" ]]; then
     message="$(json_field error <<< "${CORE_HTTP_BODY}")"
+    if [[ -n "${old_main}" && "${old_main}" == "${JOIN_ORIGIN}" ]]; then
+      join_failed "This server was joined before, but it cannot reach ${old_main} right now, and joining again did not work: ${message:-There was no answer.} Check that your main server is running, then try again."
+    fi
     join_failed "${message:-VPSAgent on this server did not answer the join request (status ${CORE_HTTP_STATUS}).}"
   fi
   check_code="$(json_field checkCode <<< "${CORE_HTTP_BODY}")"
@@ -1275,16 +1336,19 @@ join_main_server() {
   printf '\n=================================================================\n'
   printf '  Check code:   %s\n' "${check_code}"
   printf '=================================================================\n'
-  printf '  Open your main dashboard -> Servers, compare this code, and\n'
-  printf '  click Codes match.\n'
+  printf '  Open your main dashboard, compare this code, and click\n'
+  printf '  Codes match.\n'
   printf '    %s\n\n' "${JOIN_ORIGIN}"
+  printf '  If this window closes, you can still click Codes match. This\n'
+  printf '  server then connects by itself. Running the same command again\n'
+  printf '  shows the same code.\n\n'
   wait_for_join_approval "{${token_json}}"
   link=0
   wait_for_live_link || link=$?
   if (( link == 1 )); then
     join_failed "The connection was removed again on the main server."
   elif (( link != 0 )); then
-    join_failed "Your main server accepted this server, but the connection between them does not work yet. It keeps trying by itself: look under Servers in your main dashboard in a few minutes. If it is not connected there, remove it and add it again."
+    join_failed "Your main server accepted this server, but the connection between them does not work yet. It keeps trying by itself: look at the list of servers in your main dashboard in a few minutes. If it is not connected there, remove it and add it again."
   fi
   print_managed_banner "${JOIN_ORIGIN}"
 }
@@ -1312,7 +1376,7 @@ wait_for_join_approval() {
       join_failed "${message:-VPSAgent on this server refused the status check.}"
     fi
     if (( SECONDS - started >= JOIN_WAIT_SECONDS )); then
-      join_failed "Nobody confirmed the check code within $((JOIN_WAIT_SECONDS / 60)) minutes."
+      join_not_confirmed
     fi
     minute=$(((SECONDS - started) / 60))
     if (( minute != last_minute && minute % 5 == 0 )); then
@@ -1326,7 +1390,7 @@ wait_for_join_approval() {
 print_ready_banner() {
   local token_display="${CLAIM_TOKEN:-<see /var/lib/vpsagent/.env>}"
   printf '\n=================================================================\n'
-  printf '  VPSAgent v2 is installed and running!\n'
+  printf '  VPSAgent is installed and running!\n'
   printf '=================================================================\n'
   if [[ -n "${ARG_DOMAIN}" ]]; then
     printf '  Open your private HTTPS first-time setup link:\n'

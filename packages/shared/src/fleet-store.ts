@@ -92,6 +92,8 @@ export interface FleetMemberLinkRecord {
   sasCode: string | null;
   memberNonce: string | null;
   hubNonce: string | null;
+  /** Until when this server finishes joining by itself. Null: its owner confirms here. */
+  autoConfirmUntil?: string | null;
   lastSeq: number;
   nextAckToken: string | null;
   pendingExchange?: FleetPendingMemberExchange | null;
@@ -107,6 +109,13 @@ export interface FleetStateEventRecord {
   detail: string;
   createdAt: string;
 }
+
+/**
+ * The pairing that management was allowed for. Every pairing has a new nonce. Version 0.1.0
+ * replaces the link but leaves `management_mode` alone, so the mode by itself proves nothing.
+ */
+const managedPairing = (hubServerId: string, memberNonce: string | null) =>
+  `${hubServerId}:${memberNonce ?? ""}`;
 
 export const ALREADY_CONNECTED_MESSAGE =
   "This server is already connected. Disconnect it on the main server first, then join again.";
@@ -206,6 +215,8 @@ export class FleetStore {
       "management_mode",
       "TEXT NOT NULL DEFAULT 'monitor'",
     );
+    this.ensureColumn("fleet_member_link", "managed_pairing", "TEXT");
+    this.ensureColumn("fleet_member_link", "auto_confirm_until", "TEXT");
     this.ensureColumn("fleet_members", "relay_opened_at", "TEXT");
     this.ensureColumn("fleet_members", "relay_app_version", "TEXT");
     this.ensureColumn(
@@ -880,11 +891,21 @@ export class FleetStore {
       hubPublicKey: String(row.hub_public_key),
       pairingGeneration: Number(row.pairing_generation),
       status: String(row.status) as FleetMemberLinkStatus,
-      managementMode: row.management_mode === "managed" ? "managed" : "monitor",
+      managementMode:
+        row.management_mode === "managed" &&
+        row.managed_pairing ===
+          managedPairing(
+            String(row.hub_server_id),
+            row.member_nonce === null ? null : String(row.member_nonce),
+          )
+          ? "managed"
+          : "monitor",
       inviteId: row.invite_id === null ? null : String(row.invite_id),
       sasCode: row.sas_code === null ? null : String(row.sas_code),
       memberNonce: row.member_nonce === null ? null : String(row.member_nonce),
       hubNonce: row.hub_nonce === null ? null : String(row.hub_nonce),
+      autoConfirmUntil:
+        row.auto_confirm_until === null ? null : String(row.auto_confirm_until),
       lastSeq: Number(row.last_seq),
       nextAckToken:
         row.next_ack_token === null ? null : String(row.next_ack_token),
@@ -906,9 +927,10 @@ export class FleetStore {
     this.stmt(
       `INSERT INTO fleet_member_link (
         id, hub_server_id, hub_origin, hub_public_key, pairing_generation,
-        status, management_mode, invite_id, sas_code, member_nonce, hub_nonce, last_seq,
-        next_ack_token, pending_exchange_json, allow_private_endpoint, created_at, updated_at
-      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        status, management_mode, managed_pairing, invite_id, sas_code, member_nonce, hub_nonce,
+        auto_confirm_until, last_seq, next_ack_token, pending_exchange_json,
+        allow_private_endpoint, created_at, updated_at
+      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         hub_server_id = excluded.hub_server_id,
         hub_origin = excluded.hub_origin,
@@ -916,10 +938,12 @@ export class FleetStore {
         pairing_generation = excluded.pairing_generation,
         status = excluded.status,
         management_mode = excluded.management_mode,
+        managed_pairing = excluded.managed_pairing,
         invite_id = excluded.invite_id,
         sas_code = excluded.sas_code,
         member_nonce = excluded.member_nonce,
         hub_nonce = excluded.hub_nonce,
+        auto_confirm_until = excluded.auto_confirm_until,
         last_seq = excluded.last_seq,
         next_ack_token = excluded.next_ack_token,
         pending_exchange_json = excluded.pending_exchange_json,
@@ -932,10 +956,14 @@ export class FleetStore {
       link.pairingGeneration,
       link.status,
       link.managementMode,
+      link.managementMode === "managed"
+        ? managedPairing(link.hubServerId, link.memberNonce)
+        : null,
       link.inviteId,
       link.sasCode,
       link.memberNonce,
       link.hubNonce,
+      link.autoConfirmUntil ?? null,
       link.lastSeq,
       link.nextAckToken,
       link.pendingExchange ? JSON.stringify(link.pendingExchange) : null,
@@ -950,10 +978,13 @@ export class FleetStore {
     mode: FleetManagementMode,
     nowIso = new Date().toISOString(),
   ): FleetMemberLinkRecord | null {
-    this.stmt(
-      "UPDATE fleet_member_link SET management_mode = ?, updated_at = ? WHERE id = 1",
-    ).run(mode, nowIso);
-    return this.getMemberLink();
+    const link = this.getMemberLink();
+    return link && this.saveMemberLink({ ...link, managementMode: mode, updatedAt: nowIso });
+  }
+
+  /** Leaves `updated_at` alone: for a waiting link it is the time the join started. */
+  setMemberAutoConfirmUntil(until: string | null): void {
+    this.stmt("UPDATE fleet_member_link SET auto_confirm_until = ? WHERE id = 1").run(until);
   }
 
   setPendingMemberExchange(

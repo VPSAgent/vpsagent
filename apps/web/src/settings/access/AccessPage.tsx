@@ -53,7 +53,7 @@ function AccessKeys() {
             <h2 className="section-title">AI connection</h2>
             <Badge tone={ready ? "ok" : "warn"} label={ready ? "Ready" : "Needs a web address"} />
           </div>
-          <p className="mt-1.5 max-w-[60ch] text-[14px] text-muted">
+          <p className="mt-1.5 max-w-[72ch] text-[14px] text-muted">
             {ready ? (
               "Give your AI tool a key, and it can look after your apps within the limits you set."
             ) : (
