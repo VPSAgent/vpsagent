@@ -151,7 +151,11 @@ export interface VpsAgentAppOptions {
   fleetTransport?: FleetHttpTransport | undefined;
   /** How long a managed server may be unreachable before the owner is alerted. */
   serverOfflineAlertMs?: number | undefined;
+  /** Wait before an owner alert about such a server that could not be sent is tried again. */
+  serverOfflineAlertRetryMs?: number | undefined;
   relayOfflineGraceMs?: number | undefined;
+  /** Waits between attempts to hand an alert to the main server. */
+  alertRetryDelaysMs?: readonly number[] | undefined;
   s3Client?: S3CompatibleClient | undefined;
   executor?: AppExecutor | undefined;
   /** Optional shared instances when running both primary and local-setup listeners in one process. */
@@ -635,7 +639,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       links,
       mainServer: {
         isManaged: () => fleetService.getManagedIdentity() !== null,
-        send: (alert) => relayClient.sendEvent(alert),
+        send: (alert) => relayClient.sendAlert(alert),
       },
     });
 
@@ -740,6 +744,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     ? null
     : new ManagedServerAlerts(store, relayHub, notifier, {
         offlineAfterMs: options.serverOfflineAlertMs,
+        offlineRetryMs: options.serverOfflineAlertRetryMs,
       });
   const mcpContext = createMcpContext({
     store,
@@ -763,6 +768,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         hostAdminEnabled: await isHostAdminEnabled(bridge),
       }),
       execute: createRelayExecutor(app.fetch, createMirroredPassHooks(store, runMcpTool)),
+      alertRetryDelaysMs: options.alertRetryDelaysMs,
     });
     store.onDataChanged((what) => client.notifyChanged(what));
     store.setAuditNote(currentAuditNote);

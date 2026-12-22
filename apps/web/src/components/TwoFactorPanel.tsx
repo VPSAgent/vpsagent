@@ -46,7 +46,7 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
       const res = await api.getTwoFactorStatus();
       setStatus(res.status);
     } catch (err) {
-      onError?.(errorMessage(err, "Could not load 2FA status."));
+      onError?.(errorMessage(err, "Could not check the second step."));
     } finally {
       setLoading(false);
     }
@@ -64,7 +64,7 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
       setConfirmCode("");
       setFreshRecoveryCodes(null);
     } catch (err) {
-      onError?.(errorMessage(err, "Could not start 2FA setup."));
+      onError?.(errorMessage(err, "Could not start the setup."));
     } finally {
       setBusy(false);
     }
@@ -80,7 +80,7 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
       setConfirmCode("");
       setFreshRecoveryCodes(res.recoveryCodes);
       onMessage?.(
-        "Two-factor authentication is now enabled. Save your backup recovery codes somewhere safe.",
+        "The second step is on. Save your recovery codes in a safe place.",
       );
     } catch (err) {
       onError?.(errorMessage(err, "Could not verify 6-digit code."));
@@ -103,10 +103,10 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
       setVerifyCode("");
       setFreshRecoveryCodes(null);
       onMessage?.(
-        "Two-factor authentication disabled and older sessions signed out.",
+        "The second step is off. All other devices were signed out.",
       );
     } catch (err) {
-      onError?.(errorMessage(err, "Could not disable 2FA."));
+      onError?.(errorMessage(err, "Could not turn it off."));
     } finally {
       setBusy(false);
     }
@@ -126,7 +126,7 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
       setVerifyCode("");
       setFreshRecoveryCodes(res.recoveryCodes);
       onMessage?.(
-        "Generated 8 fresh backup recovery codes. Older recovery codes no longer work.",
+        "Here are 8 new recovery codes. The old ones no longer work.",
       );
     } catch (err) {
       onError?.(errorMessage(err, "Could not regenerate recovery codes."));
@@ -141,7 +141,7 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
         <div>
           <div className="flex items-center gap-2">
             <h2 className="section-title">
-              Two-factor authentication (2FA)
+              Second step when signing in (2FA)
             </h2>
             {!loading && status && (
               <span
@@ -153,9 +153,7 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
               >
                 {status.enabled ? (
                   <>
-                    <ShieldCheck className="h-3 w-3" />
-                    Enabled
-                  </>
+                    <ShieldCheck className="h-3 w-3" /> On </>
                 ) : (
                   <>
                     <Lock className="h-3 w-3" />
@@ -166,7 +164,7 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
             )}
           </div>
           <p className="text-[13px] text-muted mt-1">
-            Require a 6-digit code from an authenticator app (Google Authenticator, Apple Passwords, 1Password) when signing in.
+            Besides your password, you then need a 6-digit code from an app on your phone, such as Google Authenticator, Apple Passwords or 1Password. A stolen password alone is not enough any more.
           </p>
         </div>
 
@@ -178,7 +176,7 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
             className={buttonPrimary}
           >
             {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
-            Enable 2FA
+            Turn on
           </button>
         )}
 
@@ -206,7 +204,7 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
               }}
               className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-bad/40 px-3.5 py-2 text-[13px] font-medium text-bad hover:bg-bad/10 disabled:opacity-50 cursor-pointer"
             >
-              Disable 2FA
+              Turn off
             </button>
           </div>
         )}
@@ -214,7 +212,7 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
 
       {status?.enabled && (
         <div className="text-[13px] text-muted">
-          Backup recovery codes remaining:{" "}
+          Recovery codes left:{" "}
           <span className="font-medium text-fg">
             {status.recoveryCodesRemaining}
           </span>
@@ -235,7 +233,7 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
                   1. Scan this QR code in your authenticator app
                 </p>
                 <p className="text-[13px] text-muted mt-0.5">
-                  Or enter this setup key manually:
+                  Or type this key into the app:
                 </p>
               </div>
               <div className="flex items-center justify-between gap-2 rounded-lg border border-line bg-surface px-3 py-2 text-[13px]">
@@ -260,11 +258,11 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
                 onSubmit={(e) => void handleConfirmSetup(e)}
                 className="space-y-2.5 pt-1"
               >
-                <label className="block text-[13px] font-medium text-fg">
+                <label htmlFor="twofactor-enter-the-digit" className="block text-[13px] font-medium text-fg">
                   2. Enter the 6-digit code shown in your app to turn on 2FA
                 </label>
                 <div className="flex flex-wrap items-center gap-2">
-                  <input
+                  <input id="twofactor-enter-the-digit"
                     type="text"
                     inputMode="numeric"
                     autoComplete="one-time-code"
@@ -282,7 +280,7 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
                     {busy ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : null}
-                    Verify & enable
+                    Turn on
                   </button>
                   <button
                     type="button"
@@ -307,10 +305,10 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <p className="text-[13px] font-medium text-fg">
-                Save your one-time backup recovery codes
+                Save these recovery codes
               </p>
               <p className="text-[13px] text-muted mt-0.5">
-                These are shown only once. Store them in a password manager in case you lose your phone.
+                If you lose your phone, each one lets you in once. They are shown only now, so keep them in a safe place.
               </p>
             </div>
             <button
@@ -355,15 +353,15 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
         >
           <p className="text-[13px] font-medium text-fg">
             {mode === "disable"
-              ? "Confirm your password and a 6-digit code (or recovery code) to turn off 2FA"
-              : "Confirm your password and current 6-digit authenticator code to generate new recovery codes"}
+              ? "Enter your password and a 6-digit code (or a recovery code) to turn it off"
+              : "Enter your password and the 6-digit code from your app to get new recovery codes"}
           </p>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block text-[13px] font-medium text-muted mb-1">
+              <label htmlFor="twofactor-current-password" className="block text-[13px] font-medium text-muted mb-1">
                 Current password
               </label>
-              <input
+              <input id="twofactor-current-password"
                 type="password"
                 value={currentPassword}
                 onChange={(e) => setCurrentPassword(e.target.value)}
@@ -372,12 +370,12 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
               />
             </div>
             <div>
-              <label className="block text-[13px] font-medium text-muted mb-1">
+              <label htmlFor="twofactor-verify-code" className="block text-[13px] font-medium text-muted mb-1">
                 {mode === "disable"
                   ? "6-digit code or recovery code"
-                  : "6-digit authenticator code"}
+                  : "6-digit code from your app"}
               </label>
-              <input
+              <input id="twofactor-verify-code"
                 type="text"
                 autoComplete="one-time-code"
                 value={verifyCode}
@@ -401,7 +399,7 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
             </button>
             <button type="submit" disabled={busy} className={buttonPrimary}>
               {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
-              {mode === "disable" ? "Disable 2FA" : "Generate new codes"}
+              {mode === "disable" ? "Turn off" : "Get new codes"}
             </button>
           </div>
         </form>
@@ -410,7 +408,7 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
       {status?.enabled && (
         <div className="pt-2 border-t border-line space-y-2">
           <p className="text-[13px] text-muted">
-            Lost your phone and recovery codes? Connect over SSH and run:
+            Lost your phone and the recovery codes? Run this on your server’s command line (SSH):
           </p>
           <div className="flex items-center justify-between gap-3 rounded-lg border border-line bg-canvas px-3.5 py-2 text-[13px]">
             <code className="font-mono text-fg break-all">

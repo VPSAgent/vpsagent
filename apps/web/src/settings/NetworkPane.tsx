@@ -30,10 +30,10 @@ export function NetworkPane({
         domain.trim() || null,
         acmeEmail.trim() || null,
       );
-      setNotice("Saved dashboard domain settings.");
+      setNotice("Saved.");
       await onRefresh();
     } catch (err) {
-      setError(errorMessage(err, "Could not update domain."));
+      setError(errorMessage(err, "Could not save the web address."));
     } finally {
       setBusy(false);
     }
@@ -44,7 +44,7 @@ export function NetworkPane({
       <section className="surface-panel p-5 sm:p-6 space-y-6">
         <div className="flex items-center gap-2">
           <h2 className="section-title">
-            Domains &amp; automatic HTTPS
+            Web address of this dashboard
           </h2>
         </div>
 
@@ -53,10 +53,10 @@ export function NetworkPane({
           className="grid grid-cols-1 md:grid-cols-3 gap-3.5 items-end"
         >
           <div>
-            <label className="field-label">
-              Dashboard domain name
+            <label htmlFor="network-domain" className="field-label">
+              Domain
             </label>
-            <input
+            <input id="network-domain"
               type="text"
               value={domain}
               onChange={(e) => setDomain(e.target.value)}
@@ -65,10 +65,10 @@ export function NetworkPane({
             />
           </div>
           <div>
-            <label className="field-label">
-              Certificate notice email (optional)
+            <label htmlFor="network-email-for-certificate" className="field-label">
+              Email for certificate warnings (optional)
             </label>
-            <input
+            <input id="network-email-for-certificate"
               type="email"
               value={acmeEmail}
               onChange={(e) => setAcmeEmail(e.target.value)}
@@ -81,7 +81,7 @@ export function NetworkPane({
             disabled={busy}
             className={`${buttonPrimary} min-h-[42px]`}
           >
-            Save dashboard domain
+            Save
           </button>
         </form>
 

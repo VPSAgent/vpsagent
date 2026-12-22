@@ -14,9 +14,6 @@ import {
   memberId,
 } from "./fleet.test-support.js";
 
-// Several full servers per test, each with its own database and password hash.
-vi.setConfig({ testTimeout: 30_000 });
-
 const cleanups: Array<() => void> = [];
 afterEach(() => {
   vi.restoreAllMocks();

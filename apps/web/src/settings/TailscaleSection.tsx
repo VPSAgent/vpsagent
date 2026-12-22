@@ -91,12 +91,12 @@ export function TailscaleSection({
       setTailscaleStatus(res.status);
       setNotice(
         enabled
-          ? `Tailscale private HTTPS enabled at ${res.status.serveUrl || "port 443"}.`
-          : "Tailscale private HTTPS turned off.",
+          ? `The private address is on: ${res.status.serveUrl || "see below"}`
+          : "The private address is off.",
       );
       await onRefresh();
     } catch (err) {
-      setError(errorMessage(err, "Could not update Tailscale private HTTPS."));
+      setError(errorMessage(err, "Could not change the private address."));
       void loadTailscaleStatus();
     } finally {
       setTailscaleBusy(false);
@@ -113,16 +113,16 @@ export function TailscaleSection({
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2.5">
             <h2 className="section-title">
-              Tailscale private access
+              Private access with Tailscale
             </h2>
             {tailscaleLoading && !tailscaleStatus ? (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-fill px-2.5 py-0.5 text-[12px] font-medium text-muted">
-                Checking...
+                Checking…
               </span>
             ) : tailscaleStatus?.serveEnabled ? (
               <span className="inline-flex items-center gap-1.5 text-[13px] text-ok">
                 <span className="h-1.5 w-1.5 rounded-full bg-ok" />
-                Private HTTPS active
+                Private address is on
               </span>
             ) : tailscaleStatus?.connected ? (
               <span className="inline-flex items-center gap-1.5 text-[13px] text-info">
@@ -146,10 +146,7 @@ export function TailscaleSection({
             )}
           </div>
           <p className="text-[13px] text-muted leading-relaxed">
-            Reach your dashboard and AI connection over your private Tailscale
-            network with automatic{" "}
-            <code className="text-fg">https://</code> — no domain
-            purchase or DNS setup needed.
+            Tailscale is a free service that connects your own devices privately. With it, only your devices can open this dashboard, and you do not need to buy a domain.
           </p>
         </div>
 
@@ -176,7 +173,7 @@ export function TailscaleSection({
                 onClick={() => void handleToggleTailscaleServe(false)}
                 className={`${buttonGhost} hover:text-bad`}
               >
-                {tailscaleBusy ? "Updating..." : "Disable private HTTPS"}
+                {tailscaleBusy ? "Updating…" : "Turn off private address"}
               </button>
             ) : !tailscaleStatus.serveConflict ? (
               <button
@@ -185,7 +182,7 @@ export function TailscaleSection({
                 onClick={() => void handleToggleTailscaleServe(true, false)}
                 className={buttonPrimary}
               >
-                {tailscaleBusy ? "Enabling..." : "Enable private HTTPS"}
+                {tailscaleBusy ? "Enabling…" : "Turn on private address"}
               </button>
             ) : null)}
           {tailscaleBridgeSupported &&
@@ -197,7 +194,7 @@ export function TailscaleSection({
                 onClick={() => void handleTailscaleConnect("login")}
                 className={buttonPrimary}
               >
-                {tailscaleBusy ? "Starting..." : "Sign in to Tailscale"}
+                {tailscaleBusy ? "Starting…" : "Sign in to Tailscale"}
               </button>
             )}
         </div>
@@ -206,17 +203,12 @@ export function TailscaleSection({
       {!tailscaleBridgeSupported ? (
         <p className="text-[13px] text-muted">
           {tailscaleStatus?.detail ||
-            "Update VPSAgent on your server once to enable Tailscale status detection and private HTTPS."}
+            "Update VPSAgent on this server first, then Tailscale can be set up here."}
         </p>
       ) : tailscaleStatus && !tailscaleStatus.installed ? (
         <div className="surface-well rounded-lg p-4 space-y-3 text-[13px]">
           <p className="text-fg-2">
-            Tailscale is not installed on this server yet. Run this command on
-            your server via SSH (or run{" "}
-            <code className="font-mono text-fg">
-              sudo bash ~/vpsagent/bootstrap/install.sh --tailscale
-            </code>
-            ), then click <strong className="text-fg">Refresh</strong>:
+            Tailscale is not installed on this server yet. Run this on your server’s command line (SSH), then click <strong className="text-fg">Refresh</strong>:
           </p>
           <div className="flex items-center gap-2">
             <code className="flex-1 overflow-x-auto rounded-md bg-canvas border border-line px-3 py-2 font-mono text-[12px] text-fg-2">
@@ -283,7 +275,7 @@ export function TailscaleSection({
               ) : (
                 <ChevronDown className="h-3.5 w-3.5" />
               )}
-              Advanced: sign in with a Tailscale auth key
+              For experts: connect with a Tailscale key instead
             </button>
             {showTailscaleAuthKey && (
               <form
@@ -295,6 +287,7 @@ export function TailscaleSection({
               >
                 <input
                   type="password"
+                  aria-label="Tailscale auth key"
                   value={tailscaleAuthKey}
                   onChange={(e) => setTailscaleAuthKey(e.target.value)}
                   placeholder="tskey-auth-..."
@@ -307,7 +300,7 @@ export function TailscaleSection({
                   disabled={tailscaleBusy || !tailscaleAuthKey.trim()}
                   className={buttonPrimary}
                 >
-                  {tailscaleBusy ? "Connecting..." : "Connect with key"}
+                  {tailscaleBusy ? "Connecting…" : "Connect with key"}
                 </button>
               </form>
             )}
@@ -317,7 +310,7 @@ export function TailscaleSection({
         <div className="space-y-3.5">
           <div className="surface-well rounded-lg p-4 grid grid-cols-1 md:grid-cols-2 gap-4 text-[13px]">
             <div className="space-y-1">
-              <span className="text-muted">Tailscale IP</span>
+              <span className="text-muted">Address inside Tailscale (IP)</span>
               <div className="flex items-center gap-2">
                 <code className="font-mono text-sm text-fg">
                   {tailscaleStatus.tailscaleIp || "Unavailable"}
@@ -329,7 +322,7 @@ export function TailscaleSection({
                       copy("ts-ip", tailscaleStatus.tailscaleIp!)
                     }
                     className="text-muted hover:text-fg cursor-pointer"
-                    title="Copy Tailscale IP"
+                    aria-label="Copy the IP address"
                   >
                     {copiedId === "ts-ip" ? (
                       <Check className="h-3.5 w-3.5 text-ok" />
@@ -343,7 +336,7 @@ export function TailscaleSection({
 
             <div className="space-y-1">
               <span className="text-muted">
-                MagicDNS hostname
+                Name inside Tailscale
                 {tailscaleStatus.tailnetName
                   ? ` (${tailscaleStatus.tailnetName})`
                   : ""}
@@ -359,7 +352,7 @@ export function TailscaleSection({
                       copy("ts-dns", tailscaleStatus.dnsName!)
                     }
                     className="text-muted hover:text-fg cursor-pointer shrink-0"
-                    title="Copy MagicDNS hostname"
+                    aria-label="Copy the name"
                   >
                     {copiedId === "ts-dns" ? (
                       <Check className="h-3.5 w-3.5 text-ok" />
@@ -375,7 +368,7 @@ export function TailscaleSection({
               <>
                 <div className="space-y-1 pt-2 border-t border-line">
                   <span className="text-muted">
-                    Private dashboard URL
+                    Private address of this dashboard
                   </span>
                   <div className="flex items-center gap-2">
                     <a
@@ -393,7 +386,7 @@ export function TailscaleSection({
                         copy("ts-dash-url", tailscaleStatus.serveUrl!)
                       }
                       className="text-muted hover:text-fg cursor-pointer shrink-0"
-                      title="Copy private dashboard URL"
+                      aria-label="Copy the private address of this dashboard"
                     >
                       {copiedId === "ts-dash-url" ? (
                         <Check className="h-3.5 w-3.5 text-ok" />
@@ -419,7 +412,7 @@ export function TailscaleSection({
                           copy("ts-mcp-url", tailscaleStatus.mcpUrl!)
                         }
                         className="text-muted hover:text-fg cursor-pointer shrink-0"
-                        title="Copy the private address"
+                        aria-label="Copy the private address for your AI"
                       >
                         {copiedId === "ts-mcp-url" ? (
                           <Check className="h-3.5 w-3.5 text-ok" />
@@ -437,7 +430,7 @@ export function TailscaleSection({
           {(!tailscaleStatus.magicDnsEnabled ||
             !tailscaleStatus.httpsCertsAvailable) && (
             <div className="rounded-lg border border-warn-line bg-warn-soft px-4 py-3 text-[13px] text-warn">
-              Turn on <strong className="font-medium">MagicDNS</strong> and{" "}
+              First turn on <strong className="font-medium">MagicDNS</strong> (names for your devices) and{" "}
               <strong className="font-medium">HTTPS Certificates</strong> in{" "}
               <a
                 href="https://login.tailscale.com/admin/dns"
@@ -448,7 +441,7 @@ export function TailscaleSection({
                 Tailscale DNS settings
               </a>
               , then click{" "}
-              <strong className="font-medium">Enable private HTTPS</strong>.
+              <strong className="font-medium">Turn on private address</strong>.
             </div>
           )}
 
@@ -481,7 +474,7 @@ export function TailscaleSection({
                   className={buttonSecondary}
                 >
                   {tailscaleBusy
-                    ? "Updating..."
+                    ? "Updating…"
                     : tailscaleConflict.confirmButtonLabel}
                 </button>
               </div>

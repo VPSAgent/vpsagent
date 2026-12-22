@@ -1,5 +1,6 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useMemo, useRef, useState } from "react";
 import type { AuditEvent } from "../api";
+import { errorMessage } from "../errors";
 import { useServerScope } from "../server/ServerScope";
 import { formatFullTime, formatRelativeTime } from "../format";
 import {
@@ -11,6 +12,7 @@ import {
   ShieldCheck,
   type IconComponent,
 } from "./Icons";
+import { buttonSecondary } from "./PageHeader";
 import { FilterBar, FilterSelect } from "./FilterBar";
 
 export type ActivityCategory =
@@ -77,11 +79,6 @@ export const EventStamp = memo(function EventStamp({
   );
 });
 
-interface ActivityTabProps {
-  events: AuditEvent[];
-  onSearchAudit: (query?: string) => Promise<void>;
-}
-
 const CATEGORIES: ReadonlyArray<readonly [ActivityCategory, string]> = [
   ["All", "Everything"],
   ["Deploys", "New versions"],
@@ -91,31 +88,53 @@ const CATEGORIES: ReadonlyArray<readonly [ActivityCategory, string]> = [
   ["Other", "Other"],
 ];
 
-export function ActivityTab({
-  events,
-  onSearchAudit,
-}: ActivityTabProps) {
-  const { nav, reachable } = useServerScope();
+/** `events` are the newest; older ones can be searched on the server. */
+export function ActivityTab({ events }: { events: AuditEvent[] }) {
+  const { api, nav, reachable } = useServerScope();
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<ActivityCategory>("All");
 
+  const [search, setSearch] = useState<{
+    query: string;
+    /** Null while the server is still looking. */
+    events: AuditEvent[] | null;
+    error?: string;
+  } | null>(null);
+  const searchSeqRef = useRef(0);
+
+  const wanted = query.trim();
+  const current = search?.query === wanted ? search : null;
+  const searchOlder = async () => {
+    if (!wanted || !reachable || current?.events) return;
+    const seq = ++searchSeqRef.current;
+    setSearch({ query: wanted, events: null });
+    let result: { events: AuditEvent[] | null; error?: string };
+    try {
+      result = { events: (await api.listAudit(wanted)).events };
+    } catch (err) {
+      result = { events: null, error: errorMessage(err, "The search did not work.") };
+    }
+    if (seq === searchSeqRef.current) setSearch({ query: wanted, ...result });
+  };
+
+  const found = current?.events ?? null;
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    return events.filter((ev) => {
+    return (found ?? events).filter((ev) => {
       const meta = classifyAuditEvent(ev.action);
       if (category !== "All" && meta.category !== category) return false;
-      if (!needle) return true;
+      if (!needle || found) return true;
       const haystack = `${ev.summary} ${ev.action} ${ev.actor} ${ev.targetSlug ?? ""}`.toLowerCase();
       return haystack.includes(needle);
     });
-  }, [events, query, category]);
+  }, [events, found, query, category]);
 
   return (
     <div className="space-y-5">
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          if (reachable) void onSearchAudit(query.trim() || undefined);
+          void searchOlder();
         }}
       >
         <FilterBar label="Search activity" query={query} onQueryChange={setQuery}>
@@ -128,15 +147,20 @@ export function ActivityTab({
         </FilterBar>
       </form>
 
-      <section className="surface-panel overflow-hidden" aria-live="polite">
+      <p role="status" className="sr-only">
+        {wanted && `${filtered.length} ${filtered.length === 1 ? "match" : "matches"}`}
+      </p>
+      <section className="surface-panel overflow-hidden" aria-label="Activity">
         {filtered.length === 0 ? (
           <div className="px-6 py-12 text-center">
-            <h3 className="text-[16px] font-semibold text-fg">No matches</h3>
-            <p className="mt-1.5 text-[13px] text-muted">
-              {events.length === 0
-                ? "Nothing has happened yet."
-                : "Try another search or clear the filter."}
-            </p>
+            <h2 className="text-[16px] font-semibold text-fg">
+              {events.length === 0 ? "Nothing has happened yet" : "No matches"}
+            </h2>
+            {events.length > 0 && (
+              <p className="mt-1.5 text-[13px] text-muted">
+                Try another search or clear the filter.
+              </p>
+            )}
           </div>
         ) : (
           <ol className="divide-y divide-rule">
@@ -194,6 +218,23 @@ export function ActivityTab({
           </ol>
         )}
       </section>
+      {wanted && !found && events.length > 0 && (
+        <div className="flex flex-wrap items-center gap-3 text-[13px] text-muted">
+          <button
+            type="button"
+            disabled={!reachable || (current !== null && !current.error)}
+            onClick={() => void searchOlder()}
+            className={buttonSecondary}
+          >
+            {current && !current.error ? "Searching…" : "Search older activity too"}
+          </button>
+          {current?.error && (
+            <span role="alert" className="text-bad">
+              {current.error}
+            </span>
+          )}
+        </div>
+      )}
     </div>
   );
 }

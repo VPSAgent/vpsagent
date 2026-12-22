@@ -1,11 +1,5 @@
-import type { ApprovalExecutionReview } from "../api";
-
-function formatValue(value: unknown): string {
-  if (value === null || value === undefined) return "—";
-  if (typeof value === "string") return value;
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  return JSON.stringify(value);
-}
+import type { ApprovalExecutionReview, ApprovalRequest } from "../api";
+import { detailText, showHidden } from "./full-request";
 
 const KNOWN_LABELS: Record<string, string> = {
   slug: "App",
@@ -22,70 +16,81 @@ function plainLabel(key: string): string {
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
+function reviewTitle({ kind, append, label }: ApprovalExecutionReview): string {
+  if (kind === "host_command") return "This exact command will run on the server";
+  if (kind === "app_command") return "This exact command will run inside the app";
+  if (kind === "container_command") return "The app will start with this exact command";
+  if (kind !== "file_write") return label;
+  return append
+    ? "This exact text will be added to the end of the file"
+    : "This exact text will be the new content of the file";
+}
+
+/** Details that belong to the exact text and are shown above it. */
+function reviewFacts(review: ApprovalExecutionReview): Array<[key: string, value: string]> {
+  const facts: Array<[string, string | null | undefined]> = [
+    ["path", review.path],
+    ["cwd", review.cwd],
+    ["service", review.service],
+  ];
+  return facts.filter((fact): fact is [string, string] => Boolean(fact[1]));
+}
+const FACT_LABELS: Record<string, string> = { path: "File", cwd: "In folder", service: "Part of the app" };
+
 /** The exact request, as a readable list instead of raw JSON. */
-export function RequestDetails({
-  payload,
-  executionReview,
-}: {
-  payload: Record<string, unknown>;
-  executionReview?: ApprovalExecutionReview;
-}) {
-  const hiddenKeys = new Set<string>();
-  if (executionReview) {
-    if (
-      executionReview.kind === "host_command" ||
-      executionReview.kind === "app_command" ||
-      executionReview.kind === "container_command"
-    ) {
-      hiddenKeys.add("command");
-    } else if (executionReview.kind === "file_write") {
-      hiddenKeys.add("contentPreview");
-      hiddenKeys.add("content");
-    }
-  }
-  const entries = Object.entries(payload ?? {}).filter(
-    ([key]) => !hiddenKeys.has(key),
+export function RequestDetails({ request }: { request: ApprovalRequest }) {
+  const { executionReview: review } = request;
+  const facts = review ? reviewFacts(review) : [];
+  const hidden = new Set(
+    review?.kind === "file_write" ? ["content", "contentPreview"] : review ? ["command"] : [],
   );
-  if (entries.length === 0 && !executionReview) return null;
+  const entries = Object.entries(request.payload ?? {}).filter(
+    ([key, value]) => !hidden.has(key) && !facts.some(([k, v]) => k === key && v === value),
+  );
+  if (entries.length === 0 && !review) return null;
 
   return (
     <div className="space-y-3">
-      {executionReview && (
-        <div className="space-y-2">
-          {executionReview.containsPossibleSecrets && (
-            <div className="rounded-[8px] border border-warn-line bg-warn-soft px-3.5 py-2.5 text-[13px] text-warn">
-              This request contains text that looks like a password, API key, or
-              secret value. Review every character below carefully before
-              approving — the exact unedited text shown here will run on your
-              server.
-            </div>
-          )}
-          <div className="rounded-[8px] bg-well border border-line overflow-hidden">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3.5 py-2 text-[12px] text-subtle">
-              <span className="font-medium text-fg-2">
-                {executionReview.label}
-              </span>
-              <span
-                className="font-mono text-[12px] text-subtle"
-                title={`SHA-256: ${executionReview.payloadSha256}`}
-              >
-                sha256:{executionReview.payloadSha256.slice(0, 12)}
-              </span>
-            </div>
-            <pre className="max-h-96 overflow-y-auto px-3.5 py-3 font-mono text-[13px] text-fg-2 whitespace-pre-wrap wrap-anywhere select-text">
-              {executionReview.text}
-            </pre>
+      {review?.containsPossibleSecrets && (
+        <p className="rounded-[8px] border border-warn-line bg-warn-soft px-3.5 py-2.5 text-[13px] text-warn">
+          This text contains something that looks like a password or key. Read it carefully: it
+          will be used exactly as shown.
+        </p>
+      )}
+      {review && (
+        <div className="overflow-hidden rounded-[8px] border border-line bg-well">
+          <div className="space-y-1 border-b border-line px-3.5 py-2 text-[13px] text-muted">
+            <p className="font-medium text-fg-2">{reviewTitle(review)}</p>
+            {facts.map(([key, value]) => (
+              <p key={key}>
+                {FACT_LABELS[key]}{" "}
+                <span className="font-mono text-fg-2 wrap-anywhere">{showHidden(value)}</span>
+              </p>
+            ))}
           </div>
+          <pre
+            tabIndex={0}
+            aria-label={reviewTitle(review)}
+            className="max-h-[60vh] overflow-y-auto px-3.5 py-3 font-mono text-[13px] text-fg-2 whitespace-pre-wrap wrap-anywhere select-text"
+          >
+            {showHidden(review.text)}
+          </pre>
         </div>
       )}
 
       {entries.length > 0 && (
-        <dl className="grid grid-cols-[max-content_1fr] gap-x-6 gap-y-1.5 rounded-[8px] bg-well border border-line px-4 py-3 text-[13px]">
+        <dl
+          tabIndex={0}
+          aria-label="Details of the request"
+          className="grid max-h-[60vh] grid-cols-1 gap-x-6 gap-y-1.5 overflow-y-auto rounded-[8px] border border-line bg-well px-4 py-3 text-[13px] sm:grid-cols-[max-content_1fr]"
+        >
           {entries.map(([key, value]) => (
-            <div key={key} className="contents">
-              <dt className="text-muted" title={key}>{plainLabel(key)}</dt>
-              <dd className="font-mono text-fg-2 wrap-anywhere">
-                {formatValue(value)}
+            <div key={key} className="sm:contents">
+              <dt className="max-w-[220px] text-muted wrap-anywhere" title={key}>
+                {showHidden(plainLabel(key))}
+              </dt>
+              <dd className="font-mono text-fg-2 whitespace-pre-wrap wrap-anywhere">
+                {showHidden(detailText(value))}
               </dd>
             </div>
           ))}

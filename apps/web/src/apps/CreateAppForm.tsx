@@ -103,7 +103,7 @@ export function CreateAppForm({
         }
       } catch (err) {
         if (controller.signal.aborted) return;
-        setReposError(errorMessage(err, "Could not load your GitHub repositories."));
+        setReposError(errorMessage(err, "Could not load your GitHub projects."));
       } finally {
         if (reposAbortRef.current === controller) {
           setReposLoading(false);
@@ -156,7 +156,7 @@ export function CreateAppForm({
 
   const handleInspectGit = async () => {
     if (!gitRepoUrl.trim()) {
-      setError("Paste an HTTPS GitHub link first.");
+      setError("Paste a GitHub link first.");
       return;
     }
     setInspectingGit(true);
@@ -194,7 +194,7 @@ export function CreateAppForm({
       setNotice(info.buildPlanSummary);
     } catch (err) {
       setGitPreview(null);
-      setError(errorMessage(err, "Could not inspect GitHub repo."));
+      setError(errorMessage(err, "Could not look at the GitHub project."));
     } finally {
       setInspectingGit(false);
     }
@@ -320,6 +320,7 @@ export function CreateAppForm({
                       value={repoFilter}
                       onChange={(e) => setRepoFilter(e.target.value)}
                       placeholder="Search projects"
+                      aria-label="Search your GitHub projects"
                       className="field-input w-0 min-w-0 flex-1 rounded-[8px] px-3 py-2 text-[14px] sm:w-52 sm:flex-none"
                     />
                     <button
@@ -348,8 +349,8 @@ export function CreateAppForm({
                   <p className="text-[13px] text-muted">
                     {repoFilter.trim()
                       ? reposHasMore
-                        ? "No matches in the 500 most recently updated repositories — paste any GitHub URL below to deploy it directly."
-                        : "No repositories match that search."
+                        ? "Not among your 500 newest projects. Paste its link below instead."
+                        : "No project matches."
                       : "No projects found with your GitHub token. Check that it may read “Contents”, or paste a link below."}
                   </p>
                 ) : (
@@ -406,8 +407,8 @@ export function CreateAppForm({
                     {reposHasMore && (
                       <p className="text-[12px] text-muted">
                         {repoFilter.trim()
-                          ? `Showing up to ${githubRepos.length} recent matches — refine your search or paste any GitHub URL below if you don't see your repo.`
-                          : `Showing the ${githubRepos.length} most recently updated repositories — search above or paste any GitHub URL below.`}
+                          ? `Showing up to ${githubRepos.length} matches. Not there? Type more, or paste the link below.`
+                          : `Showing your ${githubRepos.length} newest projects. Search for others, or paste a link below.`}
                       </p>
                     )}
                   </>
@@ -417,10 +418,10 @@ export function CreateAppForm({
 
             <div className="flex flex-wrap gap-2.5 items-end">
               <div className="flex-1 min-w-[260px]">
-                <label className="field-label">
+                <label htmlFor="create-link-to-the" className="field-label">
                   Link to the GitHub project
                 </label>
-                <input
+                <input id="create-link-to-the"
                   type="url"
                   value={gitRepoUrl}
                   onChange={(e) => {
@@ -456,20 +457,20 @@ export function CreateAppForm({
 
             {gitCredentials.length > 1 && (
               <div>
-                <label className="field-label">
-                  GitHub access token
+                <label htmlFor="create-github-token" className="field-label">
+                  GitHub token
                 </label>
-                <select
+                <select id="create-github-token"
                   value={gitCredentialId}
                   onChange={(e) => setGitCredentialId(e.target.value)}
                   className="field-input w-full rounded-lg px-3.5 py-2 text-sm"
                 >
-                  <option value="">Auto (public or default token)</option>
+                  <option value="">Choose automatically</option>
                   {gitCredentials.map((cred) => (
                     <option key={cred.id} value={cred.id}>
                       {cred.label}
                       {cred.accountLogin ? ` (@${cred.accountLogin})` : ""}
-                      {cred.isDefault ? " — Default" : ""}
+                      {cred.isDefault ? " (used first)" : ""}
                     </option>
                   ))}
                 </select>
@@ -483,11 +484,11 @@ export function CreateAppForm({
                 </div>
                 {gitPreview.envExampleKeys.length > 0 && (
                   <p className="text-fg-2">
-                    Detected settings from <code>.env.example</code>:{" "}
+                    The project asks for these settings:{" "}
                     <span className="font-mono text-warn">
                       {gitPreview.envExampleKeys.map((k) => k.key).join(", ")}
                     </span>{" "}
-                    (fill them below or safely later in Hidden Settings).
+                    (fill them in below, or later under “Variables”).
                   </p>
                 )}
                 {gitPreview.notes.map((n, i) => (
@@ -500,10 +501,10 @@ export function CreateAppForm({
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
-                <label className="field-label">
-                  Branch (optional)
+                <label htmlFor="create-branch-a-version" className="field-label">
+                  Branch, a version line on GitHub (optional)
                 </label>
-                <input
+                <input id="create-branch-a-version"
                   type="text"
                   value={gitBranch}
                   onChange={(e) => {
@@ -515,10 +516,10 @@ export function CreateAppForm({
                 />
               </div>
               <div>
-                <label className="field-label">
-                  Dockerfile (“auto” finds it for you)
+                <label htmlFor="create-dockerfile-the-build" className="field-label">
+                  Dockerfile, the build recipe (“auto” finds it)
                 </label>
-                <input
+                <input id="create-dockerfile-the-build"
                   type="text"
                   value={dockerfilePath}
                   onChange={(e) => {
@@ -537,10 +538,10 @@ export function CreateAppForm({
             role="tabpanel"
             aria-label="Where the app comes from"
           >
-            <label className="field-label">
-              Docker image
+            <label htmlFor="create-docker-image-a" className="field-label">
+              Docker image (a ready-made app, for example from hub.docker.com)
             </label>
-            <input
+            <input id="create-docker-image-a"
               type="text"
               value={image}
               onChange={(e) => setImage(e.target.value)}
@@ -553,10 +554,10 @@ export function CreateAppForm({
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div>
-            <label className="field-label">
+            <label htmlFor="create-name" className="field-label">
               Name
             </label>
-            <input
+            <input id="create-name"
               type="text"
               value={name}
               onChange={(e) => {
@@ -569,10 +570,10 @@ export function CreateAppForm({
             />
           </div>
           <div>
-            <label className="field-label">
+            <label htmlFor="create-short-name-small" className="field-label">
               Short name (small letters and hyphens)
             </label>
-            <input
+            <input id="create-short-name-small"
               type="text"
               value={slug}
               onChange={(e) => {
@@ -588,15 +589,15 @@ export function CreateAppForm({
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div>
-            <label className="field-label">
-              Port inside the app{" "}
+            <label htmlFor="create-port-the-number" className="field-label">
+              Port, the number the app listens on{" "}
               {sourceType === "git" && (
                 <span className="text-subtle">
                   (optional, found by itself)
                 </span>
               )}
             </label>
-            <input
+            <input id="create-port-the-number"
               type="number"
               value={internalPort}
               onChange={(e) => {
@@ -611,7 +612,7 @@ export function CreateAppForm({
             />
           </div>
           <div>
-            <label className="field-label">
+            <label htmlFor="create-web-address" className="field-label">
               Web address{" "}
               {appsBaseDomain && !noDomain && (
                 <span className="text-ok">
@@ -619,7 +620,7 @@ export function CreateAppForm({
                 </span>
               )}
             </label>
-            <input
+            <input id="create-web-address"
               type="text"
               value={domain}
               disabled={noDomain}
@@ -659,7 +660,7 @@ export function CreateAppForm({
               }}
               className="tick"
             />
-            Add a Postgres database
+            Add a database (Postgres)
           </label>
           <label className="inline-flex items-center gap-2 text-sm text-fg-2 cursor-pointer">
             <input
@@ -671,15 +672,15 @@ export function CreateAppForm({
               }}
               className="tick"
             />
-            Add a Redis cache
+            Add fast temporary storage (Redis)
           </label>
         </div>
 
         <div>
-          <label className="field-label">
-            Settings and secrets (optional, one KEY=VALUE per line)
+          <label htmlFor="create-settings-and-secrets" className="field-label">
+            Settings and secrets (optional, one NAME=value per line)
           </label>
-          <textarea
+          <textarea id="create-settings-and-secrets"
             rows={3}
             value={envText}
             onChange={(e) => setEnvText(e.target.value)}

@@ -25,7 +25,13 @@ interface SetupAndAuthProps {
 function extractClaimFromHash(): string {
   const hash = window.location.hash || "";
   const match = hash.match(/claim=([^&]+)/);
-  return match?.[1] ? decodeURIComponent(match[1]) : "";
+  if (!match?.[1]) return "";
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    // A damaged link: show what is there instead of an empty page.
+    return match[1];
+  }
 }
 
 export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
@@ -129,7 +135,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
         setTwoFactorCode("");
         await onAuthenticated();
       } catch (err) {
-        setError(errorMessage(err, "Invalid authentication code."));
+        setError(errorMessage(err, "This code is not right."));
       } finally {
         setBusy(false);
       }
@@ -142,7 +148,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
             <Logo markSize={48} textClassName="text-[32px]" className="gap-3.5" />
             <h1 className="text-sm text-muted">
               {twoFactorChallenge
-                ? "Enter your two-factor code"
+                ? "Enter the code from your phone"
                 : "Sign in to your server"}
             </h1>
           </div>
@@ -150,10 +156,10 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
           {twoFactorChallenge ? (
             <form onSubmit={handleVerifyTwoFactor} className="space-y-4">
               <div>
-                <label className="field-label">
-                  Authenticator or recovery code
+                <label htmlFor="setup-digit-code-or" className="field-label">
+                  6-digit code or recovery code
                 </label>
-                <input
+                <input id="setup-digit-code-or"
                   type="text"
                   inputMode="text"
                   autoComplete="one-time-code"
@@ -165,7 +171,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                   className="field-input w-full rounded-lg px-3.5 py-2.5 text-sm font-mono tracking-wider"
                 />
                 <p className="mt-1.5 text-[12px] text-muted">
-                  Open your authenticator app and enter the 6-digit code, or use a one-time backup recovery code.
+                  Open the authenticator app on your phone. No phone? Use one of your recovery codes.
                 </p>
               </div>
 
@@ -176,7 +182,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                 disabled={busy}
                 className={`${buttonPrimary} w-full`}
               >
-                {busy ? "Verifying..." : "Verify & sign in"}
+                {busy ? "Checking…" : "Sign in"}
               </button>
 
               <button
@@ -195,10 +201,10 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
           ) : (
             <form onSubmit={handleLogin} className="space-y-4">
               <div>
-                <label className="field-label">
+                <label htmlFor="setup-owner-password" className="field-label">
                   Owner password
                 </label>
-                <input
+                <input id="setup-owner-password"
                   type="password"
                   value={passphrase}
                   onChange={(e) => setPassphrase(e.target.value)}
@@ -216,7 +222,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                 disabled={busy}
                 className={`${buttonPrimary} w-full`}
               >
-                {busy ? "Signing in..." : "Sign in"}
+                {busy ? "Signing in…" : "Sign in"}
               </button>
             </form>
           )}
@@ -241,7 +247,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
       await api.claimSetup(claimToken, passphrase);
       setStep(2);
     } catch (err) {
-      setError(errorMessage(err, "Could not claim server."));
+      setError(errorMessage(err, "Could not set up the server."));
     } finally {
       setBusy(false);
     }
@@ -328,31 +334,31 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                 : "border-line bg-well text-subtle"
             }`}
           >
-            <span>2. Private HTTPS access</span>
+            <span>2. Secure web address</span>
           </div>
         </div>
 
         {step === 1 ? (
           <form onSubmit={handleClaim} className="space-y-4">
             <div>
-              <label className="field-label">
+              <label htmlFor="setup-private-setup-code" className="field-label">
                 Private setup code
               </label>
-              <input
+              <input id="setup-private-setup-code"
                 type="text"
                 value={claimToken}
                 onChange={(e) => setClaimToken(e.target.value)}
-                placeholder="Auto-filled from your #claim= installer link"
+                placeholder="Shown at the end of the installation"
                 required
                 className="field-input w-full rounded-lg px-3.5 py-2.5 text-sm font-mono"
               />
             </div>
 
             <div>
-              <label className="field-label">
+              <label htmlFor="setup-choose-your-dashboard" className="field-label">
                 Choose your dashboard password
               </label>
-              <input
+              <input id="setup-choose-your-dashboard"
                 type="password"
                 value={passphrase}
                 onChange={(e) => setPassphrase(e.target.value)}
@@ -363,10 +369,10 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
             </div>
 
             <div>
-              <label className="field-label">
-                Confirm password
+              <label htmlFor="setup-password-again" className="field-label">
+                Password again
               </label>
-              <input
+              <input id="setup-password-again"
                 type="password"
                 value={confirmPassphrase}
                 onChange={(e) => setConfirmPassphrase(e.target.value)}
@@ -383,20 +389,19 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
               disabled={busy}
               className={`${buttonPrimary} w-full`}
             >
-              {busy ? "Claiming server..." : "Save password & continue"}
+              {busy ? "Saving…" : "Save password & continue"}
             </button>
           </form>
         ) : (
           <div className="space-y-4">
             <div
-              role="tablist"
-              aria-label="HTTPS access method"
+              role="group"
+              aria-label="How to reach the dashboard"
               className="grid grid-cols-2 rounded-lg border border-line bg-well p-1 gap-1"
             >
               <button
                 type="button"
-                role="tab"
-                aria-selected={accessMode === "domain"}
+                aria-pressed={accessMode === "domain"}
                 onClick={() => {
                   setAccessMode("domain");
                   setError(null);
@@ -407,12 +412,11 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                     : "text-muted hover:text-fg"
                 }`}
               >
-                <span>Custom domain</span>
+                <span>My own domain</span>
               </button>
               <button
                 type="button"
-                role="tab"
-                aria-selected={accessMode === "tailscale"}
+                aria-pressed={accessMode === "tailscale"}
                 onClick={() => {
                   setAccessMode("tailscale");
                   setError(null);
@@ -430,14 +434,13 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
             {accessMode === "domain" ? (
               <>
                 <p className="text-sm text-muted leading-relaxed">
-                  Connect a domain name so your dashboard and AI connection get
-                  automatic <code className="text-fg">https://</code>{" "}
-                  security.
+                  If you own a domain, your dashboard gets its own secure address.
                   {session.publicIp && (
                     <>
                       {" "}
-                      Point your domain&apos;s DNS{" "}
-                      <strong className="text-fg">A record</strong> to{" "}
+                      Where you bought it, first add a DNS record of type{" "}
+                      <strong className="text-fg">A</strong> (it points a name to a server) with the
+                      value{" "}
                       <code className="rounded bg-fill px-1.5 py-0.5 text-fg">
                         {session.publicIp}
                       </code>
@@ -447,10 +450,10 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                 </p>
 
                 <div>
-                  <label className="field-label">
-                    Dashboard domain name
+                  <label htmlFor="setup-domain-for-the" className="field-label">
+                    Domain for the dashboard
                   </label>
-                  <input
+                  <input id="setup-domain-for-the"
                     type="text"
                     value={domain}
                     onChange={(e) => setDomain(e.target.value)}
@@ -460,10 +463,10 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                 </div>
 
                 <div>
-                  <label className="field-label">
-                    Email for security certificate notices (optional)
+                  <label htmlFor="setup-email-for-certificate" className="field-label">
+                    Email for certificate warnings (optional)
                   </label>
-                  <input
+                  <input id="setup-email-for-certificate"
                     type="email"
                     value={acmeEmail}
                     onChange={(e) => setAcmeEmail(e.target.value)}
@@ -481,7 +484,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                     onClick={() => handleDomainSave(false)}
                     className={`${buttonPrimary} flex-1`}
                   >
-                    {busy ? "Saving..." : "Connect domain & finish"}
+                    {busy ? "Saving…" : "Connect domain & finish"}
                   </button>
                   <button
                     type="button"
@@ -496,16 +499,13 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
             ) : (
               <div className="space-y-4">
                 <p className="text-sm text-muted leading-relaxed">
-                  Use Tailscale for private{" "}
-                  <code className="text-fg">https://</code> access to
-                  your dashboard and AI connection without buying a domain or
-                  configuring DNS.
+                  Tailscale is a free service that connects your own devices privately. Only they can then open this dashboard, and you need no domain.
                 </p>
 
                 {tsLoading && !tsStatus ? (
                   <div className="surface-well rounded-lg px-4 py-3 text-[13px] text-muted flex items-center gap-2">
                     <Loader2 className="h-3.5 w-3.5 animate-spin text-muted" />
-                    Checking Tailscale on this server...
+                    Checking Tailscale on this server…
                   </div>
                 ) : !tsBridgeSupported ? (
                   <div className="surface-well rounded-lg px-4 py-3 text-[13px] text-muted">
@@ -515,7 +515,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                 ) : tsStatus?.serveEnabled && tsStatus.serveUrl ? (
                   <div className="rounded-lg border border-line bg-surface-2 px-4 py-3 text-[13px] text-fg-2 space-y-1.5">
                     <p className="font-medium text-ok">
-                      Tailscale private HTTPS is active
+                      The private address is on
                     </p>
                     <p className="font-mono break-all text-fg">
                       {tsStatus.serveUrl}
@@ -554,7 +554,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                     )}
                     {tsStatus.dnsName && (
                       <p className="text-muted">
-                        MagicDNS address:{" "}
+                        Name inside Tailscale:{" "}
                         <code className="font-mono text-fg">
                           {tsStatus.dnsName}
                         </code>
@@ -562,7 +562,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                     )}
                     {!tsStatus.httpsCertsAvailable && (
                       <div className="rounded-md border border-warn-line bg-warn-soft px-3 py-2 text-warn">
-                        Enable MagicDNS and HTTPS Certificates in{" "}
+                        Turn on MagicDNS and HTTPS Certificates in{" "}
                         <a
                           href="https://login.tailscale.com/admin/dns"
                           target="_blank"
@@ -571,7 +571,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                         >
                           Tailscale DNS settings
                         </a>{" "}
-                        before turning on private HTTPS.
+                        before you go on.
                       </div>
                     )}
                     {tsConflict && (
@@ -598,8 +598,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                         <p className="text-[12px] text-warn">
                           Setup leaves your existing port 443 routes untouched.
                           Move those services and click Refresh, or continue to
-                          the dashboard and confirm the exact changes in Settings
-                          &rarr; Domains.
+                          the dashboard and confirm the exact changes in Settings, Network.
                         </p>
                       </div>
                     )}
@@ -607,8 +606,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                 ) : tsStatus?.installed ? (
                   <div className="surface-well rounded-lg p-4 space-y-3 text-[13px]">
                     <p className="text-fg-2">
-                      Tailscale is installed on this server. Sign in to connect
-                      it to your tailnet, then turn on private HTTPS.
+                      Tailscale is installed on this server. Sign in to connect it to your private network, then turn on the private address.
                     </p>
                     {tsLoginUrl && (
                       <a
@@ -628,7 +626,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                         onClick={() => void handleTailscaleConnect()}
                         className={buttonPrimary}
                       >
-                        {busy ? "Starting..." : "Sign in to Tailscale"}
+                        {busy ? "Starting…" : "Sign in to Tailscale"}
                       </button>
                       <button
                         type="button"
@@ -710,7 +708,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                         onClick={() => void handleEnableTailscaleAndFinish()}
                         className={`${buttonPrimary} flex-1`}
                       >
-                        {busy ? "Enabling..." : "Enable private HTTPS & finish"}
+                        {busy ? "Turning on…" : "Turn on and finish"}
                       </button>
                       <button
                         type="button"

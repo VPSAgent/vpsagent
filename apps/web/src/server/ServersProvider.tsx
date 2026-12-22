@@ -11,7 +11,6 @@ import {
 import {
   createMainApi,
   type AppRecord,
-  type ApprovalRequest,
   type AuditEvent,
   type FleetServersOverviewResponse,
   type MainApi,
@@ -36,7 +35,6 @@ export function useMainApi(): MainApi {
 export interface LastKnownData {
   overview?: OverviewResponse;
   apps?: AppRecord[];
-  approvals?: ApprovalRequest[];
   events?: AuditEvent[];
 }
 

@@ -15,17 +15,17 @@ import type { PaneProps } from "./types";
 import { formatFullTime } from "../format";
 
 const RELEASE_UPDATE_STEPS = [
-  { key: "downloading", label: "Download release" },
-  { key: "verifying", label: "Verify SHA-256" },
-  { key: "building", label: "Rebuild VPSAgent" },
-  { key: "restarting", label: "Restart & reconnect" },
+  { key: "downloading", label: "Download" },
+  { key: "verifying", label: "Check the download" },
+  { key: "building", label: "Install" },
+  { key: "restarting", label: "Restart" },
 ] as const;
 
 const GIT_UPDATE_STEPS = [
-  { key: "fetching", label: "Download code" },
-  { key: "syncing", label: "Update config" },
-  { key: "building", label: "Rebuild VPSAgent" },
-  { key: "restarting", label: "Restart & reconnect" },
+  { key: "fetching", label: "Download" },
+  { key: "syncing", label: "Prepare" },
+  { key: "building", label: "Install" },
+  { key: "restarting", label: "Restart" },
 ] as const;
 
 function getUpdateStepIndex(
@@ -133,7 +133,7 @@ export function UpdatesPane({
         ) {
           if (isMain) {
             setNotice(
-              res.status.message || "VPSAgent updated! Reloading the dashboard...",
+              res.status.message || "VPSAgent updated! Reloading the dashboard…",
             );
             window.setTimeout(() => window.location.reload(), 1800);
           } else {
@@ -210,7 +210,7 @@ export function UpdatesPane({
       const res = await api.applySystemUpdate(source);
       setStatus(res.status);
       setNotice(
-        "Update started. VPSAgent will rebuild and restart automatically in 1–2 minutes.",
+        "The update has started. VPSAgent restarts by itself in 1 to 2 minutes.",
       );
     } catch (err) {
       setError(errorMessage(err, "Could not start VPSAgent update."));
@@ -239,9 +239,9 @@ export function UpdatesPane({
     ? `v${updateStatus.latestVersion.replace(/^v/i, "")}`
     : updateStatus?.latestReleaseTag || null;
   const updateButtonLabel = isUpdating
-    ? "Updating..."
+    ? "Updating…"
     : startingUpdate
-      ? "Starting..."
+      ? "Starting…"
       : updateStatus?.updateAvailable &&
           isReleaseUpdate &&
           updateStatus.latestReleaseTag
@@ -249,7 +249,7 @@ export function UpdatesPane({
         : updateStatus?.updateAvailable
           ? "Install update"
           : updateStatus?.checkedAt && !updateStatus.updateAvailable
-            ? "Rebuild VPSAgent"
+            ? "Install again"
             : "Update VPSAgent";
   const isSecondaryRebuild = Boolean(
     updateStatus?.canUpdate &&
@@ -269,7 +269,7 @@ export function UpdatesPane({
             {isUpdating && (
               <span className="inline-flex items-center gap-1.5 text-[13px] text-warn">
                 <span className="h-1.5 w-1.5 rounded-full bg-warn animate-pulse" />
-                {reconnectingUpdate ? "Restarting..." : "Updating..."}
+                {reconnectingUpdate ? "Restarting…" : "Updating…"}
               </span>
             )}
             {!isUpdating && updateStatus?.updateAvailable && (
@@ -295,27 +295,25 @@ export function UpdatesPane({
               )}
             {updateStatus?.checksumStatus === "verified" && (
               <span className="inline-flex items-center gap-1 text-[13px] text-ok">
-                SHA-256 verified
+                Download checked
               </span>
             )}
             {updateStatus?.checksumStatus !== "verified" &&
               updateStatus?.checksumAvailable && (
                 <span className="inline-flex items-center gap-1 text-[13px] text-info">
-                  SHA-256 check included
+                  Download will be checked
                 </span>
               )}
             {updateStatus?.updateSource === "git" &&
               (updateStatus.releaseStatus === "no_releases" ||
                 updateStatus.releaseStatus === "unavailable") && (
                 <span className="inline-flex items-center rounded-full border border-line-strong bg-fill px-2.5 py-0.5 text-[12px] font-medium text-muted">
-                  Branch fallback
+                  From the source code
                 </span>
               )}
           </div>
           <p className="text-[13px] text-muted">
-            Checks GitHub Releases (or your linked branch if no release
-            is published yet) and safely updates VPSAgent without
-            touching your apps, secrets, or database.
+            Installs new versions of VPSAgent itself. Your apps, their data and your settings stay as they are.
           </p>
         </div>
 
@@ -334,7 +332,7 @@ export function UpdatesPane({
             <RefreshCw
               className={`h-3.5 w-3.5 ${checkingUpdate ? "animate-spin" : ""}`}
             />
-            {checkingUpdate ? "Checking..." : "Check for updates"}
+            {checkingUpdate ? "Checking…" : "Check for updates"}
           </button>
           <button
             type="button"
@@ -387,7 +385,7 @@ export function UpdatesPane({
                 </code>
                 {updateStatus?.latestReleasePrerelease && (
                   <span className="ml-1.5 text-[12px] text-warn">
-                    Pre-release
+                    Test version
                   </span>
                 )}
                 {safeReleaseUrl && (
@@ -404,24 +402,24 @@ export function UpdatesPane({
               </>
             ) : updateStatus?.releaseStatus === "no_releases" ? (
               <span className="text-fg-2">
-                No GitHub release yet{" "}
+                No finished version yet{" "}
                 {updateStatus.branch
-                  ? `(tracking ${updateStatus.branch})`
+                  ? `(using the branch ${updateStatus.branch})`
                   : ""}
               </span>
             ) : updateStatus?.releaseStatus === "unavailable" ? (
               <span className="text-warn">
-                Release check unavailable{" "}
+                Could not look for a new version{" "}
                 {updateStatus.branch
-                  ? `(tracking ${updateStatus.branch})`
+                  ? `(using the branch ${updateStatus.branch})`
                   : ""}
               </span>
             ) : updateStatus?.updateSource === "git" &&
               updateStatus.updateAvailable &&
               updateStatus.latestCommit ? (
               <code className="font-mono text-fg">
-                {updateStatus.commitsBehind} commit
-                {updateStatus.commitsBehind === 1 ? "" : "s"} ahead (
+                {updateStatus.commitsBehind} new{" "}
+                {updateStatus.commitsBehind === 1 ? "change" : "changes"} (
                 {updateStatus.latestCommit.slice(0, 7)})
               </code>
             ) : (
@@ -462,9 +460,7 @@ export function UpdatesPane({
                 {updateStatus.latestReleasePublishedAt && (
                   <span className="ml-2 text-[12px] text-muted">
                     Published{" "}
-                    {new Date(
-                      updateStatus.latestReleasePublishedAt,
-                    ).toLocaleDateString()}
+                    {formatFullTime(updateStatus.latestReleasePublishedAt)}
                   </span>
                 )}
               </div>
@@ -487,8 +483,8 @@ export function UpdatesPane({
             )}
             <p className="text-[12px] text-muted">
               {updateStatus.checksumAvailable
-                ? "Includes a SHA-256 checksum that VPSAgent verifies automatically before rebuilding."
-                : "Downloads directly from GitHub Releases without touching your apps, secrets, or database."}
+                ? "The download is checked before it is installed, so a damaged or changed file is refused."
+                : "This version comes without a checksum (a fingerprint), so the download cannot be checked."}
             </p>
           </div>
         )}
@@ -519,13 +515,14 @@ export function UpdatesPane({
           <div>
             <span className="font-medium">
               {reconnectingUpdate
-                ? "Restarting VPSAgent: "
-                : "Update in progress: "}
+                ? "Restarting. " : "Updating. "}
             </span>
             {reconnectingUpdate
-              ? "Reconnecting to your server automatically. This page will reload as soon as it is back."
+              ? isMain
+                ? "Waiting for your server. This page reloads as soon as it is back."
+                : `Waiting for ${serverName}. This page shows the result as soon as it is back.`
               : updateStatus?.message ||
-                "Downloading and rebuilding VPSAgent..."}
+                "Downloading and installing…"}
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
             {updateSteps.map((step, idx) => {
@@ -555,8 +552,7 @@ export function UpdatesPane({
             })}
           </div>
           <p className="text-[12px] text-warn">
-            Your apps, secrets, database, and login stay untouched while
-            VPSAgent restarts.
+            Your apps keep running meanwhile.
           </p>
         </div>
       )}
@@ -579,7 +575,7 @@ export function UpdatesPane({
 
       {!updateLoading && !updateStatus && updateLoadError && (
         <p className="text-[13px] text-warn">
-          Could not check update availability: {updateLoadError}
+          Could not look for updates: {updateLoadError}
         </p>
       )}
 

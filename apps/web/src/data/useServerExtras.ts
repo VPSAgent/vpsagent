@@ -25,24 +25,21 @@ export function useActivity({ ready, visible }: { ready: boolean; visible: boole
   const loadedRef = useRef(false);
   const seqRef = useRef(0);
 
-  const refresh = useCallback(
-    async (query?: string) => {
-      const seq = ++seqRef.current;
-      loadedRef.current = true;
-      try {
-        const res = await api.listAudit(query);
-        if (seqRef.current !== seq) return;
-        setEvents(res.events);
-        setError(null);
-        if (!query) remember(server.id, { events: res.events });
-      } catch (err) {
-        if (seqRef.current !== seq) return;
-        loadedRef.current = false;
-        setError(errorMessage(err, "Could not load the activity."));
-      }
-    },
-    [api, remember, server.id],
-  );
+  const refresh = useCallback(async () => {
+    const seq = ++seqRef.current;
+    loadedRef.current = true;
+    try {
+      const res = await api.listAudit();
+      if (seqRef.current !== seq) return;
+      setEvents(res.events);
+      setError(null);
+      remember(server.id, { events: res.events });
+    } catch (err) {
+      if (seqRef.current !== seq) return;
+      loadedRef.current = false;
+      setError(errorMessage(err, "Could not load the activity."));
+    }
+  }, [api, remember, server.id]);
 
   useEffect(() => {
     if (!ready || !reachable || loadedRef.current) return;

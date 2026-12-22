@@ -1,7 +1,7 @@
 import type { AppRecord, DeploymentRecord } from "../../api";
 import { CheckCircle2, Loader2 } from "../../components/Icons";
 import { formatFullTime, formatRelativeTime } from "../../format";
-import { deploymentToneClass } from "../deployment-status";
+import { DEPLOYMENT_LABELS, deploymentToneClass } from "../deployment-status";
 
 const STATUS_RANK: Record<DeploymentRecord["status"], number> = {
   queued: 0,
@@ -30,11 +30,11 @@ export function DeploymentsSection({
 }) {
   const latest = deployments[0];
   const steps = [
-    { key: "queued", label: "Queued", rank: 0 },
-    { key: "cloning", label: app.sourceType === "image" ? "Pulled" : "Cloned", rank: 1 },
+    { key: "queued", label: "Received", rank: 0 },
+    { key: "cloning", label: "Downloaded", rank: 1 },
     { key: "building", label: "Built", rank: 2 },
     { key: "starting", label: "Started", rank: 3 },
-    { key: "verifying", label: "Verified", rank: 4 },
+    { key: "verifying", label: "Checked", rank: 4 },
   ];
 
   return (
@@ -43,12 +43,12 @@ export function DeploymentsSection({
         <section className="surface-panel overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 px-5 min-h-[58px]">
             <h3 className="section-title">
-              Last deployment
+              Latest version
             </h3>
             <span
               className={`text-[13px] font-medium first-letter:uppercase ${deploymentToneClass(latest.status)}`}
             >
-              {latest.status} &middot;{" "}
+              {DEPLOYMENT_LABELS[latest.status]} &middot;{" "}
               {formatRelativeTime(latest.createdAt)}
             </span>
           </div>
@@ -114,7 +114,7 @@ export function DeploymentsSection({
                   <span
                     className={`font-medium first-letter:uppercase ${deploymentToneClass(dep.status)}`}
                   >
-                    {dep.status}
+                    {DEPLOYMENT_LABELS[dep.status]}
                   </span>
                   <span className="text-fg-2">
                     {ACTION_LABELS[dep.action] ?? dep.action}

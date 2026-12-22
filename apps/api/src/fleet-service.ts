@@ -1364,7 +1364,7 @@ export class FleetService {
     }
     const memberKey = this.keyStore.read().member ?? null;
     if (!memberKey) {
-      this.store.fleet.updateMemberLinkStatus(
+      this.endMemberLink(
         "repair_required",
         new Date(this.nowFn()).toISOString(),
       );
@@ -1462,7 +1462,7 @@ export class FleetService {
     }
     const memberKey = this.keyStore.read().member ?? null;
     if (!memberKey || !link.nextAckToken) {
-      this.store.fleet.updateMemberLinkStatus(
+      this.endMemberLink(
         "repair_required",
         new Date(this.nowFn()).toISOString(),
       );
@@ -1609,13 +1609,13 @@ export class FleetService {
       }
       if (code === "link_revoked") {
         this.store.fleet.setPendingMemberExchange(null, fence, afterIso);
-        this.store.fleet.updateMemberLinkStatus("revoked", afterIso, fence);
+        this.endMemberLink("revoked", afterIso, fence);
       } else if (
         code === "member_quarantined" ||
         code === "clone_detected_quarantined"
       ) {
         this.store.fleet.setPendingMemberExchange(null, fence, afterIso);
-        this.store.fleet.updateMemberLinkStatus("repair_required", afterIso, fence);
+        this.endMemberLink("repair_required", afterIso, fence);
       } else if (pending.operation !== "rotate_key") {
         // Non-retryable rejection (e.g. invalid_envelope) — do not keep poisoned pending exchange
         // unless it was a replay/fork error where keeping state helps diagnosis.
@@ -1892,6 +1892,17 @@ export class FleetService {
     )!;
   }
 
+  /** The main server can no longer vouch for its AI passes, so they and their requests end too. */
+  private endMemberLink(
+    status: "revoked" | "repair_required",
+    nowIso: string,
+    fence?: { expectedHubServerId: string; expectedPairingGeneration: number },
+  ): FleetMemberLinkRecord | null {
+    const link = this.store.fleet.updateMemberLinkStatus(status, nowIso, fence);
+    if (link?.status === status) this.store.revokeMirroredPassesExcept([]);
+    return link;
+  }
+
   /**
    * Local revocation on the member side: stops reporting, marks link revoked, and
    * removes the member's signing private key from `fleet-link.key`.
@@ -1900,7 +1911,7 @@ export class FleetService {
     this.stopMemberReporter();
     this.keyStore.clearMemberKey();
     const nowIso = new Date(this.nowFn()).toISOString();
-    return this.store.fleet.updateMemberLinkStatus("revoked", nowIso);
+    return this.endMemberLink("revoked", nowIso);
   }
 
   // ---------------------------------------------------------------------------
@@ -1998,7 +2009,7 @@ export class FleetService {
     if (rawLink) {
       // Detect restored backup missing fleet-link.key proactively
       if (rawLink.status === "active" && !ring.member) {
-        const updated = this.store.fleet.updateMemberLinkStatus(
+        const updated = this.endMemberLink(
           "repair_required",
           new Date(this.nowFn()).toISOString(),
         );

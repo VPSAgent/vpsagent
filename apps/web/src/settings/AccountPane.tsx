@@ -26,11 +26,11 @@ export function AccountPane({ setError, setNotice }: PaneProps) {
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     if (newPassword.length < 8) {
-      setError("New password must be at least 8 characters long.");
+      setError("The new password needs at least 8 characters.");
       return;
     }
     if (newPassword !== confirmNewPassword) {
-      setError("New password and confirmation do not match.");
+      setError("The two new passwords are not the same.");
       return;
     }
     setAccountBusy(true);
@@ -42,7 +42,7 @@ export function AccountPane({ setError, setNotice }: PaneProps) {
       setNewPassword("");
       setConfirmNewPassword("");
       setNotice(
-        "Password updated. All older browser sessions have been signed out.",
+        "Password changed. All other devices were signed out.",
       );
     } catch (err) {
       setError(errorMessage(err, "Could not change password."));
@@ -55,7 +55,7 @@ export function AccountPane({ setError, setNotice }: PaneProps) {
     const ok = await confirm({
       title: "Sign out every device?",
       message:
-        "Every browser and device currently logged into this dashboard is signed out, including this tab.",
+        "Every browser and device is signed out, including this one.",
       confirmLabel: "Sign out all devices",
       danger: true,
     });
@@ -80,19 +80,19 @@ export function AccountPane({ setError, setNotice }: PaneProps) {
       >
         <div>
           <h2 className="section-title">
-            Change login password
+            Change your password
           </h2>
           <p className="text-[13px] text-muted mt-1">
-            Updating your password keeps this browser signed in and automatically signs out all older sessions.
+            You stay signed in here. Every other browser and device is signed out.
           </p>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div>
-            <label className="field-label">
+            <label htmlFor="account-current-password" className="field-label">
               Current password
             </label>
-            <input
+            <input id="account-current-password"
               type="password"
               value={currentPassword}
               onChange={(e) => setCurrentPassword(e.target.value)}
@@ -101,10 +101,10 @@ export function AccountPane({ setError, setNotice }: PaneProps) {
             />
           </div>
           <div>
-            <label className="field-label">
-              New password (min 8 chars)
+            <label htmlFor="account-new-password-characters" className="field-label">
+              New password (8 characters or more)
             </label>
-            <input
+            <input id="account-new-password-characters"
               type="password"
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
@@ -114,10 +114,10 @@ export function AccountPane({ setError, setNotice }: PaneProps) {
             />
           </div>
           <div>
-            <label className="field-label">
-              Confirm new password
+            <label htmlFor="account-new-password-again" className="field-label">
+              New password again
             </label>
-            <input
+            <input id="account-new-password-again"
               type="password"
               value={confirmNewPassword}
               onChange={(e) => setConfirmNewPassword(e.target.value)}
@@ -156,10 +156,10 @@ export function AccountPane({ setError, setNotice }: PaneProps) {
       <section className="surface-panel p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="section-title">
-            Active dashboard sessions
+            Signed-in devices
           </h2>
           <p className="text-[13px] text-muted mt-1">
-            Immediately sign out every browser and device using this dashboard (including this window).
+            Sign out every browser and device at once, including this one.
           </p>
         </div>
         <button
@@ -177,7 +177,7 @@ export function AccountPane({ setError, setNotice }: PaneProps) {
           Forgot your password?
         </h2>
         <p className="text-[13px] text-muted">
-          If you ever get locked out, connect to your VPS over SSH and run this recovery command as root/sudo:
+          If you are ever locked out, open your server’s command line (SSH, or the console on your hosting provider’s website) and run:
         </p>
         <div className="flex items-center justify-between gap-3 rounded-lg border border-line bg-canvas px-3.5 py-2.5 text-[13px]">
           <code className="font-mono text-fg break-all">

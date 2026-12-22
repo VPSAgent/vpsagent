@@ -26,9 +26,6 @@ import {
 
 type WireMessage = { path: string; body: string; relayHeader?: string };
 
-// Several full servers per test, each with its own database and password hash.
-vi.setConfig({ testTimeout: 30_000 });
-
 const cleanups: Array<() => void> = [];
 afterEach(() => {
   for (const close of cleanups.splice(0).reverse()) close();
@@ -641,7 +638,7 @@ describe("lists for all servers", () => {
     };
     expect(await remoteApps()).toMatchObject({ slugs: [], server: { state: "ok" } });
     addApp(member, "blog");
-    await waitFor(async () => (await remoteApps()).slugs.includes("blog"), 3_000);
+    await waitFor(async () => (await remoteApps()).slugs.includes("blog"));
 
     const remote = addApproval(member, "echo late");
     member.relayClient.stop();

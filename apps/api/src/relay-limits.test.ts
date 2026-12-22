@@ -26,9 +26,6 @@ import { FleetServiceError } from "./fleet-transport.js";
 import type { RelayHub } from "./relay-hub.js";
 import { readServerList } from "./server-rows.js";
 
-// Several full servers per test, each with its own database and password hash.
-vi.setConfig({ testTimeout: 30_000 });
-
 const cleanups: Array<() => void> = [];
 afterEach(() => {
   vi.restoreAllMocks();
@@ -304,7 +301,7 @@ describe("uploads from managed servers", () => {
       new Promise<number>((resolve) => {
         (server as http.Server).getConnections((_, count) => resolve(count));
       });
-    await waitFor(async () => (await connections()) === 0, 3_000);
+    await waitFor(async () => (await connections()) === 0);
   });
 
   it("delivers many large answers at once and keeps its session when the main server is busy", async () => {

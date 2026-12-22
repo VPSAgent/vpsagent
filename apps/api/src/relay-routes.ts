@@ -165,7 +165,18 @@ export function registerRelayRoutes(app: Hono, deps: RelayRouteDeps): void {
       },
       CREDENTIAL_TIMEOUT_MS,
     );
-    if (outcome.kind !== "answered") return toResponse(c, outcome, false);
+    if (outcome.kind === "not_sent") return toResponse(c, outcome, false);
+    const isSaved = outcome.kind === "answered" && outcome.response.status === 201;
+    const target = `"${record.label}" to server "${store.fleet.getMember(serverId)?.label ?? serverId}"`;
+    store.recordAudit({
+      actor: "user",
+      action: isSaved ? "git.credential_copied" : "git.credential_copy_unconfirmed",
+      summary: isSaved
+        ? `Copied GitHub access ${target}`
+        : `Sent GitHub access ${target}, but ${outcome.kind === "unknown" ? "the connection was lost, so it may have been saved there" : "that server reported a problem"}`,
+      riskLevel: "high",
+    });
+    if (outcome.kind === "unknown") return toResponse(c, outcome, false);
     const { status, body: answer } = outcome.response;
     if (status !== 201) {
       // Only its error text, and never the token even if that server echoes it.
@@ -175,12 +186,6 @@ export function registerRelayRoutes(app: Hono, deps: RelayRouteDeps): void {
         status >= 400 ? (status as ContentfulStatusCode) : 502,
       );
     }
-    store.recordAudit({
-      actor: "user",
-      action: "git.credential_copied",
-      summary: `Copied GitHub access "${record.label}" to server "${store.fleet.getMember(serverId)?.label ?? serverId}"`,
-      riskLevel: "high",
-    });
     return c.json({ ok: true, serverId, label: record.label, accountLogin: record.accountLogin }, 201);
   });
 

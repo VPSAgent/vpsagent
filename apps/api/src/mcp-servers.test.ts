@@ -6,13 +6,13 @@ import {
   addApp,
   createInProcessHubTransport,
   createNode,
+  createPass,
   joinAndConnect,
+  rpc,
+  tool,
   waitFor,
 } from "./fleet.test-support.js";
 import { MCP_TOOLS } from "./mcp-tools.js";
-
-// Several full servers per test, each with its own database and password hash.
-vi.setConfig({ testTimeout: 30_000 });
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -47,42 +47,6 @@ async function addServer(
   });
   cleanups.push(node.close);
   return { node, id: await joinAndConnect(main, node, label) };
-}
-
-async function createPass(main: TestNode, body: Record<string, unknown> = {}) {
-  const res = await main.call("POST", "/api/mcp/tokens", {
-    name: "Cursor",
-    scope: "auto-approve",
-    ...body,
-  });
-  expect(res.status, JSON.stringify(res.body)).toBe(201);
-  return { id: res.body.token.id as string, token: res.body.token, raw: res.body.rawToken as string };
-}
-
-async function rpc(node: TestNode, raw: string, method: string, params: unknown = {}) {
-  const res = await node.app.request(`https://${node.domain}/mcp`, {
-    method: "POST",
-    headers: {
-      host: node.domain,
-      "x-forwarded-proto": "https",
-      "content-type": "application/json",
-      authorization: `Bearer ${raw}`,
-    },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-  });
-  return { status: res.status, body: (await res.json()) as any };
-}
-
-async function tool(node: TestNode, raw: string, name: string, args: Record<string, unknown> = {}) {
-  const { status, body } = await rpc(node, raw, "tools/call", { name, arguments: args });
-  const content: string[] = body.result?.content?.map((c: any) => c.text) ?? [];
-  let data: any = null;
-  try {
-    data = JSON.parse(content[0]!);
-  } catch {
-    // an error message
-  }
-  return { status, error: body.error, isError: body.result?.isError, text: content.join("\n"), data };
 }
 
 const slugs = (res: { data: any }) => res.data.apps.map((a: any) => a.slug);
@@ -280,12 +244,19 @@ describe("tools on a managed server", () => {
     addApp(london.node, "blog");
     const pass = await createPass(main, { scope: "approval-required", serverAccess: [london.id] });
     const { approvalId } = (await tool(main, pass.raw, "restart_app", { slug: "blog" })).data;
-    const waits = Array.from({ length: 10 }, () =>
+    const waits = Array.from({ length: 8 }, () =>
       tool(main, pass.raw, "wait_for_approval", { approvalId, timeoutSeconds: 10 }),
+    );
+    // As many AI calls as may be in progress, and more than the server runs at once.
+    const other = await createPass(main, { scope: "approval-required", serverAccess: [london.id] });
+    const asked = await tool(main, other.raw, "restart_app", { slug: "blog" });
+    const otherWaits = Array.from({ length: 8 }, () =>
+      tool(main, other.raw, "wait_for_approval", { approvalId: asked.data.approvalId, timeoutSeconds: 1 }),
     );
     const approved = await main.call("POST", `/api/servers/${london.id}/approvals/${approvalId}/approve`, {});
     expect(approved.status).toBe(200);
     for (const res of await Promise.all(waits)) expect(res.data.status).toBe("executed");
+    for (const res of await Promise.all(otherWaits)) expect(res.data.status).toBe("pending");
   });
 
   it("tells not sent and unknown outcomes apart and never retries", async () => {
@@ -437,120 +408,6 @@ describe("links to the main dashboard", () => {
   });
 });
 
-describe("alerts from managed servers", () => {
-  const recorder = () => {
-    const sent: any[] = [];
-    const notificationFetchFn = (async (_url: string, init: RequestInit) => {
-      sent.push(JSON.parse(String(init.body)));
-      return new Response("ok");
-    }) as unknown as typeof fetch;
-    const lookupFn = (async () => [{ address: "93.184.216.34", family: 4 }]) as any;
-    return { sent, app: { notificationFetchFn, lookupFn } };
-  };
-  const enable = (node: TestNode) =>
-    node.store.updateNotificationSettings({
-      enabled: true,
-      channel: "webhook",
-      webhookUrl: "https://hooks.example.com/x",
-    });
-
-  it("go through main only, with the server's name, link and no secrets", async () => {
-    const onMain = recorder();
-    const onLondon = recorder();
-    const main = await startMain(onMain.app);
-    const { node: london, id } = await addServer(main, "London", onLondon.app);
-    enable(main);
-    enable(london);
-    addApp(london, "blog");
-    const pass = await createPass(main, { scope: "approval-required", serverAccess: [id] });
-    await tool(main, pass.raw, "restart_app", { slug: "blog" });
-    await waitFor(() => onMain.sent.length === 1);
-    expect(onMain.sent[0]).toMatchObject({
-      event: "approval",
-      title: expect.stringMatching(/^\[London\] AI Approval Needed/),
-      dashboardUrl: "https://main.example.com/#approvals",
-    });
-
-    const token = `ghp_${"a".repeat(36)}`;
-    const down = {
-      kind: "app_down" as const,
-      title: 'VPSAgent: "Blog" looks offline',
-      body: `@everyone ${token} ${"x".repeat(5000)}`,
-      slug: "blog",
-      linkPath: "/#/apps/blog/security",
-    };
-    await london.notifier.sendMessage(down);
-    await london.notifier.sendMessage(down);
-    await waitFor(() => onMain.sent.length === 2);
-    expect(onMain.sent[1].dashboardUrl).toBe(
-      `https://main.example.com/#servers/${id}/apps/blog/security`,
-    );
-    expect(onMain.sent[1].message.length).toBeLessThanOrEqual(1200);
-    expect(onMain.sent[1].message).not.toContain("@everyone");
-    expect(JSON.stringify(onMain.sent)).not.toContain(token);
-    expect(onLondon.sent).toEqual([]);
-    expect(onMain.sent).toHaveLength(2);
-  });
-
-  it("use the server's own channel only while main is unreachable", async () => {
-    const onLondon = recorder();
-    const main = await startMain();
-    const { node: london, id } = await addServer(main, "London", onLondon.app);
-    london.relayClient.stop();
-    const alert = {
-      kind: "backup_failed" as const,
-      title: "VPSAgent: Daily backup failed",
-      body: "No space left",
-      linkPath: "/#/settings/backups",
-    };
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    expect((await london.notifier.sendMessage(alert)).ok).toBe(false);
-    expect(warn).toHaveBeenCalledTimes(1);
-    enable(london);
-    expect((await london.notifier.sendMessage(alert)).ok).toBe(true);
-    expect(onLondon.sent[0].dashboardUrl).toBe(
-      `https://main.example.com/#servers/${id}/settings/backups`,
-    );
-  });
-
-  it("report a silent server once and its return once, also across a restart of main", async () => {
-    const onMain = recorder();
-    const main = await startMain({
-      ...onMain.app,
-      relayOfflineGraceMs: 20,
-      serverOfflineAlertMs: 150,
-    });
-    enable(main);
-    const { node: london, id } = await addServer(main, "London");
-    const events = () => onMain.sent.map((m) => m.event);
-    const cycle = async () => {
-      london.relayClient.stop();
-      await waitFor(() => !main.relayHub.isConnected(id));
-    };
-    const back = async () => {
-      london.relayClient.sync();
-      await waitFor(() => main.relayHub.isConnected(id));
-    };
-    // A short interruption, and a restart of main, stay quiet.
-    await cycle();
-    await back();
-    main.managedAlerts!.stop();
-    main.managedAlerts!.start();
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    expect(events()).toEqual([]);
-
-    await cycle();
-    await waitFor(() => events().length === 1);
-    main.managedAlerts!.start();
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    expect(events()).toEqual(["server_offline"]);
-    expect(onMain.sent[0].title).toBe("[London] Server cannot be reached");
-    await back();
-    await waitFor(() => events().length === 2);
-    expect(events()).toEqual(["server_offline", "server_back"]);
-  });
-});
-
 describe("copying saved GitHub access", () => {
   it("saves it on the other server without ever showing it", async () => {
     const secret = `ghp_${"S3cret".repeat(6)}`;
@@ -576,8 +433,12 @@ describe("copying saved GitHub access", () => {
       kind: "answered",
       response: { id: "x".repeat(20), status: 400, contentType: "application/json", body: JSON.stringify({ error: `Bad token ${secret}` }) },
     });
+    const copies = () =>
+      main.store.listAuditEvents().filter((e) => e.action === "git.credential_copy_unconfirmed");
     const echoed = await main.call("POST", path, { credentialId });
     expect(echoed.status).toBe(400);
+    expect(copies()).toHaveLength(1);
+    expect(copies()[0]?.summary).toContain("reported a problem");
     const everything = JSON.stringify([
       copied.body,
       echoed.body,
@@ -587,5 +448,15 @@ describe("copying saved GitHub access", () => {
     ]);
     expect(everything).not.toContain(secret);
     expect(main.store.listAuditEvents().some((e) => e.action === "git.credential_copied")).toBe(true);
+
+    // The history shows every attempt that may have reached the other server, and no other.
+    const send = vi.spyOn(main.relayHub, "send");
+    send.mockResolvedValue({ kind: "unknown" });
+    expect((await main.call("POST", path, { credentialId })).status).toBe(504);
+    expect(copies()).toHaveLength(2);
+    expect(copies().some((e) => e.summary.includes("may have been saved there"))).toBe(true);
+    send.mockResolvedValue({ kind: "not_sent", code: "server_offline", message: "offline" });
+    expect((await main.call("POST", path, { credentialId })).status).toBe(503);
+    expect(copies()).toHaveLength(2);
   });
 });

@@ -10,6 +10,8 @@ import type { RelayHub } from "./relay-hub.js";
 
 export const MAIN_SERVER_NAME = "Main server";
 const SYNC_TIMEOUT_MS = 15_000;
+const SYNC_RETRY_MS = 1_000;
+const MAX_SYNC_RETRY_MS = 30_000;
 
 export function passCovers(access: PassServerAccess, serverId: string): boolean {
   if (typeof access !== "string") return access.includes(serverId);
@@ -66,23 +68,48 @@ export function checkNewPassCoverage(
 
 /**
  * Tells managed servers which passes are still valid. Losing one of these messages is safe:
- * main also checks a pass on every call, sends the list again when a server connects and
- * waits for it before every remote approval. Expiry travels with the pass itself.
+ * main also checks a pass on every call, repeats the list until the server confirms it or
+ * disconnects, sends it when a server connects and waits for it before every remote approval.
+ * Expiry travels with the pass itself.
  */
 export class PassSync {
+  /** The latest round for each server that has not confirmed yet. */
+  private readonly rounds = new Map<string, { timer: NodeJS.Timeout | null }>();
+
   constructor(
     private readonly store: RegistryStore,
     private readonly hub: RelayHub,
   ) {
-    hub.onConnectionChange((serverId) => {
-      if (hub.isConnected(serverId)) void this.push(serverId);
-    });
+    hub.onConnectionChange((serverId) => this.pushUntilConfirmed(serverId));
   }
 
   pushAll(): void {
     for (const { serverId } of this.store.fleet.listMembers()) {
-      if (this.hub.isConnected(serverId)) void this.push(serverId);
+      this.pushUntilConfirmed(serverId);
     }
+  }
+
+  private pushUntilConfirmed(serverId: string): void {
+    clearTimeout(this.rounds.get(serverId)?.timer ?? undefined);
+    this.rounds.delete(serverId);
+    if (!this.hub.isConnected(serverId)) return;
+    const round: { timer: NodeJS.Timeout | null } = { timer: null };
+    this.rounds.set(serverId, round);
+    const attempt = async (retryMs: number) => {
+      const isConfirmed = await this.push(serverId).catch(() => false);
+      // A newer round, or a lost connection, replaces this one.
+      if (this.rounds.get(serverId) !== round) return;
+      if (isConfirmed) {
+        this.rounds.delete(serverId);
+        return;
+      }
+      round.timer = setTimeout(
+        () => void attempt(Math.min(retryMs * 2, MAX_SYNC_RETRY_MS)),
+        retryMs,
+      );
+      round.timer.unref();
+    };
+    void attempt(SYNC_RETRY_MS);
   }
 
   /** True once the server has confirmed the list. Never sends a partial one: it would revoke the rest. */

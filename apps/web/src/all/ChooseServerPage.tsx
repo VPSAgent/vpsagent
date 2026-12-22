@@ -136,7 +136,7 @@ function Choice({ choice, pending }: { choice: ServerChoice; pending: boolean })
   return (
     <li>
       {fit === "no" ? (
-        <div className={`${look} opacity-70`}>{content}</div>
+        <div className={`${look} border-dashed`}>{content}</div>
       ) : (
         <a
           href={formatRoute({ scope: server.id, page: "apps", newApp: true })}

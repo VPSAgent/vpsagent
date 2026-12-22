@@ -374,7 +374,6 @@ export function registerFleetRoutes(app: Hono, deps: FleetRouteDeps): void {
       void relayClient.sendEvent({ type: "management_off" });
       const link = fleet.revokeHubLinkOnMember();
       relayClient.sync();
-      store.revokeMirroredPassesExcept([]);
       return c.json({ status: link?.status ?? "revoked" });
     }),
   );

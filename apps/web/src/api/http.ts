@@ -9,24 +9,38 @@ const REMOTE_GET_TIMEOUT_MS = 35_000;
  */
 const inFlightGetRequests = new Map<string, Promise<unknown>>();
 
+let onSessionEnded: (() => void) | null = null;
+
+/** Calls back when the main server says nobody is signed in any more. */
+export function watchSessionEnd(callback: () => void): () => void {
+  onSessionEnded = callback;
+  return () => {
+    if (onSessionEnded === callback) onSessionEnded = null;
+  };
+}
+
 async function performFetch<T>(
   url: string,
   init?: RequestInit,
 ): Promise<T> {
-  const res = await fetch(url, {
-    credentials: "include",
-    headers: {
-      "content-type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-    ...init,
-  }).catch((err: unknown) => {
+  let res: Response;
+  let text: string;
+  try {
+    res = await fetch(url, {
+      credentials: "include",
+      headers: {
+        "content-type": "application/json",
+        ...(init?.headers ?? {}),
+      },
+      ...init,
+    });
+    text = await res.text();
+  } catch (err) {
     if (err instanceof DOMException && err.name === "TimeoutError") {
       throw new Error("The server took too long to answer. Try again in a moment.");
     }
     throw err;
-  });
-  const text = await res.text();
+  }
   let data: unknown = null;
   if (text.trim()) {
     try {
@@ -43,8 +57,10 @@ async function performFetch<T>(
       typeof (data as { error: unknown }).error === "string"
         ? (data as { error: string }).error
         : `Request failed (${res.status}).`;
+    // A wrong password is a 401 too, so only this exact answer counts.
+    if (res.status === 401 && msg === "Authentication required.") onSessionEnded?.();
     const code = (data as { code?: unknown } | null)?.code;
-    throw new ApiHttpError(msg, res.status, typeof code === "string" ? code : null);
+    throw new ApiHttpError(msg, res.status, typeof code === "string" ? code : null, data);
   }
   return data as T;
 }
@@ -53,12 +69,15 @@ export class ApiHttpError extends Error {
   readonly status: number;
   /** Tells apart failures that need different help, for example "server_offline". */
   readonly code: string | null;
+  /** The whole answer. A failed change can still say what did happen. */
+  readonly body: unknown;
 
-  constructor(message: string, status: number, code: string | null = null) {
+  constructor(message: string, status: number, code: string | null = null, body: unknown = null) {
     super(message);
     this.name = "ApiHttpError";
     this.status = status;
     this.code = code;
+    this.body = body;
   }
 }
 
@@ -88,7 +107,15 @@ async function apiFetch<T>(
   // Mutating/long-running requests (deploy, update, ...) and calls with a
   // caller-provided abort signal bypass dedup and the default timeout so slow
   // builds/updates never abort prematurely.
-  if (method !== "GET" || fetchInit.signal != null) {
+  if (method !== "GET") {
+    try {
+      return await performFetch<T>(url, fetchInit);
+    } finally {
+      // Answers still on their way may be from before this change, so nobody joins them now.
+      inFlightGetRequests.clear();
+    }
+  }
+  if (fetchInit.signal != null) {
     return performFetch<T>(url, fetchInit);
   }
   if (fresh) {

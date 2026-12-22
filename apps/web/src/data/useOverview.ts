@@ -30,6 +30,8 @@ export function useOverview({ live, showApps }: { live: boolean; showApps: boole
   /** Goes up with every newer app list, so an older answer cannot replace it. */
   const appsVersionRef = useRef(0);
   const appsFreshAtRef = useRef(0);
+  /** The same for the overview, which has its own faster updates. */
+  const baseVersionRef = useRef(0);
 
   const recordSample = useCallback(
     (sample: Pick<OverviewResponse, "metrics" | "disk" | "telemetryHistory">) => {
@@ -61,17 +63,21 @@ export function useOverview({ live, showApps }: { live: boolean; showApps: boole
     setLoading(true);
     setError(null);
     const version = ++appsVersionRef.current;
+    const baseVersion = ++baseVersionRef.current;
+    const isNewest = () => baseVersionRef.current === baseVersion;
     try {
       const res = await api.getOverview();
+      if (!isNewest()) return;
       setBase(res);
       recordSample(res);
       applyApps(res.apps, version);
     } catch (err) {
+      if (!isNewest()) return;
       setError(errorMessage(err, "Could not reach your server."));
       // It may just have gone away: find out now instead of at the next check.
       if (!server.isMain) void refreshServers();
     } finally {
-      setLoading(false);
+      if (isNewest()) setLoading(false);
     }
   }, [api, applyApps, recordSample, refreshServers, server.isMain]);
 
@@ -125,9 +131,11 @@ export function useOverview({ live, showApps }: { live: boolean; showApps: boole
     let pollCount = 0;
     const poll = () => {
       pollCount += 1;
+      const baseVersion = baseVersionRef.current;
       void api
         .getMetrics({ light: true })
         .then((sample) => {
+          if (baseVersionRef.current !== baseVersion) return;
           setBase((prev) =>
             prev
               ? {

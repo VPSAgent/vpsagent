@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Layers,
   Activity,
+  Bell,
   RefreshCw,
   ShieldAlert,
   type IconComponent,
@@ -13,7 +14,7 @@ import {
 import { EmptyState } from "../components/EmptyState";
 import { Notice } from "../components/Notice";
 import { buttonPrimary, buttonSecondary } from "../components/PageHeader";
-import { useAllApprovals, useAllApps, useLatestVersion } from "../data/AllServersProvider";
+import { useAlertSettings, useAllApprovals, useAllApps, useLatestVersion } from "../data/AllServersProvider";
 import { ALL_SERVERS, formatRoute } from "../server/routes";
 import { useServers } from "../server/ServersProvider";
 import { newestVersion } from "../servers/server-facts";
@@ -32,6 +33,7 @@ const ICONS: Record<AttentionItem["kind"], IconComponent> = {
   server: Layers,
   app: Boxes,
   load: Activity,
+  alerts: Bell,
   update: RefreshCw,
 };
 const TONES: Record<AttentionItem["tone"], string> = {
@@ -45,6 +47,7 @@ export function HomePage() {
   const { servers, overview, error, refresh } = useServers();
   const { data: apps, error: appsError } = useAllApps();
   const { data: approvals } = useAllApprovals();
+  const { settings: alerts } = useAlertSettings(servers.some((s) => !s.isMain && s.managed));
   const latest = useLatestVersion();
 
   const entries = overview?.servers;
@@ -59,9 +62,10 @@ export function HomePage() {
         entries: entries ?? [],
         apps,
         approvals,
+        alerts,
         newestVersion: newest,
       }),
-    [servers, entries, apps, approvals, newest],
+    [servers, entries, apps, approvals, alerts, newest],
   );
   const rows = useMemo(
     () => appsNeedingLookFirst(buildAppRows(apps?.apps ?? [], apps?.servers ?? [])),

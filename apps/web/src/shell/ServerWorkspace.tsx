@@ -149,9 +149,7 @@ function WorkspacePages({
       ? overview !== null
       : page === "apps"
         ? main.appsLoaded
-        : page === "approvals"
-          ? approvals.approvals.length > 0
-          : page === "activity" && activity.events.length > 0;
+        : page === "activity" && activity.events.length > 0;
   const renderPage = () => {
     switch (page) {
       case "overview":
@@ -200,7 +198,7 @@ function WorkspacePages({
           />
         );
       case "activity":
-        return <ActivityTab events={activity.events} onSearchAudit={activity.refresh} />;
+        return <ActivityTab events={activity.events} />;
       case "keys":
         return (
           <SettingsTab

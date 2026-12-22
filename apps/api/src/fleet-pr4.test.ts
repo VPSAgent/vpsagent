@@ -489,7 +489,7 @@ describe("PR 4: Servers overview, same-slug isolation, reconnect, placement advi
       londonStore.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
-  }, 15_000);
+  });
 
   it("handles 50 reporting members smoothly and serves 20 dashboard refreshes with zero member network traffic", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-pr4-50-"));
@@ -651,5 +651,5 @@ describe("PR 4: Servers overview, same-slug isolation, reconnect, placement advi
       hubStore.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
-  }, 15_000);
+  });
 });

@@ -5,7 +5,9 @@ import type {
   AllAppsResponse,
   FleetRecommendResponse,
   FleetServerOverviewEntry,
+  NotificationSettings,
 } from "../src/api/types.ts";
+import { alertState } from "../src/settings/alert-state.ts";
 import { countApps } from "../src/all/app-counts.ts";
 import { buildAppRows, filterAppRows } from "../src/all/app-rows.ts";
 import { buildAttention } from "../src/all/attention.ts";
@@ -29,6 +31,19 @@ const server = (id: string, o: Partial<DashboardServer> = {}): DashboardServer =
   appVersion: "1.2.0",
   lastContactAgeSeconds: null,
   dashboardOrigin: null,
+  ...o,
+});
+const alerts = (o: Partial<NotificationSettings> = {}): NotificationSettings => ({
+  enabled: true,
+  channel: "discord",
+  hasTargetSecret: true,
+  targetHint: null,
+  telegramChatId: null,
+  notifyOnApproval: true,
+  notifyOnAppDown: true,
+  notifyOnDeployFailure: true,
+  lastSentAt: null,
+  lastError: null,
   ...o,
 });
 const entry = (serverId: string, o: Record<string, unknown> = {}) =>
@@ -125,7 +140,7 @@ describe("apps of all servers", () => {
 });
 
 describe("what needs attention", () => {
-  const base = { apps: null, approvals: null, newestVersion: null };
+  const base = { apps: null, approvals: null, alerts: null, newestVersion: null };
 
   it("is empty when all is well", () => {
     const calm = entry("main", {
@@ -139,6 +154,7 @@ describe("what needs attention", () => {
 
   it("starts with requests, then servers, apps, load and updates", () => {
     const items = buildAttention({
+      ...base,
       servers: [
         server("main"),
         server("paris", { appVersion: "1.1.0" }),
@@ -158,6 +174,32 @@ describe("what needs attention", () => {
     );
     assert.match(items[0]!.detail, /Do a · paris/);
     assert.equal(items.at(-1)!.href, "#servers/paris/keys/updates");
+  });
+
+  it("says when nobody is told about trouble on a managed server", () => {
+    const titles = (alerts: NotificationSettings | null, ...others: DashboardServer[]) =>
+      buildAttention({ ...base, alerts, servers: [server("main"), ...others], entries: [] }).map(
+        (i) => `${i.title} ${i.href}`,
+      );
+    const paris = server("paris");
+    assert.deepEqual(titles(alerts({ enabled: false }), paris), [
+      "Alerts are not set up #all/keys/alerts",
+    ]);
+    assert.deepEqual(titles(alerts({ lastError: "404" }), paris), [
+      "Alerts do not arrive #all/keys/alerts",
+    ]);
+    assert.deepEqual(titles(alerts(), paris), []);
+    assert.deepEqual(titles(null, paris), [], "not loaded yet");
+    assert.deepEqual(titles(alerts({ enabled: false })), [], "one server");
+    assert.deepEqual(titles(alerts({ enabled: false }), server("oslo", { managed: false })), []);
+  });
+
+  it("counts half a setup as no alerts", () => {
+    assert.equal(alertState(alerts()), "working");
+    assert.equal(alertState(alerts({ hasTargetSecret: false })), "off");
+    assert.equal(alertState(alerts({ channel: "none" })), "off");
+    assert.equal(alertState(alerts({ channel: "telegram", telegramChatId: " " })), "off");
+    assert.equal(alertState(alerts({ channel: "telegram", telegramChatId: "42" })), "working");
   });
 });
 

@@ -29,12 +29,12 @@ export function AppsDomainForm({
       await api.updateAppsBaseDomain(appsBaseDomain.trim() || null);
       setNotice(
         appsBaseDomain.trim()
-          ? `Default app addresses enabled for *.${appsBaseDomain.trim()}.`
-          : "Cleared default apps base domain.",
+          ? `Saved. New apps get an address like my-app.${appsBaseDomain.trim()}.`
+          : "Saved. New apps get no address by themselves.",
       );
       await onRefresh();
     } catch (err) {
-      setError(errorMessage(err, "Could not save default apps base domain."));
+      setError(errorMessage(err, "Could not save the web address."));
     } finally {
       setBusy(false);
     }
@@ -44,21 +44,21 @@ export function AppsDomainForm({
     <div className="space-y-3.5">
       <div>
         <h3 className="section-title">
-          Default web address for new apps (optional)
+          Web addresses for new apps (optional)
         </h3>
         <p className="text-[13px] text-muted mt-1 leading-relaxed">
-          Set a base domain once so every new app automatically gets{" "}
+          Enter a domain you own, and every new app gets its own secure address:{" "}
           <code className="text-fg">
             https://app-name.{appsBaseDomain || "yourdomain.com"}
-          </code>{" "}
-          with automatic HTTPS. Add one wildcard DNS{" "}
-          <code className="text-fg">A</code> record:{" "}
+          </code>
+          . For this, sign in where you bought the domain and add one DNS record (an entry that
+          points a name to a server) of type <code className="text-fg">A</code>:{" "}
           <code className="text-fg">
             *.{appsBaseDomain || "yourdomain.com"}
           </code>{" "}
           &rarr;{" "}
           <code className="text-fg">
-            {publicIp || "YOUR_SERVER_IP"}
+            {publicIp || "the IP address of this server"}
           </code>
           .
         </p>
@@ -68,14 +68,14 @@ export function AppsDomainForm({
         className="grid grid-cols-1 md:grid-cols-3 gap-3.5 items-end"
       >
         <div className="md:col-span-2">
-          <label className="field-label">
-            Default apps base domain
+          <label htmlFor="apps-domain" className="field-label">
+            Domain for apps
           </label>
-          <input
+          <input id="apps-domain"
             type="text"
             value={appsBaseDomain}
             onChange={(e) => setAppsBaseDomain(e.target.value)}
-            placeholder="apps.yourdomain.com (leave empty to disable)"
+            placeholder="apps.yourdomain.com (empty: off)"
             className="field-input w-full rounded-lg px-3.5 py-2 text-sm"
           />
         </div>
@@ -84,7 +84,7 @@ export function AppsDomainForm({
           disabled={busy}
           className={`${buttonPrimary} min-h-[42px]`}
         >
-          Save default domain
+          Save
         </button>
       </form>
     </div>

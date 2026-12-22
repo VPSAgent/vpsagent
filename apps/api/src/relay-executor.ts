@@ -35,6 +35,9 @@ export function relayJson(status: number, value: unknown): RelayResult {
   return { status, contentType: "application/json", body: JSON.stringify(value) };
 }
 
+export const passInactive = () =>
+  relayJson(401, { code: "pass_inactive", error: "This AI pass has expired or been revoked." });
+
 /** Runs one relayed request on this managed server. */
 export function createRelayExecutor(
   fetchApp: FetchApp,

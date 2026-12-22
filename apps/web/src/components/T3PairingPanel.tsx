@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Loader2 } from "./Icons";
 import type { AppRecord } from "../api";
 import { errorMessage } from "../errors";
+import { formatFullTime } from "../format";
 import { useApi } from "../server/ServerScope";
 import { useCopy } from "./useCopy";
 import { buttonPrimary, buttonSecondary } from "./PageHeader";
@@ -95,8 +96,7 @@ export function T3PairingPanel({ app, onError, onClearError }: T3PairingPanelPro
           <div className="rounded-lg border border-line-strong bg-surface-2 p-4 space-y-3">
             <p className="text-[13px] text-muted">
               Open this link on the device you want to connect, or paste the code into T3 Code.
-              It expires in {result.expiresInMinutes} minutes (at{" "}
-              {new Date(result.expiresAt).toLocaleTimeString()}).
+              It expires in {result.expiresInMinutes} minutes ({formatFullTime(result.expiresAt)}).
             </p>
             {result.pairingUrl && (
               <div className="flex flex-wrap items-center gap-2">

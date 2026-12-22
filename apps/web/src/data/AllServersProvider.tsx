@@ -1,12 +1,13 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useMemo,
   useState,
   type ReactNode,
 } from "react";
-import type { ApprovalRequest } from "../api";
+import type { ApprovalRequest, NotificationSettings } from "../api";
 import { serverErrorMessage } from "../errors";
 import { useMainApi, useServers } from "../server/ServersProvider";
 import { Poller, type PollState } from "./poller";
@@ -20,11 +21,13 @@ import { usePoller } from "./usePoller";
 
 const APPS_POLL_MS = 20_000;
 const APPROVALS_POLL_MS = 15_000;
+const ALERTS_FRESH_MS = 60_000;
 const VERSION_FRESH_MS = 10 * 60_000;
 
 interface AllServersContextValue {
   apps: Poller<AllApps>;
   approvals: Poller<AllApprovals>;
+  alerts: Poller<NotificationSettings>;
   latestVersion: Poller<string | null>;
 }
 
@@ -44,6 +47,11 @@ export function AllServersProvider({ children }: { children: ReactNode }) {
       load: async () => readableApprovals(await api.getAllApprovals()),
       intervalMs: APPROVALS_POLL_MS,
       describeError: (err) => serverErrorMessage(err, "Could not load the requests."),
+    }),
+    alerts: new Poller({
+      load: async () => (await api.getNotifications()).settings,
+      intervalMs: null,
+      describeError: (err) => serverErrorMessage(err, "Could not load the alert settings."),
     }),
     latestVersion: new Poller({
       load: async () => (await api.getSystemUpdateStatus()).status.latestVersion,
@@ -103,6 +111,20 @@ export function useAllApprovals() {
 /** How many requests wait for the owner on all servers together. */
 export function usePendingApprovals(): number {
   return useAllApprovals().data?.pendingApprovals ?? 0;
+}
+
+/** Where the main server sends alerts for all servers. */
+export function useAlertSettings(needed: boolean) {
+  const { alerts } = useAllServers();
+  useEffect(() => {
+    if (needed) void alerts.refreshIfOlderThan(ALERTS_FRESH_MS);
+  }, [alerts, needed]);
+  const { data, error } = usePoller(alerts, false);
+  const show = useCallback(
+    (settings: NotificationSettings) => alerts.update(() => settings),
+    [alerts],
+  );
+  return { settings: data, error, refresh: alerts.refresh, show };
 }
 
 /** The newest VPSAgent version the main server knows about. */

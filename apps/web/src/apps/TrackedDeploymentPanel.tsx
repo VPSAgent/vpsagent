@@ -2,15 +2,15 @@ import { useMemo } from "react";
 import { buttonGhost } from "../components/PageHeader";
 import type { DeploymentRecord } from "../api";
 import { Loader2 } from "../components/Icons";
-import { deploymentToneClass, isDeploymentActive } from "./deployment-status";
+import { DEPLOYMENT_LABELS, deploymentToneClass, isDeploymentActive } from "./deployment-status";
 
 /** Live progress of the deployment that was just started. */
 export function TrackedDeploymentPanel({
   deployment,
-  onDismiss,
+  onClose,
 }: {
   deployment: DeploymentRecord;
-  onDismiss: () => void;
+  onClose: () => void;
 }) {
   const buildLogsText = useMemo(
     () => deployment.buildLogs.join("\n"),
@@ -25,7 +25,7 @@ export function TrackedDeploymentPanel({
             <Loader2 className="h-4 w-4 animate-spin text-warn" />
           ) : null}
           <span className="text-sm font-medium text-fg">
-            Deployment for{" "}
+            New version of{" "}
             <code className="text-fg">
               {deployment.slug}
             </code>
@@ -33,7 +33,7 @@ export function TrackedDeploymentPanel({
           <span
             className={`font-medium first-letter:uppercase ${deploymentToneClass(deployment.status)}`}
           >
-            {deployment.status}
+            {DEPLOYMENT_LABELS[deployment.status]}
           </span>
           {deployment.detectedRuntime && (
             <span className="font-mono text-muted">
@@ -50,10 +50,10 @@ export function TrackedDeploymentPanel({
         {!isDeploymentActive(deployment.status) && (
           <button
             type="button"
-            onClick={onDismiss}
+            onClick={onClose}
             className={buttonGhost}
           >
-            Dismiss
+            Close
           </button>
         )}
       </div>

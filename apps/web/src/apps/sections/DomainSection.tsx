@@ -18,8 +18,8 @@ export function DomainSection({ app, onRefresh, setError, setNotice }: SectionPr
       if (remove) setDomain("");
       setNotice(
         remove
-          ? `Disconnected domain from ${app.slug}.`
-          : `Connected ${domain.trim()} with automatic HTTPS.`,
+          ? `${app.slug} has no public address any more.`
+          : `Saved: ${domain.trim()}. The secure connection (HTTPS) is set up by itself.`,
       );
       await onRefresh();
     } catch (err) {
@@ -36,7 +36,7 @@ export function DomainSection({ app, onRefresh, setError, setNotice }: SectionPr
           htmlFor="app-domain"
           className="field-label"
         >
-          Public web address (automatic HTTPS)
+          Public web address
         </label>
         <input
           id="app-domain"
@@ -53,7 +53,7 @@ export function DomainSection({ app, onRefresh, setError, setNotice }: SectionPr
         onClick={() => void save(false)}
         className={buttonPrimary}
       >
-        Connect domain
+        Save address
       </button>
       {app.domain && (
         <button
@@ -62,9 +62,14 @@ export function DomainSection({ app, onRefresh, setError, setNotice }: SectionPr
           onClick={() => void save(true)}
           className={buttonSecondary}
         >
-          Disconnect
+          Remove address
         </button>
       )}
+      <p className="basis-full text-[13px] text-muted">
+        The domain must point to this server. Where you bought it, add a DNS record of type A (an entry
+        that points a name to a server) with this server’s IP address. The secure connection (HTTPS) is
+        then set up by itself.
+      </p>
     </div>
   );
 }

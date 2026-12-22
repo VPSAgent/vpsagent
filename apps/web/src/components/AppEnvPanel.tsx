@@ -172,7 +172,7 @@ export function AppEnvPanel({
     if (!envRequest) return;
     const parsed = parseEnvBlock(checklistPasteText);
     if (parsed.vars.length === 0) {
-      setChecklistPasteNote("No KEY=value pairs found in pasted text.");
+      setChecklistPasteNote("No NAME=value lines found.");
       return;
     }
     const next = { ...checklistValues };
@@ -191,7 +191,7 @@ export function AppEnvPanel({
     setShowChecklistPaste(false);
     setChecklistPasteNote(
       unmatched.length > 0
-        ? `Filled ${matched} requested field${matched === 1 ? "" : "s"}. (${unmatched.length} extra key${unmatched.length === 1 ? "" : "s"} not in this checklist — use Bulk paste below if you also want to save them.)`
+        ? `Filled ${matched} requested field${matched === 1 ? "" : "s"}. (${unmatched.length} more not in this list; add them below if you need them.)`
         : `Filled ${matched} requested field${matched === 1 ? "" : "s"}. Review and click Save below.`,
     );
   };
@@ -219,13 +219,11 @@ export function AppEnvPanel({
       {envNeedsRebuild && isGitApp && (
         <div className="rounded-lg border border-warn-line bg-warn-soft px-4 py-3 text-[13px] text-warn flex flex-wrap items-center justify-between gap-3">
           <span>
-            Build-time variable
-            {changedBuildTimeKeys.length === 1 ? "" : "s"} updated
+            Saved
             {changedBuildTimeKeys.length > 0
               ? ` (${changedBuildTimeKeys.slice(0, 4).join(", ")}${changedBuildTimeKeys.length > 4 ? ", …" : ""})`
               : ""}
-            . Rebuild this app so the new values are baked into the frontend
-            bundle.
+            . These become part of the app when it is built, so build it again to use them.
           </span>
           <div className="flex items-center gap-2">
             <button
@@ -258,7 +256,7 @@ export function AppEnvPanel({
               <div className="flex items-center gap-2">
                 <ShieldCheck className="h-4 w-4 text-accent shrink-0" />
                 <h3 className="text-[13px] font-semibold text-fg">
-                  Variables requested by {envRequest.requestedBy} (
+                  Settings asked for by {envRequest.requestedBy} (
                   {envRequest.keys.length})
                 </h3>
               </div>
@@ -266,8 +264,7 @@ export function AppEnvPanel({
                 <p className="text-[13px] text-muted">{envRequest.note}</p>
               )}
               <p className="text-[12px] text-subtle">
-                Values entered here are encrypted directly on your server and
-                never sent back to chat.
+                What you type here is stored locked on your server. The AI cannot read it.
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -276,7 +273,7 @@ export function AppEnvPanel({
                 onClick={() => setShowChecklistPaste((v) => !v)}
                 className={buttonSecondary}
               >
-                {showChecklistPaste ? "Hide paste" : "Paste .env to auto-fill"}
+                {showChecklistPaste ? "Hide paste" : "Paste them all at once"}
               </button>
               <button
                 type="button"
@@ -284,7 +281,7 @@ export function AppEnvPanel({
                 onClick={() => void onDismissRequest()}
                 className={buttonGhost}
               >
-                Dismiss
+                Close
               </button>
             </div>
           </div>
@@ -292,10 +289,11 @@ export function AppEnvPanel({
           {showChecklistPaste && (
             <div className="rounded-lg border border-line bg-canvas p-3 space-y-2">
               <textarea
+                aria-label="Settings, one NAME=value per line"
                 rows={4}
                 value={checklistPasteText}
                 onChange={(e) => setChecklistPasteText(e.target.value)}
-                placeholder={"Paste KEY=value lines here to auto-fill matching rows above..."}
+                placeholder={"One NAME=value per line"}
                 className="field-input w-full rounded-lg px-3 py-2 text-[13px] font-mono"
               />
               <div className="flex justify-end gap-2">
@@ -335,7 +333,7 @@ export function AppEnvPanel({
                       </label>
                       {isBuildTime && (
                         <span className="rounded bg-warn-soft px-1.5 py-0.5 text-[12px] font-medium text-warn">
-                          Build-time
+                          Used while building
                         </span>
                       )}
                       {item.isSecret && (
@@ -350,7 +348,7 @@ export function AppEnvPanel({
                       )}
                       {alreadySet && (
                         <span className="text-[12px] text-ok">
-                          Already saved — enter a new value to overwrite
+                          Already saved. Type a new value to replace it.
                         </span>
                       )}
                     </div>
@@ -427,7 +425,7 @@ export function AppEnvPanel({
                     onClick={() => void handleChecklistSave(true)}
                     className={buttonPrimary}
                   >
-                    Save {filledChecklistEntries.length || ""} &amp; Rebuild
+                    Save {filledChecklistEntries.length || ""} and rebuild
                   </button>
                 </>
               ) : (
@@ -450,15 +448,14 @@ export function AppEnvPanel({
         <div className="rounded-lg border border-warn-line bg-warn-soft p-3.5 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-[13px] font-medium text-warn">
-              Suggested settings from this repo&rsquo;s{" "}
-              <code>.env.example</code>:
+              The project mentions these settings, and they are not set yet:
             </p>
             <button
               type="button"
               onClick={handleFillMissingInBulk}
               className={buttonSecondary}
             >
-              Add all {visibleMissingKeys.length} to bulk editor
+              Fill in all {visibleMissingKeys.length}
             </button>
           </div>
           <div className="flex flex-wrap gap-1.5">
@@ -484,6 +481,7 @@ export function AppEnvPanel({
           <div className="inline-flex rounded-lg border border-line bg-surface p-0.5 text-[13px]">
             <button
               type="button"
+              aria-pressed={entryMode === "bulk"}
               onClick={() => setEntryMode("bulk")}
               className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-medium cursor-pointer transition-colors ${
                 entryMode === "bulk"
@@ -492,10 +490,11 @@ export function AppEnvPanel({
               }`}
             >
               <Layers className="h-3.5 w-3.5" />
-              Bulk paste (.env)
+              Several at once
             </button>
             <button
               type="button"
+              aria-pressed={entryMode === "single"}
               onClick={() => setEntryMode("single")}
               className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-medium cursor-pointer transition-colors ${
                 entryMode === "single"
@@ -523,7 +522,7 @@ export function AppEnvPanel({
                 className={buttonSecondary}
               >
                 <FileUp className="h-3.5 w-3.5" />
-                Import .env file
+                Open a file
               </button>
             </div>
           )}
@@ -532,11 +531,12 @@ export function AppEnvPanel({
         {entryMode === "bulk" ? (
           <div className="space-y-3">
             <textarea
+              aria-label="Settings, one NAME=value per line"
               rows={6}
               value={bulkText}
               onChange={(e) => setBulkText(e.target.value)}
               placeholder={[
-                "# Paste multiple settings in standard .env format:",
+                "# One NAME=value per line, for example:",
                 "NEXT_PUBLIC_SUPABASE_URL=https://your-project.supabase.co",
                 "NEXT_PUBLIC_SUPABASE_ANON_KEY=eyJ...",
                 "SUPABASE_SERVICE_ROLE_KEY=eyJ...",
@@ -570,7 +570,7 @@ export function AppEnvPanel({
                   </strong>
                   {bulkSecretCount > 0 ? ` · ${bulkSecretCount} secret${bulkSecretCount === 1 ? "" : "s"}` : ""}
                   {bulkBuildTimeKeys.length > 0
-                    ? ` · ${bulkBuildTimeKeys.length} build-time public (baked on rebuild)`
+                    ? ` · ${bulkBuildTimeKeys.length} used while building`
                     : ""}
                 </p>
                 <div className="flex flex-wrap gap-1.5">
@@ -581,7 +581,7 @@ export function AppEnvPanel({
                     >
                       {entry.key}
                       {entry.isBuildTime && (
-                        <span className="text-[9px] font-sans font-medium text-warn">
+                        <span className="text-[12px] font-sans font-medium text-warn">
                           build
                         </span>
                       )}
@@ -598,9 +598,8 @@ export function AppEnvPanel({
 
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-[12px] text-subtle">
-                All values are stored locked. Public{" "}
-                <code>NEXT_PUBLIC_*</code> and <code>VITE_*</code> vars are
-                automatically passed into Docker builds.
+                All values are stored locked. Names that start with <code>NEXT_PUBLIC_</code> or{" "}
+                <code>VITE_</code> end up in the public part of the app, so never put a password there.
               </p>
               <div className="flex flex-wrap items-center gap-2">
                 {isGitApp && bulkBuildTimeKeys.length > 0 ? (
@@ -627,7 +626,7 @@ export function AppEnvPanel({
                       onClick={() => void handleBulkSave(true)}
                       className={buttonPrimary}
                     >
-                      Save {bulkParsed.vars.length} &amp; Rebuild
+                      Save {bulkParsed.vars.length} and rebuild
                     </button>
                   </>
                 ) : (
@@ -658,6 +657,7 @@ export function AppEnvPanel({
               value={singleKey}
               onChange={(e) => setSingleKey(e.target.value)}
               placeholder="SETTING_NAME"
+              aria-label="Name of the setting"
               required
               className="field-input rounded-lg px-3 py-2 text-[13px] font-mono"
             />
@@ -669,6 +669,7 @@ export function AppEnvPanel({
                 value={singleVal}
                 onChange={(e) => setSingleVal(e.target.value)}
                 placeholder="Value"
+                aria-label="Value of the setting"
                 required
                 className="field-input w-full rounded-lg px-3 py-2 pr-9 text-[13px] font-mono"
               />
@@ -701,7 +702,7 @@ export function AppEnvPanel({
                 onClick={(e) => void handleSingleSave(e, true)}
                 className={buttonSecondary}
               >
-                Save &amp; Rebuild
+                Save and rebuild
               </button>
             )}
           </form>
@@ -713,11 +714,9 @@ export function AppEnvPanel({
           (e) => isBuildTimePublicEnvKey(e.key) && e.isSecret,
         ) && (
           <div className="rounded-lg border border-warn-line bg-warn-soft px-3.5 py-2.5 text-[13px] text-warn">
-            Some saved <code>NEXT_PUBLIC_*</code> / <code>VITE_*</code>{" "}
-            variables are currently marked as <strong>Secret</strong> and are
-            skipped during frontend builds. Click{" "}
-            <strong>Include in build</strong> next to any public key below to
-            pass it into future rebuilds.
+            Some settings with a public name (<code>NEXT_PUBLIC_</code> or <code>VITE_</code>) are marked as
+            secret, so the app is built without them. Click <strong>Include in build</strong> next to a
+            setting to use it. Anyone who opens the app can then see its value.
           </div>
         )}
 
@@ -737,12 +736,12 @@ export function AppEnvPanel({
                   <span className="font-mono text-fg">{entry.key}</span>
                   {isBuildTime && !entry.isSecret && (
                     <span className="rounded bg-warn-soft px-1.5 py-0.5 text-[12px] font-medium text-warn">
-                      Build-time
-                    </span>
+                      Used while building
+                        </span>
                   )}
                   {skippedSecretBuildVar && (
                     <span className="rounded border border-warn-line bg-warn-soft px-1.5 py-0.5 text-[12px] font-medium text-warn">
-                      Secret (skipped in build)
+                      Secret, not in the build
                     </span>
                   )}
                   <span className="font-mono text-subtle">

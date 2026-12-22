@@ -241,7 +241,7 @@ export function AppsTab({
       )}
 
       {tracked && (
-        <TrackedDeploymentPanel deployment={tracked} onDismiss={() => track(null)} />
+        <TrackedDeploymentPanel deployment={tracked} onClose={() => track(null)} />
       )}
       <Suspense fallback={<AppsSkeleton />}>
       {formUsed && (

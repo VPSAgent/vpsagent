@@ -19,12 +19,19 @@ export const RELAY_MAX_LARGE_UPLOADS = 2;
 /** Active AI passes one main server can hold, so that `sync-passes` always lists all of them. */
 export const RELAY_MAX_SYNCED_PASSES = 1_000;
 export const RELAY_MAX_QUEUED_REQUESTS = 32;
+/** AI tool calls in progress. The rest of the room above is kept for the owner and pass lists. */
+export const RELAY_MAX_AI_REQUESTS = 16;
+export const RELAY_MAX_AI_REQUESTS_PER_PASS = 8;
 export const RELAY_MAX_CONCURRENT_REQUESTS = 8;
+/** AI tool calls running at once on a member, so the owner always finds a free slot. */
+export const RELAY_MAX_CONCURRENT_AI_REQUESTS = 5;
 export const RELAY_MAX_BATCH = 16;
 /** One poll answer never carries more than this; the rest waits for the next poll. */
 export const RELAY_MAX_BATCH_BYTES = 4 * 1024 * 1024;
 /** Public API id of the server the dashboard itself runs on. */
 export const MAIN_SERVER_ID = "main" as const;
+
+export const RELAY_MAX_TIMEOUT_MS = 10 * 60_000;
 
 const RequestIdSchema = z.string().regex(/^[A-Za-z0-9_-]{16,64}$/);
 
@@ -48,7 +55,7 @@ export type RelayPass = z.infer<typeof RelayPassSchema>;
 const RelayRequestBase = {
   id: RequestIdSchema,
   /** Milliseconds the hub will wait. The member must not start after it has passed. */
-  timeoutMs: z.number().int().min(1_000).max(10 * 60_000),
+  timeoutMs: z.number().int().min(1_000).max(RELAY_MAX_TIMEOUT_MS),
 };
 
 export const RelayRequestSchema = z.discriminatedUnion("kind", [
@@ -95,6 +102,12 @@ export const RelayRequestSchema = z.discriminatedUnion("kind", [
 ]);
 export type RelayRequest = z.infer<typeof RelayRequestSchema>;
 
+/** Id of a request that did not pass the schema, so that it can still be answered. */
+export function readRelayRequestId(value: unknown): string | null {
+  const parsed = z.object({ id: RequestIdSchema }).safeParse(value);
+  return parsed.success ? parsed.data.id : null;
+}
+
 const RelayResponseMetaSchema = z
   .object({
     id: RequestIdSchema,
@@ -135,6 +148,8 @@ export const RelayEventSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("alert"),
+      /** The same for every attempt to deliver one alert, so the hub sends it once. */
+      eventId: RequestIdSchema,
       kind: z.enum([
         "approval",
         "app_down",
@@ -151,13 +166,19 @@ export const RelayEventSchema = z.discriminatedUnion("type", [
 ]);
 export type RelayEvent = z.infer<typeof RelayEventSchema>;
 
+export type RelayAlert = Extract<RelayEvent, { type: "alert" }>;
+
+/** Answer to an alert. False: the hub did not pass it on, so the member should do so itself. */
+export const RelayAlertAnswerSchema = z.object({ accepted: z.boolean() });
+
 export const RelayOpenBodySchema = z
   .object({ appVersion: z.string().max(40), hostAdminEnabled: z.boolean() })
   .strict();
 export type RelayOpenBody = z.infer<typeof RelayOpenBodySchema>;
 
+/** Requests are checked one by one, so that a bad one does not take the others with it. */
 export const RelayPollBatchSchema = z
-  .object({ requests: z.array(RelayRequestSchema).max(RELAY_MAX_BATCH) })
+  .object({ requests: z.array(z.unknown()).max(RELAY_MAX_BATCH) })
   .strict();
 
 export const RelayOpSchema = z.enum([

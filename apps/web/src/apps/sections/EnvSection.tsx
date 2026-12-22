@@ -40,7 +40,7 @@ export function EnvSection({
       if (options?.rebuild) {
         data.setEnvRebuildKeys(null);
         setNotice(
-          `Saved ${vars.length} setting${vars.length === 1 ? "" : "s"} and started rebuild for ${app.slug}.`,
+          `Saved. ${app.slug} is being built again.`,
         );
         await onRebuild();
       } else {
@@ -55,7 +55,7 @@ export function EnvSection({
       }
       return true;
     } catch (err) {
-      setError(errorMessage(err, "Failed to save settings."));
+      setError(errorMessage(err, "Could not save the settings."));
       return false;
     } finally {
       setSaving(false);
@@ -72,7 +72,7 @@ export function EnvSection({
         data.setEnvRebuildKeys(res.changedBuildTimeKeys ?? [key]);
       }
     } catch (err) {
-      setError(errorMessage(err, "Failed to delete setting."));
+      setError(errorMessage(err, "Could not delete the setting."));
     } finally {
       setSaving(false);
     }
@@ -90,11 +90,11 @@ export function EnvSection({
       }
       setNotice(
         isSecret
-          ? `Marked ${key} as secret (excluded from builds).`
-          : `Enabled build-time forwarding for ${key}. Rebuild to bake it into your frontend.`,
+          ? `${key} is secret now and is not used while building.`
+          : `${key} is used the next time the app is built. Click Rebuild.`,
       );
     } catch (err) {
-      setError(errorMessage(err, "Failed to update visibility."));
+      setError(errorMessage(err, "Could not change this."));
     } finally {
       setSaving(false);
     }
@@ -107,7 +107,7 @@ export function EnvSection({
       await api.dismissAppEnvRequest(app.slug);
       data.setEnv((env) => ({ ...env, request: null }));
     } catch (err) {
-      setError(errorMessage(err, "Failed to dismiss checklist."));
+      setError(errorMessage(err, "Could not close the list."));
     } finally {
       setSaving(false);
     }

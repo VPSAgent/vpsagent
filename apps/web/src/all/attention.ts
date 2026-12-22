@@ -1,11 +1,17 @@
-import type { AllApprovalsResponse, AllAppsResponse, FleetServerOverviewEntry } from "../api/types";
+import type {
+  AllApprovalsResponse,
+  AllAppsResponse,
+  FleetServerOverviewEntry,
+  NotificationSettings,
+} from "../api/types";
 import { formatLastContactAge } from "../fleet-display.ts";
 import { ALL_SERVERS, MAIN_SERVER_ID, formatRoute } from "../server/routes.ts";
 import type { DashboardServer } from "../server/server-list";
 import { describeServer, isOlder } from "../servers/server-facts.ts";
+import { alertState } from "../settings/alert-state.ts";
 import { buildAppRows } from "./app-rows.ts";
 
-export type AttentionKind = "approval" | "server" | "app" | "load" | "update";
+export type AttentionKind = "approval" | "server" | "app" | "load" | "alerts" | "update";
 
 export interface AttentionItem {
   id: string;
@@ -31,12 +37,15 @@ export function buildAttention({
   entries,
   apps,
   approvals,
+  alerts,
   newestVersion,
 }: {
   servers: readonly DashboardServer[];
   entries: readonly FleetServerOverviewEntry[];
   apps: AllAppsResponse | null;
   approvals: AllApprovalsResponse | null;
+  /** Null until they are loaded: nothing is claimed before that. */
+  alerts: NotificationSettings | null;
   newestVersion: string | null;
 }): AttentionItem[] {
   const items: AttentionItem[] = [];
@@ -78,7 +87,7 @@ export function buildAttention({
       title: blocked ? `${server.name} is blocked for safety` : `${server.name} is not reachable`,
       detail: blocked
         ? "Two servers used the same identity, for example after copying a server."
-        : `Last contact ${formatLastContactAge(entry.lastContactAgeSeconds)}. Its apps may still be running.`,
+        : `Last contact: ${formatLastContactAge(entry.lastContactAgeSeconds).toLowerCase()}. Its apps may still be running.`,
       href: "#servers",
       action: "See server",
     });
@@ -128,6 +137,22 @@ export function buildAttention({
           ? "#servers"
           : formatRoute({ scope: server.id, page: "monitor" }),
       action: "See usage",
+    });
+  }
+
+  const alertsNow = alerts && servers.some((s) => !s.isMain && s.managed) && alertState(alerts);
+  if (alertsNow === "off" || alertsNow === "failing") {
+    items.push({
+      id: "alerts",
+      kind: "alerts",
+      tone: "warn",
+      title: alertsNow === "off" ? "Alerts are not set up" : "Alerts do not arrive",
+      detail:
+        alertsNow === "off"
+          ? "Nobody is told when a server or app has trouble."
+          : "The last alert could not be delivered, so you may miss when a server or app has trouble.",
+      href: formatRoute({ scope: ALL_SERVERS, page: "keys", settings: "alerts" }),
+      action: alertsNow === "off" ? "Set up" : "Check",
     });
   }
 

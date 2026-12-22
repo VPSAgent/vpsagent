@@ -92,11 +92,18 @@ servers cover it, like any server that is added.
 - One live session per member; a new one replaces the old. Revoked, quarantined
   or re-paired links lose their session at once.
 - Requests carry an id and a deadline. The member remembers recent ids and never
-  runs one twice. **The hub never retries a change.** If the connection drops
+  runs one twice. Each request is checked by itself: one it cannot read is
+  answered with 400 and the others still run. **The hub never retries a change.** If the connection drops
   after a change was sent, the owner sees "may or may not have finished".
 - A `relay-respond` body is one line of JSON (`{id, status, contentType}`)
   followed by the answer as it is, so the hub never parses the answer there.
-- Limits: 1 MiB request, 4 MiB response, 32 waiting requests per server.
+- Limits: 1 MiB request, 4 MiB response, 32 waiting requests per server. Of
+  those at most 16 are AI tool calls, and 8 for one pass. The managed server runs
+  at most 5 AI calls in its 8 places. So the owner always gets through.
+- The list of valid passes (`sync-passes`) ignores these limits and is applied
+  the moment it arrives. AI calls still waiting for a pass that is not listed
+  are answered with `pass_inactive`. The hub repeats the list until the server
+  confirms it or disconnects. A waiting AI call from a lost session never runs.
 - A body over 16 KB counts as a large upload: at most 2 at a time per server, in
   24 MiB of room shared by all servers. A second one may only use the first half
   of it. Smaller messages do not use the shared room. An upload ends after 30 s,
@@ -168,6 +175,31 @@ AI tools connect to the main server only.
 
 At most 1,000 passes can be active at once, because the full list of valid passes
 is sent to managed servers and a cut list would revoke the rest.
+
+When a managed server learns that its link was removed or must be repaired, it
+ends all mirrored passes and their waiting requests.
+
+An AI reads at most 256 KB of text from one answer of a managed server. The rest
+is cut and the answer says so.
+
+## Alerts
+
+A managed server sends its alerts to the main server, which answers
+`{"accepted": true|false}`. It accepts an alert it has sent, or one the owner has
+switched off. Otherwise the managed server uses its own channel: when main has no
+channel, could not send, or got more than 30 alerts from that server in 10
+minutes. In the last case main sends one "more alerts were held back" message.
+
+If main does not answer, the server tries again for about half a minute, long
+enough for a restart. All attempts carry the same `eventId`, and main remembers
+what it has sent across a restart, so an alert is not sent twice. Only if every
+answer is lost can it arrive through both channels.
+
+Alert text from a managed server is untrusted. Main puts it on one line and
+breaks links and mentions; Discord and Slack markup is shown as plain text.
+
+An alert that a server cannot be reached is repeated every 5 minutes until it
+could be sent once.
 
 ## Mixed versions
 

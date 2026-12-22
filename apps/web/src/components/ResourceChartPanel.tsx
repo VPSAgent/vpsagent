@@ -310,7 +310,7 @@ export const ResourceChartPanel = memo(function ResourceChartPanel({
                     ? "cursor-default opacity-100"
                     : visible
                       ? "cursor-pointer opacity-100"
-                      : "cursor-pointer opacity-55 hover:opacity-100"
+                      : "cursor-pointer opacity-80 hover:opacity-100"
                 }`}
               >
                 <span className="flex items-center gap-2 text-[13px] sm:text-[14px] text-fg-2 group-hover:text-fg transition-colors">

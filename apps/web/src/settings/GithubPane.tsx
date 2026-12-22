@@ -40,7 +40,7 @@ export function GithubPane({
       });
       setGithubToken("");
       setGithubLabel("");
-      const baseMsg = `Connected ${res.accountLogin ? `@${res.accountLogin}` : "GitHub"} (${res.accessibleRepoCount} ${res.accessibleRepoCount === 1 ? "repo" : "repos"} visible).`;
+      const baseMsg = `Connected ${res.accountLogin ? `@${res.accountLogin}` : "GitHub"} (${res.accessibleRepoCount} ${res.accessibleRepoCount === 1 ? "project" : "projects"} found).`;
       setNotice(res.warning ? `${baseMsg} ${res.warning}` : baseMsg);
       await onRefresh();
     } catch (err) {
@@ -56,7 +56,7 @@ export function GithubPane({
     setNotice(null);
     try {
       const res = await api.testGitCredential(id);
-      const baseMsg = `GitHub token verified${res.accountLogin ? ` for @${res.accountLogin}` : ""}: ${res.accessibleRepoCount} ${res.accessibleRepoCount === 1 ? "repo" : "repos"} accessible.`;
+      const baseMsg = `The GitHub token works${res.accountLogin ? ` for @${res.accountLogin}` : ""}: ${res.accessibleRepoCount} ${res.accessibleRepoCount === 1 ? "project" : "projects"} can be opened.`;
       setNotice(res.warning ? `${baseMsg} ${res.warning}` : baseMsg);
       await onRefresh();
     } catch (err) {
@@ -72,10 +72,10 @@ export function GithubPane({
     setNotice(null);
     try {
       const res = await api.setDefaultGitCredential(id);
-      setNotice(`Set "${res.credential.label}" as the default GitHub token.`);
+      setNotice(`“${res.credential.label}” is now used first.`);
       await onRefresh();
     } catch (err) {
-      setError(errorMessage(err, "Could not update default GitHub token."));
+      setError(errorMessage(err, "Could not change which token is used first."));
     } finally {
       setGithubBusy(false);
     }
@@ -85,7 +85,7 @@ export function GithubPane({
     const ok = await confirm({
       title: `Remove GitHub token "${label}"?`,
       message:
-        "Apps already built stay running, but future rebuilds of private repos using this token will need another token.",
+        "Apps already built stay running, but new versions of private projects that use it will need another token.",
       confirmLabel: "Remove token",
       danger: true,
     });
@@ -112,7 +112,7 @@ export function GithubPane({
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2.5">
             <h2 className="section-title">
-              Private GitHub repositories
+              Private GitHub projects
             </h2>
             {gitCredentials.length > 0 ? (
               <span className="inline-flex items-center gap-1.5 text-[13px] text-ok">
@@ -126,9 +126,7 @@ export function GithubPane({
             )}
           </div>
           <p className="text-[13px] text-muted leading-relaxed">
-            Connect a read-only GitHub token so you and your AI can browse and
-            deploy your private projects. A token is a
-            password for apps. It is stored locked, never shown again and never sent to an AI.
+            A GitHub token is a password for apps. With one that may only read, you and your AI can launch your private projects. It is stored locked, never shown again and never sent to an AI.
           </p>
         </div>
         <a
@@ -166,10 +164,10 @@ export function GithubPane({
         className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-end"
       >
         <div className="lg:col-span-5">
-          <label className="field-label">
-            GitHub personal access token
+          <label htmlFor="github-github-token" className="field-label">
+            GitHub token
           </label>
-          <input
+          <input id="github-github-token"
             type="password"
             value={githubToken}
             onChange={(e) => setGithubToken(e.target.value)}
@@ -180,10 +178,10 @@ export function GithubPane({
           />
         </div>
         <div className="lg:col-span-4">
-          <label className="field-label">
+          <label htmlFor="github-name-optional" className="field-label">
             Name (optional)
           </label>
-          <input
+          <input id="github-name-optional"
             type="text"
             value={githubLabel}
             onChange={(e) => setGithubLabel(e.target.value)}
@@ -202,7 +200,7 @@ export function GithubPane({
             ) : (
               <Lock className="h-3.5 w-3.5" />
             )}
-            {githubBusy ? "Verifying..." : "Verify & connect"}
+            {githubBusy ? "Checking…" : "Connect"}
           </button>
         </div>
       </form>
@@ -225,16 +223,14 @@ export function GithubPane({
                     </span>
                   )}
                   {cred.isDefault && (
-                    <span className="inline-flex items-center gap-1 text-[13px] text-ok">
-                      Default
-                    </span>
+                    <span className="inline-flex items-center gap-1 text-[13px] text-ok"> Used first </span>
                   )}
                 </div>
                 <p className="text-[13px] font-mono text-subtle tabular-nums">
                   {cred.tokenHint} &middot;{" "}
                   {cred.lastUsedAt
                     ? `Last used ${formatFullTime(cred.lastUsedAt)}`
-                    : `Added ${new Date(cred.createdAt).toLocaleDateString()}`}
+                    : `Added ${formatFullTime(cred.createdAt)}`}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -258,7 +254,7 @@ export function GithubPane({
                     onClick={() => void handleSetDefaultGithubCred(cred.id)}
                     className={buttonSecondary}
                   >
-                    Set default
+                    Use first
                   </button>
                 )}
                 <button

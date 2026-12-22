@@ -1,5 +1,6 @@
 import { Suspense, useCallback, useEffect, useState, type ReactNode } from "react";
 import { buttonPrimary } from "./components/PageHeader";
+import { watchSessionEnd } from "./api/http";
 import type { SessionInfo } from "./api";
 import { Logo } from "./brand/Logo";
 import { AllServersProvider } from "./data/AllServersProvider";
@@ -52,6 +53,9 @@ export function App() {
   useEffect(() => {
     void loadSession();
   }, [loadSession]);
+
+  // Signed out on another device or after a long time: show the sign-in page.
+  useEffect(() => watchSessionEnd(() => void loadSession()), [loadSession]);
 
   if (!session) {
     return (

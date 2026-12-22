@@ -1,3 +1,4 @@
+import { LoadFailed } from "../components/LoadFailed";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import type { FleetInviteSafeRecord } from "../api";
 import { Check, CheckCircle2, Loader2 } from "../components/Icons";
@@ -82,14 +83,7 @@ export function AddServerPage() {
 
   if (!step) {
     return error ? (
-      <Notice tone="bad">
-        <span className="flex flex-wrap items-center justify-between gap-3">
-          {error}
-          <button type="button" onClick={() => void refresh()} className={buttonSecondary}>
-            Try again
-          </button>
-        </span>
-      </Notice>
+      <LoadFailed onRetry={() => void refresh()}>{error}</LoadFailed>
     ) : (
       <PageFallback />
     );

@@ -20,7 +20,7 @@ function HealthTile({ label, badge }: { label: string; badge: HealthBadge }) {
     <div className="rounded-lg border border-line bg-canvas px-3.5 py-2.5">
       <p className="text-[12px] text-subtle">{label}</p>
       <p
-        className={`mt-0.5 font-mono font-medium ${TONE_CLASS[badge.tone] ?? "text-fg"}`}
+        className={`mt-0.5 font-medium first-letter:uppercase ${TONE_CLASS[badge.tone] ?? "text-fg"}`}
       >
         {badge.label}
       </p>
@@ -47,11 +47,11 @@ export function HealthSection({
       data.setSelfHealing(res.selfHealing);
       setNotice(
         enabled
-          ? `Self-healing enabled for "${app.slug}". VPSAgent will restart it automatically if health checks fail.`
-          : `Self-healing turned off for "${app.slug}".`,
+          ? `On. ${app.slug} is restarted when it stops answering.`
+          : `Off. ${app.slug} is not restarted by itself.`,
       );
     } catch (err) {
-      setError(errorMessage(err, "Could not update self-healing."));
+      setError(errorMessage(err, "Could not change this."));
     } finally {
       setBusy(false);
     }
@@ -77,12 +77,12 @@ export function HealthSection({
                 }`}
               />
               {inspectData.lockedApartmentCompliant
-                ? "Isolation verified"
-                : "Safety warning: check config"}
+                ? "Safely separated from other apps"
+                : "Not safely separated. Ask your AI to check this app’s setup."}
             </span>
             <span className="text-muted tabular-nums">
-              Containers: {inspectData.containers.length}{" "}
-              &middot; Overall status:{" "}
+              Running parts: {inspectData.containers.length}{" "}
+              &middot; State:{" "}
               <span
                 className={
                   inspectData.status === "running"
@@ -97,21 +97,21 @@ export function HealthSection({
             </span>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
-            <HealthTile label="Docker liveness" badge={health.dockerLiveness} />
-            <HealthTile label="Monitored HTTP health" badge={health.monitoredHttp} />
-            <HealthTile label="Live HTTP probe" badge={health.liveHttpProbe} />
+            <HealthTile label="App says it is" badge={health.dockerLiveness} />
+            <HealthTile label="Regular check" badge={health.monitoredHttp} />
+            <HealthTile label="Check right now" badge={health.liveHttpProbe} />
           </div>
         </div>
       ) : (
         <p className="text-muted">
-          No container inspection data available.
+          Nothing is known about this app’s health yet.
         </p>
       )}
       <div className="rounded-xl border border-line bg-canvas p-4 flex flex-wrap items-center justify-between gap-4">
         <div className="space-y-1 min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-[13px] font-semibold text-fg">
-              Automatic self-healing
+              Restart automatically
             </h3>
             <span
               className={`inline-flex items-center rounded-md px-2 py-0.5 text-[12px] font-medium ${
@@ -124,17 +124,16 @@ export function HealthSection({
             >
               {selfHealing
                 ? selfHealing.enabled
-                  ? "Active"
-                  : "Off"
+                  ? "On" : "Off"
                 : selfHealingError
                   ? "Unavailable"
                   : "Loading…"}
             </span>
           </div>
           <p className="text-[13px] text-muted">
-            Automatically restarts this app if its Docker or HTTP health check fails (up to{" "}
+            Restarts this app when it stops answering (up to{" "}
             {selfHealing?.maxAttempts ?? 3} tries per hour, with a{" "}
-            {selfHealing?.cooldownMinutes ?? 5}-minute pause between restarts, and sends you an alert).
+            {selfHealing?.cooldownMinutes ?? 5}-minute pause between restarts, and sends you an alert if alerts are on).
           </p>
           {selfHealingError && (
             <p className="text-[12px] text-bad">
@@ -145,7 +144,7 @@ export function HealthSection({
             <p className="text-[12px] text-subtle tabular-nums">
               Restarts this hour: {selfHealing.attempts} of {selfHealing.maxAttempts}
               {selfHealing.lastAttemptAt
-                ? ` · Last attempt ${formatRelativeTime(selfHealing.lastAttemptAt)}`
+                ? ` · Last restart ${formatRelativeTime(selfHealing.lastAttemptAt)}`
                 : ""}
               {selfHealing.nextAttemptAt
                 ? ` · Paused until ${new Date(selfHealing.nextAttemptAt).toLocaleTimeString()}`
@@ -160,7 +159,7 @@ export function HealthSection({
             className={buttonSecondary}
           >
             <RefreshCw className="h-3.5 w-3.5" />
-            Retry
+            Try again
           </button>
         ) : (
         <button
@@ -180,7 +179,7 @@ export function HealthSection({
           )}
           {selfHealing?.enabled
             ? "Turn off"
-            : "Enable self-healing"}
+            : "Turn on"}
         </button>
         )}
       </div>

@@ -11,6 +11,7 @@ import {
   type RuntimeListFilesInput,
   type RuntimeReadFileInput,
 } from "@vpsagent/shared";
+import { makeRunnable } from "./runnable.test-support.js";
 import { createVpsAgentApp } from "./app.js";
 
 const REPO_ROOT = path.resolve(
@@ -694,7 +695,7 @@ describe("Fix 2: read-only & app-locked scope boundaries", () => {
 
     const fakeDocker = path.join(tmp, "fake-docker");
     fs.writeFileSync(fakeDocker, "#!/usr/bin/env sh\nexit 0\n", "utf8");
-    fs.chmodSync(fakeDocker, 0o755);
+    makeRunnable(fakeDocker);
 
     const runtimeToken = "real-scope-test-runtime-token-1234";
     const socketPath = path.join(tmp, "runtime.sock");

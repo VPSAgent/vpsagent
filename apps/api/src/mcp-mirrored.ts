@@ -2,10 +2,7 @@ import type { RegistryStore } from "@vpsagent/shared";
 import { RESERVED_WIRE_ID } from "./mcp-context.js";
 import type { McpToolRunner } from "./mcp-dispatch.js";
 import { isServerTool } from "./mcp-tools.js";
-import { type RelayHooks, relayJson } from "./relay-executor.js";
-
-const passInactive = () =>
-  relayJson(401, { code: "pass_inactive", error: "This AI pass has expired or been revoked." });
+import { type RelayHooks, passInactive, relayJson } from "./relay-executor.js";
 
 /** Managed-server side of AI access: runs tools for passes held by the main server. */
 export function createMirroredPassHooks(

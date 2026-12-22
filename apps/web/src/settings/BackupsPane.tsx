@@ -16,7 +16,7 @@ export function BackupsPane({ setError, setNotice }: PaneProps) {
         <SystemBackupCard setError={setError} setNotice={setNotice} />
       ) : (
         <p className="text-[13px] text-muted">
-          Downloading a full server backup is only available on the main server for now.
+          A backup of the whole server can only be downloaded from the main server for now.
         </p>
       )}
     </div>
@@ -35,7 +35,7 @@ function SystemBackupCard({ setError, setNotice }: PaneProps) {
     try {
       const res = await api.downloadSystemBackup(includeBackupAppData);
       setNotice(
-        `Downloaded ${res.filename} (${(res.sizeBytes / 1024).toFixed(1)} KB, secrets excluded).`,
+        `Downloaded ${res.filename} (${(res.sizeBytes / 1024).toFixed(1)} KB, without passwords and keys).`,
       );
     } catch (err) {
       setError(errorMessage(err, "Could not download server backup."));
@@ -47,18 +47,18 @@ function SystemBackupCard({ setError, setNotice }: PaneProps) {
   return (
       <section className="surface-panel p-5 sm:p-6 space-y-5">
     <div>
-      <h2 className="section-title">Server backup</h2>
+      <h2 className="section-title">Download a backup of this server</h2>
       <p className="text-[13px] text-muted mt-1">
-        Download a safe archive of your VPSAgent database, reverse-proxy routes, app blueprints, and optionally all app data + Postgres dumps.
+        One file with VPSAgent’s own data, the web addresses and settings of your apps and, if you like, the apps’ files and databases.
       </p>
     </div>
 
     <div className="rounded-lg border border-warn-line bg-warn-soft px-4 py-3 text-[13px] text-warn space-y-1">
-      <p className="font-medium">Secrets are excluded on purpose</p>
+      <p className="font-medium">Passwords and keys are left out on purpose</p>
       <p>
-        For your protection, downloadable backups never include{" "}
-        <code className="font-mono">.env</code> files or encryption keys. If you plan to migrate to a brand-new VPS, keep a separate offline copy of{" "}
-        <code className="font-mono">/var/lib/vpsagent/.env</code> so your saved variables and tokens can be decrypted.
+        If you ever move to a new server, you also need the file{" "}
+        <code className="font-mono">/var/lib/vpsagent/.env</code> from this one. Without it, saved
+        passwords and keys cannot be opened. Keep a copy somewhere safe, apart from this backup.
       </p>
     </div>
 
@@ -69,8 +69,7 @@ function SystemBackupCard({ setError, setNotice }: PaneProps) {
         onChange={(e) => setIncludeBackupAppData(e.target.checked)}
         className="tick"
       />
-      Include app <code className="font-mono text-[13px]">/app/data</code>{" "}
-      files and live Postgres database dumps
+      Include the files and databases of my apps
     </label>
 
     <div className="flex justify-end">
@@ -86,8 +85,8 @@ function SystemBackupCard({ setError, setNotice }: PaneProps) {
           <Download className="h-3.5 w-3.5" />
         )}
         {backupDownloading
-          ? "Building archive..."
-          : "Download server backup (.tar.gz)"}
+          ? "Preparing…"
+          : "Download backup"}
       </button>
     </div>
     </section>

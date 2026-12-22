@@ -47,11 +47,11 @@ export function AutoDeploySection({
         publicDomainReady: res.publicDomainReady,
       });
       setNotice(
-        `GitHub auto-deploy webhook ready for "${app.slug}". Copy the secret below into GitHub — it is only shown once.`,
+        "Almost done. Copy the two values below into GitHub. The secret is shown only once.",
       );
       await onRefresh();
     } catch (err) {
-      setError(errorMessage(err, "Could not enable auto-deploy."));
+      setError(errorMessage(err, "Could not turn this on."));
     } finally {
       setBusy(false);
     }
@@ -69,10 +69,10 @@ export function AutoDeploySection({
     try {
       await api.disableAppWebhook(app.slug);
       onSecret(null);
-      setNotice(`Disabled GitHub push auto-deploy for "${app.slug}".`);
+      setNotice(`${app.slug} is no longer updated by itself.`);
       await onRefresh();
     } catch (err) {
-      setError(errorMessage(err, "Could not disable auto-deploy."));
+      setError(errorMessage(err, "Could not turn this off."));
     } finally {
       setBusy(false);
     }
@@ -84,7 +84,7 @@ export function AutoDeploySection({
         <div>
           <div className="flex items-center gap-2">
             <h2 className="section-title">
-              Auto-deploy on GitHub push
+              Update automatically when the code changes
             </h2>
             <span
               className={`inline-flex items-center rounded-full px-2 py-0.5 text-[12px] font-medium ${
@@ -93,17 +93,17 @@ export function AutoDeploySection({
                   : "bg-fill text-muted"
               }`}
             >
-              {app.webhookEnabled ? "Enabled" : "Off"}
+              {app.webhookEnabled ? "On" : "Off"}
             </span>
           </div>
           <p className="text-[13px] text-muted mt-0.5">
-            Automatically rebuild and restart this app whenever you push to{" "}
+            Builds and starts a new version whenever the code on GitHub changes. Watched branch:{" "}
             <code className="font-mono text-fg-2">
               {app.gitBranch || "the default branch"}
             </code>
             .
             {app.webhookLastTriggeredAt
-              ? ` Last triggered ${formatFullTime(app.webhookLastTriggeredAt)}.`
+              ? ` Last time: ${formatFullTime(app.webhookLastTriggeredAt)}.`
               : ""}
           </p>
         </div>
@@ -115,8 +115,8 @@ export function AutoDeploySection({
             className={buttonSecondary}
           >
             {app.webhookEnabled
-              ? "Rotate webhook secret"
-              : "Enable auto-deploy"}
+              ? "New secret"
+              : "Turn on"}
           </button>
           {app.webhookEnabled && (
             <button
@@ -127,7 +127,7 @@ export function AutoDeploySection({
               }
               className={`${buttonGhost} hover:text-bad`}
             >
-              Disable
+              Turn off
             </button>
           )}
         </div>
@@ -137,7 +137,7 @@ export function AutoDeploySection({
         <div className="surface-well rounded-lg p-4 space-y-3 text-[13px]">
           {!secret.publicDomainReady && (
             <p className="text-warn">
-              Note: GitHub needs a public HTTPS domain on your VPSAgent dashboard (not Tailscale-only) to send webhooks.
+              GitHub can only reach this server if your dashboard has a public web address. A Tailscale address is not enough.
             </p>
           )}
           <p className="text-fg-2">
@@ -174,7 +174,7 @@ export function AutoDeploySection({
             <div className="flex items-center justify-between gap-2 rounded-md border border-line bg-canvas px-3 py-2">
               <div className="min-w-0">
                 <span className="text-[12px] text-subtle block">
-                  Webhook Secret (shown once)
+                  Secret (shown once)
                 </span>
                 <code className="font-mono text-fg break-all">
                   {secret.rawSecret}

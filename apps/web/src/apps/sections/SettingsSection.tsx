@@ -55,7 +55,7 @@ export function SettingsSection({
       return;
     }
     if (!Number.isFinite(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
-      setError("Internal port must be between 1 and 65535.");
+      setError("Port inside the app must be between 1 and 65535.");
       return;
     }
 
@@ -98,12 +98,12 @@ export function SettingsSection({
       setNeedsRebuildBanner(res.needsRebuild);
       setNotice(
         res.needsRebuild && res.needsStart
-          ? `Saved settings for "${res.app.name}". Click Rebuild to apply your new Git branch or Dockerfile, or Start to launch with the updated settings.`
+          ? "Saved. Click Rebuild to use the new settings, or Start to run the app as it was built before."
           : res.needsRebuild
-            ? `Saved settings for "${res.app.name}". Click Rebuild to apply your new Git branch or Dockerfile.`
+            ? "Saved. Click Rebuild to use the new settings."
             : res.needsStart
-              ? `Saved settings for "${res.app.name}". Your app is currently not running — click Start to apply the updated settings.`
-              : `Saved settings for "${res.app.name}".`,
+              ? "Saved. The app is not running; click Start to use the new settings."
+              : "Saved.",
       );
       await onRefresh();
     } catch (err) {
@@ -118,7 +118,7 @@ export function SettingsSection({
       {needsRebuildBanner && (
         <div className="rounded-lg border border-warn-line bg-warn-soft px-4 py-3 text-[13px] text-warn flex flex-wrap items-center justify-between gap-3">
           <span>
-            Settings saved. Your Git branch, Dockerfile, or token changed — rebuild to apply it to the running app.
+            Saved. Build the app again to use the new settings.
           </span>
           <button
             type="button"
@@ -143,16 +143,16 @@ export function SettingsSection({
             App settings
           </h2>
           <p className="text-[13px] text-muted mt-0.5">
-            Resize CPU/RAM, update the port or health check, or attach Postgres/Redis without losing existing data or passwords.
+            Change how much the app may use, or add a database. Its data and passwords stay.
           </p>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
-            <label className="field-label">
+            <label htmlFor="app-display-name" className="field-label">
               Display name
             </label>
-            <input
+            <input id="app-display-name"
               type="text"
               value={form.name}
               onChange={(e) => change({ name: e.target.value })}
@@ -161,10 +161,10 @@ export function SettingsSection({
             />
           </div>
           <div>
-            <label className="field-label">
-              Internal port
+            <label htmlFor="app-port-inside-the" className="field-label">
+              Port inside the app
             </label>
-            <input
+            <input id="app-port-inside-the"
               type="number"
               min={1}
               max={65535}
@@ -175,10 +175,10 @@ export function SettingsSection({
             />
           </div>
           <div>
-            <label className="field-label">
-              CPU limit (cores)
+            <label htmlFor="app-processor-limit-one" className="field-label">
+              Processor limit (1 = one full core)
             </label>
-            <input
+            <input id="app-processor-limit-one"
               type="text"
               value={form.cpuLimit}
               onChange={(e) => change({ cpuLimit: e.target.value })}
@@ -188,10 +188,10 @@ export function SettingsSection({
             />
           </div>
           <div>
-            <label className="field-label">
+            <label htmlFor="app-memory-limit-mb" className="field-label">
               Memory limit (MB)
             </label>
-            <input
+            <input id="app-memory-limit-mb"
               type="number"
               min={64}
               max={131072}
@@ -206,10 +206,10 @@ export function SettingsSection({
         {app.sourceType === "git" ? (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="field-label">
-                Git branch
+              <label htmlFor="app-branch-on-github" className="field-label">
+                Branch on GitHub
               </label>
-              <input
+              <input id="app-branch-on-github"
                 type="text"
                 value={form.branch}
                 onChange={(e) => change({ branch: e.target.value })}
@@ -218,10 +218,10 @@ export function SettingsSection({
               />
             </div>
             <div>
-              <label className="field-label">
-                Dockerfile path
+              <label htmlFor="app-dockerfile-the-build" className="field-label">
+                Dockerfile, the build recipe (“auto” finds it)
               </label>
-              <input
+              <input id="app-dockerfile-the-build"
                 type="text"
                 value={form.dockerfile}
                 onChange={(e) => change({ dockerfile: e.target.value })}
@@ -231,10 +231,10 @@ export function SettingsSection({
             </div>
             {gitCredentials.length > 0 && (
               <div className="sm:col-span-2">
-                <label className="field-label">
-                  GitHub access token
+                <label htmlFor="app-github-token" className="field-label">
+                  GitHub token
                 </label>
-                <select
+                <select id="app-github-token"
                   value={form.gitCredentialId}
                   onChange={(e) =>
                     change({ gitCredentialId: e.target.value })
@@ -242,7 +242,7 @@ export function SettingsSection({
                   className="field-input w-full rounded-lg px-3 py-2 text-sm"
                 >
                   <option value="">
-                    Auto (public or default token)
+                    Choose automatically
                   </option>
                   {gitCredentials.map((cred) => (
                     <option key={cred.id} value={cred.id}>
@@ -258,10 +258,10 @@ export function SettingsSection({
           </div>
         ) : (
           <div>
-            <label className="field-label">
+            <label htmlFor="app-docker-image" className="field-label">
               Docker image
             </label>
-            <input
+            <input id="app-docker-image"
               type="text"
               value={form.image}
               onChange={(e) => change({ image: e.target.value })}
@@ -279,13 +279,13 @@ export function SettingsSection({
               onChange={(e) => change({ probeHttp: e.target.checked })}
               className="tick"
             />
-            Enable HTTP health check
+            Check regularly that the app answers
           </label>
           <div>
-            <label className="field-label">
-              Health check path
+            <label htmlFor="app-page-to-check" className="field-label">
+              Page to check
             </label>
-            <input
+            <input id="app-page-to-check"
               type="text"
               value={form.probePath}
               disabled={!form.probeHttp}
@@ -304,7 +304,7 @@ export function SettingsSection({
               onChange={(e) => change({ postgres: e.target.checked })}
               className="tick"
             />
-            Private Postgres database
+            Database (Postgres)
           </label>
           <label className="inline-flex items-center gap-2 text-sm text-fg-2 cursor-pointer">
             <input
@@ -313,7 +313,7 @@ export function SettingsSection({
               onChange={(e) => change({ redis: e.target.checked })}
               className="tick"
             />
-            Private Redis cache
+            Fast temporary storage (Redis)
           </label>
         </div>
 
@@ -326,7 +326,7 @@ export function SettingsSection({
             {saving ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : null}
-            {saving ? "Saving..." : "Save settings"}
+            {saving ? "Saving…" : "Save settings"}
           </button>
         </div>
       </form>

@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import type {
   AppRecord,
   AuditEvent,
@@ -96,20 +96,26 @@ export function OverviewTab({
   );
   const [rangeLoading, setRangeLoading] = useState(false);
 
+  const rangeSeqRef = useRef(0);
+
   const handleRangeChange = useCallback(async (nextRange: TelemetryRange) => {
+    const seq = ++rangeSeqRef.current;
     setRange(nextRange);
-    if (nextRange === "1h") {
-      setRangeSamples(null);
-      return;
-    }
-    setRangeLoading(true);
+    // Never show the numbers of another period under this one's name.
+    setRangeSamples(nextRange === "1h" ? null : []);
+    setRangeLoading(nextRange !== "1h");
+    if (nextRange === "1h") return;
     try {
       const perf = await api.getPerformance(nextRange);
+      if (seq !== rangeSeqRef.current) return;
       setRangeSamples(mapServerTelemetryToResourceSamples(perf.history, 120));
     } catch {
-      // Fall back to existing samples on transient failure
+      // The last hour is always there; go back to it instead of showing an empty chart.
+      if (seq !== rangeSeqRef.current) return;
+      setRange("1h");
+      setRangeSamples(null);
     } finally {
-      setRangeLoading(false);
+      if (seq === rangeSeqRef.current) setRangeLoading(false);
     }
   }, [api]);
 
@@ -186,10 +192,10 @@ export function OverviewTab({
 
             <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[13px] sm:text-[14px] text-muted">
               <span>
-                {metrics.cpuCount} vCPU{metrics.cpuCount === 1 ? "" : "s"}
+                {metrics.cpuCount} processor {metrics.cpuCount === 1 ? "core" : "cores"}
               </span>
               <span className="h-[3px] w-[3px] rounded-full bg-[#666a72]" aria-hidden="true" />
-              <span>{formatMb(metrics.memoryTotalMb)} RAM</span>
+              <span>{formatMb(metrics.memoryTotalMb)} memory</span>
               <span className="h-[3px] w-[3px] rounded-full bg-[#666a72]" aria-hidden="true" />
               <span>{disk.totalGb} GB disk</span>
               <span className="hidden sm:inline-block h-[3px] w-[3px] rounded-full bg-[#666a72]" aria-hidden="true" />
@@ -257,7 +263,7 @@ export function OverviewTab({
             onClick={() => nav.go("monitor")}
             className={buttonSecondary}
           >
-            Inspect performance
+            See usage
           </button>
         </div>
       )}
@@ -266,12 +272,14 @@ export function OverviewTab({
       {setup.domain && !domainLive && (
         <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-line bg-surface px-5 py-3 text-[13px] text-fg-2">
           <span>
-            HTTPS certificate for{" "}
-            <span className="font-mono text-fg">{setup.domain}</span> is{" "}
-            <span className="text-warn font-medium">{setup.tlsStatus}</span>
-            {setup.tlsError ? ` (${setup.tlsError})` : ""}.
+            The secure connection (HTTPS) for{" "}
+            <span className="font-mono text-fg">{setup.domain}</span>{" "}
+            <span className="font-medium text-warn">
+              {setup.tlsError ? "does not work yet" : "is not ready yet"}
+            </span>
+            {setup.tlsError ? `: ${setup.tlsError}` : ""}.
             {!tailscaleLive &&
-              " Connect over Tailscale or check DNS in Settings."}
+              " Check that the domain points to this server."}
           </span>
           <button
             type="button"
@@ -286,7 +294,7 @@ export function OverviewTab({
       {/* Unified Server Resources Chart / Bar Panel */}
       <ResourceChartPanel
         cpuPercent={cpuPercent}
-        cpuDetail={`${metrics.cpuCount} vCPU${metrics.cpuCount === 1 ? "" : "s"}`}
+        cpuDetail={`${metrics.cpuCount} ${metrics.cpuCount === 1 ? "core" : "cores"}`}
         memoryPercent={metrics.memoryUsagePercent}
         memoryDetail={`${formatMb(metrics.memoryUsedMb)} / ${formatMb(metrics.memoryTotalMb)}`}
         diskPercent={disk.usedPercent}

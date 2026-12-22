@@ -111,7 +111,7 @@ export function AppPreviewsPanel({
     const ok = await confirm({
       title: `Make "${preview.previewBranch}" the live version?`,
       message: `This puts the branch live in "${parentApp.name}" and rebuilds the app.`,
-      confirmLabel: "Promote & rebuild",
+      confirmLabel: "Make it live",
     });
     if (!ok) return;
     setBusySlug(preview.slug);
@@ -119,10 +119,10 @@ export function AppPreviewsPanel({
       await api.promotePreview(preview.slug, false);
       await Promise.all([loadPreviews(), onRefreshApps()]);
       onMessage?.(
-        `Promoted "${preview.previewBranch}" to "${parentApp.name}" and rebuilt live app.`,
+        `${parentApp.name} now runs “${preview.previewBranch}”.`,
       );
     } catch (err) {
-      onError?.(errorMessage(err, "Could not promote preview."));
+      onError?.(errorMessage(err, "Could not make it live."));
     } finally {
       setBusySlug(null);
     }
@@ -155,19 +155,22 @@ export function AppPreviewsPanel({
       >
         <div>
           <h3 className="section-title">
-            Create temporary preview link
+            Try out a branch
           </h3>
           <p className="text-[13px] text-muted mt-1">
-            Launch an isolated test copy of <span className="font-medium text-fg">{parentApp.name}</span> from any Git branch. It gets its own fresh database (never touching live data) and deletes itself automatically when the timer runs out.
+            A preview is a separate test copy of{" "}
+            <span className="font-medium text-fg">{parentApp.name}</span>, built from another
+            branch (version line) on GitHub. It has its own empty database, never touches the live
+            app and deletes itself after the time you choose.
           </p>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div>
-            <label className="block text-[13px] font-medium text-muted mb-1">
-              Git branch
+            <label htmlFor="preview-branch-on-github" className="block text-[13px] font-medium text-muted mb-1">
+              Branch on GitHub
             </label>
-            <input
+            <input id="preview-branch-on-github"
               type="text"
               value={branch}
               onChange={(e) => setBranch(e.target.value)}
@@ -177,10 +180,10 @@ export function AppPreviewsPanel({
             />
           </div>
           <div>
-            <label className="block text-[13px] font-medium text-muted mb-1">
-              Auto-delete after
+            <label htmlFor="preview-delete-after" className="block text-[13px] font-medium text-muted mb-1">
+              Delete after
             </label>
-            <select
+            <select id="preview-delete-after"
               value={ttlHours}
               onChange={(e) => setTtlHours(Number(e.target.value))}
               className="field-input w-full rounded-lg px-3 py-2 text-sm"
@@ -192,10 +195,10 @@ export function AppPreviewsPanel({
             </select>
           </div>
           <div>
-            <label className="block text-[13px] font-medium text-muted mb-1">
-              Preview domain (optional)
+            <label htmlFor="preview-web-address-optional" className="block text-[13px] font-medium text-muted mb-1">
+              Web address (optional)
             </label>
-            <input
+            <input id="preview-web-address-optional"
               type="text"
               value={customDomain}
               onChange={(e) => setCustomDomain(e.target.value)}
@@ -217,29 +220,29 @@ export function AppPreviewsPanel({
               onChange={(e) => setCopyEnv(e.target.checked)}
               className="tick"
             />
-            Copy non-database environment variables from {parentApp.slug}
+            Copy the settings and keys of {parentApp.slug}, except for its database
           </label>
           <button type="submit" disabled={creating} className={buttonPrimary}>
             {creating ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : null}
-            {creating ? "Building preview..." : "Create preview"}
+            {creating ? "Building…" : "Create preview"}
           </button>
         </div>
       </form>
 
       <div className="space-y-3">
-        <h3 className="text-[13px] font-medium uppercase tracking-wider text-muted">
-          Active previews ({previews.length})
+        <h3 className="text-[15px] font-medium text-fg">
+          Previews ({previews.length})
         </h3>
         {loading ? (
           <div className="rounded-lg border border-line bg-surface p-6 text-[13px] text-muted flex items-center gap-2">
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            Loading previews...
+            Loading…
           </div>
         ) : previews.length === 0 ? (
           <div className="rounded-lg border border-dashed border-line bg-surface/50 p-6 text-[13px] text-muted">
-            No active previews for this app yet. Create one above or ask your AI agent to spin up a preview for a branch.
+            No previews yet. Create one above, or ask your AI to do it.
           </div>
         ) : (
           <div className="space-y-2.5">
@@ -276,7 +279,7 @@ export function AppPreviewsPanel({
                           <ExternalLink className="h-3 w-3" />
                         </a>
                       ) : (
-                        <span className="text-subtle">No public domain</span>
+                        <span className="text-subtle">No public address</span>
                       )}
                       <span className="font-mono text-[12px] text-subtle">
                         {preview.slug}
@@ -290,7 +293,7 @@ export function AppPreviewsPanel({
                       onClick={() => void handleExtend(preview.slug)}
                       className={buttonSecondary}
                     >
-                      +24h
+                      Keep 24 h longer
                     </button>
                     <button
                       type="button"
@@ -298,7 +301,7 @@ export function AppPreviewsPanel({
                       onClick={() => void handlePromote(preview)}
                       className={buttonPrimary}
                     >
-                      Promote to live
+                      Make it live
                     </button>
                     <button
                       type="button"

@@ -8,8 +8,9 @@ import {
   type HostLookupFn,
   type NotificationChannel,
   type RegistryStore,
-  type RelayEvent,
+  type RelayAlert,
   type RuntimeBridge,
+  generateRandomNonce,
   redactSecrets,
   resolveAndValidateHttpTarget,
   syncAppStatuses,
@@ -46,7 +47,8 @@ export interface NotificationMessageEvent {
     | "deploy_failed"
     | "backup_failed"
     | "server_offline"
-    | "server_back";
+    | "server_back"
+    | "alerts_held_back";
   title: string;
   body: string;
   slug?: string | null | undefined;
@@ -56,9 +58,34 @@ export interface NotificationMessageEvent {
 /** Set on a managed server, where alerts go through the main server's channels. */
 export interface MainServerAlerts {
   isManaged(): boolean;
-  /** False when the main server could not be reached. */
-  send(alert: Extract<RelayEvent, { type: "alert" }>): Promise<boolean>;
+  /** False when the main server could not be reached or did not pass the alert on. */
+  send(alert: RelayAlert): Promise<boolean>;
 }
+
+export interface NotificationResult {
+  ok: boolean;
+  error?: string;
+  /** The owner switched this alert off, so not sending it is what they want. */
+  isMuted?: boolean;
+}
+
+const muted = (error: string): NotificationResult => ({ ok: false, error, isMuted: true });
+
+const MAX_DISCORD_BODY_CHARS = 1_400;
+
+/** Shows Markdown signs as they are. Discord refuses messages over 2,000 characters. */
+function discordText(title: string, body: string): string {
+  const escape = (text: string) =>
+    text.replace(/[\\`*_~|[\]()<>]/g, "\\$&").replace(/^(\s*)([#-])/gm, "$1\\$2");
+  const safeBody = escape(body)
+    .slice(0, MAX_DISCORD_BODY_CHARS)
+    // Do not leave half of an escaped sign at the cut.
+    .replace(/(?<!\\)((?:\\\\)*)\\$/, "$1");
+  return `${escape(title)}\n${safeBody}`;
+}
+
+const slackText = (text: string) =>
+  text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
 function assertWebhookUrlMatchesChannel(
   channel: NotificationChannel,
@@ -243,15 +270,14 @@ export class NotificationService {
     return this.mainServer?.isManaged() === true;
   }
 
-  /** A managed server uses its own channel only while the main server cannot be reached. */
-  async sendMessage(
-    event: NotificationMessageEvent,
-  ): Promise<{ ok: boolean; error?: string }> {
+  /** A managed server uses its own channel only when the main server does not pass the alert on. */
+  async sendMessage(event: NotificationMessageEvent): Promise<NotificationResult> {
     const { kind } = event;
     if (
       kind === "test" ||
       kind === "server_offline" ||
       kind === "server_back" ||
+      kind === "alerts_held_back" ||
       !this.sendsToMainServer()
     ) {
       return this.sendToOwnChannel(event);
@@ -260,6 +286,7 @@ export class NotificationService {
     const hasAppPage = kind !== "deploy_failed" || event.linkPath !== "/#approvals";
     const delivered = await this.mainServer!.send({
       type: "alert",
+      eventId: generateRandomNonce(18),
       kind,
       title: redactSecrets(event.title).slice(0, 200),
       message: redactSecrets(event.body).slice(0, 2000),
@@ -269,25 +296,23 @@ export class NotificationService {
     const result = await this.sendToOwnChannel(event);
     if (!result.ok) {
       console.warn(
-        `[vpsagent-api] Alert (${kind}) not sent: the main server is unreachable and this server's own channel did not take it.`,
+        `[vpsagent-api] Alert (${kind}) not sent: the main server did not pass it on and this server's own channel did not take it.`,
       );
     }
     return result;
   }
 
-  private async sendToOwnChannel(
-    event: NotificationMessageEvent,
-  ): Promise<{ ok: boolean; error?: string }> {
+  private async sendToOwnChannel(event: NotificationMessageEvent): Promise<NotificationResult> {
     const cfg = this.store.getNotificationConfigForRuntime();
     if (cfg.channel === "none") {
       return { ok: false, error: "No alert channel is configured." };
     }
     if (event.kind !== "test") {
       if (!cfg.enabled) {
-        return { ok: false, error: "Alerts are paused." };
+        return muted("Alerts are paused.");
       }
       if (event.kind === "approval" && !cfg.notifyOnApproval) {
-        return { ok: false, error: "Approval alerts are disabled." };
+        return muted("Approval alerts are disabled.");
       }
       if (
         (event.kind === "app_down" ||
@@ -297,26 +322,24 @@ export class NotificationService {
           event.kind === "server_back") &&
         !cfg.notifyOnAppDown
       ) {
-        return { ok: false, error: "App health alerts are disabled." };
+        return muted("App health alerts are disabled.");
       }
       if (event.kind === "deploy_failed" && !cfg.notifyOnDeployFailure) {
-        return { ok: false, error: "Deploy failure alerts are disabled." };
+        return muted("Deploy failure alerts are disabled.");
       }
       if (
         event.kind === "backup_failed" &&
         !cfg.notifyOnAppDown &&
         !cfg.notifyOnDeployFailure
       ) {
-        return { ok: false, error: "Backup failure alerts are disabled." };
+        return muted("Backup failure alerts are disabled.");
       }
     }
 
     const safeTitle = redactSecrets(event.title).slice(0, 180);
     const safeBody = redactSecrets(event.body).slice(0, 1200);
     const fullLink = this.links.forAlert(event.linkPath);
-    const textMessage = fullLink
-      ? `${safeTitle}\n${safeBody}\nOpen dashboard: ${fullLink}`
-      : `${safeTitle}\n${safeBody}`;
+    const linkLine = fullLink ? `\nOpen dashboard: ${fullLink}` : "";
 
     try {
       let targetUrl: string;
@@ -343,7 +366,8 @@ export class NotificationService {
         targetUrl = `${this.telegramApiBaseUrl}/bot${cfg.telegramBotToken}/sendMessage`;
         payload = {
           chat_id: cfg.telegramChatId,
-          text: textMessage,
+          // Without parse_mode Telegram shows markup as it is.
+          text: `${safeTitle}\n${safeBody}${linkLine}`,
           disable_web_page_preview: true,
         };
       } else {
@@ -360,9 +384,15 @@ export class NotificationService {
         pinnedAddresses = resolved.addresses;
 
         if (cfg.channel === "discord") {
-          payload = { content: textMessage };
+          payload = {
+            content: `${discordText(safeTitle, safeBody)}${linkLine}`,
+            allowed_mentions: { parse: [] },
+          };
         } else if (cfg.channel === "slack") {
-          payload = { text: textMessage };
+          payload = {
+            text: `${slackText(`${safeTitle}\n${safeBody}`)}${linkLine}`,
+            mrkdwn: false,
+          };
         } else {
           payload = {
             source: "vpsagent",

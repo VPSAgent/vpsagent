@@ -663,7 +663,12 @@ export interface ApprovalRequest {
   executedAt: string | null;
   expiresAt?: string | null;
   executionReview?: ApprovalExecutionReview;
+  /** True when a list cut the text. The full request must be read before approving. */
+  truncated?: boolean;
 }
+
+/** Shows the server that the owner saw all of what they approve. */
+export type ApprovalProof = { expectedPayloadSha256: string } | { reviewedInFull: true };
 
 export interface AuditEvent {
   id: string;

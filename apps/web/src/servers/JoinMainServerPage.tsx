@@ -1,3 +1,4 @@
+import { LoadFailed } from "../components/LoadFailed";
 import { useState, type ReactNode } from "react";
 import type { FleetMemberLinkSafeRecord } from "../api";
 import { useConfirm } from "../components/ConfirmDialog";
@@ -47,14 +48,7 @@ export function JoinMainServerPage() {
 
   if (!data) {
     return error ? (
-      <Notice tone="bad">
-        <span className="flex flex-wrap items-center justify-between gap-3">
-          {error}
-          <button type="button" onClick={() => void refresh()} className={buttonSecondary}>
-            Try again
-          </button>
-        </span>
-      </Notice>
+      <LoadFailed onRetry={() => void refresh()}>{error}</LoadFailed>
     ) : (
       <PageFallback />
     );

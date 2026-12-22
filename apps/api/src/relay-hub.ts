@@ -2,16 +2,20 @@ import crypto from "node:crypto";
 import {
   FLEET_MAX_CLOCK_SKEW_MS,
   type FleetMemberRecord,
+  RELAY_MAX_AI_REQUESTS,
+  RELAY_MAX_AI_REQUESTS_PER_PASS,
   RELAY_MAX_BATCH,
   RELAY_MAX_BATCH_BYTES,
   RELAY_MAX_LARGE_UPLOADS,
   RELAY_MAX_QUEUED_REQUESTS,
   RELAY_MAX_RESPONSE_BYTES,
+  RELAY_MAX_TIMEOUT_MS,
   RELAY_NO_SESSION,
   RELAY_POLL_HOLD_MS,
   RELAY_PROTOCOL_VERSION,
   RELAY_SMALL_BODY_BYTES,
   type RegistryStore,
+  type RelayAlert,
   type RelayEvent,
   RelayEventSchema,
   type RelayMemberEnvelope,
@@ -83,6 +87,8 @@ const NO_LONGER_ALLOWED: RelayOutcome = {
 
 interface PendingCall {
   id: string;
+  /** Set for AI tool calls. */
+  passId: string | null;
   /** Dropped once sent. */
   call: RelayCall | null;
   bytes: number;
@@ -145,6 +151,7 @@ export class RelayHub {
   private readonly openNonces = new NonceWindow();
   private readonly limiter = new SlidingWindowRateLimiter();
   private readonly eventListeners = new Set<(serverId: string, event: RelayEvent) => void>();
+  private alertHandler: (serverId: string, alert: RelayAlert) => Promise<boolean> = async () => false;
   private readonly changeListeners = new Set<(serverId: string) => void>();
   /** Bodies being received, by server. */
   private readonly uploads = new Map<string, Set<Upload>>();
@@ -168,7 +175,12 @@ export class RelayHub {
     return this.sessions.get(serverId)?.online === true;
   }
 
-  /** Alerts and "changed" hints from managed servers. Their text is untrusted. */
+  /** Decides about alerts from managed servers. Resolves to false when it was not passed on. */
+  onAlert(handler: (serverId: string, alert: RelayAlert) => Promise<boolean>): void {
+    this.alertHandler = handler;
+  }
+
+  /** Every event from a managed server. Its text is untrusted. */
   onEvent(listener: (serverId: string, event: RelayEvent) => void): void {
     this.eventListeners.add(listener);
   }
@@ -187,7 +199,7 @@ export class RelayHub {
   ): Promise<RelayOutcome> {
     const session = this.sessions.get(serverId);
     if (this.closed || !session?.online) return Promise.resolve(OFFLINE);
-    if (session.pending.size >= RELAY_MAX_QUEUED_REQUESTS) return Promise.resolve(BUSY);
+    if (!hasRoomFor(session, call)) return Promise.resolve(BUSY);
     const bytes = Buffer.byteLength(JSON.stringify(call), "utf8") + REQUEST_OVERHEAD_BYTES;
     if (bytes > RELAY_MAX_BATCH_BYTES - REQUEST_OVERHEAD_BYTES) {
       return Promise.resolve({
@@ -202,6 +214,7 @@ export class RelayHub {
       const id = generateRandomNonce(18);
       const pending: PendingCall = {
         id,
+        passId: call.kind === "mcp" ? call.pass.id : null,
         call,
         bytes,
         isStillAllowed,
@@ -264,7 +277,7 @@ export class RelayHub {
     let answer = "{}";
     if (op === "relay_poll") answer = await this.poll(session, ingress.signal);
     else if (op === "relay_respond") this.respond(session, body);
-    else this.receiveEvent(session, body);
+    else answer = await this.receiveEvent(session, body);
     return this.sign(hub, envelope, session.id, answer);
   }
 
@@ -478,7 +491,10 @@ export class RelayHub {
         this.settle(session, pending.id, NO_LONGER_ALLOWED);
         continue;
       }
-      const timeoutMs = pending.deadlineMs - Date.now();
+      const timeoutMs = Math.min(
+        Math.floor(pending.deadlineMs - Date.now()),
+        RELAY_MAX_TIMEOUT_MS,
+      );
       // Too late to finish: leave it queued so it ends as "never sent".
       if (timeoutMs < 1_000) continue;
       if (batch.length >= RELAY_MAX_BATCH || bytes + pending.bytes > RELAY_MAX_BATCH_BYTES) {
@@ -504,7 +520,7 @@ export class RelayHub {
     }
   }
 
-  private receiveEvent(session: Session, body: Buffer): void {
+  private async receiveEvent(session: Session, body: Buffer): Promise<string> {
     if (!this.limiter.check(`event:${session.serverId}`, 120, 60_000, this.fleet.nowMs())) {
       throw new FleetServiceError(429, "rate_limited", "Too many relay events.", 30);
     }
@@ -514,6 +530,9 @@ export class RelayHub {
       this.closeSession(session.serverId);
     }
     for (const listener of this.eventListeners) listener(session.serverId, event);
+    if (event.type !== "alert") return "{}";
+    const accepted = await this.alertHandler(session.serverId, event).catch(() => false);
+    return JSON.stringify({ accepted });
   }
 
   private settle(session: Session, id: string, outcome: RelayOutcome): void {
@@ -547,3 +566,16 @@ export class RelayHub {
 }
 
 const EMPTY_BATCH = '{"requests":[]}';
+
+/** AI calls may use only a part of the room, so the owner's requests always fit. */
+function hasRoomFor(session: Session, call: RelayCall): boolean {
+  // Takes access away, so it must never be refused because the server is busy.
+  if (call.kind === "sync-passes") return true;
+  if (session.pending.size >= RELAY_MAX_QUEUED_REQUESTS) return false;
+  if (call.kind !== "mcp") return true;
+  const passIds = [...session.pending.values()].flatMap(({ passId }) => passId ?? []);
+  return (
+    passIds.length < RELAY_MAX_AI_REQUESTS &&
+    passIds.filter((id) => id === call.pass.id).length < RELAY_MAX_AI_REQUESTS_PER_PASS
+  );
+}

@@ -158,7 +158,7 @@ export async function createNode(options: {
   };
 }
 
-export async function waitFor(check: () => boolean | Promise<boolean>, ms = 5_000) {
+export async function waitFor(check: () => boolean | Promise<boolean>, ms = 20_000) {
   const deadline = Date.now() + ms;
   while (!(await check())) {
     if (Date.now() > deadline) throw new Error("Timed out waiting for a condition.");
@@ -213,4 +213,41 @@ export function addApp(node: TestNode, slug: string, extra: Record<string, unkno
     companions: [],
     ...extra,
   } as Parameters<typeof node.store.upsertApp>[0]);
+}
+
+/** Creates an AI pass on the main server. */
+export async function createPass(main: TestNode, body: Record<string, unknown> = {}) {
+  const res = await main.call("POST", "/api/mcp/tokens", {
+    name: "Cursor",
+    scope: "auto-approve",
+    ...body,
+  });
+  if (res.status !== 201) throw new Error(`HTTP ${res.status}: ${JSON.stringify(res.body)}`);
+  return { id: res.body.token.id as string, token: res.body.token, raw: res.body.rawToken as string };
+}
+
+export async function rpc(node: TestNode, raw: string, method: string, params: unknown = {}) {
+  const res = await node.app.request(`https://${node.domain}/mcp`, {
+    method: "POST",
+    headers: {
+      host: node.domain,
+      "x-forwarded-proto": "https",
+      "content-type": "application/json",
+      authorization: `Bearer ${raw}`,
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  return { status: res.status, body: (await res.json()) as any };
+}
+
+export async function tool(node: TestNode, raw: string, name: string, args: Record<string, unknown> = {}) {
+  const { status, body } = await rpc(node, raw, "tools/call", { name, arguments: args });
+  const content: string[] = body.result?.content?.map((c: any) => c.text) ?? [];
+  let data: any = null;
+  try {
+    data = JSON.parse(content[0]!);
+  } catch {
+    // an error message
+  }
+  return { status, error: body.error, isError: body.result?.isError, text: content.join("\n"), data };
 }

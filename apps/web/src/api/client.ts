@@ -5,6 +5,7 @@ import type {
   AppEnvEntry,
   AppEnvRequest,
   AppRecord,
+  ApprovalProof,
   ApprovalRequest,
   AuditEvent,
   BackupRunRecord,
@@ -471,34 +472,31 @@ const serverCalls = (send: Send, remote: boolean) => ({
     send<{ approvals: ApprovalRequest[]; pendingApprovals?: number }>(
       "/api/approvals",
     ),
-  approveRequest: (
-    id: string,
-    note?: string,
-    asyncDeploy = true,
-    expectedPayloadSha256?: string,
-  ) =>
+  /** One request with its complete text. */
+  getApproval: (id: string) =>
+    send<{ approval: ApprovalRequest }>(`/api/approvals/${encodeURIComponent(id)}`, {
+      fresh: true,
+    }),
+  /** Long work goes on in the background; the answer then has a deployment to follow. */
+  approveRequest: (id: string, proof: ApprovalProof | null) =>
     send<{
       ok: boolean;
       approval: ApprovalRequest;
       summary: string;
       deployment?: DeploymentRecord;
     }>(
-      `/api/approvals/${encodeURIComponent(id)}/approve${asyncDeploy ? "?async=true" : ""}`,
+      `/api/approvals/${encodeURIComponent(id)}/approve?async=true`,
       {
         method: "POST",
-        body: JSON.stringify({
-          ...(note ? { note } : {}),
-          ...(asyncDeploy ? { async: true } : {}),
-          ...(expectedPayloadSha256 ? { expectedPayloadSha256 } : {}),
-        }),
+        body: JSON.stringify({ async: true, ...proof }),
       },
     ),
-  rejectRequest: (id: string, note?: string) =>
+  rejectRequest: (id: string) =>
     send<{ ok: boolean; approval: ApprovalRequest }>(
       `/api/approvals/${encodeURIComponent(id)}/reject`,
       {
         method: "POST",
-        body: JSON.stringify(note ? { note } : {}),
+        body: JSON.stringify({}),
       },
     ),
   listAudit: (query?: string) =>

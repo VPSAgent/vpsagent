@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ApprovalRequest } from "../api";
 import { errorMessage } from "../errors";
-import { useServerScope } from "../server/ServerScope";
-import { useMainApi, useServers } from "../server/ServersProvider";
+import { useApi } from "../server/ServerScope";
 
 const FRESH_MS = 4_000;
 
-/** Approval requests of the current server. Loaded when its page is open. */
+/**
+ * Approval requests of the only server, loaded when their page is open. With several
+ * servers there is one list for all of them instead, see `useAllApprovals`.
+ */
 export function useApprovals({
   visible,
   onPendingCount,
@@ -14,9 +16,7 @@ export function useApprovals({
   visible: boolean;
   onPendingCount: (count: number) => void;
 }) {
-  const { api, server, reachable } = useServerScope();
-  const mainApi = useMainApi();
-  const { getLastKnown, remember } = useServers();
+  const api = useApi();
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
   const [error, setError] = useState<string | null>(null);
   const freshAtRef = useRef(0);
@@ -30,7 +30,6 @@ export function useApprovals({
       if (seqRef.current !== seq) return;
       setApprovals(res.approvals);
       setError(null);
-      remember(server.id, { approvals: res.approvals });
       onPendingCount(
         res.pendingApprovals ??
           res.approvals.filter((a) => a.status === "pending").length,
@@ -40,29 +39,11 @@ export function useApprovals({
       freshAtRef.current = 0;
       setError(errorMessage(err, "Could not load the requests."));
     }
-  }, [api, onPendingCount, remember, server.id]);
+  }, [api, onPendingCount]);
 
   useEffect(() => {
-    if (!visible) return;
-    if (reachable) {
-      if (Date.now() - freshAtRef.current >= FRESH_MS) void refresh();
-      return;
-    }
-    if (freshAtRef.current > 0) return;
-    const known = getLastKnown(server.id).approvals;
-    if (known) {
-      setApprovals(known);
-      return;
-    }
-    const seq = ++seqRef.current;
-    void mainApi
-      .getAllApprovals()
-      .then((res) => {
-        if (seqRef.current !== seq) return;
-        setApprovals(res.approvals.filter((a) => a.serverId === server.id));
-      })
-      .catch(() => {});
-  }, [visible, reachable, refresh, getLastKnown, mainApi, server.id]);
+    if (visible && Date.now() - freshAtRef.current >= FRESH_MS) void refresh();
+  }, [visible, refresh]);
 
   const approvalsRef = useRef(approvals);
   approvalsRef.current = approvals;

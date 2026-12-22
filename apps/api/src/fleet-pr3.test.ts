@@ -16,7 +16,7 @@ import {
   signFleetEnvelope,
   validateFleetOrigin,
 } from "@vpsagent/shared";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createVpsAgentApp } from "./app.js";
 import {
   type FleetHttpTransport,
@@ -328,7 +328,7 @@ describe("PR 3: Fleet identity, pairing, signed closed-enum reports, backup scru
       member.store.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
-  }, 15_000);
+  });
 
   it("enforces 5-attempt invite lockout, expired invites, 4 KiB pre-auth cap, free-text rejection, clock skew, and member cap", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-pr3-abuse-"));
@@ -700,7 +700,7 @@ describe("PR 3: Fleet identity, pairing, signed closed-enum reports, backup scru
       hub.store.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
-  }, 15_000);
+  });
 
   it("blocks SSRF, cloud metadata, loopback, redirects/paths, and DNS rebinding while supporting Tailscale *.ts.net", async () => {
     // Reject HTTP, embedded credentials, paths, loopback, metadata, and private IPs
@@ -894,6 +894,8 @@ describe("PR 3: Fleet identity, pairing, signed closed-enum reports, backup scru
   });
 
   it("starts member reporting automatically after POST /api/fleet/member/confirm without restarting the API", async () => {
+    // The first report waits a random time of up to a few seconds.
+    vi.spyOn(Math, "random").mockReturnValue(0);
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-pr3-autostart-"));
     const nowFn = () => Date.now();
     const hub = await setupAuthedNode({
@@ -1048,9 +1050,9 @@ describe("PR 3: Fleet identity, pairing, signed closed-enum reports, backup scru
       );
       expect(memberConfirm.status).toBe(200);
 
-      // Wait up to 4.5s for the automatic first check-in report to arrive on the hub
+      // Wait for the automatic first check-in report to arrive on the hub
       // (without calling sendMemberReportNow() or restarting the API!)
-      const deadline = Date.now() + 4_500;
+      const deadline = Date.now() + 10_000;
       let arrived = false;
       while (Date.now() < deadline) {
         const m = hub.store.fleet.getMember(confirmedMember.serverId);
@@ -1058,16 +1060,17 @@ describe("PR 3: Fleet identity, pairing, signed closed-enum reports, backup scru
           arrived = true;
           break;
         }
-        await new Promise((r) => setTimeout(r, 100));
+        await new Promise((r) => setTimeout(r, 20));
       }
       expect(arrived).toBe(true);
     } finally {
+      vi.restoreAllMocks();
       memberFleet.stopMemberReporter();
       hub.store.close();
       memberStore.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
-  }, 15_000);
+  });
 
   it("maps legacy mount:root disk fallback to a valid outbound fs-0 deviceId for fleet reporting", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-pr3-legacy-fs-"));

@@ -1,4 +1,4 @@
-import type { AllApprovalsResponse, AllAppsResponse } from "../api/types";
+import type { AllApprovalsResponse, AllAppsResponse, ApprovalRequest } from "../api/types";
 
 /**
  * Rows in the combined lists come from other servers. One that was broken into could send
@@ -24,13 +24,15 @@ function isApp(row: unknown): boolean {
   );
 }
 
-function isApproval(row: unknown): boolean {
+const isApproval = (row: unknown) =>
+  isRequest(row) && areTexts(row as unknown as Fields, ["serverId", "serverName"]);
+
+/** One request, no matter which server it is from. */
+export function isRequest(row: unknown): row is ApprovalRequest {
   if (!isObject(row)) return false;
   const review = row["executionReview"];
   return (
     areTexts(row, [
-      "serverId",
-      "serverName",
       "id",
       "action",
       "summary",

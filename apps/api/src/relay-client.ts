@@ -2,6 +2,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import {
   type FleetMemberLinkRecord,
   RELAY_MAX_BATCH_BYTES,
+  RELAY_MAX_CONCURRENT_AI_REQUESTS,
   RELAY_MAX_CONCURRENT_REQUESTS,
   RELAY_MAX_LARGE_UPLOADS,
   RELAY_MAX_RESPONSE_BYTES,
@@ -9,23 +10,27 @@ import {
   RELAY_POLL_HOLD_MS,
   RELAY_PROTOCOL_VERSION,
   RELAY_SMALL_BODY_BYTES,
+  type RelayAlert,
+  RelayAlertAnswerSchema,
   type RelayEvent,
   type RelayMemberEnvelope,
   type RelayOp,
   type RelayOpenBody,
   RelayPollBatchSchema,
   type RelayRequest,
+  RelayRequestSchema,
   type StoreChange,
   decodeRelayHubHeader,
   encodeRelayResponse,
   generateRandomNonce,
+  readRelayRequestId,
   relayEnvelopeDigest,
   sha256Base64Url,
   signRelayMemberHeader,
   verifyRelayHub,
 } from "@vpsagent/shared";
 import type { FleetService, FleetSigningIdentity } from "./fleet-service.js";
-import type { RelayResult } from "./relay-executor.js";
+import { type RelayResult, passInactive, relayJson } from "./relay-executor.js";
 
 const CALL_TIMEOUT_MS = 15_000;
 const RESPOND_TIMEOUT_MS = 60_000;
@@ -33,6 +38,8 @@ const MAX_BACKOFF_MS = 30_000;
 const MAX_REMEMBERED_IDS = 1_000;
 const CHANGE_DEBOUNCE_MS = 1_000;
 const RESPOND_RETRY_DELAYS_MS = [500, 2_000, 5_000];
+/** Long enough for the main server to restart. After that this server's own channel is used. */
+const ALERT_RETRY_DELAYS_MS = [1_000, 3_000, 8_000, 15_000];
 /** At most one immediate reopen in this time, so a confused main server is not flooded. */
 const REOPEN_GUARD_MS = 10_000;
 
@@ -47,6 +54,11 @@ class RelayCallError extends Error {
   }
 }
 
+const INVALID_REQUEST = relayJson(400, {
+  code: "invalid_request",
+  error: "This server could not read the request. Nothing was changed.",
+});
+
 interface WaitingRequest {
   request: RelayRequest;
   sessionId: string | null;
@@ -58,6 +70,7 @@ export class RelayClient {
   private running: AbortController | null = null;
   private sessionId: string | null = null;
   private active = 0;
+  private activeAi = 0;
   private waiting: WaitingRequest[] = [];
   private largeUploads = 0;
   private readonly waitingUploads: Array<() => void> = [];
@@ -70,6 +83,7 @@ export class RelayClient {
       fleet: FleetService;
       describe: () => Promise<RelayOpenBody>;
       execute: (request: RelayRequest) => Promise<RelayResult>;
+      alertRetryDelaysMs?: readonly number[] | undefined;
     },
   ) {}
 
@@ -105,19 +119,43 @@ export class RelayClient {
   /** Best effort. False when the main server did not take the event. */
   async sendEvent(event: RelayEvent): Promise<boolean> {
     try {
-      const identity = this.options.fleet.getManagedIdentity();
-      if (!identity || !this.sessionId) return false;
-      await this.exchange(
-        identity,
-        this.sessionId,
-        "relay_event",
-        JSON.stringify(event),
-        CALL_TIMEOUT_MS,
-      );
-      return true;
+      return (await this.postEvent(event)) !== null;
     } catch {
       return false;
     }
+  }
+
+  /** Repeats for a short time. False when the main server did not pass the alert on. */
+  async sendAlert(alert: RelayAlert): Promise<boolean> {
+    const delays = this.options.alertRetryDelaysMs ?? ALERT_RETRY_DELAYS_MS;
+    for (let attempt = 0; this.running; attempt += 1) {
+      try {
+        const answer = await this.postEvent(alert);
+        if (answer !== null) return RelayAlertAnswerSchema.parse(JSON.parse(answer)).accepted;
+      } catch (err) {
+        const canRetry =
+          !(err instanceof RelayCallError) || err.isTemporary || err.code === "session_unknown";
+        if (!canRetry) return false;
+      }
+      const delayMs = delays[attempt];
+      if (delayMs === undefined) return false;
+      await sleep(delayMs, undefined, { ref: false });
+    }
+    return false;
+  }
+
+  /** The main server's answer, or null while there is no session. */
+  private async postEvent(event: RelayEvent): Promise<string | null> {
+    const identity = this.options.fleet.getManagedIdentity();
+    if (!identity || !this.sessionId) return null;
+    const { body } = await this.exchange(
+      identity,
+      this.sessionId,
+      "relay_event",
+      JSON.stringify(event),
+      CALL_TIMEOUT_MS,
+    );
+    return body;
   }
 
   private start(): void {
@@ -190,15 +228,28 @@ export class RelayClient {
     }
   }
 
-  private accept(requests: RelayRequest[]): void {
+  private accept(requests: unknown[]): void {
     const { sessionId } = this;
-    for (const request of requests) {
-      if (this.seenIds.has(request.id)) continue;
-      this.seenIds.add(request.id);
+    for (const value of requests) {
+      const id = readRelayRequestId(value);
+      if (!id || this.seenIds.has(id)) continue;
+      this.seenIds.add(id);
       if (this.seenIds.size > MAX_REMEMBERED_IDS) {
         this.seenIds.delete(this.seenIds.values().next().value!);
       }
+      const parsed = RelayRequestSchema.safeParse(value);
+      if (!parsed.success) {
+        void this.answer(id, INVALID_REQUEST, sessionId, Date.now() + RESPOND_TIMEOUT_MS);
+        continue;
+      }
+      const request = parsed.data;
       const waiting = { request, sessionId, deadlineMs: Date.now() + request.timeoutMs };
+      // At once and in order, so that a waiting call cannot bring a revoked pass back.
+      if (request.kind === "sync-passes") {
+        void this.run(waiting);
+        this.dropCallsExcept(new Set(request.activePassIds));
+        continue;
+      }
       // Waiting for the owner does no work, and the owner's answer needs a free slot itself.
       if (request.kind === "mcp" && request.tool === "wait_for_approval") {
         void this.run(waiting);
@@ -209,14 +260,32 @@ export class RelayClient {
     this.pump();
   }
 
+  private dropCallsExcept(activePassIds: ReadonlySet<string>): void {
+    const isListed = ({ request }: WaitingRequest) =>
+      request.kind !== "mcp" || activePassIds.has(request.pass.id);
+    const dropped = this.waiting.filter((w) => !isListed(w));
+    this.waiting = this.waiting.filter(isListed);
+    for (const { request, sessionId, deadlineMs } of dropped) {
+      void this.answer(request.id, passInactive(), sessionId, deadlineMs);
+    }
+  }
+
   private pump(): void {
     while (this.active < RELAY_MAX_CONCURRENT_REQUESTS) {
-      const next = this.waiting.shift();
-      if (!next) return;
+      const index = this.waiting.findIndex(
+        ({ request }) => request.kind !== "mcp" || this.activeAi < RELAY_MAX_CONCURRENT_AI_REQUESTS,
+      );
+      if (index < 0) return;
+      const next = this.waiting.splice(index, 1)[0]!;
       if (Date.now() >= next.deadlineMs) continue;
+      const isAi = next.request.kind === "mcp";
+      // The main server gave up on it, and may have revoked its pass since.
+      if (isAi && next.sessionId !== this.sessionId) continue;
       this.active += 1;
+      if (isAi) this.activeAi += 1;
       void this.run(next).finally(() => {
         this.active -= 1;
+        if (isAi) this.activeAi -= 1;
         this.pump();
       });
     }
@@ -227,19 +296,22 @@ export class RelayClient {
     try {
       result = await this.options.execute(request);
     } catch {
-      result = {
-        status: 500,
-        contentType: "application/json",
-        body: JSON.stringify({ error: "The server could not run this request." }),
-      };
+      result = relayJson(500, { error: "The server could not run this request." });
     }
-    let body = encodeRelayResponse({ id: request.id, ...result });
+    await this.answer(request.id, result, sessionId, deadlineMs);
+  }
+
+  private async answer(
+    id: string,
+    result: RelayResult,
+    sessionId: string | null,
+    deadlineMs: number,
+  ): Promise<void> {
+    let body = encodeRelayResponse({ id, ...result });
     if (Buffer.byteLength(body, "utf8") > RELAY_MAX_RESPONSE_BYTES) {
       body = encodeRelayResponse({
-        id: request.id,
-        status: 502,
-        contentType: "application/json",
-        body: JSON.stringify({
+        id,
+        ...relayJson(502, {
           code: "response_too_large",
           error: "The server ran this, but its answer was too large to pass on.",
         }),

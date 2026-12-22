@@ -1,6 +1,6 @@
-import { type RegistryStore, type RelayEvent, redactSecrets, sha256Base64Url } from "@vpsagent/shared";
+import { type RegistryStore, type RelayAlert, redactSecrets, sha256Base64Url } from "@vpsagent/shared";
 import { serverPageHash } from "./dashboard-links.js";
-import type { NotificationMessageEvent, NotificationService } from "./notifications.js";
+import type { NotificationMessageEvent, NotificationResult, NotificationService } from "./notifications.js";
 import { SlidingWindowRateLimiter } from "./rate-limiter.js";
 import type { RelayHub } from "./relay-hub.js";
 
@@ -8,68 +8,125 @@ const DEFAULT_OFFLINE_AFTER_MS = 5 * 60_000;
 const WINDOW_MS = 10 * 60_000;
 const MAX_ALERTS_PER_WINDOW = 30;
 const REPEAT_WINDOW_MS = 60_000;
+const DEFAULT_OFFLINE_RETRY_MS = 5 * 60_000;
 /** Servers already reported as unreachable, so a restart of this server never repeats it. */
 const OFFLINE_SETTING = "fleet_offline_alerted";
+/** Alerts already sent, so that a restart of this server never sends one twice. */
+const DELIVERED_SETTING = "fleet_alerts_delivered";
+const MAX_REMEMBERED_DELIVERIES = 300;
 
-type AlertEvent = Extract<RelayEvent, { type: "alert" }>;
+interface Delivered {
+  key: string;
+  atMs: number;
+}
 
 /** Main-server side of alerts: passes on those of managed servers and notices silent ones. */
 export class ManagedServerAlerts {
   private readonly limiter = new SlidingWindowRateLimiter();
   private readonly offlineTimers = new Map<string, NodeJS.Timeout>();
+  /** Outcome of recent alerts, also while they are still being sent. */
+  private readonly recent = new Map<string, { atMs: number; accepted: Promise<boolean> }>();
+  /** Servers whose "cannot be reached" alert is being sent right now. */
+  private readonly reporting = new Set<string>();
   private readonly offlineAfterMs: number;
+  private readonly offlineRetryMs: number;
+  private isStopped = false;
 
   constructor(
     private readonly store: RegistryStore,
     private readonly hub: RelayHub,
     private readonly notifier: NotificationService,
-    options: { offlineAfterMs?: number | undefined } = {},
+    options: { offlineAfterMs?: number | undefined; offlineRetryMs?: number | undefined } = {},
   ) {
     this.offlineAfterMs = options.offlineAfterMs ?? DEFAULT_OFFLINE_AFTER_MS;
-    hub.onEvent((serverId, event) => {
-      if (event.type === "alert") this.forward(serverId, event);
-    });
+    this.offlineRetryMs = options.offlineRetryMs ?? DEFAULT_OFFLINE_RETRY_MS;
+    hub.onAlert((serverId, alert) => this.accept(serverId, alert));
     hub.onConnectionChange((serverId) => this.watch(serverId));
   }
 
   /** After a restart every server gets the full time to reconnect before it counts as silent. */
   start(): void {
+    this.isStopped = false;
     for (const { serverId } of this.store.fleet.listMembers()) this.watch(serverId);
   }
 
   stop(): void {
+    this.isStopped = true;
     for (const timer of this.offlineTimers.values()) clearTimeout(timer);
     this.offlineTimers.clear();
   }
 
-  private forward(serverId: string, event: AlertEvent): void {
-    const name = this.managedName(serverId);
-    if (!name) return;
+  /** False when the alert was not passed on, so that the server can use its own channel. */
+  private accept(serverId: string, alert: RelayAlert): Promise<boolean> {
+    const { eventId, ...content } = alert;
     const nowMs = Date.now();
-    // A digest, because the limiter keeps its keys and this text is long.
-    const same = `same:${serverId}:${sha256Base64Url(JSON.stringify(event))}`;
-    if (
-      !this.limiter.check(same, 1, REPEAT_WINDOW_MS, nowMs) ||
-      !this.limiter.check(`all:${serverId}`, MAX_ALERTS_PER_WINDOW, WINDOW_MS, nowMs)
-    ) {
-      return;
+    for (const [key, { atMs }] of this.recent) {
+      if (nowMs - atMs > WINDOW_MS) this.recent.delete(key);
     }
-    this.send({
-      kind: event.kind,
-      title: `[${name}] ${plainText(event.title).replace(/^VPSAgent: /, "")}`,
-      body: plainText(event.message),
-      slug: event.slug,
-      linkPath: alertLink(serverId, event),
+    const idKey = `${serverId}:${eventId}`;
+    const attempted = this.recent.get(idKey);
+    if (attempted) return attempted.accepted;
+    if (this.delivered(nowMs).some(({ key }) => key === idKey)) return Promise.resolve(true);
+
+    // Two approvals can read the same and still be different requests.
+    const contentKey =
+      alert.kind === "approval" ? null : `${serverId}:${sha256Base64Url(JSON.stringify(content))}`;
+    const same = contentKey ? this.recent.get(contentKey) : undefined;
+    if (same && nowMs - same.atMs < REPEAT_WINDOW_MS) return same.accepted;
+
+    const accepted = this.forward(serverId, alert, idKey).catch(() => false);
+    for (const key of [idKey, contentKey]) {
+      if (key) this.recent.set(key, { atMs: nowMs, accepted });
+    }
+    return accepted;
+  }
+
+  private async forward(serverId: string, alert: RelayAlert, idKey: string): Promise<boolean> {
+    const name = this.managedName(serverId);
+    if (!name) return false;
+    const nowMs = Date.now();
+    if (!this.limiter.check(`all:${serverId}`, MAX_ALERTS_PER_WINDOW, WINDOW_MS, nowMs)) {
+      if (this.limiter.check(`held:${serverId}`, 1, WINDOW_MS, nowMs)) {
+        this.send({
+          kind: "alerts_held_back",
+          title: `[${name}] More alerts were held back`,
+          body: `"${name}" sent more than ${MAX_ALERTS_PER_WINDOW} alerts in ${WINDOW_MS / 60_000} minutes. Open the dashboard to see what is going on.`,
+          linkPath: `/${serverPageHash(serverId, "overview")}`,
+        });
+      }
+      return false;
+    }
+    const result = await this.notifier.sendMessage({
+      kind: alert.kind,
+      title: `[${name}] ${plainText(alert.title).replace(/^VPSAgent: /, "")}`,
+      body: plainText(alert.message),
+      slug: alert.slug,
+      linkPath: alertLink(serverId, alert),
     });
+    if (result.ok) {
+      this.store.setSetting(
+        DELIVERED_SETTING,
+        [...this.delivered(nowMs), { key: idKey, atMs: nowMs }].slice(-MAX_REMEMBERED_DELIVERIES),
+      );
+    }
+    return isHandled(result);
+  }
+
+  private delivered(nowMs: number): Delivered[] {
+    const saved = this.store.getSetting<Delivered[]>(DELIVERED_SETTING) ?? [];
+    return saved.filter(({ atMs }) => nowMs - atMs <= WINDOW_MS);
   }
 
   private watch(serverId: string): void {
     const name = this.managedName(serverId);
     if (name && !this.hub.isConnected(serverId)) {
-      if (this.offlineTimers.has(serverId) || this.alerted().includes(serverId)) return;
-      const timer = setTimeout(() => this.reportOffline(serverId), this.offlineAfterMs);
-      timer.unref();
-      this.offlineTimers.set(serverId, timer);
+      if (
+        !this.offlineTimers.has(serverId) &&
+        !this.reporting.has(serverId) &&
+        !this.alerted().includes(serverId)
+      ) {
+        this.reportOfflineAfter(serverId, this.offlineAfterMs);
+      }
       return;
     }
     clearTimeout(this.offlineTimers.get(serverId));
@@ -89,17 +146,30 @@ export class ManagedServerAlerts {
     });
   }
 
-  private reportOffline(serverId: string): void {
+  private reportOfflineAfter(serverId: string, delayMs: number): void {
+    const timer = setTimeout(() => void this.reportOffline(serverId).catch(() => {}), delayMs);
+    timer.unref();
+    this.offlineTimers.set(serverId, timer);
+  }
+
+  private async reportOffline(serverId: string): Promise<void> {
     this.offlineTimers.delete(serverId);
     const name = this.managedName(serverId);
     if (!name || this.hub.isConnected(serverId)) return;
-    this.store.setSetting(OFFLINE_SETTING, [...this.alerted(), serverId]);
-    this.send({
+    this.reporting.add(serverId);
+    const result = await this.notifier.sendMessage({
       kind: "server_offline",
       title: `[${name}] Server cannot be reached`,
-      body: `"${name}" has not been in contact for ${Math.round(this.offlineAfterMs / 60_000)} minutes. Its apps may still be running. Check the server and its internet connection.`,
+      body: `"${name}" has not been in contact for at least ${Math.round(this.offlineAfterMs / 60_000)} minutes. Its apps may still be running. Check the server and its internet connection.`,
       linkPath: "/#servers",
-    });
+    }).finally(() => this.reporting.delete(serverId));
+    if (isHandled(result)) {
+      this.store.setSetting(OFFLINE_SETTING, [...this.alerted(), serverId]);
+      // It may have come back while the alert was on its way.
+      if (!this.isStopped) this.watch(serverId);
+    } else if (!this.isStopped && this.managedName(serverId) && !this.hub.isConnected(serverId)) {
+      this.reportOfflineAfter(serverId, this.offlineRetryMs);
+    }
   }
 
   private alerted(): string[] {
@@ -119,7 +189,10 @@ export class ManagedServerAlerts {
   }
 }
 
-function alertLink(serverId: string, { kind, slug }: AlertEvent): string {
+/** An alert the owner switched off counts as handled: it must not go out another way. */
+const isHandled = ({ ok, isMuted }: NotificationResult) => ok || isMuted === true;
+
+function alertLink(serverId: string, { kind, slug }: RelayAlert): string {
   if (kind === "approval") return "/#approvals";
   if (kind === "backup_failed") return `/${serverPageHash(serverId, "settings/backups")}`;
   if (!slug) return `/${serverPageHash(serverId, "apps")}`;
@@ -127,11 +200,17 @@ function alertLink(serverId: string, { kind, slug }: AlertEvent): string {
   return `/${serverPageHash(serverId, `apps/${encodeURIComponent(slug)}/${section}`)}`;
 }
 
-/** Text from another server must not ping a whole chat channel or fake its formatting. */
+/**
+ * Text from another server must not ping a whole chat channel, fake a second line or its
+ * formatting, or contain anything a chat app turns into a link.
+ */
 function plainText(text: string): string {
-  return redactSecrets(text)
-    .replace(/[\u0000-\u0009\u000b-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, " ")
+  const oneLine = text.replace(/\p{Cf}/gu, "").replace(/[\p{Cc}\u2028\u2029]+/gu, " ");
+  return redactSecrets(oneLine)
     .replace(/</g, "‹")
     .replace(/>/g, "›")
-    .replace(/@(?=everyone|here)/gi, "@ ");
+    .replace(/@(?=everyone|here)/gi, "@ ")
+    .replace(/:\/\//g, ": //")
+    // A look-alike dot (U+2024), because "example.com" alone also becomes a link.
+    .replace(/(?<=[\p{L}\p{N}-])[.\u3002\uff0e\uff61](?=\p{L})/gu, "\u2024");
 }

@@ -1,343 +1,299 @@
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
 import type { NotificationChannel, NotificationSettings } from "../api";
 import { Loader2 } from "../components/Icons";
+import { LoadFailed } from "../components/LoadFailed";
+import { Notice } from "../components/Notice";
 import { buttonPrimary, buttonSecondary } from "../components/PageHeader";
+import { TextField } from "../components/TextField";
+import { useAlertSettings } from "../data/AllServersProvider";
 import { errorMessage } from "../errors";
-import { useApi } from "../server/ServerScope";
-import { useServers } from "../server/ServersProvider";
-import type { PaneProps } from "./types";
 import { formatFullTime } from "../format";
+import { useMainApi, useServers } from "../server/ServersProvider";
+import { alertState } from "./alert-state";
+import type { PaneProps } from "./types";
 
-export function AlertsPane({ setError, setNotice }: PaneProps) {
-  const api = useApi();
-  const { several } = useServers();
-  const [alertSettings, setAlertSettings] =
-    useState<NotificationSettings | null>(null);
-  const [alertEnabled, setAlertEnabled] = useState(false);
-  const [alertChannel, setAlertChannel] = useState<NotificationChannel>("none");
-  const [alertWebhookUrl, setAlertWebhookUrl] = useState("");
-  const [alertTelegramToken, setAlertTelegramToken] = useState("");
-  const [alertTelegramChatId, setAlertTelegramChatId] = useState("");
-  const [notifyOnApproval, setNotifyOnApproval] = useState(true);
-  const [notifyOnAppDown, setNotifyOnAppDown] = useState(true);
-  const [notifyOnDeployFailure, setNotifyOnDeployFailure] = useState(true);
-  const [alertBusy, setAlertBusy] = useState(false);
-  const [alertTesting, setAlertTesting] = useState(false);
+const CHANNELS: Record<NotificationChannel, string> = {
+  none: "Nowhere (off)",
+  discord: "Discord",
+  slack: "Slack",
+  telegram: "Telegram",
+  webhook: "Another service (webhook)",
+};
 
-  const applyLoadedAlerts = useCallback((settings: NotificationSettings) => {
-    setAlertSettings(settings);
-    setAlertEnabled(settings.enabled);
-    setAlertChannel(settings.channel);
-    setAlertTelegramChatId(settings.telegramChatId ?? "");
-    setNotifyOnApproval(settings.notifyOnApproval);
-    setNotifyOnAppDown(settings.notifyOnAppDown);
-    setNotifyOnDeployFailure(settings.notifyOnDeployFailure);
-  }, []);
+const LINK_FIELDS: Partial<
+  Record<NotificationChannel, { label: string; hint: string; placeholder: string }>
+> = {
+  discord: {
+    label: "Discord webhook link",
+    hint: "A private link that posts into one channel. In Discord: channel settings → Integrations → Webhooks → New webhook → Copy webhook URL.",
+    placeholder: "https://discord.com/api/webhooks/…",
+  },
+  slack: {
+    label: "Slack webhook link",
+    hint: "A private link that posts into one channel. Create it at api.slack.com under “Incoming webhooks”.",
+    placeholder: "https://hooks.slack.com/services/…",
+  },
+  webhook: {
+    label: "Webhook link",
+    hint: "The https:// address of a service that accepts messages.",
+    placeholder: "https://your-service.example.com/webhook",
+  },
+};
 
-  const loadNotificationSettings = useCallback(async () => {
-    try {
-      const res = await api.getNotifications();
-      applyLoadedAlerts(res.settings);
-    } catch {
-      // Non-fatal on initial mount
-    }
-  }, [api, applyLoadedAlerts]);
+export function AlertsPane(props: PaneProps) {
+  const { settings, error, refresh } = useAlertSettings(true);
+  if (settings) return <AlertsForm settings={settings} {...props} />;
+  if (error) return <LoadFailed onRetry={() => void refresh()}>{error}</LoadFailed>;
+  return <div aria-busy="true" aria-label="Loading" className="h-52 rounded-[12px] skeleton-bar" />;
+}
 
-  useEffect(() => {
-    void loadNotificationSettings();
-  }, [loadNotificationSettings]);
+const toForm = (s: NotificationSettings) => ({
+  enabled: s.enabled,
+  channel: s.channel,
+  link: "",
+  telegramToken: "",
+  telegramChatId: s.telegramChatId ?? "",
+  notifyOnApproval: s.notifyOnApproval,
+  notifyOnAppDown: s.notifyOnAppDown,
+  notifyOnDeployFailure: s.notifyOnDeployFailure,
+});
 
-  const handleSaveAlerts = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAlertBusy(true);
+function AlertsForm({
+  settings,
+  setError,
+  setNotice,
+}: PaneProps & { settings: NotificationSettings }) {
+  const api = useMainApi();
+  const { several, servers } = useServers();
+  const { show } = useAlertSettings(false);
+  const [form, setForm] = useState(() => toForm(settings));
+  const [busy, setBusy] = useState<"save" | "test" | null>(null);
+  const change = (fields: Partial<typeof form>) => setForm((prev) => ({ ...prev, ...fields }));
+  const { channel } = form;
+
+  const isChanged = JSON.stringify(form) !== JSON.stringify(toForm(settings));
+  const isSaved = settings.hasTargetSecret && settings.channel === channel;
+  const keepHint = isSaved ? "Leave empty to keep the saved one" : undefined;
+  const state = alertState(settings);
+  const watchesOthers = servers.some((s) => !s.isMain && s.managed);
+
+  const run = async (kind: "save" | "test", fallback: string, task: () => Promise<void>) => {
+    setBusy(kind);
     setError(null);
     setNotice(null);
     try {
-      const payload: Parameters<typeof api.updateNotifications>[0] = {
-        channel: alertChannel,
-        enabled: alertChannel === "none" ? false : alertEnabled,
-        notifyOnApproval,
-        notifyOnAppDown,
-        notifyOnDeployFailure,
-      };
-      if (alertChannel === "telegram") {
-        if (alertTelegramToken.trim()) {
-          payload.telegramBotToken = alertTelegramToken.trim();
-        }
-        payload.telegramChatId = alertTelegramChatId.trim() || null;
-      } else if (alertChannel !== "none") {
-        if (alertWebhookUrl.trim()) {
-          payload.webhookUrl = alertWebhookUrl.trim();
-        }
-      }
-      const res = await api.updateNotifications(payload);
-      applyLoadedAlerts(res.settings);
-      setAlertWebhookUrl("");
-      setAlertTelegramToken("");
+      await task();
+    } catch (err) {
+      setError(errorMessage(err, fallback));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const save = () =>
+    run("save", "Could not save the alert settings.", async () => {
+      const token = form.telegramToken.trim();
+      const link = form.link.trim();
+      const res = await api.updateNotifications({
+        channel,
+        enabled: channel !== "none" && form.enabled,
+        notifyOnApproval: form.notifyOnApproval,
+        notifyOnAppDown: form.notifyOnAppDown,
+        notifyOnDeployFailure: form.notifyOnDeployFailure,
+        ...(channel === "telegram"
+          ? {
+              ...(token ? { telegramBotToken: token } : {}),
+              telegramChatId: form.telegramChatId.trim() || null,
+            }
+          : channel !== "none" && link
+            ? { webhookUrl: link }
+            : {}),
+      });
+      show(res.settings);
+      setForm(toForm(res.settings));
       setNotice(
         res.settings.enabled
-          ? `Saved instant alerts (${res.settings.channel}).`
-          : "Saved alert settings (currently paused).",
+          ? `Saved. Alerts go to ${CHANNELS[res.settings.channel]}. Send a test to be sure.`
+          : "Saved. Alerts are off.",
       );
-    } catch (err) {
-      setError(errorMessage(err, "Could not save alert settings."));
-    } finally {
-      setAlertBusy(false);
-    }
-  };
+    });
 
-  const handleTestAlert = async () => {
-    setAlertTesting(true);
-    setError(null);
-    setNotice(null);
-    try {
+  const sendTest = () =>
+    run("test", "The test alert could not be sent.", async () => {
       const res = await api.testNotification();
-      setAlertSettings(res.settings);
-      if (res.ok) {
-        setNotice("Test alert sent! Check your Discord, Slack, Telegram, or webhook receiver.");
-      } else {
-        setError(res.error || "Test alert failed.");
-      }
-    } catch (err) {
-      setError(errorMessage(err, "Test alert failed."));
-    } finally {
-      setAlertTesting(false);
-    }
-  };
+      show(res.settings);
+      if (res.ok) setNotice(`Test alert sent. Look in ${CHANNELS[res.settings.channel]}.`);
+      else setError(res.error || "The test alert could not be sent.");
+    });
 
-  const hasUnsavedAlertChanges = Boolean(
-    alertSettings &&
-      (alertEnabled !== alertSettings.enabled ||
-        alertChannel !== alertSettings.channel ||
-        notifyOnApproval !== alertSettings.notifyOnApproval ||
-        notifyOnAppDown !== alertSettings.notifyOnAppDown ||
-        notifyOnDeployFailure !== alertSettings.notifyOnDeployFailure ||
-        (alertChannel === "telegram" &&
-          (alertTelegramChatId.trim() !==
-            (alertSettings.telegramChatId ?? "").trim() ||
-            alertTelegramToken.trim().length > 0)) ||
-        (alertChannel !== "telegram" &&
-          alertChannel !== "none" &&
-          alertWebhookUrl.trim().length > 0)),
-  );
-  const savedTargetMatchesChannel = Boolean(
-    alertSettings?.hasTargetSecret &&
-      alertSettings.channel === alertChannel,
-  );
+  const linkField = LINK_FIELDS[channel];
   return (
     <form
-      onSubmit={(e) => void handleSaveAlerts(e)}
-      className="surface-panel p-5 sm:p-6 space-y-5"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void save();
+      }}
+      className="surface-panel space-y-5 p-5 sm:p-6"
     >
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h2 className="section-title">
-            Alerts
-          </h2>
-          <p className="text-[13px] text-muted mt-1">
-            {several
-              ? "Get a message when your AI asks for approval, an app goes down or a build fails. Alerts from all your servers arrive here."
-              : "Get a message when your AI asks for approval, an app goes down or a build fails."}
-          </p>
-        </div>
-        <label className="inline-flex items-center gap-2 text-[13px] font-medium text-fg cursor-pointer">
-          <input
-            type="checkbox"
-            checked={alertEnabled && alertChannel !== "none"}
-            disabled={alertChannel === "none"}
-            onChange={(e) => setAlertEnabled(e.target.checked)}
-            className="tick"
-          />
-          Enable alerts
-        </label>
+      <div>
+        <h2 className="section-title">Alerts</h2>
+        <p className="mt-1 text-[14px] text-muted">
+          Get a message when your AI asks for approval, an app goes down or a build fails.
+          {several && " Alerts from all your servers arrive here."}
+        </p>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        <div>
-          <label className="field-label">
-            Alert channel
-          </label>
-          <select
-            value={alertChannel}
-            onChange={(e) => {
-              const next = e.target.value as NotificationChannel;
-              setAlertChannel(next);
-              if (next !== "none" && !alertEnabled) {
-                setAlertEnabled(true);
-              }
-            }}
-            className="field-input w-full rounded-lg px-3.5 py-2 text-sm"
-          >
-            <option value="none">Off</option>
-            <option value="discord">Discord webhook</option>
-            <option value="slack">Slack webhook</option>
-            <option value="telegram">Telegram bot</option>
-            <option value="webhook">Custom HTTPS webhook</option>
-          </select>
-        </div>
-
-        {savedTargetMatchesChannel && alertSettings?.targetHint && (
-          <div className="surface-well rounded-lg px-3.5 py-2.5 flex items-center justify-between text-[13px]">
-            <span className="text-muted">Saved target:</span>
-            <code className="font-mono text-fg">
-              {alertSettings.targetHint}
-            </code>
-          </div>
-        )}
-      </div>
-
-      {alertChannel === "telegram" ? (
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div>
-            <label className="field-label">
-              Telegram bot token (from @BotFather)
-            </label>
-            <input
-              type="password"
-              value={alertTelegramToken}
-              onChange={(e) => setAlertTelegramToken(e.target.value)}
-              placeholder={
-                alertSettings?.hasTargetSecret &&
-                alertSettings.channel === "telegram"
-                  ? "Leave blank to keep saved token"
-                  : "123456789:AA..."
-              }
-              className="field-input w-full rounded-lg px-3.5 py-2 text-sm font-mono"
-            />
-          </div>
-          <div>
-            <label className="field-label">
-              Telegram chat ID
-            </label>
-            <input
-              type="text"
-              value={alertTelegramChatId}
-              onChange={(e) => setAlertTelegramChatId(e.target.value)}
-              placeholder="123456789 or @mychannel"
-              className="field-input w-full rounded-lg px-3.5 py-2 text-sm font-mono"
-            />
-          </div>
-        </div>
-      ) : alertChannel !== "none" ? (
-        <div>
-          <label className="field-label">
-            {alertChannel === "discord"
-              ? "Discord webhook URL"
-              : alertChannel === "slack"
-                ? "Slack incoming webhook URL"
-                : "Custom HTTPS webhook URL"}
-          </label>
-          <input
-            type="password"
-            value={alertWebhookUrl}
-            onChange={(e) => setAlertWebhookUrl(e.target.value)}
-            placeholder={
-              alertSettings?.hasTargetSecret &&
-              alertSettings.channel === alertChannel
-                ? "Leave blank to keep saved webhook URL"
-                : alertChannel === "discord"
-                  ? "https://discord.com/api/webhooks/..."
-                  : alertChannel === "slack"
-                    ? "https://hooks.slack.com/services/..."
-                    : "https://your-service.example.com/webhook"
-            }
-            className="field-input w-full rounded-lg px-3.5 py-2 text-sm font-mono"
-          />
-          <p className="mt-1.5 text-[12px] text-subtle">
-            Stored locked. Passwords and keys are removed from every message.
-          </p>
-        </div>
-      ) : null}
-
-      {alertChannel !== "none" && (
-        <div className="space-y-2 pt-1">
-          <p className="text-[13px] font-medium text-muted">
-            Send an alert when:
-          </p>
-          <div className="flex flex-wrap gap-5">
-            <label className="inline-flex items-center gap-2 text-[13px] text-fg-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={notifyOnApproval}
-                onChange={(e) => setNotifyOnApproval(e.target.checked)}
-                className="tick"
-              />
-              AI asks for approval
-            </label>
-            <label className="inline-flex items-center gap-2 text-[13px] text-fg-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={notifyOnAppDown}
-                onChange={(e) => setNotifyOnAppDown(e.target.checked)}
-                className="tick"
-              />
-              An app goes offline or recovers
-            </label>
-            <label className="inline-flex items-center gap-2 text-[13px] text-fg-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={notifyOnDeployFailure}
-                onChange={(e) =>
-                  setNotifyOnDeployFailure(e.target.checked)
-                }
-                className="tick"
-              />
-              A build or rollback fails
-            </label>
-          </div>
-        </div>
+      {state === "off" && (
+        <Notice tone={watchesOthers ? "warn" : "plain"}>
+          {watchesOthers
+            ? "Alerts are not set up, so nobody is told when a server or app has trouble. Choose where they should go, save, and send a test."
+            : "Alerts are off, so you are not told when an app has trouble."}
+        </Notice>
+      )}
+      {state === "failing" && (
+        <Notice tone="bad">
+          The last alert could not be delivered: {settings.lastError}
+        </Notice>
       )}
 
-      {(alertSettings?.lastSentAt || alertSettings?.lastError) && (
-        <div className="surface-well rounded-lg px-3.5 py-2.5 text-[13px] space-y-1">
-          {alertSettings.lastSentAt && (
-            <p className="text-fg-2">
-              Last alert sent:{" "}
-              {formatFullTime(alertSettings.lastSentAt)}
-            </p>
-          )}
-          {alertSettings.lastError && (
-            <p className="text-bad">
-              Last delivery error: {alertSettings.lastError}
-            </p>
-          )}
-        </div>
-      )}
-
-      <div className="flex flex-wrap items-center justify-end gap-2.5 pt-1">
-        {savedTargetMatchesChannel && alertChannel !== "none" && (
-          <>
-            {hasUnsavedAlertChanges && (
-              <span className="text-[13px] text-muted mr-auto">
-                Save changes first to test this destination.
-              </span>
-            )}
-            <button
-              type="button"
-              disabled={
-                alertTesting || alertBusy || hasUnsavedAlertChanges
-              }
-              onClick={() => void handleTestAlert()}
-              className={buttonSecondary}
-            >
-              {alertTesting ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : null}
-              {alertTesting ? "Sending..." : "Send test alert"}
-            </button>
-          </>
-        )}
-        <button
-          type="submit"
-          disabled={alertBusy}
-          className={buttonPrimary}
+      <label className="block sm:max-w-[320px]">
+        <span className="field-label">Send alerts to</span>
+        <select
+          value={channel}
+          onChange={(e) => {
+            const next = e.target.value as NotificationChannel;
+            change({ channel: next, enabled: next !== "none", link: "" });
+          }}
+          className="field-input w-full rounded-[8px] px-3.5 py-2 text-[14px]"
         >
-          {alertBusy ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-          ) : null}
-          {alertBusy ? "Saving..." : "Save alert settings"}
+          {Object.entries(CHANNELS).map(([id, label]) => (
+            <option key={id} value={id}>
+              {label}
+            </option>
+          ))}
+        </select>
+      </label>
+
+      {channel === "telegram" && (
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <TextField
+            label="Telegram bot token"
+            hint="The bot’s password. @BotFather gives it to you when you create a bot."
+            type="password"
+            autoComplete="off"
+            value={form.telegramToken}
+            onChange={(telegramToken) => change({ telegramToken })}
+            placeholder={keepHint ?? "123456789:AA…"}
+            required={!isSaved}
+            mono
+          />
+          <TextField
+            label="Telegram chat ID"
+            hint="The number of your chat, or the @name of a channel."
+            value={form.telegramChatId}
+            onChange={(telegramChatId) => change({ telegramChatId })}
+            placeholder="123456789 or @mychannel"
+            required
+            mono
+          />
+        </div>
+      )}
+      {linkField && (
+        <TextField
+          key={channel}
+          label={linkField.label}
+          hint={linkField.hint}
+          type="password"
+          autoComplete="off"
+          value={form.link}
+          onChange={(link) => change({ link })}
+          placeholder={keepHint ?? linkField.placeholder}
+          required={!isSaved}
+          mono
+        />
+      )}
+      {isSaved && settings.targetHint && (
+        <p className="text-[13px] text-muted">
+          Saved: <span className="font-mono text-fg-2 wrap-anywhere">{settings.targetHint}</span>
+        </p>
+      )}
+
+      {channel !== "none" && (
+        <fieldset className="space-y-1">
+          <legend className="field-label">Send an alert when</legend>
+          <Choice
+            label="My AI asks for approval"
+            checked={form.notifyOnApproval}
+            onChange={(notifyOnApproval) => change({ notifyOnApproval })}
+          />
+          <Choice
+            label={several ? "A server or app goes down, or is back" : "An app goes down, or is back"}
+            checked={form.notifyOnAppDown}
+            onChange={(notifyOnAppDown) => change({ notifyOnAppDown })}
+          />
+          <Choice
+            label="A new version of an app fails"
+            checked={form.notifyOnDeployFailure}
+            onChange={(notifyOnDeployFailure) => change({ notifyOnDeployFailure })}
+          />
+        </fieldset>
+      )}
+      {channel !== "none" && (
+        <Choice
+          label="Alerts are on"
+          checked={form.enabled}
+          onChange={(enabled) => change({ enabled })}
+        />
+      )}
+
+      {settings.lastSentAt && (
+        <p className="text-[13px] text-muted">
+          Last alert sent: {formatFullTime(settings.lastSentAt)}
+        </p>
+      )}
+
+      <div className="flex flex-wrap items-center justify-end gap-2.5">
+        {isSaved && isChanged && (
+          <span className="mr-auto text-[13px] text-muted">Save first, then you can send a test.</span>
+        )}
+        {isSaved && (
+          <button
+            type="button"
+            disabled={busy !== null || isChanged}
+            onClick={() => void sendTest()}
+            className={buttonSecondary}
+          >
+            {busy === "test" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            {busy === "test" ? "Sending…" : "Send test alert"}
+          </button>
+        )}
+        <button type="submit" disabled={busy !== null || !isChanged} className={buttonPrimary}>
+          {busy === "save" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+          {busy === "save" ? "Saving…" : "Save"}
         </button>
       </div>
     </form>
+  );
+}
+
+function Choice({
+  label,
+  checked,
+  onChange,
+}: {
+  label: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <label className="flex min-h-[36px] w-fit cursor-pointer items-center gap-2.5 text-[14px] text-fg-2">
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={(e) => onChange(e.target.checked)}
+        className="tick"
+      />
+      {label}
+    </label>
   );
 }

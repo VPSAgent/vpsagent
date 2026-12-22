@@ -22,7 +22,7 @@ export function BackupDownloadSection({
     try {
       const res = await api.downloadAppBackup(app.slug);
       setNotice(
-        `Downloaded ${res.filename} (${(res.sizeBytes / 1024).toFixed(1)} KB, secrets excluded).`,
+        `Downloaded ${res.filename} (${(res.sizeBytes / 1024).toFixed(1)} KB, without passwords and keys).`,
       );
     } catch (err) {
       setError(errorMessage(err, "Could not download app backup."));
@@ -35,12 +35,10 @@ export function BackupDownloadSection({
     <section className="surface-panel p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4">
       <div>
         <h2 className="section-title">
-          App backup
+          Download a backup
         </h2>
         <p className="text-[13px] text-muted mt-0.5">
-          Downloads your app&rsquo;s{" "}
-          <code className="font-mono">/app/data</code> files, compose config, and a safe Postgres dump if running. Secret variables (
-          <code className="font-mono">.env</code>) are excluded for safety.
+          One file with the app&rsquo;s own files, its setup and its database if that is running. Passwords and keys are left out.
         </p>
       </div>
       <button
@@ -55,7 +53,7 @@ export function BackupDownloadSection({
           <Download className="h-3.5 w-3.5" />
         )}
         {busy
-          ? "Preparing..."
+          ? "Preparing…"
           : "Download backup"}
       </button>
     </section>

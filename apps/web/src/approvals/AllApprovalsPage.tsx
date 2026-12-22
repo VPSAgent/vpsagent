@@ -1,7 +1,7 @@
+import { LoadFailed } from "../components/LoadFailed";
 import { useMemo } from "react";
 import { createApi, type ServerApi } from "../api";
 import { Notice } from "../components/Notice";
-import { buttonSecondary } from "../components/PageHeader";
 import { UnreadableNotice } from "../components/UnreadableNotice";
 import { useMessages } from "../components/useMessages";
 import { useAllApprovals } from "../data/AllServersProvider";
@@ -24,7 +24,7 @@ function apiFor(serverId: string): ServerApi {
 export function AllApprovalsPage() {
   const { servers, refresh: refreshServers } = useServers();
   const { data, error, refresh, applyDecision } = useAllApprovals();
-  const { setNotice, view } = useMessages();
+  const { setNotice, setError, view } = useMessages();
 
   const items = useMemo<ApprovalItem[]>(() => {
     const blockers = new Map(
@@ -54,7 +54,7 @@ export function AllApprovalsPage() {
     refresh: async () => {
       await Promise.all([refresh(), refreshServers()]);
     },
-    onFoundOut: setNotice,
+    tell: (tone, text) => (tone === "ok" ? setNotice : setError)(text),
     onDone: (item, { approved, summary, deployment }) => {
       if (!approved) {
         setNotice(`Rejected on ${item.serverName}. Nothing was changed.`);
@@ -87,14 +87,7 @@ export function AllApprovalsPage() {
   if (!data) {
     if (!error) return <PageFallback />;
     return (
-      <Notice tone="bad">
-        <span className="flex flex-wrap items-center justify-between gap-3">
-          {error}
-          <button type="button" onClick={() => void refresh()} className={buttonSecondary}>
-            Try again
-          </button>
-        </span>
-      </Notice>
+      <LoadFailed onRetry={() => void refresh()}>{error}</LoadFailed>
     );
   }
 

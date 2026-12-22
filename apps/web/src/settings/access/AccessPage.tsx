@@ -1,8 +1,7 @@
+import { LoadFailed } from "../../components/LoadFailed";
 import { useCallback, useEffect, useState } from "react";
 import { LogoMark } from "../../brand/Logo";
 import { Bot } from "../../components/Icons";
-import { Notice } from "../../components/Notice";
-import { buttonSecondary } from "../../components/PageHeader";
 import { useMessages } from "../../components/useMessages";
 import { useSession } from "../../data/SessionProvider";
 import { errorMessage } from "../../errors";
@@ -33,14 +32,7 @@ export function AccessPage() {
   if (loaded) return <AccessKeys />;
   if (!error) return <PageFallback />;
   return (
-    <Notice tone="bad">
-      <span className="flex flex-wrap items-center justify-between gap-3">
-        {error}
-        <button type="button" onClick={() => void load()} className={buttonSecondary}>
-          Try again
-        </button>
-      </span>
-    </Notice>
+    <LoadFailed onRetry={() => void load()}>{error}</LoadFailed>
   );
 }
 

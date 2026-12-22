@@ -95,6 +95,17 @@ export function AppDetail({
     ["settings", "Settings"],
   );
 
+  // On a phone the row is wider than the screen: bring the open section into view.
+  const sectionsRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const row = sectionsRef.current;
+    const open = row?.querySelector<HTMLElement>("[aria-current]");
+    if (!row || !open) return;
+    const { left, width } = open.getBoundingClientRect();
+    const middle = left - row.getBoundingClientRect().left + width / 2;
+    row.scrollLeft += middle - row.clientWidth / 2;
+  }, [section]);
+
   const showMessage = (message: string) => {
     setError(null);
     setNotice(message);
@@ -185,7 +196,7 @@ export function AppDetail({
               <Suspense
                 fallback={
                   <div className="surface-panel p-5 sm:p-6 text-[13px] text-muted">
-                    Loading recovery points...
+                    Loading…
                   </div>
                 }
               >
@@ -298,8 +309,8 @@ export function AppDetail({
                 onClick={() => void rollback()}
                 title={
                   app.previousCommitSha
-                    ? `Roll back to ${app.previousCommitSha.slice(0, 7)}`
-                    : app.previousImage ?? "Roll back to previous version"
+                    ? `Go back to ${app.previousCommitSha.slice(0, 7)}`
+                    : app.previousImage ?? "Go back to the version before"
                 }
                 className={buttonSecondary}
               >
@@ -370,14 +381,14 @@ export function AppDetail({
                 : app.image ?? "Docker image",
             ],
             [
-              "Runtime",
+              "Made with",
               [app.detectedRuntime, `port ${app.internalPort}`].filter(Boolean).join(" · "),
             ],
             [
               "Limits",
               `${app.cpuLimit} CPU · ${app.memoryLimitMb} MB${
                 app.companions.length > 0
-                  ? ` · + ${app.companions.map((c) => c.type).join(", ")}`
+                  ? ` · with ${app.companions.map((c) => (c.type === "postgres" ? "database" : "fast storage")).join(" and ")}`
                   : ""
               }`,
             ],
@@ -385,12 +396,13 @@ export function AppDetail({
         ).map(([label, value]) => (
           <div key={label} className="bg-surface px-4 py-3 min-w-0">
             <dt className="text-[13px] text-muted">{label}</dt>
-            <dd className="mt-1 truncate text-sm">{value}</dd>
+            <dd className="mt-1 text-sm [overflow-wrap:anywhere]">{value}</dd>
           </div>
         ))}
       </dl>
 
       <nav
+        ref={sectionsRef}
         aria-label={`${app.name} sections`}
         className="flex gap-x-6 no-scrollbar overflow-x-auto border-b border-line"
       >

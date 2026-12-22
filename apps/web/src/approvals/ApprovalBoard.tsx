@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useId, useMemo, useRef } from "react";
 import type { ApprovalRequest } from "../api";
 import { ArrowRight, ShieldAlert } from "../components/Icons";
 import { ErrorBoundary } from "../components/ErrorBoundary";
@@ -7,6 +7,7 @@ import { Notice } from "../components/Notice";
 import { buttonPrimary, buttonSecondary } from "../components/PageHeader";
 import { ServerTag } from "../components/ServerTag";
 import { formatFullTime, formatRelativeTime, formatTimeLeft } from "../format";
+import { describeSize, detailText } from "./full-request";
 import { RequestDetails } from "./RequestDetails";
 import type { Decisions } from "./useDecisions";
 
@@ -149,6 +150,10 @@ function PendingRequest({ item, decisions }: { item: ApprovalItem; decisions: De
   const busy = decisions.busy.get(item.key);
   const problem = decisions.problems.get(item.key);
   const unsure = problem?.kind === "unknown";
+  const read = decisions.fullRead(item);
+  const full = read?.state === "ready" ? read.request : null;
+  const unread = decisions.isUnread(item);
+  const unreadId = useId();
   const where = serverName ? ` on ${serverName}` : "";
 
   return (
@@ -194,9 +199,33 @@ function PendingRequest({ item, decisions }: { item: ApprovalItem; decisions: De
         </p>
       </div>
 
-      <RequestDetails payload={request.payload} executionReview={request.executionReview} />
+      {full ? (
+        <FullRequest request={full} />
+      ) : (
+        <RequestDetails request={request} />
+      )}
+      {unread && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-warn-line bg-warn-soft px-4 py-3 text-[14px]">
+          <p id={unreadId} className="min-w-0 flex-1 basis-64 text-fg-2">
+            You see only the beginning of this long request. Read all of it before you approve.
+          </p>
+          <button
+            type="button"
+            disabled={read?.state === "loading" || busy !== undefined}
+            onClick={() => void decisions.openFull(item)}
+            className={`${buttonPrimary} max-sm:w-full`}
+          >
+            {read?.state === "loading" ? "Loading…" : "Read the full request"}
+          </button>
+          {read?.state === "failed" && (
+            <p role="alert" className="w-full text-bad">
+              {read.text}
+            </p>
+          )}
+        </div>
+      )}
 
-      {problem && (
+      {problem && !(problem.kind === "read-first" && full) && (
         <Notice tone={problem.kind === "refused" ? "bad" : "warn"}>{problem.text}</Notice>
       )}
       {blocker && !unsure && <Notice tone="plain">{blocker}</Notice>}
@@ -215,7 +244,8 @@ function PendingRequest({ item, decisions }: { item: ApprovalItem; decisions: De
           <>
             <button
               type="button"
-              disabled={busy !== undefined || blocker !== null}
+              disabled={busy !== undefined || blocker !== null || unread}
+              aria-describedby={unread ? unreadId : undefined}
               onClick={() => void decisions.decide(item, true)}
               className={`${buttonPrimary} max-sm:flex-1`}
             >
@@ -233,5 +263,25 @@ function PendingRequest({ item, decisions }: { item: ApprovalItem; decisions: De
         )}
       </div>
     </article>
+  );
+}
+
+/** The complete text. Focus moves here, because the button that opened it is gone. */
+function FullRequest({ request }: { request: ApprovalRequest }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => ref.current?.focus(), []);
+  const size = [
+    request.executionReview?.text ?? "",
+    ...(request.executionReview ? [] : Object.values(request.payload).map(detailText)),
+  ]
+    .filter(Boolean)
+    .join("\n");
+  return (
+    <div ref={ref} tabIndex={-1} aria-label="Full request" role="group" className="space-y-2 outline-none">
+      <p className="text-[13px] text-muted">
+        This is the full request: {describeSize(size)}. Read to the end before you decide.
+      </p>
+      <RequestDetails request={request} />
+    </div>
   );
 }

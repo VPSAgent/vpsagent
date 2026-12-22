@@ -17,7 +17,7 @@ export function ApprovalsTab({
   onApprovalDecided: (approval: ApprovalRequest) => void;
 }) {
   const { api, nav, server } = useServerScope();
-  const { setNotice, view } = useMessages();
+  const { setNotice, setError, view } = useMessages();
   const items = useMemo<ApprovalItem[]>(
     () =>
       approvals.map((request) => ({
@@ -33,7 +33,7 @@ export function ApprovalsTab({
     apiFor: () => api,
     onDecided: (_item, request) => onApprovalDecided(request),
     refresh: onRefresh,
-    onFoundOut: setNotice,
+    tell: (tone, text) => (tone === "ok" ? setNotice : setError)(text),
     onDone: (_item, { approved, summary, deployment }) => {
       if (deployment) nav.openApp(deployment.slug, "deployments", deployment.id);
       else setNotice(approved ? `Approved and done: ${summary}` : "Rejected. Nothing was changed.");

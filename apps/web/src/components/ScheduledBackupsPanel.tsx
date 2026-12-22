@@ -5,6 +5,22 @@ import { errorMessage } from "../errors";
 import { useApi } from "../server/ServerScope";
 import { buttonPrimary, buttonSecondary } from "./PageHeader";
 import { formatFullTime } from "../format";
+import { LoadFailed } from "./LoadFailed";
+
+const RUN_STATUS: Record<string, string> = {
+  running: "Running",
+  succeeded: "Done",
+  partial: "Partly done",
+  failed: "Failed",
+};
+
+/** The server plans in UTC (world time); the owner thinks in their own time. */
+function hourLabel(hourUtc: number): string {
+  const at = new Date();
+  at.setUTCHours(hourUtc, 0, 0, 0);
+  const own = at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return `${own} (${String(hourUtc).padStart(2, "0")}:00 UTC)`;
+}
 
 interface ScheduledBackupsPanelProps {
   onError: (msg: string | null) => void;
@@ -17,6 +33,8 @@ export function ScheduledBackupsPanel({
 }: ScheduledBackupsPanelProps) {
   const api = useApi();
   const [config, setConfig] = useState<BackupStorageSettings | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [runs, setRuns] = useState<BackupRunRecord[]>([]);
   const [enabled, setEnabled] = useState(false);
   const [endpoint, setEndpoint] = useState("");
@@ -55,11 +73,13 @@ export function ScheduledBackupsPanel({
       .then((res) => {
         if (!cancelled) applySettings(res.settings, res.runs);
       })
-      .catch(() => {});
+      .catch((err: unknown) => {
+        if (!cancelled) setLoadError(errorMessage(err, "Could not load the backup settings."));
+      });
     return () => {
       cancelled = true;
     };
-  }, [api, applySettings]);
+  }, [api, applySettings, attempt]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -88,8 +108,8 @@ export function ScheduledBackupsPanel({
       setPassphrase("");
       onNotice(
         res.settings.enabled
-          ? `Automatic daily backups saved! Apps will back up every day at ${String(res.settings.scheduleHourUtc).padStart(2, "0")}:00 UTC.`
-          : "External backup storage settings saved.",
+          ? `Saved. Your apps are backed up every day at ${hourLabel(res.settings.scheduleHourUtc)}.`
+          : "Saved. Daily backups are off.",
       );
     } catch (err) {
       onError(errorMessage(err, "Could not save backup settings."));
@@ -114,10 +134,10 @@ export function ScheduledBackupsPanel({
           : {}),
       });
       onNotice(
-        "Connection verified. VPSAgent can write, read and delete files in your bucket.",
+        "The connection works. VPSAgent can save, read and delete files there.",
       );
     } catch (err) {
-      onError(errorMessage(err, "Could not connect to external backup storage."));
+      onError(errorMessage(err, "Could not connect to the backup storage."));
     } finally {
       setTesting(false);
     }
@@ -138,6 +158,22 @@ export function ScheduledBackupsPanel({
     }
   };
 
+  // Never show empty fields as if they were the saved settings: saving them would wipe those.
+  if (!config) {
+    return loadError ? (
+      <LoadFailed
+        onRetry={() => {
+          setLoadError(null);
+          setAttempt((n) => n + 1);
+        }}
+      >
+        {loadError}
+      </LoadFailed>
+    ) : (
+      <div aria-busy="true" aria-label="Loading" className="h-52 rounded-[12px] skeleton-bar" />
+    );
+  }
+
   return (
     <form
       onSubmit={(e) => void handleSave(e)}
@@ -146,7 +182,7 @@ export function ScheduledBackupsPanel({
       <div>
         <div className="flex flex-wrap items-center gap-2">
           <h2 className="section-title">
-            Automatic daily backups
+            Daily backups
           </h2>
           <span
             className={`inline-flex items-center rounded-md px-2 py-0.5 text-[12px] font-medium ${
@@ -156,21 +192,23 @@ export function ScheduledBackupsPanel({
             }`}
           >
             {config?.enabled
-              ? `Daily at ${String(config.scheduleHourUtc).padStart(2, "0")}:00 UTC`
+              ? `Every day at ${hourLabel(config.scheduleHourUtc)}`
               : config?.hasSecretAccessKey
-                ? "Connected (paused)"
-                : "Not configured"}
+                ? "Off (storage is connected)"
+                : "Not set up"}
           </span>
         </div>
         <p className="text-[13px] text-muted mt-1">
-          Back up each app and its Postgres database daily to S3-compatible storage. VPSAgent encrypts every backup, then downloads it once to verify it before removing older copies. Your storage provider may charge for downloads.
+          Saves a locked copy of every app and its database outside this server, once a day. You need
+          online storage of the “S3” kind, for example Cloudflare R2, Backblaze B2 or Amazon S3. Each
+          backup is downloaded once to check it, which your storage provider may charge for.
         </p>
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <label className="block">
           <span className="field-label">
-            Storage endpoint URL (HTTPS)
+            Address of the storage (endpoint)
           </span>
           <input
             type="url"
@@ -182,7 +220,7 @@ export function ScheduledBackupsPanel({
         </label>
         <label className="block">
           <span className="field-label">
-            Bucket name
+            Bucket (the storage folder you created there)
           </span>
           <input
             type="text"
@@ -193,9 +231,7 @@ export function ScheduledBackupsPanel({
           />
         </label>
         <label className="block">
-          <span className="field-label">
-            Region
-          </span>
+          <span className="field-label"> Region (“auto” if you are not sure) </span>
           <input
             type="text"
             value={region}
@@ -206,7 +242,7 @@ export function ScheduledBackupsPanel({
         </label>
         <label className="block">
           <span className="field-label">
-            Folder prefix
+            Folder inside the bucket
           </span>
           <input
             type="text"
@@ -218,7 +254,7 @@ export function ScheduledBackupsPanel({
         </label>
         <label className="block">
           <span className="field-label">
-            Access Key ID
+            Access key ID (the user name)
           </span>
           <input
             type="text"
@@ -230,7 +266,7 @@ export function ScheduledBackupsPanel({
         </label>
         <label className="block">
           <span className="field-label">
-            Secret Access Key
+            Secret access key (the password)
           </span>
           <input
             type="password"
@@ -238,7 +274,7 @@ export function ScheduledBackupsPanel({
             onChange={(e) => setSecretAccessKey(e.target.value)}
             placeholder={
               config?.hasSecretAccessKey
-                ? "Saved — enter a new key to replace"
+                ? "Leave empty to keep the saved one"
                 : "Paste your secret access key"
             }
             className="field-input w-full rounded-lg px-3 py-2 text-sm font-mono"
@@ -246,7 +282,7 @@ export function ScheduledBackupsPanel({
         </label>
         <label className="block">
           <span className="field-label">
-            Daily run time (UTC)
+            Time of day
           </span>
           <select
             value={hourUtc}
@@ -255,14 +291,14 @@ export function ScheduledBackupsPanel({
           >
             {Array.from({ length: 24 }, (_, hr) => (
               <option key={hr} value={hr}>
-                {String(hr).padStart(2, "0")}:00 UTC
+                {hourLabel(hr)}
               </option>
             ))}
           </select>
         </label>
         <label className="block">
           <span className="field-label">
-            Keep last backups per app
+            How many backups to keep per app
           </span>
           <input
             type="number"
@@ -279,7 +315,7 @@ export function ScheduledBackupsPanel({
 
       <label className="block">
         <span className="field-label">
-          Backup encryption passphrase (optional)
+          Password for the backups (optional)
         </span>
         <input
           type="password"
@@ -287,13 +323,13 @@ export function ScheduledBackupsPanel({
           onChange={(e) => setPassphrase(e.target.value)}
           placeholder={
             config?.hasEncryptionKey
-              ? "Encryption key active — leave blank to keep existing key"
-              : "Leave blank to auto-generate a strong key, or enter 12+ characters"
+              ? "Leave empty to keep the current one"
+              : "Leave empty to create a strong one, or type 12 or more characters"
           }
           className="field-input w-full rounded-lg px-3 py-2 text-sm"
         />
         <span className="mt-1 block text-[12px] text-subtle">
-          Keep the current key to verify and restore older backups. Changing it can make them unreadable.
+          Older backups can only be opened with the password they were made with, so change it only if you must.
         </span>
       </label>
 
@@ -304,7 +340,7 @@ export function ScheduledBackupsPanel({
           onChange={(e) => setEnabled(e.target.checked)}
           className="tick"
         />
-        Enable automatic daily backups
+        Back up every day
       </label>
 
       <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
@@ -320,7 +356,7 @@ export function ScheduledBackupsPanel({
             ) : (
               <Check className="h-3.5 w-3.5" />
             )}
-            {testing ? "Testing..." : "Test connection"}
+            {testing ? "Testing…" : "Test connection"}
           </button>
           {config?.hasSecretAccessKey && (
             <button
@@ -334,19 +370,19 @@ export function ScheduledBackupsPanel({
               ) : (
                 <DatabaseBackup className="h-3.5 w-3.5" />
               )}
-              {runningNow ? "Backing up apps..." : "Back up all apps now"}
+              {runningNow ? "Backing up…" : "Back up all apps now"}
             </button>
           )}
         </div>
         <button type="submit" disabled={saving} className={buttonPrimary}>
           {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-          {saving ? "Saving..." : "Save backup settings"}
+          {saving ? "Saving…" : "Save backup settings"}
         </button>
       </div>
 
       {runs.length > 0 && (
         <div className="border-t border-line pt-4 space-y-2">
-          <h3 className="text-[13px] font-medium text-fg">Recent backup runs</h3>
+          <h3 className="text-[13px] font-medium text-fg">Latest backups</h3>
           <ul className="space-y-1.5 text-[13px]">
             {runs.slice(0, 5).map((run) => (
               <li
@@ -365,15 +401,15 @@ export function ScheduledBackupsPanel({
                             : "bg-surface-2 text-muted"
                     }`}
                   >
-                    {run.status}
+                    {RUN_STATUS[run.status] ?? run.status}
                   </span>
                   <span className="text-fg truncate">
                     {run.summary ||
-                      `${run.appsSucceeded}/${run.appsAttempted} apps backed up`}
+                      `${run.appsSucceeded} of ${run.appsAttempted} apps backed up`}
                   </span>
                 </div>
                 <span className="text-[12px] text-subtle tabular-nums shrink-0">
-                  {formatFullTime(run.startedAt)} ({run.trigger})
+                  {formatFullTime(run.startedAt)} {run.trigger === "scheduled" ? "(daily)" : "(started by you)"}
                 </span>
               </li>
             ))}

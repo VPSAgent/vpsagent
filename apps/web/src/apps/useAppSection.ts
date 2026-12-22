@@ -122,7 +122,7 @@ export function useAppSection({
           setSelfHealing(healing.value.selfHealing);
         } else {
           setSelfHealingError(
-            errorMessage(healing.reason, "Could not load self-healing settings."),
+            errorMessage(healing.reason, "Could not load this setting."),
           );
         }
         if (inspected.status === "rejected") throw inspected.reason;

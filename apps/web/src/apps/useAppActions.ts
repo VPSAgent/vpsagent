@@ -14,6 +14,13 @@ const STATUS_WHILE_WAITING: Record<AppAction, AppRecord["status"]> = {
   rebuild: "building",
 };
 
+const ACTION_DONE: Record<AppAction, string> = {
+  start: "started",
+  stop: "stopped",
+  restart: "restarted",
+  rebuild: "built again",
+};
+
 /** The buttons at the top of an app's page. */
 export function useAppActions({
   onRefresh,
@@ -52,20 +59,22 @@ export function useAppActions({
   };
 
   const act = (app: AppRecord, action: AppAction) =>
-    run(app.slug, `Failed to ${action} app.`, async () => {
+    run(app.slug, `Could not ${action} ${app.slug}.`, async () => {
       try {
         const res = await api.appAction(app.slug, action, action === "rebuild");
         // Show the new status at once; the refresh below corrects it if needed.
         onAppUpdated(res.app ?? { ...app, status: STATUS_WHILE_WAITING[action] });
         if (action === "rebuild" && res.deployment) {
-          setNotice(`Rebuild started in the background for ${app.slug}.`);
+          setNotice(`${app.slug} is being built again. You can follow it here.`);
           onRebuildStarted(res.deployment);
         } else {
-          setNotice(`Completed "${action}" on ${app.slug}.`);
+          setNotice(`${app.slug}: ${ACTION_DONE[action]}.`);
         }
         await onRefresh();
       } catch (err) {
         onAppUpdated(app);
+        // It may have worked although the answer got lost, so look at the real state.
+        void onRefresh();
         throw err;
       }
     });
@@ -73,12 +82,12 @@ export function useAppActions({
   const remove = async (app: AppRecord) => {
     const ok = await confirm({
       title: `Delete app "${app.slug}" and remove its files?`,
-      message: `Backups in all buckets will stay in storage and may still cost money. To restore one, recreate "${app.slug}" and reconnect the original bucket.`,
+      message: `Backups in your external storage are kept and may still cost money. To use one again, create an app called "${app.slug}" and restore it there.`,
       confirmLabel: "Delete app",
       danger: true,
     });
     if (!ok) return;
-    await run(app.slug, "Failed to delete app.", async () => {
+    await run(app.slug, "Could not delete the app.", async () => {
       await api.deleteApp(app.slug);
       onDeleted(app.slug);
       setNotice(`Removed app "${app.slug}".`);
@@ -90,24 +99,24 @@ export function useAppActions({
     const target =
       app.sourceType === "git"
         ? app.previousCommitSha
-          ? `commit ${app.previousCommitSha.slice(0, 7)}`
-          : "the previous working build"
-        : app.previousImage || "the previous Docker image";
+          ? `the version before (${app.previousCommitSha.slice(0, 7)})`
+          : "the version before"
+        : app.previousImage || "the version before";
     const ok = await confirm({
-      title: `Roll back "${app.name}" to ${target}?`,
+      title: `Go back to ${target} of "${app.name}"?`,
       message: "Your database and secret settings will stay untouched.",
-      confirmLabel: "Roll back",
+      confirmLabel: "Go back",
     });
     if (!ok) return false;
-    return run(app.slug, "Rollback failed.", async () => {
+    return run(app.slug, "Could not go back.", async () => {
       await api.rollbackApp(app.slug);
-      setNotice(`Rolled back "${app.name}" to ${target}.`);
+      setNotice(`${app.name} is back on ${target}.`);
       await onRefresh();
     });
   };
 
   const extendPreview = (app: AppRecord) =>
-    run(app.slug, "Could not extend preview.", async () => {
+    run(app.slug, "Could not keep it longer.", async () => {
       await api.extendPreview(app.slug, 24);
       await onRefresh();
       setNotice(`Extended preview "${app.slug}" by 24 hours.`);
@@ -117,14 +126,14 @@ export function useAppActions({
     const ok = await confirm({
       title: `Make "${app.previewBranch}" the live version?`,
       message: `This puts the branch live in "${app.previewOfSlug}" and rebuilds the app.`,
-      confirmLabel: "Promote & rebuild",
+      confirmLabel: "Make it live",
     });
     if (!ok) return;
-    await run(app.slug, "Could not promote preview.", async () => {
+    await run(app.slug, "Could not make it live.", async () => {
       await api.promotePreview(app.slug, false);
       await onRefresh();
       setNotice(
-        `Promoted "${app.previewBranch}" to "${app.previewOfSlug}" and rebuilt live app.`,
+        `${app.previewOfSlug} now runs “${app.previewBranch}”.`,
       );
     });
   };
