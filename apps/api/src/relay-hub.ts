@@ -46,6 +46,9 @@ const BODY_TIMEOUT_MS = 30_000;
 /** Per server. Together at most 512 KB, so these need no share of the common room. */
 const MAX_SMALL_UPLOADS = 32;
 const REQUEST_OVERHEAD_BYTES = 256;
+const MAX_AUTH_FAILURES_PER_MIN = 60;
+const MAX_POLLS_PER_MIN = 600;
+const MAX_RESPONDS_PER_MIN = 1_200;
 
 const BODY_LIMITS: Record<RelayOp, number> = {
   relay_open: 1024,
@@ -238,17 +241,25 @@ export class RelayHub {
   /** Runs one signed member message. Throws `FleetServiceError` for anything refused. */
   async handle(op: RelayOp, ingress: RelayIngress): Promise<{ header: string; body: string }> {
     const nowMs = this.fleet.nowMs();
+    const failKey = `fail:${ingress.sourceKey}`;
+    if (this.limiter.isExceeded(failKey, MAX_AUTH_FAILURES_PER_MIN, 60_000, nowMs)) {
+      throw new FleetServiceError(429, "rate_limited", "Too many invalid relay attempts.", 30);
+    }
+    const fail = (err: FleetServiceError): never => {
+      this.limiter.record(failKey, 60_000, nowMs);
+      throw err;
+    };
     const signed = decodeRelayMemberHeader(ingress.header);
     if (!signed || signed.envelope.op !== op) {
-      throw new FleetServiceError(400, "invalid_envelope", "Invalid relay message.");
+      fail(new FleetServiceError(400, "invalid_envelope", "Invalid relay message."));
     }
-    const { envelope } = signed;
+    const { envelope } = signed!;
     const hub = this.fleet.getHubIdentity();
     if (this.closed || !hub || envelope.hubServerId !== hub.serverId) {
       throw new FleetServiceError(403, "relay_unavailable", "Relay is not available here.");
     }
     if (Math.abs(nowMs - envelope.issuedAtMs) > FLEET_MAX_CLOCK_SKEW_MS) {
-      throw new FleetServiceError(401, "clock_skew_exceeded", "Relay message is too old.");
+      fail(new FleetServiceError(401, "clock_skew_exceeded", "Relay message is too old."));
     }
 
     let session: Session | null = null;
@@ -262,14 +273,23 @@ export class RelayHub {
     }
     const nonces = session?.nonces ?? this.openNonces;
     if (nonces.has(envelope.nonce)) {
-      throw new FleetServiceError(409, "replay_rejected", "Repeated relay message.");
+      fail(new FleetServiceError(409, "replay_rejected", "Repeated relay message."));
     }
     const member = this.requireLiveMember(envelope);
-    if (!verifyRelayMember(envelope, signed.signature, member.memberPublicKey)) {
-      throw new FleetServiceError(401, "invalid_signature", "Invalid relay signature.");
+    if (!verifyRelayMember(envelope, signed!.signature, member.memberPublicKey)) {
+      fail(new FleetServiceError(401, "invalid_signature", "Invalid relay signature."));
     }
     if (!nonces.add(envelope.nonce, nowMs)) {
       throw new FleetServiceError(429, "rate_limited", "Too many relay messages.", 30);
+    }
+    if (op === "relay_poll" && !this.limiter.check(`poll:${envelope.memberServerId}`, MAX_POLLS_PER_MIN, 60_000, nowMs)) {
+      throw new FleetServiceError(429, "rate_limited", "Too many relay polls.", 5);
+    }
+    if (
+      op === "relay_respond" &&
+      !this.limiter.check(`respond:${envelope.memberServerId}`, MAX_RESPONDS_PER_MIN, 60_000, nowMs)
+    ) {
+      throw new FleetServiceError(429, "rate_limited", "Too many relay responses.", 5);
     }
 
     const body = await this.readBody(op, envelope, ingress);

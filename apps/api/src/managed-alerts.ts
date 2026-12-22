@@ -17,6 +17,7 @@ const BLOCKED_SETTING = "fleet_blocked_alerted";
 /** Alerts already sent, so that a restart of this server never sends one twice. */
 const DELIVERED_SETTING = "fleet_alerts_delivered";
 const MAX_REMEMBERED_DELIVERIES = 300;
+const MAX_RECENT_ALERTS = 1_000;
 
 interface Delivered {
   key: string;
@@ -29,6 +30,7 @@ export class ManagedServerAlerts {
   private readonly offlineTimers = new Map<string, NodeJS.Timeout>();
   /** Outcome of recent alerts, also while they are still being sent. */
   private readonly recent = new Map<string, { atMs: number; accepted: Promise<boolean> }>();
+  private deliveredCache: Delivered[] | null = null;
   private readonly blockedTimers = new Map<string, NodeJS.Timeout>();
   /** Servers whose "cannot be reached" alert is being sent right now. */
   private readonly reporting = new Set<string>();
@@ -87,9 +89,22 @@ export class ManagedServerAlerts {
     if (same && nowMs - same.atMs < REPEAT_WINDOW_MS) return same.accepted;
 
     const accepted = this.forward(serverId, alert, idKey).catch(() => false);
-    for (const key of [idKey, contentKey]) {
-      if (key) this.recent.set(key, { atMs: nowMs, accepted });
+    const keys = [idKey, contentKey].filter((k): k is string => k !== null);
+    for (const key of keys) {
+      if (this.recent.size >= MAX_RECENT_ALERTS) {
+        const oldest = this.recent.keys().next().value;
+        if (oldest !== undefined) this.recent.delete(oldest);
+      }
+      this.recent.set(key, { atMs: nowMs, accepted });
     }
+    // If delivery failed or was held back, drop the cached entry so a retry can succeed
+    // and spam cannot fill memory.
+    void accepted.then((ok) => {
+      if (ok) return;
+      for (const key of keys) {
+        if (this.recent.get(key)?.accepted === accepted) this.recent.delete(key);
+      }
+    });
     return accepted;
   }
 
@@ -116,17 +131,21 @@ export class ManagedServerAlerts {
       linkPath: alertLink(serverId, alert),
     });
     if (result.ok) {
-      this.store.setSetting(
-        DELIVERED_SETTING,
-        [...this.delivered(nowMs), { key: idKey, atMs: nowMs }].slice(-MAX_REMEMBERED_DELIVERIES),
+      const next = [...this.delivered(nowMs), { key: idKey, atMs: nowMs }].slice(
+        -MAX_REMEMBERED_DELIVERIES,
       );
+      this.deliveredCache = next;
+      this.store.setSetting(DELIVERED_SETTING, next);
     }
     return isHandled(result);
   }
 
   private delivered(nowMs: number): Delivered[] {
-    const saved = this.store.getSetting<Delivered[]>(DELIVERED_SETTING) ?? [];
-    return saved.filter(({ atMs }) => nowMs - atMs <= WINDOW_MS);
+    const saved =
+      this.deliveredCache ?? this.store.getSetting<Delivered[]>(DELIVERED_SETTING) ?? [];
+    const active = saved.filter(({ atMs }) => nowMs - atMs <= WINDOW_MS);
+    this.deliveredCache = active;
+    return active;
   }
 
   private watch(serverId: string): void {
@@ -176,7 +195,7 @@ export class ManagedServerAlerts {
       linkPath: "/#servers",
     }).finally(() => this.reporting.delete(serverId));
     if (isHandled(result)) {
-      this.store.setSetting(OFFLINE_SETTING, [...this.alerted(), serverId]);
+      this.store.setSetting(OFFLINE_SETTING, Array.from(new Set([...this.alerted(), serverId])));
       // It may have come back while the alert was on its way.
       if (!this.isStopped) this.watch(serverId);
     } else if (!this.isStopped && this.managedName(serverId) && !this.hub.isConnected(serverId)) {
@@ -189,7 +208,7 @@ export class ManagedServerAlerts {
     clearTimeout(this.blockedTimers.get(serverId));
     this.blockedTimers.delete(serverId);
     const alerted = this.alerted(BLOCKED_SETTING);
-    if (this.store.fleet.getMember(serverId)?.status !== "quarantined") {
+    if (this.store.fleet.getMemberAuth(serverId)?.status !== "quarantined") {
       if (alerted.includes(serverId)) {
         this.store.setSetting(
           BLOCKED_SETTING,
@@ -203,7 +222,7 @@ export class ManagedServerAlerts {
   }
 
   private async reportBlocked(serverId: string): Promise<void> {
-    const name = this.store.fleet.getMember(serverId)?.label ?? serverId;
+    const name = this.store.fleet.getMemberAuth(serverId)?.label ?? serverId;
     this.reportingBlocked.add(serverId);
     const result = await this.notifier.sendMessage({
       kind: "server_blocked",
@@ -212,7 +231,10 @@ export class ManagedServerAlerts {
       linkPath: "/#servers",
     }).finally(() => this.reportingBlocked.delete(serverId));
     if (isHandled(result)) {
-      this.store.setSetting(BLOCKED_SETTING, [...this.alerted(BLOCKED_SETTING), serverId]);
+      this.store.setSetting(
+        BLOCKED_SETTING,
+        Array.from(new Set([...this.alerted(BLOCKED_SETTING), serverId])),
+      );
       // It may have been disconnected or joined again while the alert was on its way.
       this.watchBlocked(serverId);
     } else if (!this.isStopped) {
@@ -228,7 +250,7 @@ export class ManagedServerAlerts {
 
   /** Null for servers that were removed, blocked or are watch only. */
   private managedName(serverId: string): string | null {
-    const member = this.store.fleet.getMember(serverId);
+    const member = this.store.fleet.getMemberAuth(serverId);
     return member?.relayOpenedAt && (member.status === "active" || member.status === "paused")
       ? member.label
       : null;

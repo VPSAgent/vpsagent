@@ -792,9 +792,10 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     c.header("Referrer-Policy", "no-referrer");
     c.header("Content-Security-Policy", DASHBOARD_CSP);
     c.header("Cross-Origin-Opener-Policy", "same-origin");
+    c.header("Cross-Origin-Resource-Policy", "same-origin");
     c.header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()");
     const forwardedProto = c.req.header("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
-    if (forwardedProto === "https" || new URL(c.req.url).protocol === "https:") {
+    if (forwardedProto === "https" || c.req.url.startsWith("https://")) {
       c.header("Strict-Transport-Security", "max-age=31536000");
     }
 
@@ -1114,7 +1115,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         409,
       );
     }
-    const clientKey = getClientKey(c);
+    const clientKey = getClientKey(c, transportOptions);
     if (!sessions.tryAcquireLoginSlot(clientKey)) {
       return c.json(
         { error: "Too many failed login attempts. Please wait 5 minutes." },
@@ -1175,7 +1176,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         409,
       );
     }
-    const clientKey = getClientKey(c);
+    const clientKey = getClientKey(c, transportOptions);
     if (!sessions.tryAcquireLoginSlot(clientKey)) {
       return c.json(
         { error: "Too many failed login attempts. Please wait 5 minutes." },

@@ -380,4 +380,36 @@ describe("alerts from managed servers", () => {
     await send("*".repeat(2_000));
     expect(onMain.sent.at(-1).content.length).toBeLessThan(2_000);
   });
+
+  it("retries cleanly with the same eventId after a transient delivery failure", async () => {
+    const onMain = recorder();
+    let failFirst = true;
+    const main = await startMain({
+      ...onMain.app,
+      notificationFetchFn: (async (url: string, init: RequestInit) => {
+        if (failFirst) {
+          failFirst = false;
+          throw new Error("temporary outage");
+        }
+        return onMain.app.notificationFetchFn(url, init);
+      }) as unknown as typeof fetch,
+    });
+    enable(main);
+    const { node: london } = await addServer(main, "London");
+    const alert: RelayAlert = {
+      type: "alert",
+      kind: "app_down",
+      eventId: generateRandomNonce(18),
+      title: "App blog looks offline",
+      message: "Stopped unexpectedly.",
+      slug: "blog",
+    };
+    expect(await london.relayClient.sendAlert(alert)).toBe(false);
+    // Retrying the exact same eventId must succeed once the channel recovers.
+    expect(await london.relayClient.sendAlert(alert)).toBe(true);
+    expect(onMain.sent).toHaveLength(1);
+    // A duplicate after delivery succeeded is still deduplicated.
+    expect(await london.relayClient.sendAlert(alert)).toBe(true);
+    expect(onMain.sent).toHaveLength(1);
+  });
 });

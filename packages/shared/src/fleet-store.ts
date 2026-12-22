@@ -632,19 +632,21 @@ export class FleetStore {
     return row ? this.mapMember(row) : null;
   }
 
-  /** Lightweight auth & relay check without deserializing telemetry/ack JSON blobs. */
+  /** Lightweight auth, label, and relay check without deserializing telemetry/ack JSON blobs. */
   getMemberAuth(serverId: string): {
+    label: string;
     status: FleetMemberStatus;
     pairingGeneration: number;
     memberPublicKey: string;
     relayOpenedAt: string | null;
   } | null {
     const row = this.stmt(
-      `SELECT status, pairing_generation, member_public_key, relay_opened_at
+      `SELECT label, status, pairing_generation, member_public_key, relay_opened_at
        FROM fleet_members WHERE server_id = ?`,
     ).get(serverId) as Record<string, unknown> | undefined;
     if (!row) return null;
     return {
+      label: String(row.label),
       status: String(row.status) as FleetMemberStatus,
       pairingGeneration: Number(row.pairing_generation),
       memberPublicKey: String(row.member_public_key),

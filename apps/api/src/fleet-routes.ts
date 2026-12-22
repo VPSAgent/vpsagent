@@ -105,7 +105,7 @@ export function registerFleetRoutes(app: Hono, deps: FleetRouteDeps): void {
   app.post(
     "/api/fleet/ingress/pair-hello",
     route(async (c) =>
-      c.json(fleet.handlePairingHelloRaw(await c.req.text(), getClientKey(c))),
+      c.json(fleet.handlePairingHelloRaw(await c.req.text(), getClientKey(c, deps.transportOptions))),
     ),
   );
   app.post(
@@ -115,7 +115,7 @@ export function registerFleetRoutes(app: Hono, deps: FleetRouteDeps): void {
   app.post(
     "/api/fleet/ingress/report",
     route(async (c) => {
-      const res = fleet.handleMemberReportRaw(await c.req.text(), getClientKey(c));
+      const res = fleet.handleMemberReportRaw(await c.req.text(), getClientKey(c, deps.transportOptions));
       return signedJson(c, res.responseJson, res.status);
     }),
   );
@@ -127,7 +127,7 @@ export function registerFleetRoutes(app: Hono, deps: FleetRouteDeps): void {
     app.post(
       `/api/fleet/ingress/${path}`,
       route(async (c) => {
-        const res = fleet.handleLegacyProposalRaw(operation, await c.req.text(), getClientKey(c));
+        const res = fleet.handleLegacyProposalRaw(operation, await c.req.text(), getClientKey(c, deps.transportOptions));
         return signedJson(c, res.responseJson, res.status);
       }),
     );

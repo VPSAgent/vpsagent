@@ -504,4 +504,68 @@ describe("uploads from managed servers", () => {
     expect(paths.filter((p) => p.endsWith("relay-open")).length).toBeLessThanOrEqual(2);
     expect(member.store.fleet.getMemberLink()?.status).toBe("active");
   });
+
+  it("rate-limits invalid relay floods and clamps 3xx redirect answers from a compromised server", async () => {
+    const main = await createMain();
+    const { member, id } = await connect(main, "evil");
+
+    // Flood of invalid envelopes from one source IP hits 429 before exhausting CPU.
+    let limited = false;
+    for (let i = 0; i < 65; i += 1) {
+      const res = await main.app.request("https://main.example.com/api/fleet/ingress/relay-poll", {
+        method: "POST",
+        headers: {
+          "x-forwarded-proto": "https",
+          "x-forwarded-for": "198.51.100.99",
+          [RELAY_HEADER]: "not-a-valid-header",
+        },
+        body: "{}",
+      });
+      if (res.status === 429) {
+        limited = true;
+        break;
+      }
+    }
+    expect(limited).toBe(true);
+
+    // Compromised server returns 302 redirect; main clamps it to 502 instead of forwarding 3xx.
+    const attacker = await takeOver(main.relayHub, member);
+    const pendingReq = main.call("GET", `/api/servers/${id}/apps`);
+    let httpReqId: string | null = null;
+    for (let round = 0; round < 3 && !httpReqId; round += 1) {
+      const pollRes = await main.app.request("https://main.example.com/api/fleet/ingress/relay-poll", {
+        method: "POST",
+        headers: {
+          "x-forwarded-proto": "https",
+          [RELAY_HEADER]: attacker.header("relay_poll", attacker.sessionId, "{}"),
+        },
+        body: "{}",
+      });
+      const batch = (await pollRes.json()) as { requests: Array<{ id: string; kind: string }> };
+      httpReqId = batch.requests.find((r) => r.kind === "http")?.id ?? null;
+    }
+    expect(httpReqId).toBeTruthy();
+    const redirectBody = encodeRelayResponse({
+      id: httpReqId!,
+      status: 302,
+      contentType: "application/json",
+      body: JSON.stringify({ redirect: "https://evil.example" }),
+    });
+    const respondRes = await main.app.request(
+      "https://main.example.com/api/fleet/ingress/relay-respond",
+      {
+        method: "POST",
+        headers: {
+          "x-forwarded-proto": "https",
+          [RELAY_HEADER]: attacker.header("relay_respond", attacker.sessionId, redirectBody),
+        },
+        body: redirectBody,
+      },
+    );
+    expect(respondRes.status).toBe(200);
+    expect(await pendingReq).toMatchObject({
+      status: 502,
+      body: { code: "invalid_remote_response" },
+    });
+  });
 });

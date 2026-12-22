@@ -56,7 +56,7 @@ export function registerRelayRoutes(app: Hono, deps: RelayRouteDeps): void {
           header: c.req.header(RELAY_HEADER),
           contentLength: c.req.header("content-length"),
           readBody: (maxBytes, signal) => readBoundedBody(c.req.raw, maxBytes, signal),
-          sourceKey: getClientKey(c),
+          sourceKey: getClientKey(c, deps.transportOptions),
           signal: c.req.raw.signal,
         });
         return c.body(body, 200, {
@@ -167,7 +167,7 @@ export function registerRelayRoutes(app: Hono, deps: RelayRouteDeps): void {
     );
     if (outcome.kind === "not_sent") return toResponse(c, outcome, false);
     const isSaved = outcome.kind === "answered" && outcome.response.status === 201;
-    const target = `"${record.label}" to server "${store.fleet.getMember(serverId)?.label ?? serverId}"`;
+    const target = `"${record.label}" to server "${store.fleet.getMemberAuth(serverId)?.label ?? serverId}"`;
     store.recordAudit({
       actor: "user",
       action: isSaved ? "git.credential_copied" : "git.credential_copy_unconfirmed",
@@ -201,7 +201,7 @@ export function registerRelayRoutes(app: Hono, deps: RelayRouteDeps): void {
     const serverId = c.req.param("serverId");
     const nowMs = Date.now();
     if (
-      !webhookLimiter.check(`src:${getClientKey(c)}`, 60, 60_000, nowMs) ||
+      !webhookLimiter.check(`src:${getClientKey(c, deps.transportOptions)}`, 60, 60_000, nowMs) ||
       !webhookLimiter.check(`srv:${serverId}`, 120, 60_000, nowMs)
     ) {
       return c.json({ error: "Too many webhook deliveries. Try again shortly." }, 429);
@@ -300,6 +300,13 @@ function toResponse(c: Context, outcome: RelayOutcome, isRead: boolean): Respons
   }
   const { status, contentType, body } = outcome.response;
   if (status === 204 || status === 205 || status === 304) return c.body(null, status);
+  // Never forward redirect status codes from another server on the main server's origin.
+  if (status >= 300 && status < 400) {
+    return c.json(
+      { code: "invalid_remote_response", error: "This server returned an unexpected response." },
+      502,
+    );
+  }
   // Never let another server choose a type the browser would run on this origin.
   const isJson = /^application\/json\b/i.test(contentType);
   return c.body(body, status as ContentfulStatusCode, {
@@ -317,7 +324,7 @@ function readStepUpFields(
   const field = PASSWORD_FIELDS.find((name) => fields[name] !== undefined);
   if (!field && fields.totpCode === undefined) return null;
   return {
-    passphrase: field ? String(fields[field]) : "",
+    passphrase: field && typeof fields[field] === "string" ? fields[field] : "",
     ...(typeof fields.totpCode === "string" ? { totpCode: fields.totpCode } : {}),
   };
 }
