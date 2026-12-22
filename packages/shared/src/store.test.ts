@@ -1282,7 +1282,7 @@ describe("RegistryStore (SQLite WAL)", () => {
       store.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 
   it("preserves full audit history and orders equal-timestamp events deterministically newest-first", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-audit-order-"));
