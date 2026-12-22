@@ -4,9 +4,14 @@ import type { FleetInviteSafeRecord, FleetMemberLinkSafeRecord } from "../src/ap
 import { classifyDecisionFailure, decisionBlocker } from "../src/approvals/decision.ts";
 import { errorMessage, serverErrorMessage } from "../src/errors.ts";
 import type { DashboardServer } from "../src/server/server-list.ts";
-import { addServerStep, formatCountdown, unfinishedInvites } from "../src/servers/add-server.ts";
+import {
+  addServerStep,
+  formatCountdown,
+  joinRequests,
+  unfinishedInvites,
+} from "../src/servers/add-server.ts";
 import { describeCutOff, findCutOff } from "../src/settings/address-change.ts";
-import { currentLink, mainLinkKind } from "../src/servers/main-link.ts";
+import { currentLink, isJoinOver, linkForMenu, mainLinkKind } from "../src/servers/main-link.ts";
 import { covers, describeAccess, onlyServerId } from "../src/settings/access/coverage.ts";
 
 const NOW = Date.parse("2026-01-01T12:00:00Z");
@@ -49,7 +54,47 @@ describe("adding a server", () => {
     assert.equal(step(invite({ expiresAt: "2026-01-01T11:59:00Z" })), "expired");
   });
 
-  it("continues the most advanced one after a reload", () => {
+  it("knows a server that was connected and removed later", () => {
+    const used = invite({ status: "consumed", memberServerId: "srv_rome" });
+    assert.equal(step(used), "finishing");
+    assert.equal(step({ ...used, expiresAt: "2026-01-01T11:59:00Z" }), "removed");
+  });
+
+  it("lists every request after a reload, the one that needs you first", () => {
+    const servers = [
+      { id: "srv_new", connection: "watch-only", lastContactAgeSeconds: null },
+      { id: "srv_done", connection: "connected", lastContactAgeSeconds: 3 },
+      { id: "srv_watch", connection: "watch-only", lastContactAgeSeconds: 3 },
+    ] as DashboardServer[];
+    const used = (id: string, memberServerId: string) =>
+      invite({ id, status: "consumed", memberServerId });
+    const list = [
+      invite({ id: "locked", status: "locked" }),
+      invite({ id: "expired", expiresAt: "2026-01-01T11:00:00Z" }),
+      invite({ id: "old", status: "expired", expiresAt: "2025-12-31T11:00:00Z" }),
+      used("finishing", "srv_new"),
+      used("same-server-before", "srv_new"),
+      used("connected", "srv_done"),
+      used("watched", "srv_watch"),
+      used("disconnected", "srv_gone"),
+      invite({ id: "command" }),
+      invite({ id: "compare", status: "pending_confirmation" }),
+    ];
+    assert.deepEqual(
+      joinRequests(list, servers, NOW).map((r) => [r.invite.id, r.step]),
+      [
+        ["compare", "compare"],
+        ["command", "command"],
+        ["finishing", "finishing"],
+        ["expired", "expired"],
+        ["locked", "locked"],
+      ],
+    );
+    // A cancelled request is not in the answer any more.
+    assert.deepEqual(joinRequests([], servers, NOW), []);
+  });
+
+  it("knows which ones can still be used", () => {
     const list = [
       invite({ id: "a" }),
       invite({ id: "b", status: "pending_confirmation" }),
@@ -135,6 +180,21 @@ describe("the connection to a main server", () => {
     assert.equal(mainLinkKind(link("active")), "watch-only");
     assert.equal(mainLinkKind(link("repair_required", "managed")), "blocked");
     assert.equal(mainLinkKind(link("pending_confirmation", "managed")), "waiting");
+  });
+
+  it("leaves the menu when the time to compare the codes is over", () => {
+    const waiting = (joinExpiresAt: string | null) => ({
+      ...link("pending_confirmation", "managed"),
+      joinExpiresAt,
+    });
+    const inTime = waiting("2026-01-01T12:00:01Z");
+    const late = waiting("2026-01-01T12:00:00Z");
+    assert.equal(linkForMenu(inTime, NOW), inTime);
+    assert.equal(linkForMenu(late, NOW), null);
+    assert.equal(isJoinOver(late, NOW), true);
+    assert.equal(isJoinOver(waiting(null), NOW), false);
+    const active = link("active", "managed");
+    assert.equal(linkForMenu(active, NOW), active);
   });
 });
 

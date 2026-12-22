@@ -11,6 +11,7 @@ import {
 import { Switch } from "../components/Switch";
 import { TextField } from "../components/TextField";
 import { useMessages } from "../components/useMessages";
+import { useNow } from "../components/useNow";
 import { useMainServerLink } from "../data/AllServersProvider";
 import { useSession } from "../data/SessionProvider";
 import { serverErrorMessage } from "../errors";
@@ -18,7 +19,8 @@ import { getVerifiedOpenServerUrl } from "../fleet-display";
 import { useMainApi, useServers } from "../server/ServersProvider";
 import { PageFallback } from "../shell/PageFallback";
 import { Badge } from "./Badge";
-import { MAIN_LINK_STATES, currentLink, mainLinkKind } from "./main-link";
+import { formatCountdown } from "./add-server";
+import { MAIN_LINK_STATES, currentLink, isJoinOver, mainLinkKind } from "./main-link";
 import { useLinkStatus } from "./useLinkStatus";
 import { useOwnerCheck } from "./useOwnerCheck";
 
@@ -31,15 +33,18 @@ export function JoinMainServerPage() {
   const { data, error, refresh } = useLinkStatus(
     ({ memberLink }) => memberLink?.status === "pending_confirmation",
   );
+  const waiting = data?.memberLink?.status === "pending_confirmation";
+  const now = useNow(waiting);
   const messages = useMessages();
   const [busy, setBusy] = useState(false);
 
   // The menu shows the same connection.
   const { show } = useMainServerLink();
   const link = data?.memberLink;
+  const isOver = link ? isJoinOver(link, now) : false;
   useEffect(() => {
     if (link !== undefined) show(link);
-  }, [link, show]);
+  }, [link, isOver, show]);
 
   const run: Run = async (fallback, task) => {
     setBusy(true);
@@ -50,6 +55,8 @@ export function JoinMainServerPage() {
       await Promise.allSettled([refresh(), refreshSession()]);
     } catch (err) {
       messages.setError(serverErrorMessage(err, fallback));
+      // A request that was cancelled on the main server has ended here now too.
+      await refresh();
     } finally {
       setBusy(false);
     }
@@ -69,7 +76,10 @@ export function JoinMainServerPage() {
       {messages.view}
       {linked ? (
         linked.status === "pending_confirmation" ? (
-          <ConfirmCard link={linked} busy={busy} run={run} />
+          <>
+            <ConfirmCard link={linked} over={isOver} now={now} busy={busy} run={run} />
+            {isOver && <PasteCard busy={busy} run={run} />}
+          </>
         ) : (
           <LinkedCard
             key={linked.managementMode}
@@ -160,10 +170,15 @@ function PasteCard({ busy, run }: { busy: boolean; run: Run }) {
 
 function ConfirmCard({
   link,
+  over,
+  now,
   busy,
   run,
 }: {
   link: FleetMemberLinkSafeRecord;
+  /** Too late to choose "Codes match" on the main server. It may have been done before. */
+  over: boolean;
+  now: number;
   busy: boolean;
   run: Run;
 }) {
@@ -171,16 +186,29 @@ function ConfirmCard({
   const owner = useOwnerCheck();
   const [cancelling, setCancelling] = useState(false);
   return (
-    <Panel title="Compare this code">
-      <ol className="list-decimal space-y-1 pl-5 text-[14px] text-fg-2">
-        <li>Look at your main server. It shows a code too.</li>
-        <li>Are they the same? Choose “Codes match” there.</li>
-        <li>Then confirm here.</li>
-      </ol>
+    <Panel title={over ? "The time is over" : "Compare this code"}>
+      {over ? (
+        <p className="text-[14px] leading-relaxed text-fg-2">
+          Did you compare this code and choose “Codes match” on your main server in time? Then you
+          can still connect. If not, nothing was connected. Create a new code there and paste it
+          below.
+        </p>
+      ) : (
+        <ol className="list-decimal space-y-1 pl-5 text-[14px] text-fg-2">
+          <li>Look at your main server. It shows a code too.</li>
+          <li>Are they the same? Choose “Codes match” there.</li>
+          <li>Then confirm here.</li>
+        </ol>
+      )}
       <p className="surface-well rounded-[10px] px-4 py-6 text-center font-mono text-[26px] font-medium tracking-[0.08em] text-fg break-words sm:text-[32px]">
         {link.sasCode ?? "…"}
       </p>
-      <p className="text-[13px] text-muted break-words">Main server: {link.hubOrigin}</p>
+      <p className="text-[13px] text-muted break-words">
+        Main server: {link.hubOrigin}
+        {!over && link.joinExpiresAt && (
+          <span className="tabular-nums"> · {formatCountdown(link.joinExpiresAt, now)} left</span>
+        )}
+      </p>
       {cancelling ? (
         <form
           onSubmit={(e) => {

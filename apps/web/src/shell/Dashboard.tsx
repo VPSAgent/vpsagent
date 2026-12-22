@@ -4,6 +4,7 @@ import { ErrorBoundary } from "../components/ErrorBoundary";
 import {
   useAllApps,
   useAllApprovals,
+  useJoinRequests,
   useMainServerLink,
   usePendingApprovals,
 } from "../data/AllServersProvider";
@@ -20,6 +21,7 @@ import {
 import { MAIN_SERVER_NAME, type DashboardServer } from "../server/server-list";
 import { useServers } from "../server/ServersProvider";
 import { MainLinkBanner, ManagedServerBanner } from "./ManagedServer";
+import { JoinRequestBanner } from "../servers/JoinRequests";
 import { PageFallback } from "./PageFallback";
 import {
   AccessPage,
@@ -155,6 +157,7 @@ export function Dashboard() {
           {mainLink && !session.managedBy && route.serversView !== "join" && (
             <MainLinkBanner link={mainLink} overview={route.page === "overview"} />
           )}
+          {route.page !== "servers" && <JoinRequestBanner overview={route.page === "overview"} />}
           {canOpen && (
             <ErrorBoundary
               key={server.id}
@@ -234,7 +237,7 @@ function AllPages({ route }: { route: Route }) {
     case "keys":
       return <SharedSettingsPage section={route.settings} />;
     case "servers":
-      if (route.serversView === "add") return <AddServerPage />;
+      if (route.serversView === "add") return <AddServerPage requestId={route.joinRequest ?? null} />;
       return route.serversView === "join" ? <JoinMainServerPage /> : <ServersPage />;
     default:
       return <AccessPage />;
@@ -245,6 +248,7 @@ function AllPagesActions({ route }: { route: Route }) {
   const { refresh: refreshServers } = useServers();
   const { refresh: refreshApps } = useAllApps(false);
   const { refresh: refreshApprovals } = useAllApprovals();
+  const { refresh: refreshJoinRequests } = useJoinRequests();
   const { keys } = useSession();
   const [busy, setBusy] = useState(false);
 
@@ -252,7 +256,7 @@ function AllPagesActions({ route }: { route: Route }) {
     overview: [refreshServers, refreshApps, refreshApprovals],
     apps: [refreshServers, refreshApps],
     approvals: [refreshServers, refreshApprovals],
-    servers: [refreshServers],
+    servers: [refreshServers, refreshJoinRequests],
     access: [keys.refresh],
   };
   const load = route.newApp || route.serversView ? undefined : loaders[route.page];

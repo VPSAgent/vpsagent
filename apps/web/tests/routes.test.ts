@@ -123,6 +123,16 @@ describe("dashboard addresses", () => {
     }
   });
 
+  it("continues adding a server from its address, but never keeps a secret there", () => {
+    const hash = `#add-server/inv_${"0a".repeat(10)}`;
+    assert.equal(parseRoute(hash)?.joinRequest, hash.split("/")[1]);
+    assert.equal(formatRoute(settleRoute(parseRoute(hash)!, true)), hash);
+    assert.equal(formatRoute(settleRoute(parseRoute(hash)!, false)), hash);
+    for (const other of ["vpsjoin_abc", "inv_short", `inv_${"0a".repeat(10)}/x`]) {
+      assert.equal(formatRoute(parseRoute(`#add-server/${other}`)!), "#add-server");
+    }
+  });
+
   it("opens every link used in alerts and AI messages", () => {
     const open = (hash: string) => formatRoute(settleRoute(parseRoute(hash)!, true));
     assert.equal(open("#approvals"), "#all/approvals");

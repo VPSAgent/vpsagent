@@ -292,8 +292,8 @@ These run on the main server:
 | `GET /api/fleet/approvals` | Approval requests on all servers |
 | `GET /api/fleet/status` | This server's role, open invites and connection |
 | `POST /api/fleet/recommend` | Rank servers for a new app |
-| `POST /api/fleet/join-codes` | Start adding a server. Needs the password; returns the command once |
-| `POST /api/fleet/invites/:id/confirm`, `DELETE /api/fleet/invites/:id` | Confirm that the codes match, or cancel |
+| `POST /api/fleet/join-codes` | Start adding a server. Needs the password; returns the command once. With `replaces` (the id of an unused or expired request) that request ends; 409 `invite_in_use` if a server already answered |
+| `POST /api/fleet/invites/:id/confirm`, `DELETE /api/fleet/invites/:id` | Confirm that the codes match, or cancel (also clears an expired request) |
 | `PATCH /api/fleet/members/:serverId` | Rename a server |
 | `POST /api/fleet/members/:serverId/{pause,resume}`, `POST /api/fleet/local/{pause,resume}` | Pause or allow new apps on a managed server, or on the main server |
 | `POST /api/fleet/members/:serverId/revoke` | Disconnect a server. Needs the password |

@@ -128,6 +128,8 @@ export interface FleetMemberLinkSafeRecord {
   managementMode?: FleetManagementMode;
   inviteId: string | null;
   sasCode: string | null;
+  /** Set while waiting: until then the main server can still confirm the code. */
+  joinExpiresAt?: string | null;
   lastSeq: number;
   createdAt: string;
   updatedAt: string;
