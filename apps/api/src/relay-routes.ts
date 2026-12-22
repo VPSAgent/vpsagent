@@ -238,7 +238,7 @@ export function registerRelayRoutes(app: Hono, deps: RelayRouteDeps): void {
 
   function refuseUnmanaged(c: Context, serverId: string): Response | null {
     const member = FleetServerIdSchema.safeParse(serverId).success
-      ? store.fleet.getMember(serverId)
+      ? store.fleet.getMemberAuth(serverId)
       : null;
     if (!member || member.status === "revoked") {
       return c.json({ code: "unknown_server", error: "Server not found." }, 404);

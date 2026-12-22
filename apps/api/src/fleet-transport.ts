@@ -52,9 +52,42 @@ const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024;
 // A reused socket stays on the address that was validated when it was opened. Private
 // endpoints get their own pool so their sockets never serve a public-only link.
 const newAgent = () =>
-  new https.Agent({ keepAlive: true, maxSockets: 16, maxFreeSockets: 2 });
+  new https.Agent({ keepAlive: true, maxSockets: 16, maxFreeSockets: 8 });
 const publicAgent = newAgent();
 const privateAgent = newAgent();
+
+const DNS_CACHE_TTL_MS = 30_000;
+const MAX_DNS_CACHE = 64;
+type ResolvedFleetOrigin = Awaited<ReturnType<typeof resolveAndValidateFleetOrigin>>;
+const dnsCache = new Map<string, { resolved: ResolvedFleetOrigin; expiresAtMs: number }>();
+
+async function resolveOriginCached(params: {
+  origin: string;
+  allowPrivateEndpoint?: boolean;
+  lookupFn?: HostLookupFn;
+}): Promise<ResolvedFleetOrigin> {
+  if (params.lookupFn) {
+    return resolveAndValidateFleetOrigin(params.origin, {
+      allowTailscaleCgnat: true,
+      allowApprovedPrivateEndpoint: params.allowPrivateEndpoint === true,
+      lookupFn: params.lookupFn,
+    });
+  }
+  const key = `${params.origin}|${params.allowPrivateEndpoint === true ? "1" : "0"}`;
+  const now = Date.now();
+  const cached = dnsCache.get(key);
+  if (cached && cached.expiresAtMs > now) return cached.resolved;
+  const resolved = await resolveAndValidateFleetOrigin(params.origin, {
+    allowTailscaleCgnat: true,
+    allowApprovedPrivateEndpoint: params.allowPrivateEndpoint === true,
+  });
+  if (dnsCache.size >= MAX_DNS_CACHE) {
+    const oldest = dnsCache.keys().next().value;
+    if (oldest !== undefined) dnsCache.delete(oldest);
+  }
+  dnsCache.set(key, { resolved, expiresAtMs: now + DNS_CACHE_TTL_MS });
+  return resolved;
+}
 
 /**
  * Default IP-pinned HTTPS transport: validates origin + DNS records via
@@ -64,11 +97,7 @@ const privateAgent = newAgent();
  */
 export const pinnedHttpsFleetTransport: FleetHttpTransport = {
   async postJson(params) {
-    const resolved = await resolveAndValidateFleetOrigin(params.origin, {
-      allowTailscaleCgnat: true,
-      allowApprovedPrivateEndpoint: params.allowPrivateEndpoint === true,
-      ...(params.lookupFn ? { lookupFn: params.lookupFn } : {}),
-    });
+    const resolved = await resolveOriginCached(params);
     const pinned = resolved.addresses[0]!;
     const bodyBuf = Buffer.from(params.body, "utf8");
     const pinnedLookup = (

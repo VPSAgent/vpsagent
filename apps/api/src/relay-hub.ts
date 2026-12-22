@@ -1,7 +1,6 @@
 import crypto from "node:crypto";
 import {
   FLEET_MAX_CLOCK_SKEW_MS,
-  type FleetMemberRecord,
   RELAY_MAX_AI_REQUESTS,
   RELAY_MAX_AI_REQUESTS_PER_PASS,
   RELAY_MAX_BATCH,
@@ -91,8 +90,8 @@ interface PendingCall {
   session: Session;
   /** Set for AI tool calls. */
   passId: string | null;
-  /** Dropped once sent. */
-  call: RelayCall | null;
+  /** Pre-serialized JSON object for the call; dropped once sent. */
+  call: string | null;
   bytes: number;
   isStillAllowed: () => boolean;
   deadlineMs: number;
@@ -108,6 +107,7 @@ interface Session {
   nonces: NonceWindow;
   pending: Map<string, PendingCall>;
   parked: ((result: string | FleetServiceError) => void) | null;
+  flushScheduled: NodeJS.Immediate | null;
   offlineTimer: NodeJS.Timeout | null;
 }
 
@@ -202,7 +202,8 @@ export class RelayHub {
     const session = this.sessions.get(serverId);
     if (this.closed || !session?.online) return Promise.resolve(OFFLINE);
     if (!hasRoomFor(session, call)) return Promise.resolve(BUSY);
-    const bytes = Buffer.byteLength(JSON.stringify(call), "utf8") + REQUEST_OVERHEAD_BYTES;
+    const callJson = JSON.stringify(call);
+    const bytes = Buffer.byteLength(callJson, "utf8") + REQUEST_OVERHEAD_BYTES;
     if (bytes > RELAY_MAX_BATCH_BYTES - REQUEST_OVERHEAD_BYTES) {
       return Promise.resolve({
         kind: "not_sent",
@@ -218,7 +219,7 @@ export class RelayHub {
         id,
         session,
         passId: call.kind === "mcp" ? call.pass.id : null,
-        call,
+        call: callJson,
         bytes,
         isStillAllowed,
         deadlineMs: Date.now() + timeoutMs,
@@ -230,7 +231,7 @@ export class RelayHub {
       pending.timer.unref();
       this.queuedBytes += bytes;
       session.pending.set(id, pending);
-      this.flush(session);
+      this.scheduleFlush(session);
     });
   }
 
@@ -290,6 +291,8 @@ export class RelayHub {
     if (!session) return;
     this.sessions.delete(serverId);
     session.online = false;
+    if (session.flushScheduled) clearImmediate(session.flushScheduled);
+    session.flushScheduled = null;
     if (session.offlineTimer) clearTimeout(session.offlineTimer);
     session.parked?.(sessionUnknown());
     for (const pending of [...session.pending.values()]) {
@@ -303,8 +306,8 @@ export class RelayHub {
     for (const serverId of [...this.sessions.keys()]) this.closeSession(serverId);
   }
 
-  private requireLiveMember(envelope: RelayMemberEnvelope): FleetMemberRecord {
-    const member = this.store.fleet.getMember(envelope.memberServerId);
+  private requireLiveMember(envelope: RelayMemberEnvelope) {
+    const member = this.store.fleet.getMemberAuth(envelope.memberServerId);
     if (!member || (member.status !== "active" && member.status !== "paused")) {
       throw new FleetServiceError(403, "link_inactive", "This server's link is not active.");
     }
@@ -442,6 +445,7 @@ export class RelayHub {
       nonces: new NonceWindow(),
       pending: new Map(),
       parked: null,
+      flushScheduled: null,
       offlineTimer: null,
     };
     for (const pending of unsent) {
@@ -462,7 +466,7 @@ export class RelayHub {
   /** Calls the server never received. They can safely go out in its next session. */
   private takeUnsent(serverId: string, generation: number): PendingCall[] {
     const session = this.sessions.get(serverId);
-    const isManaged = Boolean(this.store.fleet.getMember(serverId)?.relayOpenedAt);
+    const isManaged = Boolean(this.store.fleet.getMemberAuth(serverId)?.relayOpenedAt);
     if (!session || !isManaged || session.generation !== generation) return [];
     const unsent = [...session.pending.values()].filter(({ call }) => call !== null);
     for (const { id } of unsent) session.pending.delete(id);
@@ -499,26 +503,38 @@ export class RelayHub {
     return result;
   }
 
+  /** Coalesces calls queued in the same event-loop turn into one poll batch. */
+  private scheduleFlush(session: Session): void {
+    if (!session.parked || session.flushScheduled) return;
+    session.flushScheduled = setImmediate(() => {
+      session.flushScheduled = null;
+      this.flush(session);
+    });
+    session.flushScheduled.unref();
+  }
+
   private flush(session: Session): void {
     if (!session.parked) return;
+    if (session.flushScheduled) {
+      clearImmediate(session.flushScheduled);
+      session.flushScheduled = null;
+    }
     const batch: string[] = [];
     let bytes = REQUEST_OVERHEAD_BYTES;
+    const now = Date.now();
     for (const pending of session.pending.values()) {
       if (!pending.call) continue;
       if (!pending.isStillAllowed()) {
         this.settle(session, pending.id, NO_LONGER_ALLOWED);
         continue;
       }
-      const timeoutMs = Math.min(
-        Math.floor(pending.deadlineMs - Date.now()),
-        RELAY_MAX_TIMEOUT_MS,
-      );
+      const timeoutMs = Math.min(Math.floor(pending.deadlineMs - now), RELAY_MAX_TIMEOUT_MS);
       // Too late to finish: leave it queued so it ends as "never sent".
       if (timeoutMs < 1_000) continue;
       if (batch.length >= RELAY_MAX_BATCH || bytes + pending.bytes > RELAY_MAX_BATCH_BYTES) {
         break;
       }
-      batch.push(JSON.stringify({ ...pending.call, id: pending.id, timeoutMs }));
+      batch.push(`{"id":"${pending.id}","timeoutMs":${timeoutMs},${pending.call.slice(1)}`);
       bytes += pending.bytes;
       this.queuedBytes -= pending.bytes;
       pending.call = null;

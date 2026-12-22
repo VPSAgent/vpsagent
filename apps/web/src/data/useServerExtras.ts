@@ -15,7 +15,15 @@ function whenIdle(task: () => void): () => void {
 }
 
 /** Recent activity of the current server. */
-export function useActivity({ ready, visible }: { ready: boolean; visible: boolean }) {
+export function useActivity({
+  ready,
+  needed,
+  visible,
+}: {
+  ready: boolean;
+  needed: boolean;
+  visible: boolean;
+}) {
   const { api, server, reachable } = useServerScope();
   const { getLastKnown, remember } = useServers();
   const [events, setEvents] = useState<AuditEvent[]>(() =>
@@ -42,13 +50,13 @@ export function useActivity({ ready, visible }: { ready: boolean; visible: boole
   }, [api, remember, server.id]);
 
   useEffect(() => {
-    if (!ready || !reachable || loadedRef.current) return;
+    if (!ready || !needed || !reachable || loadedRef.current) return;
     if (visible) {
       void refresh();
       return;
     }
     return whenIdle(() => void refresh());
-  }, [ready, reachable, visible, refresh]);
+  }, [ready, needed, reachable, visible, refresh]);
 
   return { events, error, refresh };
 }

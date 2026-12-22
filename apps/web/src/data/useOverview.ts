@@ -10,6 +10,7 @@ import {
 } from "../resource-display";
 import { useServerScope } from "../server/ServerScope";
 import { useMainApi, useServers } from "../server/ServersProvider";
+import { reuseUnchanged } from "./poller";
 
 const APPS_FRESH_MS = 4_000;
 const LIVE_POLL_MS = 10_000;
@@ -55,7 +56,7 @@ export function useOverview({ live, showApps }: { live: boolean; showApps: boole
   const applyApps = useCallback((next: AppRecord[], version: number) => {
     if (appsVersionRef.current !== version) return;
     appsFreshAtRef.current = Date.now();
-    setApps(next);
+    setApps((prev) => reuseUnchanged(prev, next));
     setAppsLoaded(true);
   }, []);
 

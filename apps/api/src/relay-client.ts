@@ -320,12 +320,17 @@ export class RelayClient {
     sessionId: string | null,
     deadlineMs: number,
   ): Promise<void> {
-    const tooLarge = encodeRelayResponse({ id, ...responseTooLarge() });
+    let fallback: string | null = null;
+    const getFallback = () => (fallback ??= encodeRelayResponse({ id, ...responseTooLarge() }));
     let body = encodeRelayResponse({ id, ...result });
-    if (Buffer.byteLength(body, "utf8") > RELAY_MAX_RESPONSE_BYTES) body = tooLarge;
-    const release = await this.uploadTurn(Buffer.byteLength(body, "utf8"));
+    let bytes = Buffer.byteLength(body, "utf8");
+    if (bytes > RELAY_MAX_RESPONSE_BYTES) {
+      body = getFallback();
+      bytes = Buffer.byteLength(body, "utf8");
+    }
+    const release = await this.uploadTurn(bytes);
     try {
-      await this.respond(body, tooLarge, sessionId, deadlineMs);
+      await this.respond(body, getFallback, sessionId, deadlineMs);
     } finally {
       release();
     }
@@ -337,11 +342,12 @@ export class RelayClient {
    */
   private async respond(
     answer: string,
-    fallback: string,
+    getFallback: () => string,
     sessionId: string | null,
     deadlineMs: number,
   ) {
     let body = answer;
+    let usedFallback = false;
     for (let attempt = 0; ; attempt += 1) {
       // After any of these the main server has already given up on the request.
       if (!sessionId || this.sessionId !== sessionId || Date.now() >= deadlineMs) return;
@@ -355,8 +361,9 @@ export class RelayClient {
         if (err instanceof RelayCallError) {
           if (!err.isTemporary) {
             const isSessionGone = err.code === "session_unknown" || LINK_REFUSED.has(err.code);
-            if (isSessionGone || body === fallback) return;
-            body = fallback;
+            if (isSessionGone || usedFallback) return;
+            body = getFallback();
+            usedFallback = true;
             continue;
           }
           delayMs = Math.max(delayMs, err.retryAfterMs);

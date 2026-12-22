@@ -632,6 +632,58 @@ export class FleetStore {
     return row ? this.mapMember(row) : null;
   }
 
+  /** Lightweight auth & relay check without deserializing telemetry/ack JSON blobs. */
+  getMemberAuth(serverId: string): {
+    status: FleetMemberStatus;
+    pairingGeneration: number;
+    memberPublicKey: string;
+    relayOpenedAt: string | null;
+  } | null {
+    const row = this.stmt(
+      `SELECT status, pairing_generation, member_public_key, relay_opened_at
+       FROM fleet_members WHERE server_id = ?`,
+    ).get(serverId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      status: String(row.status) as FleetMemberStatus,
+      pairingGeneration: Number(row.pairing_generation),
+      memberPublicKey: String(row.member_public_key),
+      relayOpenedAt: row.relay_opened_at === null ? null : String(row.relay_opened_at),
+    };
+  }
+
+  /** Lightweight relay metadata for all non-revoked members (avoids N+1 full row deserialization). */
+  listMemberRelayMeta(): Map<
+    string,
+    {
+      relayOpenedAt: string | null;
+      relayAppVersion: string | null;
+      relayHostAdminEnabled: boolean;
+    }
+  > {
+    const rows = this.stmt(
+      `SELECT server_id, relay_opened_at, relay_app_version, relay_host_admin_enabled
+       FROM fleet_members WHERE status != 'revoked'`,
+    ).all() as Array<Record<string, unknown>>;
+    const map = new Map<
+      string,
+      {
+        relayOpenedAt: string | null;
+        relayAppVersion: string | null;
+        relayHostAdminEnabled: boolean;
+      }
+    >();
+    for (const row of rows) {
+      map.set(String(row.server_id), {
+        relayOpenedAt: row.relay_opened_at === null ? null : String(row.relay_opened_at),
+        relayAppVersion:
+          row.relay_app_version === null ? null : String(row.relay_app_version),
+        relayHostAdminEnabled: Number(row.relay_host_admin_enabled) === 1,
+      });
+    }
+    return map;
+  }
+
   recordRelayOpened(
     serverId: string,
     info: { appVersion: string; hostAdminEnabled: boolean },

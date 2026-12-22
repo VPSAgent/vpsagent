@@ -80,6 +80,7 @@ function WorkspacePages({
   const ready = !main.loading;
   const activity = useActivity({
     ready,
+    needed: page === "overview" || page === "activity",
     visible: page === "activity",
   });
   const approvals = useApprovals({

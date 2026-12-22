@@ -420,20 +420,44 @@ export function generateFleetKeypair(): FleetKeypair {
   };
 }
 
+const MAX_CACHED_KEYS = 128;
+const publicKeyCache = new Map<string, crypto.KeyObject>();
+const privateKeyCache = new Map<string, crypto.KeyObject>();
+
+function getCachedKey(
+  cache: Map<string, crypto.KeyObject>,
+  rawB64: string,
+  create: () => crypto.KeyObject,
+): crypto.KeyObject {
+  const hit = cache.get(rawB64);
+  if (hit) return hit;
+  const key = create();
+  if (cache.size >= MAX_CACHED_KEYS) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(rawB64, key);
+  return key;
+}
+
 function importEd25519PublicKey(publicKeyB64: string): crypto.KeyObject {
-  return crypto.createPublicKey({
-    key: Buffer.from(publicKeyB64, "base64url"),
-    format: "der",
-    type: "spki",
-  });
+  return getCachedKey(publicKeyCache, publicKeyB64, () =>
+    crypto.createPublicKey({
+      key: Buffer.from(publicKeyB64, "base64url"),
+      format: "der",
+      type: "spki",
+    }),
+  );
 }
 
 function importEd25519PrivateKey(privateKeyB64: string): crypto.KeyObject {
-  return crypto.createPrivateKey({
-    key: Buffer.from(privateKeyB64, "base64url"),
-    format: "der",
-    type: "pkcs8",
-  });
+  return getCachedKey(privateKeyCache, privateKeyB64, () =>
+    crypto.createPrivateKey({
+      key: Buffer.from(privateKeyB64, "base64url"),
+      format: "der",
+      type: "pkcs8",
+    }),
+  );
 }
 
 export function isValidEd25519PublicKey(publicKeyB64: string): boolean {
@@ -792,6 +816,14 @@ const FleetKeyRingSchema = z.object({
     .optional(),
 });
 
+function cloneKeyRing(ring: FleetKeyRingData): FleetKeyRingData {
+  return {
+    hub: ring.hub ? { ...ring.hub } : null,
+    member: ring.member ? { ...ring.member } : null,
+    pendingMember: ring.pendingMember ? { ...ring.pendingMember } : null,
+  };
+}
+
 export class FleetKeyFileStore {
   private readonly filePath: string | null;
   private readonly encKey: Buffer;
@@ -845,13 +877,13 @@ export class FleetKeyFileStore {
 
   read(): FleetKeyRingData {
     if (this.filePath === null) {
-      return structuredClone(this.memoryRing);
+      return cloneKeyRing(this.memoryRing);
     }
     const stat = fs.statSync(this.filePath, { bigint: true, throwIfNoEntry: false });
     if (!stat) return {};
     // `write` always replaces the file, so a change gives a new inode and change time.
     const version = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
-    if (this.cached?.version === version) return structuredClone(this.cached.ring);
+    if (this.cached?.version === version) return cloneKeyRing(this.cached.ring);
     const raw = fs.readFileSync(this.filePath, "utf8").trim();
     if (!raw) return {};
     const parts = raw.split(":");
@@ -895,7 +927,7 @@ export class FleetKeyFileStore {
         // Non-fatal: still return decrypted ring
       }
     } else {
-      this.cached = { version, ring: structuredClone(result) };
+      this.cached = { version, ring: cloneKeyRing(result) };
     }
     return result;
   }
@@ -908,7 +940,7 @@ export class FleetKeyFileStore {
       pendingMember: validated.pendingMember ?? null,
     };
     if (this.filePath === null) {
-      this.memoryRing = structuredClone(normalized);
+      this.memoryRing = cloneKeyRing(normalized);
       return;
     }
     const dir = path.dirname(path.resolve(this.filePath));

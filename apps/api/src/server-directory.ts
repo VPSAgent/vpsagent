@@ -8,7 +8,7 @@ import { MAIN_SERVER_NAME } from "./pass-coverage.js";
 import type { RelayHub } from "./relay-hub.js";
 import { type ListKind, type ServerList, readServerList } from "./server-rows.js";
 
-const FRESH_MS = 5_000;
+const FRESH_MS = 30_000;
 const SERVER_TIMEOUT_MS = 4_000;
 /** Last known answers are kept in memory only, up to this much JSON in total. */
 const MAX_CACHED_BYTES = 8 * 1024 * 1024;
@@ -38,7 +38,10 @@ export class ServerDirectory {
     private readonly store: RegistryStore,
     private readonly hub: RelayHub,
   ) {
-    hub.onEvent((serverId) => this.invalidate(serverId));
+    hub.onEvent((serverId, event) => {
+      if (event.type === "changed") this.invalidate(serverId, event.what);
+      else if (event.type === "management_off") this.invalidate(serverId);
+    });
     hub.onConnectionChange((serverId) => this.invalidate(serverId));
   }
 
@@ -68,8 +71,9 @@ export class ServerDirectory {
     return { approvals: rows, pendingApprovals, servers };
   }
 
-  invalidate(serverId: string): void {
-    for (const kind of Object.keys(PATHS)) {
+  invalidate(serverId: string, onlyKind?: ListKind): void {
+    const kinds = onlyKind ? [onlyKind] : (Object.keys(PATHS) as ListKind[]);
+    for (const kind of kinds) {
       const entry = this.cache.get(`${kind}:${serverId}`);
       if (!entry) continue;
       entry.checkedAtMs = 0;

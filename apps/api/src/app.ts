@@ -823,6 +823,14 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       appendVaryAcceptEncoding(res.headers);
       return;
     }
+    const declaredLen = res.headers.get("content-length");
+    if (declaredLen !== null) {
+      const parsedLen = Number.parseInt(declaredLen, 10);
+      if (Number.isFinite(parsedLen) && parsedLen < 1024) {
+        appendVaryAcceptEncoding(res.headers);
+        return;
+      }
+    }
     const rawBuf = Buffer.from(await res.arrayBuffer());
     if (rawBuf.length < 1024) {
       const headers = new Headers(res.headers);

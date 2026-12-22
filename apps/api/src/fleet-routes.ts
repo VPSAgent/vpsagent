@@ -148,7 +148,10 @@ export function registerFleetRoutes(app: Hono, deps: FleetRouteDeps): void {
     "/api/fleet/servers",
     route(async (c) => {
       const overview = fleet.listServersOverview();
-      const hostAdminEnabled = await deps.isHostAdminEnabled();
+      const [hostAdminEnabled, relayMeta] = await Promise.all([
+        deps.isHostAdminEnabled(),
+        Promise.resolve(store.fleet.listMemberRelayMeta()),
+      ]);
       return c.json({
         ...overview,
         servers: overview.servers.map((server) => {
@@ -161,8 +164,8 @@ export function registerFleetRoutes(app: Hono, deps: FleetRouteDeps): void {
               hostAdminEnabled,
             };
           }
-          const member = store.fleet.getMember(server.serverId);
-          const managed = Boolean(member?.relayOpenedAt);
+          const meta = relayMeta.get(server.serverId);
+          const managed = Boolean(meta?.relayOpenedAt);
           return {
             ...server,
             connection: !managed
@@ -171,8 +174,8 @@ export function registerFleetRoutes(app: Hono, deps: FleetRouteDeps): void {
                 ? "connected"
                 : "offline",
             managed,
-            appVersion: member?.relayAppVersion ?? null,
-            hostAdminEnabled: managed ? member!.relayHostAdminEnabled : null,
+            appVersion: meta?.relayAppVersion ?? null,
+            hostAdminEnabled: managed ? meta!.relayHostAdminEnabled : null,
           };
         }),
       });

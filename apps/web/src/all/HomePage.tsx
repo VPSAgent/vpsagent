@@ -71,6 +71,10 @@ export function HomePage() {
     () => appsNeedingLookFirst(buildAppRows(apps?.apps ?? [], apps?.servers ?? [])),
     [apps],
   );
+  const entryById = useMemo(
+    () => new Map((entries ?? []).map((e) => [entryServerId(e), e])),
+    [entries],
+  );
   const counts = useMemo(() => countApps(apps), [apps]);
 
   if (!entries) {
@@ -112,7 +116,7 @@ export function HomePage() {
         <SectionTitle id="home-servers" title="Servers" href="#servers" link="Manage servers" />
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 2xl:grid-cols-3">
           {servers.map((server) => {
-            const entry = entries.find((e) => entryServerId(e) === server.id);
+            const entry = entryById.get(server.id);
             return entry ? (
               <ServerCard
                 key={server.id}
