@@ -12,7 +12,11 @@ import {
 export const RELAY_PROTOCOL_VERSION = 1 as const;
 export const RELAY_POLL_HOLD_MS = 25_000;
 export const RELAY_MAX_REQUEST_BYTES = 1024 * 1024;
-export const RELAY_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+/**
+ * Whole `relay_respond` body. Must stay below the `max_size 2MB` (2,000,000 bytes) that the
+ * main server's Caddy site puts on every request; installed servers keep that file.
+ */
+export const RELAY_MAX_RESPONSE_BYTES = 1_900_000;
 /** Bodies above this size count as large uploads, of which a member sends a few at a time. */
 export const RELAY_SMALL_BODY_BYTES = 16 * 1024;
 export const RELAY_MAX_LARGE_UPLOADS = 2;

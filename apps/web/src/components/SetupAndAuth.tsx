@@ -98,13 +98,16 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
     }
   }, [api, session.setup.domain]);
 
+  // False right after choosing the password: that signs in before `session` is loaded again.
+  const needsSignIn = session.claimed && !session.authenticated;
+
   useEffect(() => {
-    if (step === 2) {
+    if (step === 2 && !needsSignIn) {
       void refreshTailscaleStatus();
     }
-  }, [step, refreshTailscaleStatus]);
+  }, [step, needsSignIn, refreshTailscaleStatus]);
 
-  if (session.claimed && !session.authenticated) {
+  if (needsSignIn) {
     const handleLogin = async (e: React.FormEvent) => {
       e.preventDefault();
       setError(null);

@@ -1338,6 +1338,7 @@ class FakeCore:
         self.join_reply: tuple[int, object] = (200, {"checkCode": "4821-7730", "mainServer": JOIN_ORIGIN})
         # Replies are used in order; the last one repeats.
         self.status_replies: list[tuple[int, object]] = [(200, {"state": "connected"})]
+        self.link_states: list[str] = ["connected"]
         self.managed_after_status: str | None = None
         self.requests: list[tuple[str, str, object]] = []
         core = self
@@ -1363,6 +1364,12 @@ class FakeCore:
                         self._reply(200, {"ok": True})
                 elif self.path == "/api/auth/session":
                     self._reply(200, core.session)
+                elif self.path == "/api/setup/link":
+                    states = core.link_states
+                    state = states.pop(0) if len(states) > 1 else states[0]
+                    if state == "not_linked":
+                        core.session = {"claimed": core.session["claimed"], "managedBy": None}
+                    self._reply(200, {"state": state})
                 else:
                     self._reply(404, {"error": "not found"})
 
@@ -1443,6 +1450,7 @@ SETUP_BASE_URL="{self.core.url}"
 CORE_HEALTH_WAIT_SECONDS=5
 JOIN_POLL_SECONDS=0.05
 JOIN_WAIT_SECONDS=20
+LINK_WAIT_SECONDS=20
 CLAIM_TOKEN="{CLAIM_SECRET}"
 {body}
 """
@@ -1649,7 +1657,8 @@ CLAIM_TOKEN="{CLAIM_SECRET}"
         self.core.session = {"claimed": True, "managedBy": {"origin": JOIN_ORIGIN}}
         proc = self._join("check_join_possible\nfinish_install")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("already joined", proc.stdout)
+        self.assertIn("already connected, so the join code was not used", proc.stdout)
+        self.assertIn("now managed from", proc.stdout)
 
         self.core.session = {"claimed": False, "managedBy": {"origin": "https://other.example.com"}}
         proc = self._join("check_join_possible\necho REACHED")
@@ -1657,6 +1666,34 @@ CLAIM_TOKEN="{CLAIM_SECRET}"
         self.assertIn("already managed from https://other.example.com", proc.stderr)
         self.assertNotIn("REACHED", proc.stdout)
         self.assertEqual(self.core.posts("/api/setup/join"), [])
+
+    def test_join_code_is_used_when_the_old_link_turns_out_to_be_removed(self) -> None:
+        self.core.session = {"claimed": False, "managedBy": {"origin": JOIN_ORIGIN}}
+        self.core.link_states = ["connecting", "not_linked", "connecting", "connected"]
+        proc = self._join("check_join_possible\nfinish_install")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(self.core.posts("/api/setup/join")), 1)
+        self.assertIn("Check code:   4821-7730", proc.stdout)
+        self.assertIn(f"now managed from {JOIN_ORIGIN}", proc.stdout)
+
+        # With its own password, the code belongs in this server's own dashboard.
+        self.core.session = {"claimed": True, "managedBy": {"origin": JOIN_ORIGIN}}
+        self.core.link_states = ["not_linked"]
+        proc = self._join()
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("paste the join code there", proc.stderr)
+
+    def test_no_success_without_a_live_connection(self) -> None:
+        self.core.link_states = ["connecting"]
+        for session, expected in (
+            ({"claimed": False, "managedBy": {"origin": JOIN_ORIGIN}}, f"cannot reach {JOIN_ORIGIN} right now"),
+            ({"claimed": False}, "connection between them does not work yet"),
+        ):
+            self.core.session = session
+            proc = self._join("LINK_WAIT_SECONDS=1\nfinish_install")
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn(expected, proc.stderr)
+            self.assertNotIn("now managed", proc.stdout)
 
     def test_claimed_server_must_join_from_its_own_dashboard(self) -> None:
         self.core.session = {"claimed": True}

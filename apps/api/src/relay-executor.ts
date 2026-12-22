@@ -38,6 +38,12 @@ export function relayJson(status: number, value: unknown): RelayResult {
 export const passInactive = () =>
   relayJson(401, { code: "pass_inactive", error: "This AI pass has expired or been revoked." });
 
+export const responseTooLarge = () =>
+  relayJson(502, {
+    code: "response_too_large",
+    error: "The server ran this, but its answer was too large to pass on.",
+  });
+
 /** Runs one relayed request on this managed server. */
 export function createRelayExecutor(
   fetchApp: FetchApp,
@@ -111,12 +117,7 @@ async function runWebhook(
 
 async function toResult(res: Response): Promise<RelayResult> {
   const body = await readBoundedBody(res, RELAY_MAX_RESPONSE_BYTES);
-  if (!body) {
-    return relayJson(502, {
-      code: "response_too_large",
-      error: "The server ran this, but its answer was too large to pass on.",
-    });
-  }
+  if (!body) return responseTooLarge();
   return {
     status: res.status,
     contentType: (res.headers.get("content-type") ?? "text/plain").slice(0, 200),

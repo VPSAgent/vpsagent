@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { serve } from "@hono/node-server";
@@ -336,6 +337,71 @@ describe("uploads from managed servers", () => {
     expect((await answer).status).toBe(200);
     expect((member.relayClient as unknown as { sessionId: string }).sessionId).toBe(session);
     expect(paths.filter((p) => p.endsWith("relay-open"))).toHaveLength(1);
+  });
+
+  it("fits in what Caddy lets through, and says so when an answer does not", async () => {
+    const caddyfile = fs.readFileSync(
+      new URL("../../../bootstrap/caddy/core.d/dashboard.caddy", import.meta.url),
+      "utf8",
+    );
+    const caddyLimit = Number(/max_size (\d+)MB/.exec(caddyfile)![1]) * 1_000_000;
+    let proxyLimit = caddyLimit;
+    let lineLength = 1_850_000;
+    const largest = { bytes: 0 };
+    const main = await createMain();
+    const real = createInProcessHubTransport(main.app);
+    const { member, id } = await connect(
+      main,
+      "london",
+      { getLogs: (async () => ["x".repeat(lineLength)]) as unknown as RuntimeBridge["getLogs"] },
+      {
+        postJson: async (message) => {
+          const bytes = Buffer.byteLength(message.body);
+          if (bytes > proxyLimit) return { status: 413, bodyText: "" };
+          largest.bytes = Math.max(largest.bytes, bytes);
+          return real.postJson(message);
+        },
+      },
+    );
+    addApp(member, "blog");
+    const read = () => main.call("GET", `/api/servers/${id}/apps/blog/logs`);
+    expect((await read()).status).toBe(200);
+    expect(largest.bytes).toBeGreaterThan(lineLength);
+    lineLength = 1_950_000;
+    expect(await read()).toMatchObject({ status: 502, body: { code: "response_too_large" } });
+    // Another proxy in front of the main server may allow less.
+    proxyLimit = 1_000_000;
+    lineLength = 1_200_000;
+    expect(await read()).toMatchObject({ status: 502, body: { code: "response_too_large" } });
+  });
+
+  it("shows ten versions with very long build logs, and one of them in full", async () => {
+    const main = await createMain();
+    const { member, id } = await connect(main, "london");
+    addApp(member, "blog");
+    const buildLogs = Array.from({ length: 120 }, (_, i) => `${i} ${"\u2588".repeat(900)}`);
+    const add = (logs: string[]) => {
+      const { id: deploymentId } = member.store.createDeployment({
+        slug: "blog",
+        action: "rebuild_app",
+        actor: "user",
+        sourceType: "git",
+      } as Parameters<typeof member.store.createDeployment>[0]);
+      member.store.updateDeployment(deploymentId, { status: "succeeded", buildLogs: logs });
+      return deploymentId;
+    };
+    const longIds = Array.from({ length: 9 }, () => add(buildLogs));
+    const shortId = add(["built"]);
+    const list = await main.call("GET", `/api/servers/${id}/deployments?limit=10&slug=blog`);
+    expect(list.status).toBe(200);
+    expect(list.body.deployments).toHaveLength(10);
+    const logsOf = (wanted: string) =>
+      list.body.deployments.find((d: { id: string }) => d.id === wanted).buildLogs;
+    expect(logsOf(shortId)).toEqual(["built"]);
+    expect(logsOf(longIds[0]!)[0]).toMatch(/^\[\d+ earlier lines are not shown in this list\]$/);
+    expect(logsOf(longIds[0]!).at(-1)).toBe(buildLogs.at(-1));
+    const one = await main.call("GET", `/api/servers/${id}/deployments/${longIds[0]}`);
+    expect(one.body.deployment.buildLogs).toEqual(buildLogs);
   });
 
   it("takes an answer as raw text after one line of JSON", async () => {

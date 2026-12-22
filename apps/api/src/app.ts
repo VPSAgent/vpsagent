@@ -86,6 +86,7 @@ import {
   UpdateAppSettingsInputSchema,
 } from "./executor.js";
 import { verifyGithubToken } from "./github.js";
+import { shortenBuildLogs } from "./deployment-list.js";
 import { readBoundedBody } from "./http-body.js";
 import { ManagedServerAlerts } from "./managed-alerts.js";
 import { McpSessionStore, buildMcpSetupSnippets } from "./mcp-clients.js";
@@ -2122,7 +2123,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         }
         return scrubAppDeploymentRecord(d, secrets);
       });
-    return c.json({ deployments });
+    return c.json({ deployments: shortenBuildLogs(deployments) });
   });
 
   app.get("/api/deployments/:id", (c) => {

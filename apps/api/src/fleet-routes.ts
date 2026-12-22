@@ -383,8 +383,7 @@ export function registerFleetRoutes(app: Hono, deps: FleetRouteDeps): void {
   const joinLimiter = new SlidingWindowRateLimiter();
   let joinInProgress = false;
 
-  /** Local listener + unclaimed + claim token. The token is only compared, never used up. */
-  const requireInstaller = (c: Context, claimToken: string) => {
+  const requireLocal = (c: Context) => {
     let isLocal = false;
     try {
       isLocal = assertSecureTransport(c, deps.transportOptions).isLocalLoopback;
@@ -398,6 +397,11 @@ export function registerFleetRoutes(app: Hono, deps: FleetRouteDeps): void {
         "Joining from the installer only works on the server itself.",
       );
     }
+  };
+
+  /** Local listener + unclaimed + claim token. The token is only compared, never used up. */
+  const requireInstaller = (c: Context, claimToken: string) => {
+    requireLocal(c);
     if (store.getSetupState().claimed) {
       throw new FleetServiceError(
         409,
@@ -422,6 +426,20 @@ export function registerFleetRoutes(app: Hono, deps: FleetRouteDeps): void {
       throw new FleetServiceError(401, "invalid_claim_token", "Invalid setup token.");
     }
   };
+
+  /** Whether the link works right now. Has no secrets, and also answers on a claimed server. */
+  app.get(
+    "/api/setup/link",
+    route(async (c) => {
+      requireLocal(c);
+      if (!joinLimiter.check("link", 60, 60_000, fleet.nowMs())) {
+        throw new FleetServiceError(429, "rate_limited", "Too many attempts. Wait a moment.", 30);
+      }
+      if (!fleet.getManagedIdentity()) return c.json({ state: "not_linked" });
+      const isLive = await relayClient.confirmConnection();
+      return c.json({ state: isLive ? "connected" : "connecting" });
+    }),
+  );
 
   const ClaimToken = z.string().min(1).max(256);
 

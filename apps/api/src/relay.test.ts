@@ -129,6 +129,56 @@ describe("joining", () => {
     expect(apps.body.apps[0].slug).toBe("blog");
   });
 
+  it("tells the installer truthfully whether the link works, and joins again after a removal", async () => {
+    const main = await createMain();
+    let isMainDown = false;
+    const real = createInProcessHubTransport(main.app);
+    const member = await createNode({
+      domain: "london.example.com",
+      claimed: false,
+      transport: {
+        postJson: async (message) => {
+          if (isMainDown) throw new Error("connect ECONNREFUSED");
+          return real.postJson(message);
+        },
+      },
+    });
+    cleanups.push(member.close);
+    const link = (app: TestNode["app"], url = "http://127.0.0.1:3002") =>
+      app.request(`${url}/api/setup/link`, { headers: { host: new URL(url).host } });
+    const linkState = async () => ((await (await link(member.local)).json()) as { state: string }).state;
+    const join = async () => {
+      const { inviteId, joinCode } = await createJoinCode(main);
+      const joined = await setupJoin(member.local, "/api/setup/join", { claimToken: CLAIM_TOKEN, joinCode });
+      expect(joined.status).toBe(200);
+      expect((await main.call("POST", `/api/fleet/invites/${inviteId}/confirm`)).status).toBe(200);
+      const status = await setupJoin(member.local, "/api/setup/join/status", { claimToken: CLAIM_TOKEN });
+      expect(await status.json()).toEqual({ state: "connected" });
+      await waitFor(async () => (await linkState()) === "connected", 5_000);
+    };
+
+    expect((await link(member.app)).status).toBe(403);
+    expect((await link(member.app, "https://london.example.com")).status).toBe(403);
+    expect((await link(member.local, "http://evil.example")).status).toBe(403);
+    expect(await linkState()).toBe("not_linked");
+    await join();
+    member.fleetService.stopMemberReporter();
+
+    isMainDown = true;
+    expect(await linkState()).toBe("connecting");
+    isMainDown = false;
+    expect(await linkState()).toBe("connected");
+
+    // Without the 30-second report, only the refused relay can tell this server.
+    await main.call("POST", `/api/fleet/members/${memberId(member)}/revoke`, {
+      passphrase: main.passphrase,
+    });
+    expect(await linkState()).not.toBe("connected");
+    await waitFor(async () => (await linkState()) === "not_linked", 5_000);
+    expect(member.store.fleet.getMemberLink()?.status).toBe("revoked");
+    await join();
+  });
+
   it("stops guessing of the claim token and refuses a claimed server", async () => {
     const main = await createMain();
     const member = await createMember(main, { claimed: false });
@@ -400,6 +450,50 @@ describe("outcomes", () => {
     const offline = await main.call("POST", `/api/servers/${serverId}/apps/blog/restart`, {});
     expect(offline).toMatchObject({ status: 503, body: { code: "server_offline" } });
     expect(started).toHaveBeenCalledTimes(1);
+  });
+
+  it("moves a call that was never sent to the next session, but not a sent one", async () => {
+    const lifecycle = vi.fn(async () => {
+      throw new Error("stop here");
+    });
+    const { main, member, serverId } = await connectedPair({
+      bridge: { lifecycle } as Partial<RuntimeBridge>,
+    });
+    addApp(member, "blog");
+    interface Queue {
+      pending: Map<string, { call: unknown }>;
+      parked: unknown;
+    }
+    const hub = main.relayHub as unknown as { sessions: Map<string, Queue>; queuedBytes: number };
+    const session = () => hub.sessions.get(serverId)!;
+    await waitFor(() => session().pending.size === 0 && session().parked !== null);
+
+    // A restart of the managed server: its poll ends, and main has not noticed yet.
+    const away = async () => {
+      member.relayClient.stop();
+      await waitFor(() => session().parked === null);
+    };
+    await away();
+    const old = session();
+    const waiting = change(main, serverId);
+    old.pending.set("sent", { ...[...old.pending.values()][0]!, call: null });
+    const sent = new Promise((resolve) => Object.assign(old.pending.get("sent")!, { id: "sent", resolve }));
+    member.relayClient.sync();
+    expect(await waiting).toMatchObject({ kind: "answered" });
+    expect(await sent).toEqual({ kind: "unknown" });
+    expect(session()).not.toBe(old);
+    expect(lifecycle).toHaveBeenCalledTimes(1);
+    await waitFor(() => session().pending.size === 0);
+    expect(hub.queuedBytes).toBe(0);
+
+    // Management was switched off in between.
+    await waitFor(() => session().parked !== null);
+    await away();
+    const refused = change(main, serverId);
+    main.store.fleet.clearRelayOpened(serverId);
+    member.relayClient.sync();
+    expect(await refused).toMatchObject({ kind: "not_sent", code: "server_offline" });
+    expect(lifecycle).toHaveBeenCalledTimes(1);
   });
 
   it("does not run a request twice when it is delivered twice", async () => {

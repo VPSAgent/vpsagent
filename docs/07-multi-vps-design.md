@@ -32,14 +32,19 @@ login and, where possible, private Tailscale access. These limits remain:
 
 - A managed server can never control the main server or another managed server.
 - It opens no management port. All connections are outbound to the main server.
-- Host administration stays off per server unless enabled over SSH on it.
-- The relay accepts only a fixed list of dashboard actions. It cannot change the
-  managed server's own password, 2FA, link, or turn on host administration.
+- Host administration stays off per server unless enabled over SSH on it. Once it
+  is on, the main server can use it too.
+- The relay accepts only a fixed list of dashboard actions
+  (`apps/api/src/relay-policy.ts`). It cannot change the managed server's own
+  password, 2FA, passes, link, dashboard address or Tailscale setup, or turn on
+  host administration. Backup downloads are not carried either.
 - Existing links made before this version stay **watch only** until the owner
   switches management on from that server's own dashboard.
 - Apps keep running, serving visitors, healing and backing up if the main server
   is down.
-- Leaving is always possible locally: SSH in, open the setup link, disconnect.
+- Leaving is always possible locally: SSH in, open the setup link, disconnect. The
+  main server then shows the server as watch only or not reachable until it is
+  disconnected there too.
 
 ## Words used in code
 
@@ -60,12 +65,18 @@ login and, where possible, private Tailscale access. These limits remain:
    (`--tailscale` is added when the main address is `*.ts.net`).
 3. The installer sets up the server and calls its own loopback listener,
    `POST http://127.0.0.1:3002/api/setup/join`. It prints a short check code.
-4. The dashboard shows "London wants to join" with the same code. The owner
-   clicks **Codes match**. The join code alone never adds a server.
-5. The installer sees the link become active and finishes.
+4. The dashboard asks "Does London show the same code?" The owner clicks **Codes
+   match**. The join code alone never adds a server.
+5. The installer waits up to 20 minutes for this. Then it checks that the main
+   server really answers over the link (`GET /api/setup/link`) and finishes.
+
+`--join` cannot be combined with `--domain`, and is refused on a server that
+already has a password.
 
 An existing VPSAgent server joins by pasting the same `vpsjoin_` code into its
 own dashboard (password + 2FA required there, with the trade-off spelled out).
+After **Codes match** on the main server, the owner clicks **Confirm and
+connect** there. A server that manages others cannot join.
 
 A join is refused when the server id already belongs to a connected or paused
 server: disconnect that one first. If it belongs to a disconnected or blocked
@@ -74,6 +85,9 @@ old name in `replacesServer`, so the dashboard can warn. The same id can now be
 another machine, so after the owner confirms, the server is taken off every AI
 pass that lists chosen servers, and the audit log says so. Passes for all
 servers cover it, like any server that is added.
+
+The link stores the main server's address from the join code. It is not updated
+when the main server gets another address: those servers must join again.
 
 `vpsjoin_` + base64url(JSON `{v:1,o:<https origin>,i:<inviteId>,c:<inviteCode>}`).
 
@@ -89,7 +103,8 @@ servers cover it, like any server that is added.
   issuedAtMs, bodyDigest}`. The hub rejects a skew over 60 s and any repeated
   nonce. Every hub answer is signed over the same ids plus the digest of the
   request it answers, so it cannot be replayed or moved to another server.
-- One live session per member; a new one replaces the old. Revoked, quarantined
+- One live session per member; a new one replaces the old. Requests that were not
+  sent yet move to the new session. Revoked, quarantined
   or re-paired links lose their session at once.
 - Requests carry an id and a deadline. The member remembers recent ids and never
   runs one twice. Each request is checked by itself: one it cannot read is
@@ -97,9 +112,11 @@ servers cover it, like any server that is added.
   after a change was sent, the owner sees "may or may not have finished".
 - A `relay-respond` body is one line of JSON (`{id, status, contentType}`)
   followed by the answer as it is, so the hub never parses the answer there.
-- Limits: 1 MiB request, 4 MiB response, 32 waiting requests per server. Of
+- Limits: 1 MiB request, 1.9 MB response (Caddy on the main server refuses
+  bodies over 2 MB), 32 waiting requests per server. Of
   those at most 16 are AI tool calls, and 8 for one pass. The managed server runs
-  at most 5 AI calls in its 8 places. So the owner always gets through.
+  at most 5 AI calls in its 8 places. `wait_for_approval` takes no place, because
+  it only waits. So the owner always gets through.
 - The list of valid passes (`sync-passes`) ignores these limits and is applied
   the moment it arrives. AI calls still waiting for a pass that is not listed
   are answered with `pass_inactive`. The hub repeats the list until the server
@@ -125,6 +142,10 @@ header or cookie). A default-deny list of method + path decides what is allowed.
 | `GET /api/fleet/apps` | Apps on all servers |
 | `GET /api/fleet/approvals` | One approvals list for all servers |
 | `POST /api/fleet/join-codes`, `POST /api/fleet/invites/:id/confirm` | Add server |
+| `POST /api/fleet/members/:serverId/git-credentials` | Copy a saved GitHub access to that server |
+| `POST /api/webhooks/servers/:serverId/github/:slug` | Public. Passes a GitHub push on; the managed server checks its signature |
+
+The full list is in [Operations and API](06-api-and-operations.md#several-servers).
 
 Aggregate rows carry `serverId` and `serverName`. Aggregate answers include
 `servers: [{serverId, serverName, state, asOf}]`, where `state` is `ok`, `stale`
@@ -205,8 +226,11 @@ could be sent once.
 
 - **Main server updated first:** a 0.1.0 server keeps reporting. Remote restart
   requests are gone, so its questions about them get a signed "nothing to do".
+  Older AI passes cover the main server only.
 - **Managed server updated first:** it keeps reporting. If management is on, it
-  tries to open a relay about every 30 seconds until the main server is updated.
+  tries to open a relay at least every 30 seconds until the main server is updated.
+
+Both cases are for the time of an update. Keep all servers on the same version.
 
 ## Failure table
 
@@ -217,5 +241,13 @@ could be sent once.
 | Connection lost during a change | Shown as "may or may not have finished", then refreshed on reconnect |
 | Managed server hacked | It can lie about itself. It cannot reach the main server's data or other servers |
 | Main server hacked | All managed servers' apps are at risk (see the trade-off) |
-| Copied server image | Existing clone detection quarantines the link and closes the relay |
+| Copied server image | Clone detection quarantines the link and closes the relay. Home shows "blocked for safety"; no alert is sent |
 | Backup restored elsewhere | Link keys are not in backups; it must join again |
+| Main server lost or rebuilt | Its keys are not in backups either; every managed server must join the new one |
+
+## Not built
+
+- Moving an app between servers, or choosing a new main server without joining
+  again.
+- Backup downloads from managed servers through the main dashboard.
+- An alert when a link is quarantined.

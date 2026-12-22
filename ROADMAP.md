@@ -8,7 +8,7 @@
 - **VPSAgent** is the building manager at the front desk.
 - **Your AI** gets a visitor pass (look only, ask you first, or trusted auto-pass).
 
-*Last reviewed: 20 December 2026, against version 0.1.0.*
+*Last reviewed: 22 December 2026, against the code after version 0.1.0.*
 
 ---
 
@@ -31,12 +31,12 @@
 ## Built so far *(Done)*
 
 - [x] **Locked apartments and the trusted handyman.** Every app runs in its own locked apartment with limits on power and memory. A small helper on the server (the Runtime Bridge) does a short list of allowed jobs, so your AI never gets raw server access. Full server control stays switched off unless you turn it on yourself.
-- [x] **The AI doorway.** One secure link and a visitor pass with five levels of trust. Passes can be limited to certain apps or expire on their own. Your AI gets up to 45 tools, and anything that needs your say waits in an **Approve / Reject** queue.
+- [x] **The AI doorway.** One secure link and a visitor pass with five levels of trust. Passes can be limited to certain apps or expire on their own. Your AI gets up to 45 tools, and anything that needs your say waits in one **Approve / Reject** list.
 - [x] **Launching apps.** From a GitHub link (public or private) or a ready-made image, with an optional private database, automatic `https://`, a fresh launch on every code push, one-click rollback, temporary preview links, and a safe way to hand over passwords without pasting them into a chat.
 - [x] **Looking after apps.** Live health, a Monitor page with 24 hours of history, a check-up tool for your AI, apps that restart themselves after a crash, and a safe "restart the whole server" that brings every app back.
 - [x] **Protecting you.** Two-step login (2FA), passwords locked when saved and scrubbed from logs, instant alerts (Discord, Slack, Telegram or any web address you choose), and encrypted daily backups to your own storage with one-click restore.
 - [x] **Staying current and private.** One-click updates with a download check, and private access through Tailscale with no domain name needed.
-- [x] **Several servers.** A Servers page to see all your servers, find room for a new app, and ask another server to restart an app, while each server keeps making its own decisions. ([Design and safety rules](docs/07-multi-vps-design.md))
+- [x] **One dashboard for all your servers.** Add a server with one command. After that, one dashboard, one approvals list, one AI connection and one place for alerts cover all of them. You can launch an app on any server. The honest trade-off: whoever controls the main server controls the apps on all of them. ([Design and safety rules](docs/07-multi-vps-design.md))
 - [x] **T3 Code in one call.** A full T3 Code server as a ready-made app, updated from inside the T3 app.
 
 ---
@@ -45,13 +45,13 @@
 
 We built a lot in four weeks. Before adding more, make sure nothing already built can quietly break or mislead.
 
-- [ ] **1. Finish "checked backups".** *(Small. In review as [pull request #35](https://github.com/VPSAgent/vpsagent/pull/35).)* After each backup, VPSAgent reads the saved copy back and confirms it matches before trusting it or removing older copies. Adds a **Verify** button.
+- [ ] **1. Finish "checked backups".** *(Small. Built and merged in [pull request #35](https://github.com/VPSAgent/vpsagent/pull/35). Not in a release yet.)* After each backup, VPSAgent reads the saved copy back and confirms it matches before trusting it or removing older copies. Adds a **Check** button.
   - **Why:** A backup that cannot be read is worse than none, because you believe you are safe.
   - **Done when:** The pull request is merged and released.
 
-- [ ] **2. Automatic checks on every change, and a lock on the main copy.** *(Small. Automatic checks in review as [pull request #37](https://github.com/VPSAgent/vpsagent/pull/37); the lock on the main copy is a GitHub setting the owner switches on after it merges.)* GitHub runs all of the roughly 350 tests by itself every time the code changes, refuses a change that fails, and will not publish a release that fails.
-  - **Why:** Today the tests only run when a person or an AI remembers to run them, and the full set only passes on Linux. Nothing on GitHub stops a change from going straight into the main copy, and the main copy is what the one-line installer downloads. One bad change could reach servers with full control.
-  - **Done when:** A change with a failing test cannot be merged. Nobody can change the main copy directly. A release cannot be published with failing tests. The handyman's own 106 tests run every time too.
+- [ ] **2. Automatic checks on every change, and a lock on the main copy.** *(Small. The automatic checks are merged in [pull request #37](https://github.com/VPSAgent/vpsagent/pull/37). The lock on the main copy is a GitHub setting that the owner still has to switch on.)* GitHub runs all of the roughly 560 tests by itself every time the code changes, refuses a change that fails, and will not publish a release that fails.
+  - **Why:** The tests now run by themselves, but nothing on GitHub stops a change from going straight into the main copy, and the main copy is what the one-line installer downloads. One bad change could reach servers with full control.
+  - **Done when:** A change with a failing test cannot be merged. Nobody can change the main copy directly. A release cannot be published with failing tests. The handyman's and installer's own 125 tests run every time too (done).
 
 - [ ] **3. Turn on GitHub's free safety switches.** *(Small.)* Secret scanning (spots a password saved by mistake and blocks it before it is uploaded), automatic update suggestions for the third-party parts VPSAgent is built from, and automatic tidying of finished branches. Then clear the six published security warnings in those parts.
   - **Why:** All of these switches are off today. Five of the six warnings are in a testing tool that never reaches a server, and the sixth is in a feature VPSAgent does not use, so the real risk is low. Clearing them is cheap, and a safety product should have a clean bill of health.
@@ -62,7 +62,7 @@ We built a lot in four weeks. Before adding more, make sure nothing already buil
   - **Done when:** Starting takes about the same time however big the folder is, and a test proves it.
 
 - [ ] **5. Bring the guides back in line with the product.** *(Medium.)*
-  - **Why:** The AI tool list is now complete and checked by a test. But no guide mentions two-step login, preview links, scheduled backups and restore, self-restarting apps, the check-up tool, or the Monitor and Servers pages. The several-servers document still calls itself a proposal. People and AIs cannot use, or trust, what is not written down.
+  - **Why:** The AI tool list is complete and checked by a test, and the dashboard guide now covers every page, including several servers. Still thin: step-by-step help for two-step login, preview links and self-restarting apps. People and AIs cannot use, or trust, what is not written down.
   - **Done when:** Every dashboard page and every AI tool is described. An automatic check fails if the tool list in the guides and the code ever disagree (done).
 
 - [ ] **6. Small truth fixes.** *(Small.)* The AI doorway now reports its real version. The installer and a few other places still say "v2" and "4-tab". There is a leftover design mock file, about 20 finished branches still on GitHub, and test files named after old pull request numbers.
@@ -104,7 +104,7 @@ The theme: when something goes wrong (a dead server, a bad update, a full disk) 
   - **Done when:** Before each release a robot installs VPSAgent on fresh Ubuntu 22.04, 24.04 and 26.04 servers, launches an app, updates, backs up, restores and restarts, and everything passes. The guides list 26.04. We also decide whether ARM servers (a cheaper kind of chip) are officially supported, and test them if so.
 
 - [ ] **14. Early-warning alerts.** *(Medium.)*
-  - **Why:** Alerts today cover an AI waiting for approval, an app going down or recovering, a failed launch and a failed backup. Nothing warns you before trouble: a disk filling up, a server short on memory for a long time, an `https://` certificate that failed to renew, an update waiting, Ubuntu needing a restart for security fixes, failed sign-in attempts, or another of your servers going quiet.
+  - **Why:** Alerts today cover an AI waiting for approval, an app going down or recovering, a failed launch, a failed backup, and another of your servers going quiet. Nothing warns you before trouble: a disk filling up, a server short on memory for a long time, an `https://` certificate that failed to renew, an update waiting, Ubuntu needing a restart for security fixes, failed sign-in attempts, or a server blocked because it was copied (Home shows that, but no message is sent).
   - **Done when:** Each warning has its own on/off switch, says what to do in plain English, and does not repeat itself.
 
 - [ ] **15. A lighter toolbox for your AI.** *(Small.)*
@@ -112,7 +112,7 @@ The theme: when something goes wrong (a dead server, a bad update, a full disk) 
   - **Done when:** Each pass only sees tools it can use, the instruction sheet is at least a third smaller, and the AI can see whether an update is waiting (it can already see VPSAgent's version).
 
 - [ ] **16. Split the giant files.** *(Large. Do it bit by bit: whenever an item above touches one of these files, carve that part out first.)*
-  - **Why:** The handyman, the one piece with full control of the server, is a single file of 13,500 lines. Seven other files are 3,000 to 5,000 lines each. People and AIs both make more mistakes in huge files, and reviews miss more. There is also no automatic style-and-mistake checker.
+  - **Why:** The handyman, the one piece with full control of the server, is a single file of 13,500 lines. Three other files are over 4,000 lines each. The dashboard and the AI doorway are already split up. People and AIs both make more mistakes in huge files, and reviews miss more. There is also no automatic style-and-mistake checker.
   - **Done when:** No file is longer than about 1,500 lines, nothing behaves differently (the same tests pass before and after), the commands you type on the server stay the same, and a style checker runs with the automatic checks.
 
 ---
@@ -124,7 +124,11 @@ Ideas, roughly in the order people are likely to need them. Pick by demand. None
 - [ ] **17. Understand more kinds of apps.** Go, Rust, PHP, Ruby, Bun and Deno projects launch without extra setup (today: Dockerfile, Next.js, Vite, Node.js, Python and plain web pages). Private image stores, such as GitHub's, work too.
 - [ ] **18. Everyday app conveniences.** More than one web address per app (and "www" redirects), scheduled tasks, logs that stream live, updates without a blip of downtime, and a password in front of an app.
 - [ ] **19. A small shelf of ready-made apps** beyond T3 Code. Only ones that fit the existing apartment: one app plus an optional Postgres or Redis.
-- [ ] **20. Several servers, next steps.** Launch an app on another server from the Servers page (after its own security review, as the design requires). Later, move an app from one server to another.
+- [ ] **20. Several servers, next steps.**
+  - Test adding, updating, restarting and disconnecting on two real servers, once with a real domain and once with real Tailscale. So far this is only covered by automatic tests on one machine. **Do this before the next release.**
+  - Download backups of managed servers from the main dashboard. Today only recovery points work there.
+  - Change the main server's web address without adding every server again, and replace a lost main server more easily.
+  - Later, move an app from one server to another.
 - [ ] **21. Easier, stronger sign-in.** Passkeys (fingerprint, face or a security key) for the dashboard, and a sign-in screen instead of a pasted pass for AI apps that need one.
 - [ ] **22. Tighter apartments.** Stop apps from reaching the hosting company's internal information address, offer read-only apps, and cap how much disk each app may use.
 - [ ] **23. Dashboard polish.** A light theme, more than 24 hours of history, a check that it works with screen readers and keyboards, and a robot that clicks through every page before each release.
@@ -166,12 +170,12 @@ Only if growing the number of users is a goal (see the questions below): screens
 <details>
 <summary><strong>Notes for builders</strong> (technical pointers behind each item, checked on 20 December 2026)</summary>
 
-- **1.** [Pull request #35](https://github.com/VPSAgent/vpsagent/pull/35), branch `feat/verified-recovery-points`.
-- **2.** The only workflow is `.github/workflows/release.yml`, which packages a release and never runs tests. `main` has no branch protection and no rulesets. `pnpm verify` runs 243 JavaScript tests (shared 90, API 124, web 29) but not the 106 Python tests in `bootstrap/test_runtime_bridge.py` and `bootstrap/test_install_sh.py`. The suite assumes Linux: Unix sockets, `0600` file modes, symlinks and a `python3` command. On Windows a number of JavaScript tests fail for those reasons, and some time out. Add `shellcheck` for `install.sh` and the template scripts.
+- **1.** [Pull request #35](https://github.com/VPSAgent/vpsagent/pull/35).
+- **2.** `.github/workflows/ci.yml` runs on every pull request and push to `main`, and `release.yml` runs it before publishing. `main` still has no branch protection. `pnpm verify` runs about 435 JavaScript tests (shared 93, API 254, web 88). CI also runs the 125 Python tests in `bootstrap/test_runtime_bridge.py` and `bootstrap/test_install_sh.py`, and ShellCheck. The suite assumes Linux: Unix sockets, `0600` file modes, symlinks and a `python3` command. On Windows a number of JavaScript tests fail for those reasons, and some time out.
 - **3.** Repository settings: secret scanning, push protection, Dependabot alerts and Dependabot security updates are all disabled, and `delete_branch_on_merge` is false. `pnpm audit` reports `tinypool` (2 critical) and `vitest` / `@vitest/mocker` (3 moderate), all through the dev-only `vitest@3.2.7`, plus `@hono/node-server@1.19.19` (1 moderate, in `serveStatic`, which VPSAgent does not import). Major versions behind: Hono 5, `@hono/node-server` 2, TypeScript 7, Vite 8, Vitest 5.
 - **4.** `_chown_tree_no_follow` in `bootstrap/runtime-bridge.py`. See "Known limit" in [pull request #34](https://github.com/VPSAgent/vpsagent/pull/34).
-- **5.** `apps/api/src/mcp-tools.ts` defines 43 tools in `MCP_TOOLS` plus `list_servers` and `find_room` for passes that cover other servers. `mcp-docs.test.ts` compares them with `docs/05-mcp-reference.md`. `docs/03-dashboard-guide.md` describes four sidebar pages; the dashboard has Overview, Monitor, Apps, Servers, Approvals and Activity, plus eight Settings sections. The flag table in `docs/01-getting-started.md` lacks `--no-swap`, `--enable-host-admin` and `--disable-host-admin`. `docs/07-multi-vps-design.md` still opens with "Design proposal, not a shipped feature". Worth adding after testing it: steps for connecting from the Claude apps as a custom connector with an API key.
-- **6.** "VPSAgent v2" or "4-Tab" appears on 18 lines under `bootstrap/`, `apps/`, `packages/` and `templates/`. `dashboard-mock.html` (141 KB) is referenced nowhere. Tests named after pull requests: `fleet-pr3`, `fleet-pr4`, `fleet-pr6`, `fleet-pr7`, `admission-pr5` and `release-alpha2`.
+- **5.** `apps/api/src/mcp-tools.ts` defines 43 tools in `MCP_TOOLS` plus `list_servers` and `find_room` for passes that cover other servers. `mcp-docs.test.ts` compares them with `docs/05-mcp-reference.md`. No such test exists for the dashboard guide. Worth adding after testing it: steps for connecting from the Claude apps as a custom connector with an API key.
+- **6.** "VPSAgent v2" or "4-Tab" appears on about a dozen lines under `bootstrap/`, `apps/`, `packages/` and `templates/`. `dashboard-mock.html` (141 KB) is referenced nowhere. Tests named after pull requests: `fleet-pr3`, `fleet-pr4`, `admission-pr5` and `release-alpha2`.
 - **7.** `MAX_ARCHIVE_BYTES` (100 MB) in `apps/api/src/scheduled-backups.ts`; `MAX_BACKUP_ARCHIVE_BYTES` (100 MB) and `MAX_BACKUP_STAGING_BYTES` (200 MB) in `runtime-bridge.py`. `apps/api/src/s3-client.ts` uploads with a single `PutObject`, so large backups need multipart upload.
 - **8.** `BackupScheduler.runAllAppsBackup` only loops over apps. `recovery_points` rows live only in the local SQLite file and `s3-client.ts` has no list call, so a fresh server cannot find old backups. The server backup (`create_core_backup`) is download-only, and its `RESTORE.txt` lists the contents but no steps. `.env` is excluded on purpose, so the recovery sheet must cover `VPSAGENT_ENCRYPTION_SECRET`.
 - **9.** See the "Rollout" note in [pull request #35](https://github.com/VPSAgent/vpsagent/pull/35).
@@ -179,11 +183,12 @@ Only if growing the number of users is a goal (see the questions below): screens
 - **11.** `RegistryStore.migrate()` in `packages/shared/src/store.ts` uses `CREATE TABLE IF NOT EXISTS` plus ad-hoc table rebuilds and has no schema version. The update worker snapshots Compose and Caddy files, not `registry.db`.
 - **12.** `mcp-gateway.ts` accepts `2025-11-25`, `2025-06-18` and `2025-03-26`. Revision `2026-07-28` removes the `initialize` handshake and `Mcp-Session-Id`, adds a required `server/discover` call and a required `resultType` on results, requires `Mcp-Method` / `Mcp-Name` headers, and adds `ttlMs` / `cacheScope` to list results.
 - **13.** `require_ubuntu` in `install.sh` only checks `ID=ubuntu`. The README badge and `docs/01-getting-started.md` list 22.04 and 24.04.
-- **14.** `NotificationMessageEvent.kind` in `apps/api/src/notifications.ts`: `approval`, `app_down`, `app_recovered`, `self_healing`, `deploy_failed`, `backup_failed`. The bridge never reads `/var/run/reboot-required`.
-- **15.** `tools/list` returns all of `MCP_TOOLS` to every pass. That is about 28 KB of compact JSON, and 21 of the 43 tools are marked read-only. Keep the order stable, which the `2026-07-28` revision also asks for.
-- **16.** Line counts: `bootstrap/runtime-bridge.py` 13,524; `apps/api/src/app.ts` 4,858; `fleet-service.ts` 4,496; `executor.ts` 4,296; `packages/shared/src/store.ts` 4,183; `KeysSettingsTab.tsx` 3,525; `AppsTab.tsx` 3,097. No ESLint, Prettier, Biome or Ruff config exists. The bridge is installed as one file, `/var/lib/vpsagent/runtime-bridge.py`, which owner commands call directly; keep that entry point.
+- **14.** `NotificationMessageEvent.kind` in `apps/api/src/notifications.ts`: `approval`, `app_down`, `app_recovered`, `self_healing`, `deploy_failed`, `backup_failed`, `server_offline`, `server_back`, `alerts_held_back`. `ManagedServerAlerts` (`managed-alerts.ts`) skips quarantined servers. The bridge never reads `/var/run/reboot-required`.
+- **15.** `tools/list` returns all of `MCP_TOOLS` to every pass (plus two tools and a `server` option, about 34 KB in total, for passes that cover several servers). That is about 28 KB of compact JSON, and 21 of the 43 tools are marked read-only. Keep the order stable, which the `2026-07-28` revision also asks for.
+- **16.** Line counts: `bootstrap/runtime-bridge.py` 13,524; `packages/shared/src/store.ts` 4,470; `apps/api/src/app.ts` 4,318; `executor.ts` 4,303; `packages/shared/src/runtime-bridge.ts` 2,770; `fleet-service.ts` 2,318. No ESLint, Prettier, Biome or Ruff config exists. The bridge is installed as one file, `/var/lib/vpsagent/runtime-bridge.py`, which owner commands call directly; keep that entry point.
 - **17.** Auto-detection lives in `runtime-bridge.py` (Node.js with npm, pnpm or yarn; Python; static). Image launches have no private-registry sign-in.
+- **20.** `isRelayAllowed` (`relay-policy.ts`) refuses backup downloads because the relay does not carry streamed files. The member link stores `hubOrigin` once, at joining. `fleet-link.key` is left out of backups.
 - **22.** Nothing stops an app container from reaching `169.254.169.254`. The generated Compose file (`packages/shared/src/compose.ts`) has no `read_only` setting and no disk quota.
-- **23.** Telemetry keeps 24 hours (`DEFAULT_RETENTION_MS` in `apps/api/src/telemetry.ts`). The dashboard is dark-only, and its 29 tests cover helper functions, not pages.
+- **23.** Telemetry keeps 24 hours (`DEFAULT_RETENTION_MS` in `apps/api/src/telemetry.ts`). The dashboard is dark-only, and its 88 tests cover helper functions, not pages.
 
 </details>

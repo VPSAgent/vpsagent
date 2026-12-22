@@ -35,6 +35,7 @@ SETUP_BASE_URL="http://127.0.0.1:3002"
 CORE_HEALTH_WAIT_SECONDS=180
 JOIN_POLL_SECONDS=3
 JOIN_WAIT_SECONDS=1200
+LINK_WAIT_SECONDS=60
 CORE_HTTP_STATUS=""
 CORE_HTTP_BODY=""
 CORE_CLAIMED=""
@@ -1196,6 +1197,27 @@ print_managed_banner() {
   printf '=================================================================\n\n'
 }
 
+# Asks the core whether the main server answers over the link right now.
+# Returns 0 when it does, 1 when this server has no link (any more), 2 when neither is known in time.
+wait_for_live_link() {
+  local started="${SECONDS}" state=""
+  while true; do
+    core_request /api/setup/link 20
+    state=""
+    if [[ "${CORE_HTTP_STATUS}" == "200" ]]; then
+      state="$(json_field state <<< "${CORE_HTTP_BODY}")"
+    fi
+    case "${state}" in
+      connected) return 0 ;;
+      not_linked) return 1 ;;
+    esac
+    if (( SECONDS - started >= LINK_WAIT_SECONDS )); then
+      return 2
+    fi
+    sleep "${JOIN_POLL_SECONDS}"
+  done
+}
+
 # join_failed <reason>: explains the next step. The server stays installed.
 join_failed() {
   local reason="${1:-Unknown problem.}"
@@ -1221,13 +1243,23 @@ join_failed() {
 join_main_server() {
   refresh_core_state
   assert_join_allowed
+  local token_json="" check_code="" message="" link=0
   if [[ -n "${CORE_MANAGED_BY}" ]]; then
-    log "This server was already joined, so the join code was not used."
-    print_managed_banner "${CORE_MANAGED_BY}"
-    return 0
+    log "This server was joined before. Checking its connection to ${CORE_MANAGED_BY}..."
+    wait_for_live_link || link=$?
+    if (( link == 0 )); then
+      log "This server is already connected, so the join code was not used."
+      print_managed_banner "${CORE_MANAGED_BY}"
+      return 0
+    fi
+    if (( link != 1 )); then
+      join_failed "This server was joined before, but it cannot reach ${CORE_MANAGED_BY} right now. Check that your main server is running, then try again."
+    fi
+    log "The earlier connection was removed. Joining again..."
+    refresh_core_state
+    assert_join_allowed
   fi
 
-  local token_json="" check_code="" message=""
   token_json="\"claimToken\":\"$(json_escape "${CLAIM_TOKEN}")\""
   log "Contacting your main server at ${JOIN_ORIGIN}..."
   core_request /api/setup/join 90 "{${token_json},\"joinCode\":\"${ARG_JOIN_CODE}\"}"
@@ -1247,10 +1279,17 @@ join_main_server() {
   printf '  click Codes match.\n'
   printf '    %s\n\n' "${JOIN_ORIGIN}"
   wait_for_join_approval "{${token_json}}"
+  link=0
+  wait_for_live_link || link=$?
+  if (( link == 1 )); then
+    join_failed "The connection was removed again on the main server."
+  elif (( link != 0 )); then
+    join_failed "Your main server accepted this server, but the connection between them does not work yet. It keeps trying by itself: look under Servers in your main dashboard in a few minutes. If it is not connected there, remove it and add it again."
+  fi
   print_managed_banner "${JOIN_ORIGIN}"
 }
 
-# wait_for_join_approval <status request body>: returns once connected, otherwise exits.
+# wait_for_join_approval <status request body>: returns once the owner confirmed, otherwise exits.
 wait_for_join_approval() {
   local started="${SECONDS}" last_minute=-1 minute=0 state="" message=""
   while true; do

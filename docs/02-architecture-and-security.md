@@ -14,7 +14,7 @@ Think of your server like an apartment building:
 | **Locked Apartments** | Each app runs in its own isolated Docker container (`vpsagent-app-<slug>`) with strict resource caps, no root capabilities, and its own private network. |
 | **The Front Desk** | `vpsagent-core` — serves the React web dashboard, Control API, and the Remote MCP doorway (`POST /mcp`). |
 | **The Trusted Handyman** | `vpsagent-runtime` (`runtime-bridge.py`) — a small host service that only accepts an allowlist of safe actions over a permissioned Unix socket. |
-| **Visitor Passes** | Scoped AI bearer tokens (`vpsmcp_...`) that control whether an AI can only look, must ask you first, or can deploy automatically. |
+| **Visitor Passes** | Scoped AI bearer tokens, called **access keys** in the dashboard (`vpsmcp_...`) that control whether an AI can only look, must ask you first, or can deploy automatically. |
 
 ---
 
@@ -107,7 +107,7 @@ Every AI key you create is a **Visitor Pass** with one of five permission levels
 | Visitor Pass Level | Read / Inspect (Apps Root) | Read Host Folders (`/srv`, `/opt/apps`, `/tmp/vpsagent-work`) | App Deploy / Restart / Env / Domain | Delete App | Host Admin (`run_host_command`, `write_file`, `delete_file`, non-status `manage_service`, `docker_cleanup`, `restart_vps`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **`read-only`** | Allowed | Blocked | Blocked | Blocked | Blocked |
-| **`approval-required`** *(Recommended)* | Allowed | Blocked | Queued for 1-click Approval | Queued for 1-click Approval | Blocked while host admin is off; queued for Approval when enabled |
+| **`approval-required`** *(Safest way to start)* | Allowed | Blocked | Queued for 1-click Approval | Queued for 1-click Approval | Blocked while host admin is off; queued for Approval when enabled |
 | **`safe-auto-deploy`** | Allowed | Blocked | Runs immediately | Queued for 1-click Approval | Blocked while host admin is off; queued for Approval when enabled |
 | **`auto-approve`** | Allowed | Allowed | Runs immediately | Runs immediately | Blocked while host admin is off; queued for Approval when enabled |
 | **`host-admin`** *(Only creatable when host admin is enabled)* | Allowed | Allowed | Runs immediately | Runs immediately | Blocked while host admin is off; runs immediately when enabled |
@@ -125,7 +125,7 @@ flowchart TD
     Type -- Yes --> RunNow["Runs immediately<br/>(secrets redacted)"]
     Type -- No --> Scope{"Check Visitor Pass Scope"}
     Scope -- "read-only" --> Block["Blocked: read-only pass"]
-    Scope -- "approval-required<br/>(or action requires approval)" --> Queue["Queued in Approvals Tab<br/>AI can poll wait_for_approval"]
+    Scope -- "approval-required<br/>(or action requires approval)" --> Queue["Queued on the Approvals page<br/>AI can poll wait_for_approval"]
     Queue --> Human{"You click Approve or Reject"}
     Human -- Approve --> Exec["Executes via Runtime Bridge<br/>& logs Audit Event"]
     Human -- Reject --> Stop["Cancelled & logged"]
@@ -152,4 +152,67 @@ VPSAgent enforces multiple layers of secret hygiene (`packages/shared/src/safety
 
 ---
 
-**Next:** [Dashboard User Guide (All 4 Tabs) →](03-dashboard-guide.md)
+## 6. Several Servers
+
+You can manage several servers from one dashboard. It has one approvals list and one address for your AI. The **main server** holds the dashboard, your password, the access keys and the alert settings. Each **managed server** runs its own apps through its own Runtime Bridge.
+
+```mermaid
+flowchart LR
+    You["You"] -->|HTTPS| Main
+    AI["Your AI"] -->|"HTTPS + Visitor Pass"| Main
+    subgraph Main["Main server"]
+        UI["Dashboard, approvals,<br/>passes, alerts"]
+    end
+    subgraph Managed["Managed server"]
+        Core["vpsagent-core"] --> Bridge["Runtime Bridge"] --> Apps["Locked Apartments"]
+    end
+    Core -->|"signed HTTPS, outbound only"| Main
+    Visitors["App visitors"] -->|HTTPS| Apps
+```
+
+### The trade-off
+
+**Whoever controls the main server controls the apps on all your servers.** They can change, delete or read the data of those apps, and approve AI requests. In return you have one login and one list instead of one per server.
+
+So protect the main server first: turn on two-step login, keep it updated, and use private Tailscale access if you can. If you do not want this for a server, do not connect it, or switch it to **watch only** in its own dashboard.
+
+### What stays protected
+
+- A managed server cannot control the main server or any other server. If it is hacked, it can still lie about itself.
+- Servers connect **outward** to the main server. A managed server opens no port for management.
+- Every message is signed with a key made for that one connection. Old or copied messages are refused.
+- A new server only joins after you compare a code on both sides. The join command alone is not enough.
+- If a server is copied and both copies report, the connection is blocked.
+- Host administration stays off on each server until you turn it on there over SSH. If you do turn it on, the main server can use it too.
+
+### What cannot be done from the main server
+
+These only work on the managed server itself:
+
+- changing its own password, two-step login or connection to the main server
+- making access keys that belong to it
+- turning host administration on
+- changing its dashboard address or Tailscale connection
+- downloading `.tar.gz` backups (not supported through the connection yet)
+
+The managed server checks a fixed list of allowed actions and refuses everything else.
+
+### Confirming important actions
+
+For sensitive actions, such as adding or disconnecting a server, you enter your main server's password again (and 2FA code). The password never travels to a managed server. That server only learns that you confirmed.
+
+### Requests and AI passes
+
+An approval request is stored on the server that will run it. What you approve is exactly what runs there. A pass covers only the main server unless you choose more. When you revoke a pass, the main server refuses it at once for every server.
+
+### If a server is down
+
+- **Main server down:** apps, automatic restarts and backups on the others go on. You cannot change or approve anything from the main dashboard until it is back.
+- **Managed server down:** you see its last known data. Nothing is moved, queued or repeated.
+- **Main server lost for good:** the connection keys are not part of any backup. Set up a new main server and add the other servers again. Use [emergency access](01-getting-started.md#emergency-access) meanwhile.
+
+Technical details are in the [multi-server design](07-multi-vps-design.md).
+
+---
+
+**Next:** [Dashboard User Guide →](03-dashboard-guide.md)

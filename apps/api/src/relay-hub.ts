@@ -87,6 +87,8 @@ const NO_LONGER_ALLOWED: RelayOutcome = {
 
 interface PendingCall {
   id: string;
+  /** Changes when an unsent call moves to the server's next session. */
+  session: Session;
   /** Set for AI tool calls. */
   passId: string | null;
   /** Dropped once sent. */
@@ -214,13 +216,14 @@ export class RelayHub {
       const id = generateRandomNonce(18);
       const pending: PendingCall = {
         id,
+        session,
         passId: call.kind === "mcp" ? call.pass.id : null,
         call,
         bytes,
         isStillAllowed,
         deadlineMs: Date.now() + timeoutMs,
         timer: setTimeout(() => {
-          this.settle(session, id, pending.call ? OFFLINE : { kind: "unknown" });
+          this.settle(pending.session, id, pending.call ? OFFLINE : { kind: "unknown" });
         }, timeoutMs),
         resolve,
       };
@@ -429,6 +432,7 @@ export class RelayHub {
     }
     const info = this.parse(RelayOpenBodySchema, body);
     const serverId = envelope.memberServerId;
+    const unsent = this.takeUnsent(serverId, envelope.pairingGeneration);
     this.closeSession(serverId);
     const session: Session = {
       id: crypto.randomBytes(24).toString("base64url"),
@@ -440,6 +444,10 @@ export class RelayHub {
       parked: null,
       offlineTimer: null,
     };
+    for (const pending of unsent) {
+      pending.session = session;
+      session.pending.set(pending.id, pending);
+    }
     this.sessions.set(serverId, session);
     this.awaitNextPoll(session);
     this.store.fleet.recordRelayOpened(
@@ -449,6 +457,16 @@ export class RelayHub {
     );
     this.emitConnectionChange(serverId);
     return this.sign(hub, envelope, session.id, "{}");
+  }
+
+  /** Calls the server never received. They can safely go out in its next session. */
+  private takeUnsent(serverId: string, generation: number): PendingCall[] {
+    const session = this.sessions.get(serverId);
+    const isManaged = Boolean(this.store.fleet.getMember(serverId)?.relayOpenedAt);
+    if (!session || !isManaged || session.generation !== generation) return [];
+    const unsent = [...session.pending.values()].filter(({ call }) => call !== null);
+    for (const { id } of unsent) session.pending.delete(id);
+    return unsent;
   }
 
   private async poll(session: Session, signal: AbortSignal): Promise<string> {

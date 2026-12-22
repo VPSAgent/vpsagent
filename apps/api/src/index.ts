@@ -8,6 +8,7 @@ import {
   createRuntimeBridgeFromEnv,
 } from "@vpsagent/shared";
 import { createVpsAgentApp } from "./app.js";
+import { closeServers } from "./shutdown.js";
 
 export * from "./admission-controller.js";
 export * from "./app.js";
@@ -219,14 +220,7 @@ function startServerFromEnv(): void {
     relayHub.close();
     managedAlerts?.stop();
     fleetService.stopMemberReporter();
-    setTimeout(() => process.exit(0), SHUTDOWN_GRACE_MS).unref();
-    let open = servers.length;
-    for (const server of servers) {
-      server.close(() => {
-        open -= 1;
-        if (open === 0) process.exit(0);
-      });
-    }
+    void closeServers(servers, SHUTDOWN_GRACE_MS).then(() => process.exit(0));
   };
   process.once("SIGTERM", shutdown);
   process.once("SIGINT", shutdown);

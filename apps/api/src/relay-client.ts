@@ -30,7 +30,7 @@ import {
   verifyRelayHub,
 } from "@vpsagent/shared";
 import type { FleetService, FleetSigningIdentity } from "./fleet-service.js";
-import { type RelayResult, passInactive, relayJson } from "./relay-executor.js";
+import { type RelayResult, passInactive, relayJson, responseTooLarge } from "./relay-executor.js";
 
 const CALL_TIMEOUT_MS = 15_000;
 const RESPOND_TIMEOUT_MS = 60_000;
@@ -42,6 +42,8 @@ const RESPOND_RETRY_DELAYS_MS = [500, 2_000, 5_000];
 const ALERT_RETRY_DELAYS_MS = [1_000, 3_000, 8_000, 15_000];
 /** At most one immediate reopen in this time, so a confused main server is not flooded. */
 const REOPEN_GUARD_MS = 10_000;
+/** The main server no longer accepts this link. Only its answer to a report says why. */
+const LINK_REFUSED = new Set(["link_inactive", "generation_mismatch"]);
 
 class RelayCallError extends Error {
   constructor(
@@ -123,6 +125,11 @@ export class RelayClient {
     } catch {
       return false;
     }
+  }
+
+  /** Asks the main server now, so that a removed or lost link is never reported as working. */
+  confirmConnection(): Promise<boolean> {
+    return this.sendEvent({ type: "changed", what: "apps" });
   }
 
   /** Repeats for a short time. False when the main server did not pass the alert on. */
@@ -218,6 +225,12 @@ export class RelayClient {
             reopenedAtMs = Date.now();
             continue;
           }
+          if (LINK_REFUSED.has(err.code)) {
+            // Ends the link here within seconds instead of at the next regular report.
+            await this.options.fleet.sendMemberReportNow().catch(() => {});
+            if (signal.aborted) return;
+            if (!this.options.fleet.getManagedIdentity()) continue;
+          }
         }
         const backoff = Math.min(MAX_BACKOFF_MS, 1_000 * 2 ** Math.min(failures - 1, 5));
         await sleep(Math.max(retryAfterMs, backoff * (0.5 + Math.random() / 2)), undefined, {
@@ -307,26 +320,28 @@ export class RelayClient {
     sessionId: string | null,
     deadlineMs: number,
   ): Promise<void> {
+    const tooLarge = encodeRelayResponse({ id, ...responseTooLarge() });
     let body = encodeRelayResponse({ id, ...result });
-    if (Buffer.byteLength(body, "utf8") > RELAY_MAX_RESPONSE_BYTES) {
-      body = encodeRelayResponse({
-        id,
-        ...relayJson(502, {
-          code: "response_too_large",
-          error: "The server ran this, but its answer was too large to pass on.",
-        }),
-      });
-    }
+    if (Buffer.byteLength(body, "utf8") > RELAY_MAX_RESPONSE_BYTES) body = tooLarge;
     const release = await this.uploadTurn(Buffer.byteLength(body, "utf8"));
     try {
-      await this.respond(body, sessionId, deadlineMs);
+      await this.respond(body, tooLarge, sessionId, deadlineMs);
     } finally {
       release();
     }
   }
 
-  /** Repeats until it arrives: the hub takes one answer per request id. */
-  private async respond(body: string, sessionId: string | null, deadlineMs: number) {
+  /**
+   * Repeats until it arrives: the hub takes one answer per request id. If the answer is
+   * refused for good, for example by a proxy with a size limit, `fallback` is sent instead.
+   */
+  private async respond(
+    answer: string,
+    fallback: string,
+    sessionId: string | null,
+    deadlineMs: number,
+  ) {
+    let body = answer;
     for (let attempt = 0; ; attempt += 1) {
       const identity = this.options.fleet.getManagedIdentity();
       // After either of these the main server has already given up on the request.
@@ -339,7 +354,12 @@ export class RelayClient {
         return;
       } catch (err) {
         if (err instanceof RelayCallError) {
-          if (!err.isTemporary) return;
+          if (!err.isTemporary) {
+            const isSessionGone = err.code === "session_unknown" || LINK_REFUSED.has(err.code);
+            if (isSessionGone || body === fallback) return;
+            body = fallback;
+            continue;
+          }
           delayMs = Math.max(delayMs, err.retryAfterMs);
         }
       }

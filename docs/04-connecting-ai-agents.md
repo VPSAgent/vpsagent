@@ -6,30 +6,32 @@
 
 ## 1. Create an AI Visitor Pass
 
-1. Open **Settings → AI access** in your VPSAgent dashboard.
-2. Under **AI Visitor Passes**, click **Create Pass**.
-3. Give it a friendly name (for example, `Laptop Claude Code` or `Cursor Staging`).
-4. Choose a **Permission Level**:
+The dashboard calls a Visitor Pass an **access key**.
 
-| Permission Level | Best For |
+1. Open **Access keys** in the dashboard of your main server.
+2. Under **New key**, give it a friendly name (for example, `Laptop Claude Code`).
+3. Choose how long it works: until you turn it off, or 1 hour, 1 day or 1 week.
+4. Choose what it may do:
+
+| Permission level (name in the dashboard) | Best For |
 | :--- | :--- |
-| **`read-only`** | Auditing, checking logs, reading server health, or inspecting repos without changing anything. |
-| **`approval-required`** *(Recommended)* | Everyday use — your AI can inspect everything, and any app change waits for your **Approve** click. |
-| **`safe-auto-deploy`** | Fast iteration — your AI can deploy, rebuild, restart, and set domains/env right away, while `delete_app` still waits for your approval. |
-| **`auto-approve`** | Trusted app automation — all isolated app actions (including `delete_app`) run immediately; host-level admin actions are blocked while host administration is off (and require approval if you turn host administration on). |
-| **`host-admin`** *(Off by default)* | Full server administration — unavailable until you explicitly enable host administration over SSH (`sudo python3 /var/lib/vpsagent/runtime-bridge.py --set-host-admin on && sudo systemctl restart vpsagent-runtime`, or `install.sh --enable-host-admin`). When enabled, allows immediate execution of host-level tools (`run_host_command`, `write_file`, `delete_file`, `manage_service`, `docker_cleanup`). |
+| **`read-only`** (Read only) | Auditing, checking logs, reading server health, or inspecting repos without changing anything. |
+| **`approval-required`** (Ask first) *(Safest way to start)* | Everyday use — your AI can inspect everything, and any app change waits for your **Approve** click. |
+| **`safe-auto-deploy`** (Deploy freely) *(Already selected in the form)* | Fast iteration — your AI can deploy, rebuild, restart, and set domains/env right away, while `delete_app` still waits for your approval. |
+| **`auto-approve`** (Trusted) | Trusted app automation — all isolated app actions (including `delete_app`) run immediately; host-level admin actions are blocked while host administration is off (and require approval if you turn host administration on). |
+| **`host-admin`** (Full admin) *(Off by default)* | Full server administration — unavailable until you explicitly enable host administration over SSH (`sudo python3 /var/lib/vpsagent/runtime-bridge.py --set-host-admin on && sudo systemctl restart vpsagent-runtime`, or `install.sh --enable-host-admin`). When enabled, allows immediate execution of host-level tools (`run_host_command`, `write_file`, `delete_file`, `manage_service`, `docker_cleanup`). |
 
 > **Note on Host Administration:** Host administration is **turned off by default** inside the host Runtime Bridge so AI tools can manage apps safely without root host access. While it is off, host-admin tool calls return a clear error instead of queueing an approval, and **Full admin** cannot be selected in the dashboard. See [Operations Guide → Turning Host Administration On or Off](06-api-and-operations.md#turning-host-administration-on-or-off) if you want to enable it.
 
-5. *(Optional)* Enter **Allowed Apps** (comma-separated slugs like `my-blog, api-v2`) to lock the pass to only those apps.
+5. *(Optional)* Tick **Only for certain apps** and choose them, to lock the pass to those apps.
 6. *(Only with several servers)* Choose which servers the pass covers: the main server (the default), all servers, or certain ones. "All" includes servers you add later. A pass locked to certain apps covers exactly one server. If you remove a server, passes stop covering it.
-7. Copy the generated `vpsmcp_...` token immediately — **for your security, it is shown only once.**
+7. Click **Create key** and copy the generated `vpsmcp_...` token immediately — **for your security, it is shown only once.**
 
 ---
 
 ## 2. Paste Into Your AI Client
 
-After creating a pass, **Settings → AI access** generates copy-paste snippets with your exact server URL (`https://your-domain/mcp` or `https://your-machine.tailnet.ts.net/mcp`).
+After creating a pass, the **Access keys** page shows copy-paste snippets with your exact server URL (`https://your-domain/mcp` or `https://your-machine.tailnet.ts.net/mcp`).
 
 ### Claude Code (CLI)
 

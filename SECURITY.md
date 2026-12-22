@@ -20,3 +20,8 @@ We especially appreciate reports covering:
 - Authentication, session, or `vpsmcp_` Visitor Pass scope bypasses
 - Secret leakage in logs, audit events, API responses, or MCP tool outputs
 - SSRF, command injection, or path traversal in GitHub deploy / build flows
+- Several servers: a managed server that can control or read the main server or another server, forged or replayed messages between servers, joining without the owner confirming the code, or doing something on a managed server that is not on the allowed list
+
+## Known by Design
+
+The main server controls the apps on every server it manages. So taking over the main server also affects those apps. This is a documented trade-off, not a vulnerability by itself. See [Several Servers](docs/02-architecture-and-security.md#6-several-servers).
