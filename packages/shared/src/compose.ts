@@ -12,6 +12,7 @@ import {
   validateEnvKey,
   validateGitBranch,
 } from "./safety.js";
+import { getAppTemplate } from "./app-templates.js";
 import {
   type AppRuntimeOptions,
   AppSourceTypeSchema,
@@ -65,6 +66,17 @@ export const ApartmentBlueprintInputSchema = z.object({
   mountWorkspace: z.boolean().default(false),
   pidsLimit: z.number().int().nullable().optional(),
   shmSizeMb: z.number().int().nullable().optional(),
+  /** Only set by built-in templates: the image's own health check, looked at sooner. */
+  healthcheck: z
+    .object({
+      test: z.array(z.string().regex(/^[\w ./-]{1,200}$/)).min(2).max(4).readonly(),
+      intervalSeconds: z.number().int().min(5).max(300),
+      timeoutSeconds: z.number().int().min(1).max(60),
+      retries: z.number().int().min(1).max(20),
+      startPeriodSeconds: z.number().int().min(0).max(300),
+    })
+    .nullable()
+    .optional(),
 });
 
 export type ApartmentBlueprintInput = z.input<
@@ -278,7 +290,12 @@ export function blueprintRuntimeFields(
   options: AppRuntimeOptions | null | undefined,
 ): Pick<
   ApartmentBlueprintInput,
-  "dataMountTarget" | "runAsUser" | "mountWorkspace" | "pidsLimit" | "shmSizeMb"
+  | "dataMountTarget"
+  | "runAsUser"
+  | "mountWorkspace"
+  | "pidsLimit"
+  | "shmSizeMb"
+  | "healthcheck"
 > {
   const opts = options ?? DEFAULT_APP_RUNTIME_OPTIONS;
   return {
@@ -287,6 +304,7 @@ export function blueprintRuntimeFields(
     mountWorkspace: opts.mountWorkspace,
     pidsLimit: opts.pidsLimit,
     shmSizeMb: opts.shmSizeMb,
+    healthcheck: opts.template ? getAppTemplate(opts.template).healthcheck : null,
   };
 }
 export const POSTGRES_PIDS_LIMIT = 256;
@@ -469,6 +487,16 @@ export function generateApartmentBlueprint(
     /\s/.test(safeProbePath)
   ) {
     throw new Error(`Invalid probePath "${input.probePath}".`);
+  }
+  if (input.healthcheck) {
+    lines.push(
+      "    healthcheck:",
+      `      test: ${JSON.stringify(input.healthcheck.test)}`,
+      `      interval: "${input.healthcheck.intervalSeconds}s"`,
+      `      timeout: "${input.healthcheck.timeoutSeconds}s"`,
+      `      retries: ${input.healthcheck.retries}`,
+      `      start_period: "${input.healthcheck.startPeriodSeconds}s"`,
+    );
   }
   // Recurring HTTP health checks are performed from the host Runtime Bridge directly
   // against the container's private app_net IP (configured via `probe.json`), so minimal

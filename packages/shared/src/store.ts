@@ -18,6 +18,7 @@ import {
 import { AdmissionStore } from "./admission-store.js";
 import { FleetStore } from "./fleet-store.js";
 import { AppPasswordStore } from "./app-passwords.js";
+import { parseRuntimeOptionsJson, runtimeOptionsToJson } from "./runtime-options-json.js";
 import { SelfHealingStore } from "./self-healing.js";
 import {
   type CreateMcpTokenInput,
@@ -83,17 +84,6 @@ import {
   TelemetrySampleSchema,
   DEFAULT_APP_RUNTIME_OPTIONS,
 } from "./types.js";
-
-/** Reads stored runtime options, falling back to safe defaults for legacy or damaged rows. */
-function parseRuntimeOptionsJson(raw: string | null | undefined): AppRuntimeOptions {
-  if (!raw) return { ...DEFAULT_APP_RUNTIME_OPTIONS };
-  try {
-    const parsed = AppRuntimeOptionsSchema.safeParse(JSON.parse(raw));
-    return parsed.success ? parsed.data : { ...DEFAULT_APP_RUNTIME_OPTIONS };
-  } catch {
-    return { ...DEFAULT_APP_RUNTIME_OPTIONS };
-  }
-}
 
 function parseExtraDomainsJson(
   raw: string | null | undefined,
@@ -1315,7 +1305,7 @@ export class RegistryStore {
         record.previewOfSlug,
         record.previewBranch,
         record.previewExpiresAt,
-        JSON.stringify(record.runtimeOptions),
+        runtimeOptionsToJson(record.runtimeOptions),
         record.createdAt,
         record.updatedAt,
       );
@@ -1359,7 +1349,7 @@ export class RegistryStore {
     const now = new Date().toISOString();
     const res = this.stmt(
       "UPDATE apps SET runtime_options_json = ?, updated_at = ? WHERE slug = ?",
-    ).run(JSON.stringify(safe), now, slug);
+    ).run(runtimeOptionsToJson(safe), now, slug);
     if (res.changes === 0) {
       return null;
     }

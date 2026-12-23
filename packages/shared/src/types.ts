@@ -53,7 +53,14 @@ export const AppStatusSchema = z.enum([
 ]);
 export type AppStatus = z.infer<typeof AppStatusSchema>;
 
-export const AppTemplateIdSchema = z.enum(["t3-code"]);
+export const AppTemplateIdSchema = z.enum([
+  "t3-code",
+  "uptime-kuma",
+  "vaultwarden",
+  "miniflux",
+  "actual-budget",
+  "trilium",
+]);
 export type AppTemplateId = z.infer<typeof AppTemplateIdSchema>;
 
 /**

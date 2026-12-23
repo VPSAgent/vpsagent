@@ -18,3 +18,4 @@ export * from "./store.js";
 export * from "./totp.js";
 export * from "./types.js";
 export * from "./relay.js";
+export * from "./ready-made-apps.js";

@@ -1,3 +1,9 @@
+import {
+  type ReadyMadeLaunch,
+  readFirstPassword,
+  readFirstSteps,
+  readShelf,
+} from "../apps/ready-made.ts";
 import { createSend, downloadBackupArchive, type Send } from "./http.ts";
 import type {
   AddressCheck,
@@ -103,6 +109,28 @@ const serverCalls = (send: Send, remote: boolean) => ({
       method: "POST",
       body: JSON.stringify({ ttlMinutes }),
     }),
+  listReadyMadeApps: async (signal?: AbortSignal) =>
+    readShelf(await send<unknown>("/api/apps/_ready-made", signal ? { signal } : {})),
+  /** Also updates one: launch it again with the same short name. */
+  launchReadyMadeApp: (body: ReadyMadeLaunch) =>
+    send<{ app: AppRecord | null; deployment?: DeploymentRecord }>("/api/apps?async=true", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  getFirstSteps: async (slug: string, signal?: AbortSignal) =>
+    readFirstSteps(
+      await send<unknown>(
+        `/api/apps/${encodeURIComponent(slug)}/first-steps`,
+        signal ? { signal } : {},
+      ),
+    ),
+  showFirstPassword: async (slug: string) =>
+    readFirstPassword(
+      await send<unknown>(`/api/apps/${encodeURIComponent(slug)}/first-password`, {
+        method: "POST",
+        body: "{}",
+      }),
+    ),
   extendPreview: (slug: string, ttlHours = 24) =>
     send<{ ok: true; app: AppRecord }>(
       `/api/apps/${encodeURIComponent(slug)}/preview/extend`,

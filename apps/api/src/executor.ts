@@ -46,6 +46,7 @@ import {
   resolveWorkloadRequirements,
   scrubAppCommandResult,
   scrubTokenFromText,
+  templateDiskRequirements,
   validateAppSlug,
   validateDockerfilePath,
   validateDomain,
@@ -65,6 +66,13 @@ import { listGithubReposForToken } from "./github.js";
 import type { NotificationService } from "./notifications.js";
 import { restartUnhealthyApp } from "./self-healing.js";
 import { RestartRecovery } from "./restart-recovery.js";
+import {
+  addTemplateSettings,
+  assertAgentLeavesTemplateSecrets,
+  runsTemplateImage,
+  syncTemplateAddress,
+  templateSettingsConflict,
+} from "./template-apps.js";
 
 const BASE_COMPANION_CREDENTIAL_KEYS = [
   "DATABASE_URL",
@@ -157,8 +165,10 @@ export const PromotePreviewInputSchema = z.object({
 export type PromotePreviewInput = z.input<typeof PromotePreviewInputSchema>;
 
 const DeployAppBaseSchema = z.object({
-  /** Built-in preset (e.g. "t3-code"); fills in a full Git deploy recipe. */
+  /** Built-in preset (e.g. "t3-code"); fills in a full Git or image deploy recipe. */
   template: AppTemplateIdSchema.optional(),
+  /** Ready-made apps only: the owner agreed to a big version step. */
+  allowMajorUpdate: z.boolean().optional(),
   slug: z.string().min(2).max(48),
   name: z.string().trim().min(1).max(100),
   sourceType: AppSourceTypeSchema,
@@ -190,7 +200,7 @@ const DeployAppBaseSchema = z.object({
   shmSizeMb: z.number().int().nullable().optional(),
 });
 
-/** Deploy input; `{ template: "t3-code", slug }` is expanded into a full Git recipe first. */
+/** Deploy input; `{ template, slug }` is expanded into a full Git or image recipe first. */
 export const DeployAppInputSchema = z.preprocess((raw, ctx) => {
   try {
     return applyAppTemplate(raw);
@@ -224,15 +234,16 @@ export function recipeMatchesTemplate(
   template: AppRuntimeOptions["template"],
   recipe: Pick<
     AppRecord,
-    "sourceType" | "gitRepoUrl" | "dockerfilePath" | "internalPort"
+    "sourceType" | "image" | "gitRepoUrl" | "dockerfilePath" | "internalPort"
   >,
 ): boolean {
   if (!template) return false;
   const t = getAppTemplate(template);
+  if (t.source.type === "image") return runsTemplateImage(t, recipe);
   return (
     recipe.sourceType === "git" &&
-    recipe.gitRepoUrl === t.gitRepoUrl &&
-    recipe.dockerfilePath === t.dockerfilePath &&
+    recipe.gitRepoUrl === t.source.repoUrl &&
+    recipe.dockerfilePath === t.source.dockerfilePath &&
     recipe.internalPort === t.internalPort
   );
 }
@@ -1157,6 +1168,7 @@ export class AppExecutor {
       const existingEnv = existing
         ? this.store.getAppEnvMapForRuntime(slug)
         : {};
+      addTemplateSettings(input, existing, existingEnv, safeDomain);
       const mergedUserEnv: Record<string, string> = {
         ...existingEnv,
         ...input.envVars,
@@ -1191,7 +1203,11 @@ export class AppExecutor {
       if (input.template && existing?.domain && !safeDomain) {
         throw new RuntimeBridgeError(
           409,
-          `App "${slug}" is still public at https://${existing.domain}. The ${input.template} template is private by default: remove the address first (set_app_domain with domain null), or pass domain "${existing.domain}" to keep it public on purpose.`,
+          `App "${slug}" is still public at https://${existing.domain}. ${
+            getAppTemplate(input.template).noDomain
+              ? `The ${input.template} template is private by default`
+              : "Deploying it again does not make it private"
+          }: remove the address first (set_app_domain with domain null), or pass domain "${existing.domain}" to keep it public on purpose.`,
         );
       }
 
@@ -1264,8 +1280,12 @@ export class AppExecutor {
       };
       if (needsCapacityAdmission) {
         const deployDiskRequirements = [
-          { role: "docker" as const, peakGrowthMb: 512, peakInodes: 2_000 },
-          { role: "app_data" as const, peakGrowthMb: 256, peakInodes: 500 },
+          ...(input.template
+            ? templateDiskRequirements(getAppTemplate(input.template))
+            : [
+                { role: "docker" as const, peakGrowthMb: 512, peakInodes: 2_000 },
+                { role: "app_data" as const, peakGrowthMb: 256, peakInodes: 500 },
+              ]),
           ...(input.sourceType === "git"
             ? [{ role: "tmp" as const, peakGrowthMb: 256, peakInodes: 1_500 }]
             : []),
@@ -2371,6 +2391,12 @@ export class AppExecutor {
     if (!existing) {
       throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
     }
+    if (actor === "agent") {
+      assertAgentLeavesTemplateSecrets(existing, [
+        ...input.vars.map((v) => v.key),
+        ...input.deleteKeys,
+      ]);
+    }
 
     return this.withSlugLock(slug, async () => {
       // Compute the candidate merged env map and validate the full 64 KiB .env
@@ -2607,20 +2633,9 @@ export class AppExecutor {
         );
       }
 
-      const currentTemplate = current.runtimeOptions.template;
-      if (currentTemplate) {
-        const tmpl = getAppTemplate(currentTemplate);
-        if (
-          (input.internalPort !== undefined &&
-            input.internalPort !== tmpl.internalPort) ||
-          (input.dockerfilePath !== undefined &&
-            input.dockerfilePath !== tmpl.dockerfilePath)
-        ) {
-          throw new RuntimeBridgeError(
-            400,
-            `App "${slug}" was created from the ${currentTemplate} template, so its port and Dockerfile are fixed. Redeploy it as an ordinary app to change them.`,
-          );
-        }
+      const templateConflict = templateSettingsConflict(current, input);
+      if (templateConflict) {
+        throw new RuntimeBridgeError(400, templateConflict);
       }
 
       const nextName = input.name ?? current.name;
@@ -3237,7 +3252,7 @@ export class AppExecutor {
     const newExtras =
       addresses.extraDomains && validateExtraDomains(safeDomain, addresses.extraDomains);
 
-    return this.withSlugLock(slug, async () => {
+    const moved = await this.withSlugLock(slug, async () => {
       const current = this.store.getApp(slug);
       if (!current) {
         throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
@@ -3277,6 +3292,7 @@ export class AppExecutor {
       });
       return updated;
     });
+    return syncTemplateAddress(this, this.store, moved, actor, actorTokenId);
   }
 
   async healApp(slug: string): Promise<void> {

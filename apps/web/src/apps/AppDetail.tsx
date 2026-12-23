@@ -22,6 +22,8 @@ import { EnvSection } from "./sections/EnvSection";
 import { HealthSection } from "./sections/HealthSection";
 import { LogsSection } from "./sections/LogsSection";
 import { SettingsSection } from "./sections/SettingsSection";
+import { FirstStepsSection } from "./sections/FirstStepsSection";
+import { isReadyMade, shortImage } from "./ready-made";
 import type { SectionProps } from "./types";
 import type { AppAction, AppActions } from "./useAppActions";
 import { useAppSection } from "./useAppSection";
@@ -83,6 +85,7 @@ export function AppDetail({
   const rebuild = () => act("rebuild");
 
   const sections: Array<[AppSection, string]> = [["deployments", "Versions"]];
+  if (isReadyMade(app)) sections.unshift(["start", "First steps"]);
   if (app.sourceType === "git" && !app.previewOfSlug) {
     sections.push(["previews", "Previews"]);
   }
@@ -132,6 +135,20 @@ export function AppDetail({
       );
     }
     switch (section) {
+      case "start":
+        return isReadyMade(app) ? (
+          <FirstStepsSection
+            app={app}
+            busy={isBusy}
+            onUpdateStarted={actions.followUpdate}
+            setError={setError}
+            setNotice={setNotice}
+          />
+        ) : (
+          <p className="text-[14px] text-muted">
+            Only ready-made apps have first steps. Choose another page above.
+          </p>
+        );
       case "previews":
         return (
           <AppPreviewsPanel
@@ -378,7 +395,9 @@ export function AppDetail({
               "Source",
               app.sourceType === "git"
                 ? `${app.gitRepoUrl?.replace(/^https?:\/\/(www\.)?github\.com\//, "") ?? "GitHub"}${app.gitBranch ? ` · ${app.gitBranch}` : ""}`
-                : app.image ?? "Docker image",
+                : app.image
+                  ? shortImage(app.image)
+                  : "Docker image",
             ],
             [
               "Made with",

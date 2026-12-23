@@ -6,7 +6,6 @@ import {
   type RuntimeTailscaleStatus,
   TelemetryRangeSchema,
   canScopeMutate,
-  getAppTemplate,
   isHostAdminEnabled,
   isSlugAllowedForToken,
   redactStructuredValue,
@@ -33,6 +32,7 @@ import {
   toolErr,
   toolOk,
 } from "./mcp-results.js";
+import { templateFollowUp } from "./template-apps.js";
 
 // --- get_setup_status tailscale memo ---------------------------------------
 // Caches bridge.getTailscaleStatus() for TAILSCALE_RECONCILE_COOLDOWN_MS keyed
@@ -845,8 +845,12 @@ export function createReadTools(context: McpContext): McpToolHandler {
           approvedTemplate && approvedTemplateApp
             ? {
                 ...(safeOutcome as Record<string, unknown>),
-                afterDeploySteps: getAppTemplate(approvedTemplate).nextSteps,
-                pairingDashboardUrl: links.app(approvedTemplateApp.slug, "pairing"),
+                ...templateFollowUp(
+                  links,
+                  approvedTemplate,
+                  approvedTemplateApp.slug,
+                  approvedTemplateApp.domain,
+                ),
                 deploymentsUrl: links.app(approvedTemplateApp.slug, "deployments"),
                 nextStep:
                   "Wait until the latest deployment for this app (list_deployments / get_deployment) has status 'succeeded', then follow afterDeploySteps.",

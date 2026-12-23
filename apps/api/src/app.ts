@@ -115,6 +115,8 @@ import { registerRelayRoutes } from "./relay-routes.js";
 import type { S3CompatibleClient } from "./s3-client.js";
 import { BackupScheduler } from "./scheduled-backups.js";
 import { ServerDirectory } from "./server-directory.js";
+import { keepInstalledTemplateValues } from "./template-apps.js";
+import { registerTemplateRoutes } from "./template-routes.js";
 import {
   TelemetryCollector,
   getCoalescedHostPerformance,
@@ -2458,7 +2460,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
 
   app.post("/api/apps", async (c) => {
     try {
-      const body = DeployAppInputSchema.parse(await c.req.json());
+      const body = DeployAppInputSchema.parse(
+        keepInstalledTemplateValues(store, await c.req.json()),
+      );
       const runAsync = c.req.query("async") === "true";
       if (runAsync) {
         const started = await executor.startDeployApp(body, "user", {
@@ -2473,6 +2477,8 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       return c.json({ error }, status);
     }
   });
+
+  registerTemplateRoutes(app, { store, handleError });
 
   app.get("/api/apps/:slug", (c) => {
     const appRecord = store.getApp(c.req.param("slug"));

@@ -3,6 +3,7 @@ import type { AppRecord, DeploymentRecord } from "../api";
 import { useConfirm } from "../components/ConfirmDialog";
 import { errorMessage } from "../errors";
 import { useApi } from "../server/ServerScope";
+import { isReadyMade, shortImage } from "./ready-made";
 import type { SectionProps } from "./types";
 
 export type AppAction = "start" | "stop" | "restart" | "rebuild";
@@ -101,10 +102,14 @@ export function useAppActions({
         ? app.previousCommitSha
           ? `the version before (${app.previousCommitSha.slice(0, 7)})`
           : "the version before"
-        : app.previousImage || "the version before";
+        : app.previousImage
+          ? shortImage(app.previousImage)
+          : "the version before";
     const ok = await confirm({
       title: `Go back to ${target} of "${app.name}"?`,
-      message: "Your database and secret settings will stay untouched.",
+      message: isReadyMade(app)
+        ? "Your data and passwords stay as they are now. If the newer version already converted the data, the older one may not start: then restore a recovery point under Settings."
+        : "Your database and secret settings will stay untouched.",
       confirmLabel: "Go back",
     });
     if (!ok) return false;
@@ -138,7 +143,13 @@ export function useAppActions({
     });
   };
 
-  return { busySlug, act, remove, rollback, extendPreview, promotePreview };
+  const followUpdate = (deployment: DeploymentRecord) => {
+    setNotice(`${deployment.slug} is being updated. You can follow it here.`);
+    onRebuildStarted(deployment);
+    void onRefresh();
+  };
+
+  return { busySlug, act, remove, rollback, extendPreview, promotePreview, followUpdate };
 }
 
 export type AppActions = ReturnType<typeof useAppActions>;
