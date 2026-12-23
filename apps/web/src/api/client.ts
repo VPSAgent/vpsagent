@@ -16,8 +16,10 @@ import type {
   ApprovalProof,
   ApprovalRequest,
   AuditEvent,
+  BackupJob,
   BackupRunRecord,
   BackupStorageSettings,
+  BigBackupSizeResponse,
   CapacityAdmissionStatusResponse,
   CompanionService,
   DeploymentRecord,
@@ -524,31 +526,78 @@ const serverCalls = (send: Send, remote: boolean) => ({
       method: "POST",
       body: "{}",
     }),
+  getAppBackupSize: (slug: string, signal?: AbortSignal) =>
+    send<BigBackupSizeResponse>(
+      `/api/apps/${encodeURIComponent(slug)}/backup-size`,
+      { signal },
+    ),
   listAppRecoveryPoints: (slug: string, signal?: AbortSignal) =>
     send<{
       recoveryPoints: RecoveryPointRecord[];
       storageConfigured: boolean;
+      includeWorkspace?: boolean;
+      bigBackupsSupported?: boolean;
+      activeJob?: BackupJob | null;
+      recentJob?: BackupJob | null;
     }>(`/api/apps/${encodeURIComponent(slug)}/recovery-points`, { signal }),
-  createAppRecoveryPoint: (slug: string) =>
+  updateAppBackupSettings: (slug: string, includeWorkspace: boolean) =>
+    send<{ includeWorkspace: boolean }>(
+      `/api/apps/${encodeURIComponent(slug)}/recovery-points/settings`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ includeWorkspace }),
+      },
+    ),
+  createAppRecoveryPoint: (
+    slug: string,
+    options?: { includeWorkspace?: boolean; async?: boolean },
+  ) =>
     send<{
-      recoveryPoint: RecoveryPointRecord;
-      recoveryPoints: RecoveryPointRecord[];
+      recoveryPoint?: RecoveryPointRecord;
+      recoveryPoints?: RecoveryPointRecord[];
+      job?: BackupJob;
     }>(`/api/apps/${encodeURIComponent(slug)}/recovery-points`, {
       method: "POST",
-      body: "{}",
+      body: JSON.stringify(options ?? {}),
     }),
-  verifyAppRecoveryPoint: (slug: string, id: string) =>
-    send<{ verified: boolean; recoveryPoint: RecoveryPointRecord }>(
+  verifyAppRecoveryPoint: (
+    slug: string,
+    id: string,
+    options?: { async?: boolean },
+  ) =>
+    send<{
+      verified?: boolean;
+      recoveryPoint?: RecoveryPointRecord;
+      job?: BackupJob;
+    }>(
       `/api/apps/${encodeURIComponent(slug)}/recovery-points/${encodeURIComponent(id)}/verify`,
-      { method: "POST", body: "{}" },
+      { method: "POST", body: JSON.stringify(options ?? {}) },
     ),
-  restoreAppRecoveryPoint: (slug: string, id: string) =>
-    send<{ restored: true; recoveryPoint: RecoveryPointRecord }>(
+  restoreAppRecoveryPoint: (
+    slug: string,
+    id: string,
+    options?: { async?: boolean },
+  ) =>
+    send<{
+      restored?: true;
+      recoveryPoint?: RecoveryPointRecord;
+      job?: BackupJob;
+    }>(
       `/api/apps/${encodeURIComponent(slug)}/recovery-points/${encodeURIComponent(id)}/restore`,
       {
         method: "POST",
-        body: "{}",
+        body: JSON.stringify(options ?? {}),
       },
+    ),
+  getAppBackupJob: (slug: string, jobId: string, signal?: AbortSignal) =>
+    send<{ job: BackupJob }>(
+      `/api/apps/${encodeURIComponent(slug)}/backup-jobs/${encodeURIComponent(jobId)}`,
+      { signal, fresh: true },
+    ),
+  cancelAppBackupJob: (slug: string, jobId: string) =>
+    send<{ job: BackupJob }>(
+      `/api/apps/${encodeURIComponent(slug)}/backup-jobs/${encodeURIComponent(jobId)}/cancel`,
+      { method: "POST", body: "{}" },
     ),
   deleteAppRecoveryPoint: (slug: string, id: string) =>
     send<{ ok: true; recoveryPoints: RecoveryPointRecord[] }>(

@@ -108,9 +108,9 @@ At the top: **Start / Stop**, **Restart**, **Rebuild**, **Go back a version** (w
 | **Address** | Connect your own domain with automatic `https://`, or remove it to keep the app private. One app can have [several addresses](#several-addresses-for-one-app). See [whether they work](#is-the-address-working) and ask visitors for [a password](#a-password-for-visitors). |
 | **Variables** | Add or change settings and secrets of the app. Secrets are stored encrypted. |
 | **Health** | See whether the app answers and is safely separated from others. Turn **Restart automatically** on or off. |
-| **Settings** | Change limits, port, branch or image, add a database, turn on updates after every GitHub push, and save, check or restore **recovery points**. |
+| **Settings** | Change limits, port, branch or image, add a database, turn on updates after every GitHub push, and save, check or restore **recovery points** (with size estimate, optional `/workspace` folder, live progress, and cancel). |
 
-An app's download backup is only available on the main server for now. On other servers, use recovery points (see [Backups](06-api-and-operations.md#2-backups-restore--password-recovery)).
+An app's direct `.tar.gz` download works for apps up to 100 MB and is only available on the main server for now. For bigger apps (up to 50 GB) or apps on managed servers, use **Recovery points** right above it (see [Backups](06-api-and-operations.md#2-backups-restore--password-recovery)).
 
 #### Live Logs
 

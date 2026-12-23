@@ -500,6 +500,7 @@ describe("RuntimeBridge Unix-socket client + bootstrap/runtime-bridge.py", () =>
         service: "vpsagent-runtime",
         hostAdminEnabled: false,
         appsRoot: fs.realpathSync(appsRoot),
+        bigBackups: 1,
       });
 
       const stats = await client.getHostStats();

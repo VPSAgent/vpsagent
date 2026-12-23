@@ -113,7 +113,7 @@ For safety, host-level administration (`run_host_command`, `write_file`, `delete
 
 ### One-Click Dashboard Backups
 
-- **App Backup:** Open an app's **Settings** section and click **Download backup** to get a `.tar.gz` containing its `docker-compose.yml`, `probe.json`, `/app/data` files, and a clean `postgres.sql` dump (when Postgres is running).
+- **App Backup:** Open an app's **Settings** section and click **Download backup** to get a `.tar.gz` containing its `docker-compose.yml`, `probe.json`, `/app/data` files, and a clean `postgres.sql` dump (when Postgres is running). Direct app downloads are capped at **100 MB**; for bigger apps, use **Verified recovery points** below (up to **50 GB** per app).
 - **Server Backup:** Open **Settings → Backups** and click **Download backup** to export a consistent SQLite `registry.db` snapshot, Caddy route files, app blueprints, and optionally all app data + Postgres dumps.
 
 **With several servers,** both downloads only work for the main server for now. For apps on managed servers, use the recovery points below. You can set them up, check them and restore them from the main dashboard. To download a file anyway, sign in on that server directly through [emergency access](01-getting-started.md#emergency-access).
@@ -124,9 +124,17 @@ For safety, host-level administration (`run_host_command`, `write_file`, `delete
 
 In **Settings > Backups**, connect an S3-compatible bucket. Use **Test connection** to check that VPSAgent can write, read and delete a small test file. Choose the daily hour (UTC) and how many recovery points to keep per app. You can also save a point from the app's **Settings** tab.
 
-For each new recovery point, VPSAgent downloads the encrypted upload once, decrypts it in memory and compares its size and SHA-256 checksum with the original. This requires read access and may incur download charges. Only a successful check counts as a new backup and allows older points to be removed. If verification fails, VPSAgent tries to remove just the new upload and keeps the previous points.
+**Big apps (up to 50 GB per app):** With a current Runtime Bridge, recovery points stream directly from the host through compression and chunked authenticated encryption (`VPB3`) into S3 multipart uploads (8 MiB parts, up to 10,000 parts) without staging the whole archive in memory or on temporary disk. Before starting a backup, the app's **Settings** tab shows an estimated size (app files, `/workspace`, and database) alongside free disk space, lets you choose whether `/workspace` is included (remembered for both manual and daily backups), shows live progress, and lets you **Cancel** while uploading, checking, or downloading. Only one big backup or restore runs at a time, at lower CPU and disk priority on the host so other apps stay responsive.
 
-Downloads have a two-minute limit, including hostname lookup, even if data is still arriving. If the upload confirmation is lost, VPSAgent attempts to remove only the new file. If storage could not be reached before sending the upload, no cleanup is scheduled. Open **Activity** and select **Backups** to find backup cleanup failures.
+**While a big backup runs:** Your app stays running and is not locked for hours. Postgres is copied consistently with `pg_dump` while active; if regular files keep changing while being read, VPSAgent retries reading them briefly and notes how many files kept changing on the saved recovery point. If the app's folder is deleted or replaced mid-backup, the backup is aborted so a half-deleted app never becomes a recovery point.
+
+**Safe restores for big apps:** Before downloading anything, the Runtime Bridge checks that the server has enough free disk space and inodes to unpack the restored copy **next to** the live data (leaving a safety reserve on the disk). If there is not enough space, restore stops immediately without touching the app. Otherwise, the verified archive is unpacked next to the live folders and swapped in only at the very end (cancellation is disabled during the short swap). If the swap or database import fails, VPSAgent automatically puts the original files back.
+
+**Older Runtime Bridges & older recovery points:** If a server runs an older Runtime Bridge, small apps (up to 100 MB) keep working with the previous single-file format (`VPB2`), while size estimates, `/workspace` backups, and restoring `VPB3` points explain that the Runtime Bridge needs an update. Existing `VPB2` recovery points remain verifiable and restorable after upgrading.
+
+For each new recovery point, VPSAgent downloads the encrypted upload once, decrypts it in memory and compares its size and SHA-256 checksum with the original. This requires read access and may incur download charges. Only a successful check counts as a new backup and allows older points to be removed. If verification fails, VPSAgent tries to remove just the new upload and keeps the previous points. Unfinished multipart uploads (including after a crash or restart mid-upload) are tracked in SQLite and aborted automatically.
+
+Downloads for legacy `VPB2` points have a two-minute limit, including hostname lookup, even if data is still arriving; streaming `VPB3` downloads use a two-minute idle limit so multi-hour transfers succeed while stalled connections still fail cleanly. If the upload confirmation is lost, VPSAgent attempts to remove only the new file. If storage could not be reached before sending the upload, no cleanup is scheduled. Open **Activity** and select **Backups** to find backup cleanup failures.
 
 After a verified backup, cleanup has ten seconds in total. VPSAgent can remove two expired backups at a time while also retrying one unverified upload for that app and one leftover connection test file in the same storage location. A slow response can use the full remaining time without blocking the other requests. Failed deletes stay on record and move behind other waiting backups. A successful connection test also retries one leftover test file.
 
@@ -251,9 +259,12 @@ All `/api/*` endpoints require an authenticated dashboard session cookie, except
 | | `POST /api/webhooks/github/:slug` | Public HMAC-SHA256 verified GitHub push webhook receiver |
 | | `POST /api/webhooks/servers/:serverId/github/:slug` | The same for an app on a managed server. The main server passes it on; the managed server checks the signature |
 | | `POST /api/apps/:slug/backup` | Download single-app `.tar.gz` backup (excludes `.env` secrets) |
-| | `GET` / `POST /api/apps/:slug/recovery-points` | List recovery points and last checks, or save and verify a new point |
-| | `POST /api/apps/:slug/recovery-points/:id/verify` | Owner-only check. A completed check returns `{ verified, recoveryPoint }`; check `verified`, not just HTTP status |
-| | `POST /api/apps/:slug/recovery-points/:id/restore` | Recheck and restore the selected point |
+| | `GET /api/apps/:slug/backup-size` | Estimate backup size (`/data`, `/workspace`, database) and free disk space |
+| | `GET` / `POST /api/apps/:slug/recovery-points` | List recovery points, active job, and `/workspace` preference, or save and verify a new point (`async: true` returns `202 { job }`) |
+| | `PUT /api/apps/:slug/recovery-points/settings` | Save whether `/workspace` is included in manual and daily backups for this app |
+| | `POST /api/apps/:slug/recovery-points/:id/verify` | Owner-only check (`async: true` returns `202 { job }`; sync returns `{ verified, recoveryPoint }`) |
+| | `POST /api/apps/:slug/recovery-points/:id/restore` | Recheck and restore the selected point (`async: true` returns `202 { job }` for `VPB3`) |
+| | `GET /api/apps/:slug/backup-jobs/:jobId`, `POST .../cancel` | Poll live progress or cancel a running backup, check, or restore (before swap) |
 | | `DELETE /api/apps/:slug/recovery-points/:id` | Remove the stored point and its local record |
 | | `GET /api/apps/:slug/logs` | Read redacted container logs. With `since=start`, and then `since=<cursor>` from the last answer, it returns only new lines, plus `cursor`, `skipped` (lines are missing), `restartAt` (how many of the lines are from before a restart) and `state`. An answer without `cursor` comes from an older server. At most 3 of these requests at once and 120 a minute per server; above that `429` |
 | | `GET` / `POST /api/apps/:slug/tasks` | List the scheduled tasks of an app, or add one |
