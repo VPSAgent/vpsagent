@@ -22,7 +22,7 @@ export interface AppTemplateDefinition {
   /** Private by default: reached through its own outbound tunnel, not a public domain. */
   noDomain: boolean;
   runtimeOptions: AppRuntimeOptions;
-  /** Image builds for big toolchains need longer than the default 5 minutes. */
+  /** Image build window; big toolchains need the full 10 minutes. */
   buildTimeoutSeconds: number;
   /** Plain-English follow-up steps returned to agents after a deploy. */
   nextSteps: string[];

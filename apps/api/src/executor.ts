@@ -372,8 +372,9 @@ export interface AppExecutorOptions {
   lookupFn?: HostLookupFn | undefined;
   readinessTimeoutSeconds?: number | undefined;
   readinessPollIntervalMs?: number | undefined;
+  /** Image build window for apps, including the Git download (default 600s, the most the Runtime Bridge accepts). */
   buildTimeoutSeconds?: number | undefined;
-  /** Build timeout for built-in templates with big toolchains (default 600s, never below buildTimeoutSeconds). */
+  /** Build window for built-in templates (default 600s, never below buildTimeoutSeconds). */
   templateBuildTimeoutSeconds?: number | undefined;
   githubApiBaseUrl?: string | undefined;
   githubFetchFn?: typeof fetch | undefined;
@@ -469,7 +470,7 @@ export class AppExecutor {
     this.lookupFn = options.lookupFn;
     this.readinessTimeoutSeconds = options.readinessTimeoutSeconds ?? 15;
     this.readinessPollIntervalMs = options.readinessPollIntervalMs ?? 500;
-    this.buildTimeoutSeconds = options.buildTimeoutSeconds ?? 300;
+    this.buildTimeoutSeconds = options.buildTimeoutSeconds ?? 600;
     this.templateBuildTimeoutSeconds = Math.max(
       this.buildTimeoutSeconds,
       options.templateBuildTimeoutSeconds ?? 600,
@@ -564,7 +565,7 @@ export class AppExecutor {
     }
   }
 
-  /** Built-in templates (big toolchains) get a longer image build window. */
+  /** Built-in templates never get a shorter image build window than other apps. */
   private buildTimeoutFor(options: AppRuntimeOptions | null | undefined): number {
     return options?.template
       ? this.templateBuildTimeoutSeconds
