@@ -42,7 +42,6 @@ export interface AppSectionData {
   /** True once the open section has something to show. */
   loaded: boolean;
   deployments: DeploymentRecord[];
-  logs: string[];
   env: AppEnvState;
   setEnv: Dispatch<SetStateAction<AppEnvState>>;
   /** Settings that only take effect after a rebuild, or null when there are none. */
@@ -62,7 +61,6 @@ export interface AppSectionData {
 
 const NEEDS_DATA: ReadonlySet<AppSection> = new Set<AppSection>([
   "deployments",
-  "logs",
   "env",
   "security",
 ]);
@@ -85,7 +83,6 @@ export function useAppSection({
     () => new Set(),
   );
   const [deployments, setDeployments] = useState<DeploymentRecord[]>([]);
-  const [logs, setLogs] = useState<string[]>([]);
   const [env, setEnv] = useState<AppEnvState>({ vars: [], missingKeys: [], request: null });
   const [envRebuildKeys, setEnvRebuildKeys] = useState<string[] | null>(null);
   const [inspect, setInspect] = useState<InspectResult | null>(null);
@@ -107,8 +104,6 @@ export function useAppSection({
       if (section === "deployments") {
         const res = await api.listDeployments(slug, 10, signal);
         setDeployments(res.deployments);
-      } else if (section === "logs") {
-        setLogs((await api.getAppLogs(slug, 120, signal)).lines);
       } else if (section === "env") {
         setEnv(toAppEnv(await api.getAppEnv(slug, signal)));
       } else if (section === "security") {
@@ -180,7 +175,6 @@ export function useAppSection({
     loading: loadingSection === section,
     loaded: !NEEDS_DATA.has(section) || loadedSections.has(section),
     deployments,
-    logs,
     env,
     setEnv,
     envRebuildKeys,

@@ -143,6 +143,9 @@ Disconnect them on the main server first if it still lists them.
   those at most 16 are AI tool calls, and 8 for one pass. The managed server runs
   at most 5 AI calls in its 8 places. `wait_for_approval` takes no place, because
   it only waits. So the owner always gets through.
+- Live logs are not a stream. The page asks again and again what is new since a
+  cursor. The main server passes on at most 3 of these questions at once and 120
+  a minute per server, so open log pages leave room for everything else.
 - The list of valid passes (`sync-passes`) ignores these limits and is applied
   the moment it arrives. AI calls still waiting for a pass that is not listed
   are answered with `pass_inactive`. The hub repeats the list until the server

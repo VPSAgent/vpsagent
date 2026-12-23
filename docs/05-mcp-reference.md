@@ -37,7 +37,7 @@ All 21 tools below are available to **every** Visitor Pass scope, including `rea
 | `list_apps` | List managed apps (filtered by `allowedSlugs`) with live status, commit SHA, and detected runtime. | *(none)* |
 | `get_deployment` | Check live progress, phase, commit SHA, detected runtime, redacted build logs, live URL, and `envSettingsUrl` for a deployment. | `deploymentId: string` *(required)* |
 | `list_deployments` | List recent deployments and build statuses. | `slug?: string`, `limit?: integer` (`1..50`, default `10`) |
-| `get_app_logs` | Read recent container logs for an app (automatically secret-scrubbed and byte-budgeted). | `slug: string` *(required)*, `tail?: integer` (`1..500`, default `100`) |
+| `get_app_logs` | Read recent container logs for an app (automatically secret-scrubbed and byte-budgeted). To get only new lines, pass `since: "start"` first and then the `cursor` of the last answer; `skipped` means that lines are missing in between. | `slug: string` *(required)*, `tail?: integer` (`1..500`, default `100`), `since?: string` |
 | `inspect_app` | Inspect live container health, Locked Apartment security compliance, masked env variable names, missing `.env.example` keys, and `envSettingsUrl`. | `slug: string` *(required)*, `probeHttp?: boolean` (default `false`), `probePath?: string` (default `"/"`) |
 | `list_previews` | List active temporary branch previews with their links and expiry times. | `parentSlug?: string` |
 | `list_approvals` | List pending and recent approval requests in the dashboard queue. | `status?: "pending" \| "approved" \| "rejected" \| "executed" \| "failed"` |

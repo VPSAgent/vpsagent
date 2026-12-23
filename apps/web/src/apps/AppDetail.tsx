@@ -156,7 +156,7 @@ export function AppDetail({
           />
         );
       case "logs":
-        return <LogsSection logs={data.logs} onReload={data.reload} />;
+        return <LogsSection app={app} />;
       case "domain":
         return <DomainSection app={app} {...common} />;
       case "env":
@@ -429,9 +429,14 @@ export function AppDetail({
         })}
       </nav>
 
-      <ActionGate>
-        <div>{renderSection()}</div>
-      </ActionGate>
+      {section === "logs" ? (
+        // Changes nothing on the server, so reading and copying always work.
+        renderSection()
+      ) : (
+        <ActionGate>
+          <div>{renderSection()}</div>
+        </ActionGate>
+      )}
     </div>
   );
 }

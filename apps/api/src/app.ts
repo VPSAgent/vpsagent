@@ -68,6 +68,7 @@ import {
   needsFullReview,
   listOwnerApprovals,
 } from "./approval-list.js";
+import { LogFollowGate, TOO_MANY_LOG_READERS, readAppLogsSince } from "./app-logs.js";
 import { buildLocalCapacitySummary } from "./capacity-summary.js";
 import { registerFleetRoutes } from "./fleet-routes.js";
 import {
@@ -2799,6 +2800,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     }
   });
 
+  const logFollowGate = new LogFollowGate();
   app.get("/api/apps/:slug/logs", async (c) => {
     try {
       const rawTail = Number.parseInt(c.req.query("tail") ?? "100", 10);
@@ -2806,6 +2808,13 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         ? Math.min(Math.max(rawTail, 1), 500)
         : 100;
       const slug = c.req.param("slug");
+      const since = c.req.query("since");
+      if (since !== undefined) {
+        const news = await logFollowGate.run("local", () =>
+          readAppLogsSince(store, bridge, slug, tail, since),
+        );
+        return news ? c.json(news) : c.json(TOO_MANY_LOG_READERS, 429);
+      }
       const detailed = bridge.getLogsDetailed
         ? await bridge.getLogsDetailed(slug, tail)
         : { slug, lines: await bridge.getLogs(slug, tail), truncated: false };

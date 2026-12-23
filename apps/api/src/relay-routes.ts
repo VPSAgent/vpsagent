@@ -14,6 +14,7 @@ import {
   assertSecureTransport,
   getClientKey,
 } from "./auth.js";
+import { LogFollowGate, TOO_MANY_LOG_READERS, isLogFollowPath } from "./app-logs.js";
 import type { FleetErrorHandler, StepUpCheck } from "./fleet-routes.js";
 import { readBoundedBody } from "./http-body.js";
 import type { PassSync } from "./pass-coverage.js";
@@ -48,6 +49,7 @@ export interface RelayRouteDeps {
 
 export function registerRelayRoutes(app: Hono, deps: RelayRouteDeps): void {
   const { store, hub, directory } = deps;
+  const logFollowGate = new LogFollowGate();
 
   for (const op of ["relay_open", "relay_poll", "relay_respond", "relay_event"] as RelayOp[]) {
     app.post(`/api/fleet/ingress/${op.replace("_", "-")}`, async (c) => {
@@ -132,11 +134,15 @@ export function registerRelayRoutes(app: Hono, deps: RelayRouteDeps): void {
       }
 
       const isRead = method === "GET";
-      const outcome = await hub.send(
-        serverId,
-        { kind: "http", method, path, body, ownerConfirmed },
-        isRead ? READ_TIMEOUT_MS : CHANGE_TIMEOUT_MS,
-      );
+      const send = () =>
+        hub.send(
+          serverId,
+          { kind: "http", method, path, body, ownerConfirmed },
+          isRead ? READ_TIMEOUT_MS : CHANGE_TIMEOUT_MS,
+        );
+      const outcome =
+        isRead && isLogFollowPath(path) ? await logFollowGate.run(serverId, send) : await send();
+      if (!outcome) return c.json(TOO_MANY_LOG_READERS, 429);
       if (!isRead) directory.invalidate(serverId);
       return toResponse(c, outcome, isRead);
     },

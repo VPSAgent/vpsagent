@@ -12,7 +12,7 @@ Exposes a strict, schema-validated allowlist of operations:
   - GET  /v1/host/performance  (host stats + per-container Docker stats + top host processes)
   - POST /v1/apps/lifecycle    (start | stop | restart | status)
   - POST /v1/apps/build-git    (DNS-checked HTTPS Git clone + Dockerfile build with timeout)
-  - POST /v1/apps/logs         (tail bounded & secret-redacted logs)
+  - POST /v1/apps/logs         (tail bounded & secret-redacted logs; `since` asks what is new)
   - POST /v1/apps/route-caddy  (attach network, write scoped .caddy, validate & reload)
   - POST /v1/apps/remove       (compose down, remove route, optional folder cleanup)
   - POST /v1/apps/statuses     (batch live Compose status lookup with overall deadline)
@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import deque
 from concurrent.futures import (
     ALL_COMPLETED,
     ThreadPoolExecutor,
@@ -565,6 +566,92 @@ def _scrub_secret_values(text: str, secret_values: list[str] | None = None) -> s
             if val:
                 scrubbed = scrubbed.replace(val, "[REDACTED]")
     return scrubbed
+
+
+# --- Live logs: "what is new since this cursor" ---------------------------------------------
+# A cursor has one entry per container: its id, when it was started, the time of the last line
+# that was read, and how many lines with exactly that time were read. Times are nanoseconds.
+# It comes back from a client, so it is only compared with what Docker says and is never part
+# of a Docker command.
+LOG_CURSOR_RE = re.compile(
+    r"1(?:\.[0-9a-f]{12}-[0-9]{1,19}-[0-9]{1,19}-[0-9]{1,6}){0,6}"
+)
+LOG_TIME_RE = re.compile(
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?(Z|[+-][0-9]{2}:[0-9]{2})(?: |$)"
+)
+MAX_LOG_CONTAINERS = 6
+# A secret over several lines is hidden for at most this many lines. As many older lines are
+# read along with every answer, so its start is always seen.
+LOG_CONTEXT_LINES = 250
+MAX_LOG_READ_BYTES = 4 * 1024 * 1024
+# Docker cuts longer lines into parts of 16 KB and puts a time between them.
+MAX_LOG_RECORD_BYTES = 16 * 1024
+PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
+PEM_BODY_RE = re.compile(
+    r"^\s*(?:[A-Za-z0-9+/=]{16,}|(?:Proc-Type|DEK-Info):.*)\s*$|[A-Za-z0-9+/]{40,}"
+)
+OPEN_QUOTED_SECRET_RE = re.compile(
+    r"(?:key|token|secret|password|passwd|pass|passphrase|credential|auth)[A-Za-z0-9_]{0,64}[\"']?\s*[:=]\s*([\"'])(?:(?!\1).)*$",
+    re.IGNORECASE,
+)
+
+
+def _log_time_ns(text: str) -> int | None:
+    """Nanoseconds of the time Docker puts before a line, or None when there is none."""
+    match = LOG_TIME_RE.match(text)
+    if match is None:
+        return None
+    seconds, fraction, zone = match.groups()
+    try:
+        moment = datetime.fromisoformat(seconds + ("+00:00" if zone == "Z" else zone))
+    except ValueError:
+        return None
+    return max(0, int(moment.timestamp())) * 10**9 + int((fraction or "0").ljust(9, "0"))
+
+
+def _redact_log_lines(lines: list[tuple[str, bool]]) -> list[str | None]:
+    """
+    Redacts lines of one container that belong together, given as (text, was cut off). A private
+    key or quoted secret over several lines is hidden even when its end is not written yet, so
+    it cannot slip through between two answers. None means: part of the secret in a line before.
+    """
+    out: list[str | None] = []
+    hide_until: re.Pattern[str] | None = None
+    hide_left = 0
+    for index, (line, was_cut) in enumerate(lines):
+        if hide_until is not None and hide_left > 0:
+            hide_left -= 1
+            if hide_until.search(line):
+                hide_until = None
+            out.append(None)
+            continue
+        hide_until = None
+        text = PEM_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", line)
+        begin = PEM_BEGIN_RE.search(text)
+        if begin is not None:
+            # An error message can name this header too. Then no key follows it.
+            after = [text[begin.end():], *(item[0] for item in lines[index + 1 : index + 6])]
+            if (
+                len(after) == 1
+                or any(PEM_BODY_RE.search(item) for item in after)
+                or any(PEM_END_RE.search(item[0]) for item in lines[index + 1 : index + 1 + LOG_CONTEXT_LINES])
+            ):
+                text = text[: begin.start()] + "[REDACTED_PRIVATE_KEY]"
+                hide_until = None if was_cut else PEM_END_RE
+        else:
+            has_quote = '"' in text or "'" in text
+            quoted = OPEN_QUOTED_SECRET_RE.search(text) if has_quote else None
+            if quoted is not None:
+                text = text[: quoted.start(1)] + "[REDACTED]"
+                hide_until = None if was_cut else re.compile(quoted.group(1))
+        hide_left = LOG_CONTEXT_LINES if hide_until is PEM_END_RE else 50
+        text = redact_secrets(text)
+        if was_cut:
+            # The end may hold the first half of a secret.
+            text = text[: max(0, len(text) - 4096)]
+        out.append(text)
+    return out
 
 
 def validate_git_token(raw: Any) -> str | None:
@@ -6245,6 +6332,8 @@ class RuntimeService:
     def logs(self, payload: dict[str, Any]) -> dict[str, Any]:
         slug = validate_slug(payload.get("slug"))
         tail = validate_tail(payload.get("tail"))
+        if payload.get("since") is not None:
+            return self._logs_since(slug, tail, payload["since"])
 
         app_dir = resolve_scoped_app_dir(self.apps_root, slug)
         with self._validated_compose_context(app_dir, slug) as (
@@ -6257,7 +6346,8 @@ class RuntimeService:
                 timeout=20,
             )
             combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
-            redacted_blob = redact_secrets(combined)
+            # A colour code right before a token would hide it from the redaction.
+            redacted_blob = redact_secrets(_ANSI_ESCAPE_RE.sub("", combined))
             truncated = False
             raw_lines: list[str] = []
             for line in redacted_blob.splitlines():
@@ -6284,6 +6374,206 @@ class RuntimeService:
                 used_bytes += line_bytes
             kept_reversed.reverse()
             return {"slug": slug, "lines": kept_reversed, "truncated": truncated}
+
+    def _logs_since(self, slug: str, tail: int, since: Any) -> dict[str, Any]:
+        """
+        New log lines since a cursor from an earlier answer, or the newest ones for "start".
+        Position means file order, not time, so lines with equal, missing or unordered times are
+        neither repeated nor lost.
+        """
+        if not isinstance(since, str) or not (
+            since == "start" or LOG_CURSOR_RE.fullmatch(since)
+        ):
+            raise BridgeRequestError(400, "Invalid log cursor in field 'since'.")
+        resolve_scoped_app_dir(self.apps_root, slug)
+        is_start = since == "start"
+        seen: dict[str, tuple[int, int, int]] = {}
+        for entry in [] if is_start else since.split(".")[1:]:
+            short_id, started, last, count = entry.split("-")
+            seen[short_id] = (int(started), int(last), int(count))
+
+        listed = self._run_docker(
+            [
+                "ps", "-a", "--no-trunc",
+                "--filter", f"label=com.docker.compose.project=vpsagent-{slug}",
+                "--format", '{{.ID}}\t{{.Label "com.docker.compose.oneoff"}}',
+            ],
+            timeout=8,
+        )
+        rows = [row.split("\t") for row in listed.stdout.splitlines()]
+        ids = [
+            row[0].strip()
+            for row in rows
+            if re.fullmatch(r"[0-9a-f]{12,64}", row[0].strip())
+            and row[-1].strip().lower() != "true"
+        ][:MAX_LOG_CONTAINERS]
+        logs = {container_id: self._read_container_log(container_id, tail + LOG_CONTEXT_LINES)
+                for container_id in ids}
+        # Asked after reading: a restart in between is then reported with the next lines.
+        containers = self._log_container_states(ids)
+
+        fresh: list[tuple[int, str, str]] = []
+        cursor = ["1"]
+        skipped = False
+        restarted_ns: list[int] = []
+        for container_id, state in containers.items():
+            records, is_complete = logs[container_id]
+            started, last, count = seen.get(container_id[:12], (0, 0, 0))
+            if not is_start and started != state["started"]:
+                restarted_ns.append(state["started"])
+            first = 0
+            if count:
+                left = count
+                for index, record in enumerate(records):
+                    if record[0] == last:
+                        first = index + 1
+                        left -= 1
+                        if left == 0:
+                            break
+            if first == 0:
+                # The place is not in the lines read now: too many new ones, or an emptied log.
+                skipped = skipped or count > 0 or not (is_start or is_complete)
+                if not is_complete:
+                    # The oldest lines only show whether a secret was still open.
+                    first = min(LOG_CONTEXT_LINES, max(len(records) - tail, len(records) // 2))
+            if first < len(records):
+                base = max(0, first - LOG_CONTEXT_LINES)
+                texts = _redact_log_lines([(text, was_cut) for _, text, was_cut in records[base:]])
+                # Sorting must not change the order within one container.
+                order = 0
+                for (time_ns, _, _), text in list(zip(records[base:], texts))[first - base:]:
+                    order = max(order, time_ns)
+                    if text is not None and text.strip():
+                        fresh.append((order, state["service"], text))
+            last = records[-1][0] if records else 0
+            count = sum(1 for record in records if record[0] == last)
+            cursor.append(f"{container_id[:12]}-{state['started']}-{last}-{count}")
+
+        fresh.sort(key=lambda item: item[0])
+        lines: list[str] = []
+        used_bytes = 1024
+        is_cut = False
+        for _, service, text in reversed(fresh):
+            line = f"{service}  | {text}" if len(containers) > 1 else text
+            is_cut = is_cut or len(line) > MAX_LOG_LINE_CHARS
+            line = line[:MAX_LOG_LINE_CHARS]
+            used_bytes += len(json.dumps(line)) + 1
+            if len(lines) >= tail or used_bytes > MAX_LOGS_RESPONSE_BYTES:
+                is_cut = True
+                skipped = skipped or not is_start
+                break
+            lines.append(line)
+        lines.reverse()
+        kept = fresh[len(fresh) - len(lines):]
+        states = {state["state"] for state in containers.values()}
+        return {
+            "slug": slug,
+            "lines": lines,
+            "truncated": is_cut or skipped,
+            "cursor": ".".join(cursor),
+            "skipped": skipped,
+            # The first line after a restart, so the note about it can go in the right place.
+            "restartAt": sum(1 for item in kept if item[0] < min(restarted_ns))
+            if restarted_ns
+            else None,
+            "state": next(
+                (name for name in ("running", "restarting") if name in states), "stopped"
+            ),
+        }
+
+    def _log_container_states(self, ids: list[str]) -> dict[str, dict[str, Any]]:
+        """State of the containers that still exist. Only the app's own one counts, if known."""
+        if not ids:
+            return {}
+        inspected = self._run_docker(
+            [
+                "inspect", "--type", "container", "--format",
+                '{{.Id}}\t{{.State.Status}}\t{{.State.StartedAt}}\t{{index .Config.Labels "com.docker.compose.service"}}',
+                *ids,
+            ],
+            timeout=8,
+            check=False,
+        )
+        out: dict[str, dict[str, Any]] = {}
+        for row in inspected.stdout.splitlines():
+            parts = row.split("\t")
+            if len(parts) != 4 or parts[0] not in ids:
+                continue
+            service = parts[3] if SERVICE_NAME_PATTERN.fullmatch(parts[3]) else "app"
+            out[parts[0]] = {
+                "state": parts[1],
+                "started": _log_time_ns(parts[2]) or 0,
+                "service": service,
+            }
+        if not out:
+            raise BridgeRequestError(502, "The app's containers changed while reading. Try again.")
+        if any(state["service"] == "app" for state in out.values()):
+            for state in out.values():
+                if state["service"] != "app":
+                    state["state"] = ""
+        return out
+
+    def _read_container_log(
+        self, container_id: str, tail: int
+    ) -> tuple[list[tuple[int, str, bool]], bool]:
+        """
+        The newest lines of one container as (time, text, was cut off), and whether these are all
+        lines it has. Memory stays limited however much the app writes.
+        """
+        try:
+            proc = subprocess.Popen(
+                [self.docker_bin, "logs", "--timestamps", "--tail", str(tail), container_id],
+                shell=False,
+                env=_sanitized_subprocess_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+        except FileNotFoundError as exc:
+            raise BridgeRequestError(
+                503, f"Docker CLI binary not found ({self.docker_bin})."
+            ) from exc
+        assert proc.stdout is not None
+        killer = threading.Timer(10, proc.kill)
+        killer.start()
+        kept: deque[bytes] = deque()
+        kept_bytes = 0
+        parts = 0
+        is_line_start = True
+        try:
+            while part := proc.stdout.readline(MAX_LOG_RECORD_BYTES):
+                parts += 1
+                if is_line_start:
+                    kept.append(part)
+                    kept_bytes += len(part)
+                    while kept_bytes > MAX_LOG_READ_BYTES:
+                        kept_bytes -= len(kept.popleft())
+                        parts = tail
+                is_line_start = part.endswith(b"\n")
+            code = proc.wait()
+        finally:
+            killer.cancel()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stdout.close()
+        if code != 0:
+            # What was read may be a message of the app, so it does not belong in the error.
+            raise BridgeRequestError(
+                504 if code == -signal.SIGKILL else 502,
+                "Docker could not read the messages of this app.",
+            )
+        records: list[tuple[int, str, bool]] = []
+        time_ns = 0
+        for raw in kept:
+            text = raw.decode("utf-8", errors="replace")
+            own_time = _log_time_ns(text)
+            if own_time is not None:
+                time_ns = own_time
+                text = text[LOG_TIME_RE.match(text).end():]  # type: ignore[union-attr]
+            clean = _ANSI_ESCAPE_RE.sub("", text.rstrip("\r\n"))
+            records.append((time_ns, clean, not raw.endswith(b"\n")))
+        return records, parts < tail
 
     def _validate_and_reload_caddy(self) -> None:
         self._run_docker(
