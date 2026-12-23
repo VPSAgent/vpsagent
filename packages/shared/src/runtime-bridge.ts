@@ -799,7 +799,11 @@ export interface RuntimeBridge {
   /** Never log the input: "set" carries the password itself. */
   appPassword?(input: RuntimeAppPasswordInput): Promise<RuntimeAppPasswordResult>;
   /** Checks the addresses that are saved on the host for this app. */
-  checkAppAddresses?(slug: string, serverIp: string | null): Promise<RuntimeAddressChecks>;
+  checkAppAddresses?(
+    slug: string,
+    serverIp: string | null,
+    options?: { expectPassword?: boolean },
+  ): Promise<RuntimeAddressChecks>;
   routeCoreDomain(input: {
     domain: string | null;
     acmeEmail?: string | null | undefined;
@@ -1309,11 +1313,19 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
     return RuntimeAppPasswordResultSchema.parse(raw);
   }
 
-  async checkAppAddresses(slug: string, serverIp: string | null): Promise<RuntimeAddressChecks> {
+  async checkAppAddresses(
+    slug: string,
+    serverIp: string | null,
+    options?: { expectPassword?: boolean },
+  ): Promise<RuntimeAddressChecks> {
     const raw = await this.requestJson(
       "POST",
       "/v1/apps/check-addresses",
-      { slug: validateAppSlug(slug), ...(serverIp ? { serverIp } : {}) },
+      {
+        slug: validateAppSlug(slug),
+        ...(serverIp ? { serverIp } : {}),
+        ...(options?.expectPassword ? { expectPassword: true } : {}),
+      },
       ADDRESS_CHECK_TIMEOUT_MS,
     ).catch(explainOutdatedBridge("it can check web addresses"));
     return RuntimeAddressChecksSchema.parse(raw);

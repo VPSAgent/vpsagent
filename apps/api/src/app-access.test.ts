@@ -347,6 +347,16 @@ describe("a password on an app", () => {
     expect(host.live.get(late)?.password).toBe("family");
     await expectOk(node.call("DELETE", "/api/apps/blog/password"));
     expect([early, late].map((slug) => host.live.get(slug)?.password)).toEqual([null, null]);
+
+    // If the host remembers a password on the parent that SQLite does not yet know,
+    // a new preview still inherits it instead of opening publicly.
+    host.passwords.set("blog", "hostonly");
+    await createPreview("hostpw");
+    const hostpw = node.store.listPreviewsForApp("blog").find((p) => p.slug !== early && p.slug !== late)!.slug;
+    await expect.poll(() => host.live.has(hostpw)).toBe(true);
+    expect(host.live.get(hostpw)?.password).toBe("hostonly");
+    expect(node.store.getApp("blog")?.passwordProtected).toBe(true);
+    expect(node.store.getApp(hostpw)?.passwordProtected).toBe(true);
   });
 });
 
@@ -452,6 +462,18 @@ describe("the address check", () => {
     expect((await tool(node, raw, "inspect_app", { slug: "blog" })).data).not.toHaveProperty(
       "addressCheck",
     );
+  });
+
+  it("flags an unprotected address when the store expects a password but the host file is missing", async () => {
+    await expectOk(turnOn());
+    host.passwords.clear();
+    host.checks = [seen("working", "ok")];
+    const { addresses } = await expectOk(node.call("POST", "/api/apps/blog/address-check"));
+    expect(addresses[0]).toMatchObject({
+      state: "unprotected",
+      reason: "no_password",
+      message: expect.stringContaining("WITHOUT asking for the password"),
+    });
   });
 
   it("does not guess when the host is too old or no address is saved", async () => {

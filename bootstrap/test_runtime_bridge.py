@@ -8184,6 +8184,62 @@ class AppPasswordAndAddressCheckTests(unittest.TestCase):
         self.assertEqual((res[0]["state"], res[0]["reason"]), ("unknown", "no_marker"))
         self.assertEqual(self._text(), old)
 
+    def test_failed_rewrite_keeps_corrupt_or_empty_password_file_intact(self) -> None:
+        self.svc.route_caddy(self.route)
+        self.svc.route_caddy({**self.route, "slug": "blog-prev", "domain": "prev.blog.com"})
+        self.svc.app_password({"slug": "blog-prev", "action": "set", "user": "old", "password": self.PASSWORD})
+        passwords_dir = Path(self.svc.app_passwords_dir)
+        prev_before = (passwords_dir / "blog-prev.json").read_text(encoding="utf-8")
+        for broken in ("{corrupt", ""):
+            with self.subTest(broken=repr(broken)):
+                (passwords_dir / "blog.json").write_text(broken, encoding="utf-8")
+                self.caddy_error = "caddy refused"
+                with self.assertRaises(rb.BridgeRequestError) as cm:
+                    self.svc.app_password({
+                        "slug": "blog",
+                        "action": "set",
+                        "user": "visitor",
+                        "password": self.PASSWORD,
+                        "alsoSlugs": ["blog-prev"],
+                    })
+                self.assertEqual(cm.exception.status_code, 422)
+                self.assertEqual((passwords_dir / "blog.json").read_text(encoding="utf-8"), broken)
+                self.assertEqual((passwords_dir / "blog-prev.json").read_text(encoding="utf-8"), prev_before)
+                self.caddy_error = None
+
+    def test_address_check_flags_missing_expected_password_and_skips_legacy_rewrite(self) -> None:
+        self.svc.address_resolver = lambda _domain, _port: ["93.184.215.14"]
+        old = (
+            "# Managed by VPSAgent Runtime Bridge for app: blog\n"
+            "blog.com {\n\tencode zstd gzip\n\treverse_proxy vpsagent-app-blog:3000\n}\n"
+        )
+        (self.routes / "blog.caddy").write_text(old, encoding="utf-8")
+        self.svc.address_probe = lambda *_a, **_k: {"kind": "answer", "status": 200, "headers": {}}
+        res = self.svc.check_app_addresses({"slug": "blog", "expectPassword": True})["addresses"]
+        self.assertEqual(self._text(), old)
+        self.assertEqual((res[0]["state"], res[0]["reason"]), ("unknown", "no_marker"))
+
+        # With a route that has a check token and answers 200 without a password:
+        self.svc.route_caddy(self.route)
+        token = rb._parse_app_route("blog", self._text())["checkToken"]
+        self.svc.address_probe = lambda *_a, **_k: {
+            "kind": "answer",
+            "status": 200,
+            "headers": {"x-vpsagent-check": token},
+        }
+        res = self.svc.check_app_addresses({"slug": "blog", "expectPassword": True})["addresses"]
+        self.assertEqual((res[0]["state"], res[0]["reason"]), ("unprotected", "no_password"))
+
+    def test_parse_app_route_ignores_whitespace_only_lines(self) -> None:
+        route_with_spaces = (
+            "# Managed by VPSAgent Runtime Bridge for app: blog\n"
+            "blog.com {\n   \n\tencode zstd gzip\n\t\t\n\treverse_proxy vpsagent-app-blog:3000\n}\n"
+        )
+        parsed = rb._parse_app_route("blog", route_with_spaces)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["domain"], "blog.com")
+        self.assertEqual(parsed["internalPort"], 3000)
+
 
 class RecoveryAndSelfHealingTests(unittest.TestCase):
     def setUp(self) -> None:

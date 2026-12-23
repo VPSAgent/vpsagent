@@ -3126,6 +3126,8 @@ def _parse_app_route(slug: str, text: str) -> dict[str, Any] | None:
             blocks.append({"domain": host, "redirect": None})
             continue
         words = line.split()
+        if not words:
+            continue
         served = upstream.fullmatch(line.strip())
         if not blocks:
             return None
@@ -7299,7 +7301,12 @@ class RuntimeService:
         except Exception as exc:
             write_routes(old_routes)
             for slug, text in old_files.items():
-                self._write_app_password(slug, json.loads(text) if text else None)
+                if text is None:
+                    self._write_app_password(slug, None)
+                else:
+                    os.makedirs(self.app_passwords_dir, mode=0o700, exist_ok=True)
+                    ensure_real_directory(self.app_passwords_dir, "app passwords")
+                    self._replace_file(self._app_password_path(slug), text, 0o600)
             if old_routes:
                 try:
                     # After a time limit Caddy may already use the new files.
@@ -7367,6 +7374,7 @@ class RuntimeService:
         file and never from the request, so this cannot be used to look at other servers.
         """
         slug = validate_slug(payload.get("slug"))
+        expect_password = payload.get("expectPassword") is True
         server_ips = _host_public_ips()
         raw_ip = payload.get("serverIp")
         if isinstance(raw_ip, str):
@@ -7379,7 +7387,9 @@ class RuntimeService:
         try:
             with self._caddy_lock:
                 password = self._read_app_password(slug)
-                route = self._read_checkable_route(slug, password)
+                route = self._read_checkable_route(
+                    slug, password, skip_legacy_rewrite=expect_password and password is None
+                )
             if route is None:
                 return {"slug": slug, "addresses": []}
             addresses = [{"domain": route["domain"], "redirect": False}, *route["extraDomains"]]
@@ -7396,7 +7406,7 @@ class RuntimeService:
                         address,
                         main_domain=route["domain"],
                         token=route["checkToken"],
-                        needs_password=password is not None,
+                        needs_password=(password is not None) or expect_password,
                         server_ips=server_ips,
                         resolver=self.address_resolver,
                         probe=self.address_probe,
@@ -7424,7 +7434,11 @@ class RuntimeService:
             self._address_check_lock.release()
 
     def _read_checkable_route(
-        self, slug: str, password: dict[str, str] | None
+        self,
+        slug: str,
+        password: dict[str, str] | None,
+        *,
+        skip_legacy_rewrite: bool = False,
     ) -> dict[str, Any] | None:
         """The app's route. One from before this check existed first gets its marker."""
         route_path = self._resolve_caddy_route_path(slug)
@@ -7438,7 +7452,7 @@ class RuntimeService:
             return _parse_app_route(slug, text)
 
         route = read()
-        if route is not None and route["checkToken"] is None:
+        if route is not None and route["checkToken"] is None and not skip_legacy_rewrite:
             try:
                 self._rewrite_app_routes({slug: password})
             except BridgeRequestError:

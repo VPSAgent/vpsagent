@@ -38,7 +38,9 @@ export async function checkAddresses(
   if (saved.length > 0) {
     try {
       if (!bridge.checkAppAddresses) throw new RuntimeBridgeError(501, "Needs an update.");
-      const { addresses } = await bridge.checkAppAddresses(slug, serverIp);
+      const { addresses } = await bridge.checkAppAddresses(slug, serverIp, {
+        expectPassword: app.passwordProtected,
+      });
       seen = new Map(addresses.map((address) => [address.domain, address]));
     } catch (err) {
       if (!(err instanceof RuntimeBridgeError && err.statusCode === 501)) throw err;
@@ -48,13 +50,20 @@ export async function checkAddresses(
   return {
     checkedAt: new Date().toISOString(),
     addresses: saved.map(({ domain, redirect }) => {
-      const check: RuntimeAddressCheck = seen.get(domain) ?? {
+      const rawCheck: RuntimeAddressCheck = seen.get(domain) ?? {
         domain,
         redirect,
         state: "unknown",
         reason: missingReason,
         pointsTo: [],
       };
+      const check: RuntimeAddressCheck =
+        app.passwordProtected &&
+        !rawCheck.redirect &&
+        rawCheck.state === "working" &&
+        rawCheck.reason !== "asks_password"
+          ? { ...rawCheck, state: "unprotected", reason: "no_password" }
+          : rawCheck;
       return { ...check, message: describe(check, app.domain ?? domain, serverIp) };
     }),
   };

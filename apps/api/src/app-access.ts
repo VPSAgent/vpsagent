@@ -40,9 +40,23 @@ export async function routeApp(
   }
 
   const parentSlug = store.getApp(slug)?.previewOfSlug ?? null;
-  if (parentSlug && appPasswords.getUser(parentSlug) !== null) {
-    const copied = await callAppPassword(bridge, { action: "copy", slug, copyFrom: parentSlug });
-    appPasswords.setUser(slug, copied.passwordUser);
+  if (parentSlug) {
+    let parentHasPassword = appPasswords.getUser(parentSlug) !== null;
+    if (!parentHasPassword && bridge.appPassword) {
+      try {
+        const status = await bridge.appPassword({ action: "status", slug: parentSlug });
+        if (status.passwordProtected) {
+          appPasswords.setUser(parentSlug, status.passwordUser ?? "visitor");
+          parentHasPassword = true;
+        }
+      } catch (err) {
+        if (!(err instanceof RuntimeBridgeError && err.statusCode === 501)) throw err;
+      }
+    }
+    if (parentHasPassword) {
+      const copied = await callAppPassword(bridge, { action: "copy", slug, copyFrom: parentSlug });
+      appPasswords.setUser(slug, copied.passwordUser);
+    }
   }
 
   if (appPasswords.getUser(slug) === null) {
