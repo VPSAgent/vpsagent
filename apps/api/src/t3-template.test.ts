@@ -572,6 +572,34 @@ describe("built-in t3-code template", () => {
     }
   });
 
+  it("gives ordinary GitHub apps the same 10-minute build window on deploy and rebuild", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-window-"));
+    const store = new RegistryStore(":memory:", {
+      encryptionSecret: "t3-template-test-secret-32-bytes",
+    });
+    const { bridge, buildCalls } = createFakeBridge();
+    const executor = makeExecutor(tmp, store, bridge);
+    try {
+      const deployed = await executor.deployApp(
+        {
+          slug: "shop",
+          name: "Shop",
+          sourceType: "git",
+          gitRepoUrl: "https://github.com/example/shop.git",
+          internalPort: 3000,
+          noDomain: true,
+        },
+        "agent",
+      );
+      expect(deployed.app.runtimeOptions.template).toBeFalsy();
+      await executor.rebuildApp("shop", "agent");
+      expect(buildCalls.map((call) => call.timeoutSeconds)).toEqual([600, 600]);
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("does not put the t3-code label back on a different recipe after a failed redeploy", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-t3-"));
     const store = new RegistryStore(":memory:", {
