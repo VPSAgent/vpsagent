@@ -141,7 +141,7 @@ RUN composer install --no-dev --no-interaction --no-progress --prefer-dist --opt
 RUN --mount=type=cache,id=npm,target=/root/.npm if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
 RUN npm run build
 RUN rm -rf node_modules
-RUN mv storage storage.first && ln -s /app/data/storage storage && ln -sfn /app/data/storage/app/public public/storage
+RUN mkdir -p storage && mv storage storage.first && ln -s /app/data/storage storage && rm -rf public/storage && ln -s /app/data/storage/app/public public/storage
 
 FROM php:8.4-apache-trixie
 RUN apt-get update && apt-get install -y --no-install-recommends libpq5 && rm -rf /var/lib/apt/lists/*
@@ -175,7 +175,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libpq5 && rm -r
 COPY --from=builder /usr/local/lib/php/extensions/ /usr/local/lib/php/extensions/
 COPY --from=builder /usr/local/etc/php/conf.d/ /usr/local/etc/php/conf.d/
 RUN a2enmod rewrite headers expires && sed -i 's/^Listen 80$/Listen ${PORT}/' /etc/apache2/ports.conf
-RUN printf '%s\n' '<VirtualHost *:${PORT}>' '  ServerName localhost' '  DocumentRoot /app' '  SetEnvIf X-Forwarded-Proto "^https$" HTTPS=on' '  <Directory /app>' '    Options -Indexes +FollowSymLinks' '    AllowOverride All' '    Require all granted' '  </Directory>' '  <LocationMatch "/\.(?!well-known(?:/|$))|^/data(?:/|$)|^/vendor/.*\.php$|/composer\.(?:json|lock)$|\.(?:sql|sqlite3?|db|log|sh|bak|ini)$">' '    Require all denied' '  </LocationMatch>' '</VirtualHost>' 'StartServers 2' 'MinSpareServers 1' 'MaxSpareServers 3' 'MaxRequestWorkers 16' > /etc/apache2/sites-available/000-default.conf
+RUN printf '%s\n' '<VirtualHost *:${PORT}>' '  ServerName localhost' '  DocumentRoot /app' '  SetEnvIf X-Forwarded-Proto "^https$" HTTPS=on' '  <Directory /app>' '    Options -Indexes +FollowSymLinks' '    AllowOverride All' '    Require all granted' '  </Directory>' '  <LocationMatch "/\.(?!well-known(?:/|$))|^/data(?:/|$)|^/vendor/.*\.php$|/composer\.(?:json|lock)$|(?i:\.(?:sql|sqlite3?|db|log|sh|bak|ini))$">' '    Require all denied' '  </LocationMatch>' '</VirtualHost>' 'StartServers 2' 'MinSpareServers 1' 'MaxSpareServers 3' 'MaxRequestWorkers 16' > /etc/apache2/sites-available/000-default.conf
 RUN printf '%s\n' expose_php=Off display_errors=Off log_errors=On variables_order=EGPCS upload_max_filesize=32M post_max_size=34M > /usr/local/etc/php/conf.d/zz-app.ini
 WORKDIR /app
 ENV PORT=8080 HOME=/tmp
@@ -196,7 +196,7 @@ COPY --from=composer:2 /usr/bin/composer /usr/local/bin/composer
 COPY composer.json composer.lock* ./
 RUN --mount=type=cache,id=composer-955a5e0e94ac,target=/root/.composer/cache,sharing=locked composer install --no-dev --no-interaction --no-progress --prefer-dist --no-scripts --no-autoloader
 COPY . .
-RUN touch .env && sed -i '/^APP_SECRET=/d' .env
+RUN touch .env && sed -i -E '/^[[:space:]]*(export[[:space:]]+)?APP_SECRET[[:space:]]*=/d' .env
 RUN APP_SECRET=only-for-this-build-step composer install --no-dev --no-interaction --no-progress --prefer-dist --optimize-autoloader
 RUN mkdir -p var
 
@@ -466,7 +466,7 @@ RUN composer install --no-dev --no-interaction --no-progress --prefer-dist --opt
 RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
 RUN npm run build
 RUN rm -rf node_modules
-RUN mv storage storage.first && ln -s /app/data/storage storage && ln -sfn /app/data/storage/app/public public/storage
+RUN mkdir -p storage && mv storage storage.first && ln -s /app/data/storage storage && rm -rf public/storage && ln -s /app/data/storage/app/public public/storage
 
 FROM php:8.4-apache-trixie
 RUN apt-get update && apt-get install -y --no-install-recommends libpq5 && rm -rf /var/lib/apt/lists/*
@@ -500,7 +500,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libpq5 && rm -r
 COPY --from=builder /usr/local/lib/php/extensions/ /usr/local/lib/php/extensions/
 COPY --from=builder /usr/local/etc/php/conf.d/ /usr/local/etc/php/conf.d/
 RUN a2enmod rewrite headers expires && sed -i 's/^Listen 80$/Listen ${PORT}/' /etc/apache2/ports.conf
-RUN printf '%s\n' '<VirtualHost *:${PORT}>' '  ServerName localhost' '  DocumentRoot /app' '  SetEnvIf X-Forwarded-Proto "^https$" HTTPS=on' '  <Directory /app>' '    Options -Indexes +FollowSymLinks' '    AllowOverride All' '    Require all granted' '  </Directory>' '  <LocationMatch "/\.(?!well-known(?:/|$))|^/data(?:/|$)|^/vendor/.*\.php$|/composer\.(?:json|lock)$|\.(?:sql|sqlite3?|db|log|sh|bak|ini)$">' '    Require all denied' '  </LocationMatch>' '</VirtualHost>' 'StartServers 2' 'MinSpareServers 1' 'MaxSpareServers 3' 'MaxRequestWorkers 16' > /etc/apache2/sites-available/000-default.conf
+RUN printf '%s\n' '<VirtualHost *:${PORT}>' '  ServerName localhost' '  DocumentRoot /app' '  SetEnvIf X-Forwarded-Proto "^https$" HTTPS=on' '  <Directory /app>' '    Options -Indexes +FollowSymLinks' '    AllowOverride All' '    Require all granted' '  </Directory>' '  <LocationMatch "/\.(?!well-known(?:/|$))|^/data(?:/|$)|^/vendor/.*\.php$|/composer\.(?:json|lock)$|(?i:\.(?:sql|sqlite3?|db|log|sh|bak|ini))$">' '    Require all denied' '  </LocationMatch>' '</VirtualHost>' 'StartServers 2' 'MinSpareServers 1' 'MaxSpareServers 3' 'MaxRequestWorkers 16' > /etc/apache2/sites-available/000-default.conf
 RUN printf '%s\n' expose_php=Off display_errors=Off log_errors=On variables_order=EGPCS upload_max_filesize=32M post_max_size=34M > /usr/local/etc/php/conf.d/zz-app.ini
 WORKDIR /app
 ENV PORT=8080 HOME=/tmp
@@ -521,7 +521,7 @@ COPY --from=composer:2 /usr/bin/composer /usr/local/bin/composer
 COPY composer.json composer.lock* ./
 RUN composer install --no-dev --no-interaction --no-progress --prefer-dist --no-scripts --no-autoloader
 COPY . .
-RUN touch .env && sed -i '/^APP_SECRET=/d' .env
+RUN touch .env && sed -i -E '/^[[:space:]]*(export[[:space:]]+)?APP_SECRET[[:space:]]*=/d' .env
 RUN APP_SECRET=only-for-this-build-step composer install --no-dev --no-interaction --no-progress --prefer-dist --optimize-autoloader
 RUN mkdir -p var
 

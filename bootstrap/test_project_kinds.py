@@ -167,12 +167,14 @@ class TestDetectionOrder(ProjectKindsCase):
         laravel = {"composer.json": LARAVEL, "artisan": "", "public/index.php": ""}
         self.assertEqual(self.kind({**laravel, **web}), "php")
         self.assertEqual(self.kind({**RAILS, **web}), "ruby")
-        # An app that is launched and works as Node.js stays what it is.
-        self.assertEqual(self.kind({**laravel, **web}, previous_kind="node"), self.kind({**laravel, **web}, previous_kind="node"))
+        # An app that is launched and works as a Vite site stays what it is.
+        self.assertEqual(self.kind({**laravel, **web}, previous_kind="vite-static"), "vite-static")
         node = {"package.json": package(scripts={"start": "node server.js"}), "server.js": ""}
         self.assertEqual(self.kind({**RAILS, **node}), "ruby")
         self.assertEqual(self.kind({**RAILS, **node}, previous_kind="node"), "node")
         self.assertEqual(self.kind({**RAILS, **node}, previous_kind="ruby"), "ruby")
+        # A bunx start script without a lockfile is detected as Bun.
+        self.assertEqual(self.kind({"package.json": package(scripts={"start": "bunx serve"})}), "bun")
 
     def test_a_shown_folder_becomes_a_program_only_for_new_apps(self) -> None:
         for files, kind in (
@@ -459,10 +461,13 @@ if args[:1] == ["build"] and "-f" in args:
         ignored = Path(seen, "context", ".dockerignore").read_text(encoding="utf-8").split("\n")
         for entry in (".git", ".env", "**/.env*", "**/node_modules", "vendor"):
             self.assertIn(entry, ignored)
-        # A list the project brings itself is kept.
+        # A list the project brings itself is kept, while private .env files are still kept out.
         own = self.project({"index.php": "", ".dockerignore": "mine\n"})
         _, seen = self.build(own)
-        self.assertEqual(Path(seen, "context", ".dockerignore").read_text(encoding="utf-8"), "mine\n")
+        own_ignored = Path(seen, "context", ".dockerignore").read_text(encoding="utf-8").splitlines()
+        self.assertIn("mine", own_ignored)
+        for entry in (".git", ".env", ".env.*", "**/.env*"):
+            self.assertIn(entry, own_ignored)
 
     def test_missing_secret_stops_before_the_build(self) -> None:
         project = self.project({**RAILS})

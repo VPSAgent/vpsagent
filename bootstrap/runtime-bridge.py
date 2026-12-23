@@ -1597,7 +1597,11 @@ class _Project:
 
     def __init__(self, root: str, repo_url: str, arg_lines: list[str], cached: bool) -> None:
         names: list[str] = []
+        dirs_seen = 0
         for folder, dirs, files in os.walk(root):  # never follows links
+            dirs_seen += 1
+            if dirs_seen > 50_000:
+                break
             rel = os.path.relpath(folder, root)
             prefix = "" if rel == "." else rel.replace(os.sep, "/") + "/"
             dirs[:] = [d for d in dirs if d not in (".git", "node_modules")]
@@ -1621,7 +1625,7 @@ class _Project:
     def text(self, name: str, max_bytes: int = MAX_INSPECT_FILE_BYTES) -> str:
         if name not in self.files or self.bytes_left <= 0:
             return ""
-        content = _safe_read_repo_text(self.root, name, max_bytes) or ""
+        content = _safe_read_repo_text(self.root, name, min(max_bytes, self.bytes_left)) or ""
         self.bytes_left -= len(content)
         return content
 
@@ -1925,6 +1929,11 @@ def _read_rust(project: _Project) -> dict[str, Any]:
                 and (m := re.fullmatch(r"([^/]+)(?:\.rs|/main\.rs)", n[len(f"{folder}src/bin/") :]))
             ]
         for program in [package["default-run"]] if "default-run" in package else found:
+            if "/" in package["name"] or "/" in program:
+                raise _NotUnderstood(
+                    "A name in Cargo.toml has unusual characters. Use only letters, "
+                    "numbers, dots, dashes and underscores, or add a Dockerfile."
+                )
             folders[f"{package['name']}/{program}"] = folder
     if not folders:
         raise _NotUnderstood("This Rust project has no program to start, only a library. Add src/main.rs or a [[bin]] entry in Cargo.toml.")
@@ -2052,7 +2061,7 @@ def _read_php(project: _Project) -> dict[str, Any]:
         needs = [("APP_KEY", 'echo "base64:$(openssl rand -base64 32)"')]
         settings = "APP_ENV=production APP_DEBUG=false LOG_CHANNEL=stderr"
         steps = [f"RUN {_COMPOSER} --optimize-autoloader"]
-        keep = "RUN mv storage storage.first && ln -s /app/data/storage storage && ln -sfn /app/data/storage/app/public public/storage"
+        keep = "RUN mkdir -p storage && mv storage storage.first && ln -s /app/data/storage storage && rm -rf public/storage && ln -s /app/data/storage/app/public public/storage"
         start = (
             "mkdir -p /app/data/storage && cp -rn storage.first/. /app/data/storage/ \\\n"
             '  && if [ -n "$DATABASE_URL" ]; then export DB_CONNECTION="${DB_CONNECTION:-pgsql}" DB_URL="${DB_URL:-$DATABASE_URL}"; fi \\\n'
@@ -2065,7 +2074,7 @@ def _read_php(project: _Project) -> dict[str, Any]:
         settings = "APP_ENV=prod APP_DEBUG=0"
         # .env holds the project's own defaults, and Symfony wants the file. The secret never stays in it.
         steps = [
-            "RUN touch .env && sed -i '/^APP_SECRET=/d' .env",
+            "RUN touch .env && sed -i -E '/^[[:space:]]*(export[[:space:]]+)?APP_SECRET[[:space:]]*=/d' .env",
             f"RUN APP_SECRET=only-for-this-build-step {_COMPOSER} --optimize-autoloader",
         ]
         if "symfony/asset-mapper" in requires:
@@ -2088,7 +2097,7 @@ def _read_php(project: _Project) -> dict[str, Any]:
 
     hidden = r"/\.(?!well-known(?:/|$))"
     if not folder:
-        hidden += r"|^/data(?:/|$)|^/vendor/.*\.php$|/composer\.(?:json|lock)$|\.(?:sql|sqlite3?|db|log|sh|bak|ini)$"
+        hidden += r"|^/data(?:/|$)|^/vendor/.*\.php$|/composer\.(?:json|lock)$|(?i:\.(?:sql|sqlite3?|db|log|sh|bak|ini))$"
     site = _write_lines(
         "/etc/apache2/sites-available/000-default.conf",
         "<VirtualHost *:${PORT}>",
@@ -2421,7 +2430,7 @@ _PROJECT_KINDS: tuple[tuple[str, Callable[[_Project], bool], Callable[[_Project]
     (
         "bun",
         lambda p: bool(p.package)
-        and (p.has("bun.lock", "bun.lockb") or str(p.package.get("packageManager")).startswith("bun@") or _first_command(p.scripts.get("start", "")) == "bun"),
+        and (p.has("bun.lock", "bun.lockb") or str(p.package.get("packageManager")).startswith("bun@") or _first_command(p.scripts.get("start", "")) in ("bun", "bunx")),
         _read_bun,
         _BUN_RECIPE,
     ),
@@ -7483,6 +7492,16 @@ class RuntimeService:
                         with open(dockerignore_path, "w", encoding="utf-8") as difh:
                             difh.write("\n".join([*inspected["build"]["ignore"], ""]))
                         os.chmod(dockerignore_path, 0o600)
+                    elif os.path.isfile(dockerignore_path) and not os.path.islink(dockerignore_path):
+                        # Keep repo-supplied ignores while still guaranteeing private .env files stay out.
+                        mandatory = [
+                            line
+                            for line in inspected["build"]["ignore"]
+                            if line in (".git", ".env", ".env.*", "**/.env*", "!.env")
+                        ]
+                        if mandatory:
+                            with open(dockerignore_path, "a", encoding="utf-8") as difh:
+                                difh.write("\n" + "\n".join(mandatory) + "\n")
                 elif used_auto_dockerfile and inspected["detectedRuntime"] in (
                     "node",
                     "nextjs",
