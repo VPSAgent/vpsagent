@@ -53,7 +53,7 @@ flowchart LR
 - **Scoped AI Visitor Passes** — Start with `approval-required` (every app change waits for your **Approve** click showing the exact unredacted command with SHA-256 verification; unanswered requests expire after 24 hours) or grant `safe-auto-deploy` for trusted apps, optionally locked to specific app slugs.
 - **One Dashboard for All Your Servers** — One dashboard, one approvals list and one AI connection cover every server. [Add another server](#add-another-server) with one command.
 - **45 MCP Tools & 4 Resources** — Native Streamable HTTP Remote MCP (`POST /mcp`) for deploying from GitHub, attaching Postgres/Redis, inspecting logs, managing domains, and rolling back releases.
-- **Auto-Build & GitHub Webhooks** — Deploys public or private GitHub repos (`Dockerfile`, Next.js, Vite, Node.js, Python, Static HTML) with push-to-deploy webhooks and one-click rollback.
+- **Auto-Build & GitHub Webhooks** — Deploys public or private GitHub repos (`Dockerfile`, Next.js, Vite, Node.js, Python, Go, Rust, PHP, Ruby, Bun, Deno, Static HTML) with push-to-deploy webhooks and one-click rollback.
 - **Encrypted Secrets & Scrubbed Logs** — App environment secrets are encrypted at rest with `AES-256-GCM`, masked in the UI, and automatically redacted from logs and MCP responses.
 - **Built-in Operations** — One-click backups, instant alerts (Discord, Slack, Telegram, webhook), Tailscale private HTTPS, and one-click SHA-256 verified updates.
 

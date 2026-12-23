@@ -5,6 +5,7 @@ import {
   T3_CODE_CONNECT_REQUEST_COMMAND,
 } from "@vpsagent/shared";
 import { TASK_TOOLS, TASK_TOOL_ANNOTATIONS } from "./mcp-task-definitions.js";
+import { AUTO_BUILD_KINDS } from "./project-kinds.js";
 
 const TEMPLATE_IDS = AppTemplateIdSchema.options;
 
@@ -423,7 +424,7 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "inspect_git_repo",
     description:
-      "Inspect a public or private HTTPS GitHub repository before deploying. Automatically uses saved GitHub access tokens when needed (or an optional gitCredentialId). Detects Dockerfile or auto-build runtime (Next.js, Vite, Node.js, Python, static HTML), suggested port, slug/name, database hints, preview domain, and .env.example key names (never values).",
+      `Inspect a public or private HTTPS GitHub repository before deploying. Automatically uses saved GitHub access tokens when needed (or an optional gitCredentialId). Detects Dockerfile or auto-build runtime (${AUTO_BUILD_KINDS}), suggested port, slug/name, database hints, preview domain, and .env.example key names (never values). When it cannot tell how to start the project, detectedRuntime is "unknown" and buildPlanSummary says what to add to the repo.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -546,7 +547,7 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "deploy_app",
     description:
-      `Deploy a prebuilt Docker image or a public/private HTTPS GitHub repo (with a Dockerfile OR auto-detected Next.js/Vite/Node/Python/static site) into a Locked Apartment. Long builds continue in the background and return a deploymentId to poll via get_deployment. Built-in preset: pass template "t3-code" with just a slug to spin up a full T3 Code server (Ubuntu, Node 24, pnpm, Python + uv, gh, build tools, headless Chrome libraries; private by default; 2 CPUs / 4 GB). After it is running, follow the returned afterDeploySteps: turn on T3 Connect with exec_in_app "${T3_CODE_CONNECT_REQUEST_COMMAND}", send the owner pairingDashboardUrl for pairing links (never mint them via exec_in_app), and use request_app_env for keys like GH_TOKEN. Ready-made apps: ${READY_MADE_APP_LIST}. Pass one of these as template with a slug (and a domain when there is no apps base domain); image, port, user, database and safe settings are filled in and passwords are made up on the server, where only the owner can see them. Then pass the returned afterDeploySteps on to the owner right away, because in some apps the first visitor becomes the administrator. Calling deploy_app again with the same template and slug updates the app to the version this server offers and keeps its data.`,
+      `Deploy a prebuilt Docker image or a public/private HTTPS GitHub repo (with a Dockerfile OR auto-detected: ${AUTO_BUILD_KINDS}) into a Locked Apartment. Long builds continue in the background and return a deploymentId to poll via get_deployment. Built-in preset: pass template "t3-code" with just a slug to spin up a full T3 Code server (Ubuntu, Node 24, pnpm, Python + uv, gh, build tools, headless Chrome libraries; private by default; 2 CPUs / 4 GB). After it is running, follow the returned afterDeploySteps: turn on T3 Connect with exec_in_app "${T3_CODE_CONNECT_REQUEST_COMMAND}", send the owner pairingDashboardUrl for pairing links (never mint them via exec_in_app), and use request_app_env for keys like GH_TOKEN. Ready-made apps: ${READY_MADE_APP_LIST}. Pass one of these as template with a slug (and a domain when there is no apps base domain); image, port, user, database and safe settings are filled in and passwords are made up on the server, where only the owner can see them. Then pass the returned afterDeploySteps on to the owner right away, because in some apps the first visitor becomes the administrator. Calling deploy_app again with the same template and slug updates the app to the version this server offers and keeps its data.`,
     inputSchema: {
       type: "object",
       properties: {

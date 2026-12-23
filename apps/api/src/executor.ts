@@ -71,6 +71,7 @@ import {
 } from "./app-tasks.js";
 import { listGithubReposForToken } from "./github.js";
 import type { NotificationService } from "./notifications.js";
+import { previousRuntimeOf, startWaitSeconds } from "./project-kinds.js";
 import { restartUnhealthyApp } from "./self-healing.js";
 import { RestartRecovery } from "./restart-recovery.js";
 import {
@@ -618,10 +619,13 @@ export class AppExecutor {
    * Template apps start slowly the first time and after an upgrade (T3 Code prepares its
    * runtime and converts its database), so they get the longest wait the bridge allows.
    */
-  private readinessTimeoutFor(options: AppRuntimeOptions | null | undefined): number {
+  private readinessTimeoutFor(
+    options: AppRuntimeOptions | null | undefined,
+    kind?: string | null,
+  ): number {
     return options?.template
       ? Math.max(this.readinessTimeoutSeconds, TEMPLATE_READINESS_TIMEOUT_SECONDS)
-      : this.readinessTimeoutSeconds;
+      : startWaitSeconds(kind, this.readinessTimeoutSeconds);
   }
 
   private isTransientWebhookCapacityError(err: unknown): boolean {
@@ -1596,6 +1600,7 @@ export class AppExecutor {
                       safeDockerfile === "auto",
                     timeoutSeconds: buildTimeoutSeconds,
                     previousMode,
+                    ...previousRuntimeOf(this.store, existing, validatedGitUrl),
                     ...(admissionHoldId
                       ? {
                           memoryLimitMb: effectiveBuildMemoryMb,
@@ -1707,7 +1712,10 @@ export class AppExecutor {
             internalPort: resolvedPort,
             probeHttp: input.probeHttp,
             probePath: input.probePath,
-            timeoutSeconds: this.readinessTimeoutFor(runtimeOptions),
+            timeoutSeconds: this.readinessTimeoutFor(
+              runtimeOptions,
+              this.store.getApp(slug)?.detectedRuntime,
+            ),
             pollIntervalMs: this.readinessPollIntervalMs,
           });
 
@@ -2101,6 +2109,7 @@ export class AppExecutor {
                       existing.runtimeOptions,
                     ),
                     previousMode,
+                    ...previousRuntimeOf(this.store, existing, safeRepo),
                     ...(admissionHoldId
                       ? {
                           memoryLimitMb: effectiveRebuildMemoryMb,
@@ -2181,7 +2190,10 @@ export class AppExecutor {
             internalPort: existing.internalPort,
             probeHttp: existing.probeHttp,
             probePath: existing.probePath,
-            timeoutSeconds: this.readinessTimeoutFor(existing.runtimeOptions),
+            timeoutSeconds: this.readinessTimeoutFor(
+              existing.runtimeOptions,
+              this.store.getApp(slug)?.detectedRuntime,
+            ),
             pollIntervalMs: this.readinessPollIntervalMs,
           });
           if (!readiness.ready) {
@@ -3045,7 +3057,10 @@ export class AppExecutor {
               internalPort: current.internalPort,
               probeHttp: current.probeHttp,
               probePath: current.probePath,
-              timeoutSeconds: this.readinessTimeoutFor(current.runtimeOptions),
+              timeoutSeconds: this.readinessTimeoutFor(
+                current.runtimeOptions,
+                current.detectedRuntime,
+              ),
               pollIntervalMs: this.readinessPollIntervalMs,
             });
             if (!readiness.ready) {
@@ -3149,7 +3164,10 @@ export class AppExecutor {
               internalPort: current.internalPort,
               probeHttp: current.probeHttp,
               probePath: current.probePath,
-              timeoutSeconds: this.readinessTimeoutFor(current.runtimeOptions),
+              timeoutSeconds: this.readinessTimeoutFor(
+                current.runtimeOptions,
+                current.detectedRuntime,
+              ),
               pollIntervalMs: this.readinessPollIntervalMs,
             });
             if (!readiness.ready) {

@@ -152,6 +152,12 @@ export const DetectedRuntimeSchema = z.enum([
   "vite-static",
   "node",
   "python",
+  "go",
+  "rust",
+  "php",
+  "ruby",
+  "bun",
+  "deno",
   "static",
   "unknown",
 ]);
