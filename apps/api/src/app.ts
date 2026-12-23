@@ -111,6 +111,7 @@ import { currentAuditNote, getRelayPrincipal } from "./relay-principal.js";
 import { registerRelayRoutes } from "./relay-routes.js";
 import type { S3CompatibleClient } from "./s3-client.js";
 import { BackupScheduler } from "./scheduled-backups.js";
+import { BackupBusyError, BackupCancelledError } from "./big-backup-runner.js";
 import { ServerDirectory } from "./server-directory.js";
 import {
   TelemetryCollector,
@@ -356,6 +357,9 @@ function handleError(err: unknown): {
   error: string;
 } {
   if (err instanceof RuntimeBridgeError) {
+    return { status: toStatusCode(err.statusCode), error: err.message };
+  }
+  if (err instanceof BackupBusyError || err instanceof BackupCancelledError) {
     return { status: toStatusCode(err.statusCode), error: err.message };
   }
   if (err instanceof CapacityAdmissionError) {
@@ -3965,10 +3969,23 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     return c.json({ runs: store.listBackupRuns(25) });
   });
 
-  app.get("/api/apps/:slug/recovery-points", (c) => {
+  app.get("/api/apps/:slug/backup-size", async (c) => {
+    const slug = c.req.param("slug");
+    if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
+    try {
+      const estimate = await backupScheduler.measureAppBackup(slug);
+      return c.json(estimate);
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.get("/api/apps/:slug/recovery-points", async (c) => {
     const slug = c.req.param("slug");
     if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
     const settings = store.getBackupStorageSettings();
+    const bigBackupsSupported = await backupScheduler.supportsBigBackups();
     return c.json({
       recoveryPoints: backupScheduler.listAppRecoveryPoints(slug),
       storageConfigured: Boolean(
@@ -3977,7 +3994,31 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           settings.accessKeyId &&
           settings.hasSecretAccessKey,
       ),
+      includeWorkspace: store.getAppBackupIncludeWorkspace(slug),
+      bigBackupsSupported,
+      activeJob: backupScheduler.getActiveBackupJob(slug),
+      recentJob: backupScheduler.getLatestBackupJob(slug),
     });
+  });
+
+  app.put("/api/apps/:slug/recovery-points/settings", async (c) => {
+    const csrfBlocked = assertSameOriginPost(c);
+    if (csrfBlocked) return csrfBlocked;
+    const slug = c.req.param("slug");
+    if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
+    try {
+      const body = z
+        .object({ includeWorkspace: z.boolean() })
+        .parse(await c.req.json());
+      const includeWorkspace = store.setAppBackupIncludeWorkspace(
+        slug,
+        body.includeWorkspace,
+      );
+      return c.json({ includeWorkspace });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
   });
 
   app.post("/api/apps/:slug/recovery-points", async (c) => {
@@ -3986,7 +4027,27 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     const slug = c.req.param("slug");
     if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
     try {
-      const recoveryPoint = await backupScheduler.backupApp(slug, "manual");
+      const raw = await c.req.text();
+      const body = raw.trim()
+        ? z
+            .object({
+              includeWorkspace: z.boolean().optional(),
+              async: z.boolean().optional(),
+            })
+            .parse(JSON.parse(raw))
+        : {};
+      if (body.includeWorkspace !== undefined) {
+        store.setAppBackupIncludeWorkspace(slug, body.includeWorkspace);
+      }
+      if (body.async && (await backupScheduler.supportsBigBackups())) {
+        const { job } = await backupScheduler.startBackupAppJob(slug, "manual", {
+          includeWorkspace: body.includeWorkspace,
+        });
+        return c.json({ job }, 202);
+      }
+      const recoveryPoint = await backupScheduler.backupApp(slug, "manual", {
+        includeWorkspace: body.includeWorkspace,
+      });
       return c.json(
         {
           recoveryPoint,
@@ -4006,6 +4067,17 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     const slug = c.req.param("slug");
     if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
     try {
+      const raw = await c.req.text();
+      const body = raw.trim()
+        ? z.object({ async: z.boolean().optional() }).parse(JSON.parse(raw))
+        : {};
+      if (body.async) {
+        const { job } = backupScheduler.startVerifyRecoveryPointJob(
+          slug,
+          c.req.param("id"),
+        );
+        return c.json({ job }, 202);
+      }
       const recoveryPoint = await backupScheduler.verifyRecoveryPoint(slug, c.req.param("id"));
       return c.json({ verified: recoveryPoint.checkResult === "verified", recoveryPoint });
     } catch (err) {
@@ -4021,8 +4093,39 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     const id = c.req.param("id");
     if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
     try {
+      const raw = await c.req.text();
+      const body = raw.trim()
+        ? z.object({ async: z.boolean().optional() }).parse(JSON.parse(raw))
+        : {};
+      const rp = store.getRecoveryPoint(id);
+      if (body.async && rp?.details?.format === 3) {
+        const { job } = await backupScheduler.startRestoreRecoveryPointJob(slug, id);
+        return c.json({ job }, 202);
+      }
       const result = await backupScheduler.restoreRecoveryPoint(slug, id);
       return c.json(result);
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.get("/api/apps/:slug/backup-jobs/:jobId", (c) => {
+    const slug = c.req.param("slug");
+    if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
+    const job = backupScheduler.getBackupJob(c.req.param("jobId"));
+    if (!job || job.slug !== slug) return c.json({ error: "Backup job not found." }, 404);
+    return c.json({ job });
+  });
+
+  app.post("/api/apps/:slug/backup-jobs/:jobId/cancel", (c) => {
+    const csrfBlocked = assertSameOriginPost(c);
+    if (csrfBlocked) return csrfBlocked;
+    const slug = c.req.param("slug");
+    if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
+    try {
+      const job = backupScheduler.cancelBackupJob(slug, c.req.param("jobId"));
+      return c.json({ job });
     } catch (err) {
       const { status, error } = handleError(err);
       return c.json({ error }, status);

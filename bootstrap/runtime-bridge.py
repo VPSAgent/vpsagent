@@ -6104,10 +6104,12 @@ class BigBackups:
     def recover(self) -> None:
         """On start: undoes a swap that a crash or reboot interrupted, before anything else runs."""
         for app_dir, staging, state in self._stagings():
-            if state is None or state.get("phase") != "swapping":
-                continue
             slug = os.path.basename(app_dir)
             transfer = os.path.basename(staging)[len(BIG_RESTORE_PREFIX):]
+            if state is None or state.get("phase") != "swapping":
+                if state is not None and state.get("phase") == "done":
+                    self._remember(transfer, "done", None)
+                continue
             self._remember(transfer, "running", None)
             locked = threading.Event()
 

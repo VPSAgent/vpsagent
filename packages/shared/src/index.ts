@@ -1,6 +1,7 @@
 export * from "./admission-store.js";
 export * from "./app-templates.js";
 export * from "./backups.js";
+export * from "./big-backups.js";
 export * from "./capacity.js";
 export * from "./compose.js";
 export * from "./fleet.js";

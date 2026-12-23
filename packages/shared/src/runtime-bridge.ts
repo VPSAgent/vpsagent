@@ -17,6 +17,7 @@ import {
   validateHttpBaseUrl,
   validateTailscaleAuthKey,
 } from "./safety.js";
+import { type BigBackupBridge, HttpBigBackupBridge } from "./big-backups.js";
 import type { RegistryStore } from "./store.js";
 import {
   type AppRecord,
@@ -108,6 +109,8 @@ export const RuntimeHealthResultSchema = z.object({
   service: z.string().optional(),
   hostAdminEnabled: z.boolean().optional(),
   appsRoot: z.string().optional(),
+  /** Version of the streams for backups of any size; missing on older bridges. */
+  bigBackups: z.number().int().optional(),
 });
 export type RuntimeHealthResult = z.infer<typeof RuntimeHealthResultSchema>;
 
@@ -831,6 +834,8 @@ export interface RuntimeBridge {
     idleTimeoutMs?: number | undefined;
     signal?: AbortSignal | undefined;
   }): Promise<RuntimeStreamedBinaryDownloadResult>;
+  /** Backups and restores without a size-bound archive. Ask `health()` whether the host has them. */
+  bigBackups?: BigBackupBridge;
 }
 
 export class RuntimeBridgeError extends Error {
@@ -880,6 +885,9 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
   // the pools for explicit shutdown.
   private readonly httpAgent: http.Agent;
   private readonly httpsAgent: https.Agent;
+  readonly bigBackups: BigBackupBridge = new HttpBigBackupBridge((path, headers) =>
+    this.openRequest(path, headers),
+  );
 
   constructor(options: HttpRuntimeBridgeClientOptions) {
     const socket = options.socketPath?.trim() || undefined;
@@ -2265,6 +2273,28 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
    * errors the Web stream instead of closing it, so a truncated archive can
    * never look like a completed download.
    */
+  /** A POST on a connection of its own, for streams that can take hours. */
+  private openRequest(routePath: string, headers: Record<string, string>): http.ClientRequest {
+    const url = this.parsedBaseUrl;
+    const target = this.socketPath
+      ? { socketPath: this.socketPath, path: routePath }
+      : {
+          protocol: url!.protocol,
+          hostname: url!.hostname,
+          port: url!.port || undefined,
+          path: `${url!.pathname.replace(/\/+$/, "")}${routePath}`,
+        };
+    return (url?.protocol === "https:" ? https : http).request({
+      ...target,
+      method: "POST",
+      agent: false,
+      headers: {
+        ...headers,
+        ...(this.runtimeToken ? { "x-vpsagent-runtime-token": this.runtimeToken } : {}),
+      },
+    });
+  }
+
   private async requestBinaryStream(
     method: "POST",
     routePath: string,

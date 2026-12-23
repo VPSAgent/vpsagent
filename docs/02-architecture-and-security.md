@@ -215,4 +215,19 @@ Technical details are in the [multi-server design](07-multi-vps-design.md).
 
 ---
 
+## 7. Encrypted Backup Format (`VPB3` & Legacy `VPB2`)
+
+Recovery points uploaded to S3-compatible storage are encrypted before leaving the server using Node's built-in `node:crypto` (AES-256-GCM) with the owner's backup encryption key:
+
+- **Chunked format (`VPB3`, current):** Used whenever the host Runtime Bridge supports streaming big backups (up to 50 GB per app). Streams directly from the Runtime Bridge through gzip compression and chunked AES-256-GCM into S3 multipart uploads (8 MiB parts, `Content-MD5` + AWS SigV4 per part) with fixed low memory and zero temporary disk files.
+  - **Header (20 bytes):** 4-byte ASCII magic `"VPB3"`, 4-byte big-endian chunk size (default 1 MiB), 12-byte random base nonce.
+  - **Chunk frames (index `i = 0, 1, 2, ...`):** 4-byte big-endian plaintext length, 1-byte flags (`0x00` more chunks, `0x01` final chunk), ciphertext, and 16-byte GCM authentication tag.
+  - **Per-chunk IV:** `baseNonce XOR (0x00000000 || uint64_be(i))`.
+  - **Per-chunk AAD:** `header || uint64_be(i) || flags || utf8("vpsagent-recovery-v3:<slug>:<id>")`.
+  - Any removed, reordered, duplicated, truncated, appended, or cross-app/cross-point swapped chunk fails authentication immediately.
+- **Legacy single-envelope format (`VPB2`):** Used by older Runtime Bridges (up to 100 MB per app): `[4B "VPB2"][12B IV][ciphertext...][16B GCM tag]` with AAD `"vpsagent-recovery-v1:<slug>:<id>"`. Existing `VPB2` recovery points remain verifiable and restorable automatically.
+- **Interrupted multipart cleanup:** In-flight S3 multipart upload IDs are recorded in SQLite (`backup_multipart_uploads`) and aborted on failure, cancellation, or next startup after a crash or restart.
+
+---
+
 **Next:** [Dashboard User Guide →](03-dashboard-guide.md)

@@ -955,6 +955,7 @@ class FailingRestoreTests(BigBackupCase):
             self.assertEqual(self.apply(), ("Z", {"restored": True}))
         restored = tree(os.path.join(app_dir, "data"))
         self.restart()
+        self.assertEqual(self.big.outcome({"transfer": "ab" * 16})["state"], "done")
         self.assertEqual(tree(os.path.join(app_dir, "data")), restored)
         self.assertEqual(Path(app_dir, "data", "file").read_text(), "old")
         self.assert_no_leftovers(app_dir)

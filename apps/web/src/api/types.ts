@@ -811,6 +811,62 @@ export interface BackupRunRecord {
   summary: string | null;
 }
 
+export interface RecoveryPointDetails {
+  format: 3;
+  unpackedBytes: number;
+  entries: number;
+  databaseBytes: number;
+  folders: Array<"data" | "workspace">;
+  changed: number;
+  changedNames: string[];
+  leftOut: number;
+}
+
+export interface BigBackupFolderSize {
+  bytes: number;
+  files: number;
+  complete: boolean;
+}
+
+export interface BigBackupSize {
+  folders: {
+    data?: BigBackupFolderSize;
+    workspace?: BigBackupFolderSize;
+  };
+  leftOut: number;
+  hasDatabase: boolean;
+  databaseBytes: number | null;
+  freeBytes: number;
+}
+
+export type BigBackupSizeResponse =
+  | { supported: true; size: BigBackupSize; maxBytes: number }
+  | { supported: false; reason: string; maxBytes: number };
+
+export interface BackupJob {
+  id: string;
+  kind: "backup" | "check" | "restore";
+  slug: string;
+  trigger: "scheduled" | "manual";
+  status: "running" | "succeeded" | "failed" | "cancelled";
+  phase:
+    | "starting"
+    | "database"
+    | "uploading"
+    | "checking"
+    | "cleaning"
+    | "downloading"
+    | "swapping"
+    | "finished";
+  doneBytes: number;
+  totalBytes: number | null;
+  startedAt: string;
+  finishedAt: string | null;
+  pointId: string | null;
+  canCancel: boolean;
+  message: string | null;
+}
+
 export interface RecoveryPointRecord {
   id: string;
   slug: string;
@@ -823,6 +879,7 @@ export interface RecoveryPointRecord {
   checkedAt: string | null;
   checkResult: "verified" | "failed" | null;
   archived: boolean;
+  details?: RecoveryPointDetails | null;
 }
 
 export interface SystemUpdateStatus {

@@ -15,6 +15,11 @@ import {
   backupStorageKeys,
   parseS3Endpoint,
 } from "./backups.js";
+import {
+  type PendingMultipartUpload,
+  type RecoveryPointDetails,
+  RecoveryPointDetailsSchema,
+} from "./big-backups.js";
 import { AdmissionStore } from "./admission-store.js";
 import { FleetStore } from "./fleet-store.js";
 import { SelfHealingStore } from "./self-healing.js";
@@ -82,6 +87,16 @@ import {
   TelemetrySampleSchema,
   DEFAULT_APP_RUNTIME_OPTIONS,
 } from "./types.js";
+
+function parseRecoveryPointDetails(raw: unknown): RecoveryPointDetails | null {
+  if (typeof raw !== "string" || !raw) return null;
+  try {
+    const parsed = RecoveryPointDetailsSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
 
 /** Reads stored runtime options, falling back to safe defaults for legacy or damaged rows. */
 function parseRuntimeOptionsJson(raw: string | null | undefined): AppRuntimeOptions {
@@ -871,6 +886,16 @@ export class RegistryStore {
         `);
       }
       this.ensureColumn("recovery_points", "cleanup_attempted_at", "TEXT");
+      this.ensureColumn("recovery_points", "details_json", "TEXT");
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS backup_multipart_uploads (
+          upload_id TEXT PRIMARY KEY,
+          destination_id TEXT NOT NULL,
+          object_key TEXT NOT NULL,
+          slug TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+      `);
       this.migrateBackupStorageKeys(this.readStoredBackupStorage());
       this.db.exec(`
         CREATE INDEX IF NOT EXISTS idx_recovery_points_slug_created
@@ -4335,6 +4360,7 @@ export class RegistryStore {
       checkResult: row.check_result,
       destinationId: row.destination_id,
       archived: Number(row.archived) === 1,
+      details: parseRecoveryPointDetails(row.details_json),
     });
   }
 
@@ -4406,14 +4432,15 @@ export class RegistryStore {
     includesPostgres: boolean;
     trigger: BackupRunTrigger;
     verifiedDestinationId?: string;
+    details?: RecoveryPointDetails;
   }): RecoveryPointRecord {
     const id =
       input.id ?? `rp_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const safeSlug = validateAppSlug(input.slug);
     const now = new Date().toISOString();
     this.stmt(
-      `INSERT INTO recovery_points (id, slug, object_key, size_bytes, plaintext_sha256, includes_postgres, trigger, created_at, checked_at, check_result, destination_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO recovery_points (id, slug, object_key, size_bytes, plaintext_sha256, includes_postgres, trigger, created_at, checked_at, check_result, destination_id, details_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       safeSlug,
@@ -4426,6 +4453,7 @@ export class RegistryStore {
       input.verifiedDestinationId ? now : null,
       input.verifiedDestinationId ? "verified" : null,
       input.verifiedDestinationId ?? null,
+      input.details ? JSON.stringify(input.details) : null,
     );
     return this.getRecoveryPoint(id)!;
   }
@@ -4507,5 +4535,47 @@ export class RegistryStore {
   deleteRecoveryPoint(id: string): boolean {
     const res = this.stmt("DELETE FROM recovery_points WHERE id = ?").run(id);
     return Number(res.changes ?? 0) > 0;
+  }
+
+  recordPendingMultipartUpload(input: PendingMultipartUpload): void {
+    this.stmt(
+      `INSERT OR REPLACE INTO backup_multipart_uploads (upload_id, destination_id, object_key, slug, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    ).run(input.uploadId, input.destinationId, input.objectKey, validateAppSlug(input.slug), input.createdAt);
+  }
+
+  deletePendingMultipartUpload(uploadId: string): void {
+    this.stmt("DELETE FROM backup_multipart_uploads WHERE upload_id = ?").run(uploadId);
+  }
+
+  listPendingMultipartUploads(destinationId?: string): PendingMultipartUpload[] {
+    const rows = (
+      destinationId
+        ? this.stmt(
+            `SELECT upload_id, destination_id, object_key, slug, created_at
+             FROM backup_multipart_uploads WHERE destination_id = ? ORDER BY created_at ASC LIMIT 100`,
+          ).all(destinationId)
+        : this.stmt(
+            `SELECT upload_id, destination_id, object_key, slug, created_at
+             FROM backup_multipart_uploads ORDER BY created_at ASC LIMIT 100`,
+          ).all()
+    ) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      uploadId: String(row.upload_id),
+      destinationId: String(row.destination_id),
+      objectKey: String(row.object_key),
+      slug: String(row.slug),
+      createdAt: String(row.created_at),
+    }));
+  }
+
+  getAppBackupIncludeWorkspace(slug: string): boolean {
+    return this.getSetting<boolean>(`backup_workspace_${validateAppSlug(slug)}`) === true;
+  }
+
+  setAppBackupIncludeWorkspace(slug: string, includeWorkspace: boolean): boolean {
+    const safeSlug = validateAppSlug(slug);
+    this.setSetting(`backup_workspace_${safeSlug}`, Boolean(includeWorkspace));
+    return Boolean(includeWorkspace);
   }
 }
