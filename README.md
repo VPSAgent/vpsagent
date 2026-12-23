@@ -52,7 +52,7 @@ flowchart LR
 - **Zero Docker Socket & Host Admin Off by Default** — Core containers never mount `/var/run/docker.sock` or `/var/lib/vpsagent/.env`. Host-level admin actions (host shell commands, file writes/deletes, service changes, and Docker clean-up) are disabled inside the host Runtime Bridge by default and can only be turned on from the server itself over SSH (`--enable-host-admin`). See [Architecture & Security Model](docs/02-architecture-and-security.md) for the exact security boundaries.
 - **Scoped AI Visitor Passes** — Start with `approval-required` (every app change waits for your **Approve** click showing the exact unredacted command with SHA-256 verification; unanswered requests expire after 24 hours) or grant `safe-auto-deploy` for trusted apps, optionally locked to specific app slugs.
 - **One Dashboard for All Your Servers** — One dashboard, one approvals list and one AI connection cover every server. [Add another server](#add-another-server) with one command.
-- **45 MCP Tools & 4 Resources** — Native Streamable HTTP Remote MCP (`POST /mcp`) for deploying from GitHub, attaching Postgres/Redis, inspecting logs, managing domains, and rolling back releases.
+- **49 MCP Tools & 4 Resources** — Native Streamable HTTP Remote MCP (`POST /mcp`) for deploying from GitHub, attaching Postgres/Redis, inspecting logs, managing domains, and rolling back releases.
 - **Auto-Build & GitHub Webhooks** — Deploys public or private GitHub repos (`Dockerfile`, Next.js, Vite, Node.js, Python, Go, Rust, PHP, Ruby, Bun, Deno, Static HTML) with push-to-deploy webhooks and one-click rollback.
 - **Encrypted Secrets & Scrubbed Logs** — App environment secrets are encrypted at rest with `AES-256-GCM`, masked in the UI, and automatically redacted from logs and MCP responses.
 - **Built-in Operations** — One-click backups, instant alerts (Discord, Slack, Telegram, webhook), Tailscale private HTTPS, and one-click SHA-256 verified updates.
@@ -149,7 +149,7 @@ Ask your agent to run `deploy_app({ "template": "t3-code", "slug": "t3" })`. VPS
 | **[2. Architecture & Security Model](docs/02-architecture-and-security.md)** | Zero-Root Safety Wall, Locked Apartment rules, 5 AI Visitor Pass scopes, AES-256-GCM secret encryption, log redaction, and how several servers trust each other. |
 | **[3. Dashboard User Guide](docs/03-dashboard-guide.md)** | Every page: Home, Apps, Approvals, Servers, Access keys, Activity and Settings. |
 | **[4. Connecting Your AI Agent](docs/04-connecting-ai-agents.md)** | Creating Visitor Passes, copy-paste configs for Claude Code, Cursor, and Codex, and the AI deploy workflow. |
-| **[5. MCP Tools & Resources Reference](docs/05-mcp-reference.md)** | **45 MCP tools** and **4 MCP resources** with parameters, defaults, and permission rules. |
+| **[5. MCP Tools & Resources Reference](docs/05-mcp-reference.md)** | **49 MCP tools** and **4 MCP resources** with parameters, defaults, and permission rules. |
 | **[6. Operations, Upgrades & API](docs/06-api-and-operations.md)** | One-click SHA-256 updates, backups, Tailscale troubleshooting, `.env` variables, and REST API endpoints. |
 | **[7. Several Servers: Design](docs/07-multi-vps-design.md)** | Technical details of how the main server and managed servers work together. |
 

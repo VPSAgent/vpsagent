@@ -6182,6 +6182,8 @@ class BackupCollector(BackupWalker):
                     is_settled = self.same(info, after) and len(data) == info.st_size
                     if is_settled:
                         break
+                    if after.st_size > BW_SMALL_FILE:
+                        break
                     info = after
                 self.count(len(data), is_file=True)
                 self.done += len(data)
@@ -6318,6 +6320,7 @@ class BackupCollector(BackupWalker):
         output = process.stdout.fileno()
         piece, number, total, heard = bytearray(), 0, 0, time.monotonic()
         try:
+            checked_header = False
             while True:
                 if not select.select([output], [], [], 5)[0]:
                     self.frames.beat({"phase": "database", "bytes": total})
@@ -6326,10 +6329,12 @@ class BackupCollector(BackupWalker):
                     continue
                 chunk = os.read(output, BW_CHUNK)
                 heard = time.monotonic()
-                if not total and chunk and not chunk.startswith(b"PGDMP"):
-                    raise BackupWorkerError(502, "The database gave an unexpected answer instead of a copy.")
                 piece += chunk
                 total += len(chunk)
+                if not checked_header and (len(piece) >= 5 or (not chunk and total > 0)):
+                    checked_header = True
+                    if not bytes(piece[:5]).startswith(b"PGDMP"):
+                        raise BackupWorkerError(502, "The database gave an unexpected answer instead of a copy.")
                 if len(piece) >= BW_DUMP_PIECE or (not chunk and piece):
                     self.count(len(piece))
                     self.archive.put(f"postgres.dump/{number:06d}", bytes(piece))
@@ -6674,12 +6679,15 @@ class BackupUnpacker(BackupWalker):
         """Passwords and keys are never in a backup, so the restored folders keep today's ones."""
         app = os.open(self.job["appDir"], BW_DIR)
         kept = 0
-        for name in self.job["folders"]:
-            try:
-                live = os.open(name, BW_DIR, dir_fd=app)
-            except FileNotFoundError:
-                continue
-            kept += self.keep_in(live, os.open(name, BW_DIR, dir_fd=self.root), name)
+        try:
+            for name in self.job["folders"]:
+                try:
+                    live = os.open(name, BW_DIR, dir_fd=app)
+                except FileNotFoundError:
+                    continue
+                kept += self.keep_in(live, os.open(name, BW_DIR, dir_fd=self.root), name)
+        finally:
+            os.close(app)
         return kept
 
     def keep_in(self, live: int, new: int, path: str, *, everything: bool = False) -> int:

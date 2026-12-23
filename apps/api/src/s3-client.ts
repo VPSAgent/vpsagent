@@ -317,11 +317,15 @@ function encodeObjectPath(bucket: string, objectKey: string): string {
   return `/${encodeUriPathSegment(bucket)}/${keySegments.join("/")}`;
 }
 
+function compareCodePoints(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function encodeQueryParams(queryParams?: Record<string, string>): string {
   if (!queryParams) return "";
   const entries = Object.entries(queryParams)
     .map(([k, v]) => [encodeUriPathSegment(k), encodeUriPathSegment(v)] as const)
-    .sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+    .sort((a, b) => (a[0] === b[0] ? compareCodePoints(a[1], b[1]) : compareCodePoints(a[0], b[0])));
   return entries.map(([k, v]) => `${k}=${v}`).join("&");
 }
 

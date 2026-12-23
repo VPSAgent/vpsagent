@@ -22,7 +22,7 @@ import {
   CapacityAdmissionError,
 } from "./admission-controller.js";
 import { verifyAnyBackupStream } from "./backup-crypto.js";
-import { BigBackupRunner } from "./big-backup-runner.js";
+import { BackupBusyError, BigBackupRunner } from "./big-backup-runner.js";
 import { AppBusyError, type AppExecutor } from "./executor.js";
 import type { NotificationService } from "./notifications.js";
 import {
@@ -660,6 +660,7 @@ export class BackupScheduler {
           failed += 1;
           if (
             err instanceof AppBusyError ||
+            err instanceof BackupBusyError ||
             (err instanceof CapacityAdmissionError &&
               (err.statusCode === 409 || err.statusCode === 503))
           ) {
@@ -1039,6 +1040,12 @@ export class BackupScheduler {
     recoveryPointId: string,
   ): Promise<void> {
     const slug = validateAppSlug(slugRaw);
+    const activeJob = this.bigRunner.getActiveJobForApp(slug);
+    if (activeJob && activeJob.pointId === recoveryPointId) {
+      throw new BackupBusyError(
+        `This recovery point is currently in use by an active ${activeJob.kind} job for "${slug}". Cancel or wait for it first.`,
+      );
+    }
     return this.executor.runExclusiveForApp(slug, async () => {
       const rp = this.store.getRecoveryPoint(recoveryPointId);
       if (!rp || rp.slug !== slug) {

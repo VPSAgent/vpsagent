@@ -103,7 +103,6 @@ function isAbortLike(err: unknown, signal: AbortSignal): boolean {
   if (signal.aborted) return true;
   if (err instanceof BackupCancelledError) return true;
   if (err instanceof RuntimeBridgeError && err.statusCode === 499) return true;
-  if (err instanceof Error && /cancel/i.test(err.message)) return true;
   return false;
 }
 
@@ -881,7 +880,13 @@ export class BigBackupRunner {
       throw err;
     }
 
-    const checked = store.recordRecoveryPointCheck(rp.id, "verified", destinationId);
+    let checked: RecoveryPointRecord;
+    try {
+      checked = store.recordRecoveryPointCheck(rp.id, "verified", destinationId);
+    } catch (err) {
+      await bridge.bigBackups!.discardRestore(slug, transfer).catch(() => {});
+      throw err;
+    }
 
     return executor.runExclusiveForApp(slug, async () => {
       if (signal.aborted) {
