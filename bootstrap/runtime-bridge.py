@@ -30,7 +30,7 @@ from concurrent.futures import (
     TimeoutError as FuturesTimeoutError,
     wait as wait_futures,
 )
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 import errno
 import getpass
@@ -4462,6 +4462,1676 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         raise OSError(f"No reachable IP address for {self.host}")
 
 
+# --- BACKUP WORKER: BEGIN ---
+# Everything up to "BACKUP WORKER: END" also runs as a small program of its own (see
+# BigBackups._spawn): at the lowest priority, with about 16 MB of memory, and without holding
+# up the bridge. So this part may only use what it imports or defines itself.
+#
+# An archive is a gzip-compressed tar with these entries, in this order:
+#   manifest.json        what this is: format, app, services, folders
+#   postgres.dump/000000 the database in pieces of 4 MB (its size is not known beforehand)
+#   data/... workspace/...  files, links, and each folder after its contents
+#   again/PATH           a newer copy of a file that changed while it was read
+#   again-db/PATH        the same for an SQLite database (its old side files must go)
+#   again-gone/PATH      a file that changed and was then deleted by the app
+#   summary.json         how many entries and bytes there were
+import errno
+import gzip
+import hashlib
+import json
+import os
+import re
+import select
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import traceback
+import zlib
+from typing import Any
+
+BIG_BACKUP_FORMAT = "vpsagent-recovery-3"
+BW_CHUNK = 256 * 1024
+BW_SMALL_FILE = 8 * 1024 * 1024
+BW_DUMP_PIECE = 4 * 1024 * 1024
+BW_SYNC_EVERY = 64 * 1024 * 1024
+BW_RESEND_BYTES = 4 * 1024 * 1024 * 1024
+BW_MAX_PENDING = 10_000
+BW_MAX_DEPTH = 200
+BW_LOOKS = 3
+BW_DUMP_SILENCE_S = 1800
+BW_SQLITE_SIDES = ("-wal", "-shm", "-journal")
+BW_READ = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+BW_DIR = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
+BW_INVALID = "Invalid or incompatible recovery point."
+BW_FRAME = struct.Struct(">cI")
+
+
+class BackupWorkerError(Exception):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class BackupFrames:
+    """Messages to the bridge: D data, P progress, S database copied, Z finished, E failed."""
+
+    def __init__(self, descriptor: int) -> None:
+        self.descriptor = descriptor
+        self.beaten = 0.0
+
+    def send(self, kind: bytes, payload: Any) -> None:
+        body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        left = memoryview(BW_FRAME.pack(kind, len(body)) + body)
+        while left:
+            left = left[os.write(self.descriptor, left):]
+
+    def beat(self, progress: Any) -> None:
+        now = time.monotonic()
+        if now - self.beaten >= 2:
+            self.beaten = now
+            self.send(b"P", progress)
+
+
+class BackupArchive:
+    """Tar and gzip in one pass, with a fixed amount of memory."""
+
+    def __init__(self, frames: BackupFrames) -> None:
+        self.frames = frames
+        self.gzip = zlib.compressobj(1, zlib.DEFLATED, 31)
+        self.sha256 = hashlib.sha256()
+        self.size = 0
+        self.waiting = bytearray()
+
+    def write(self, data: Any) -> None:
+        self._out(self.gzip.compress(data))
+
+    def _out(self, data: bytes, *, last: bool = False) -> None:
+        self.waiting += data
+        while len(self.waiting) >= BW_CHUNK or (last and self.waiting):
+            chunk = bytes(self.waiting[:BW_CHUNK])
+            del self.waiting[:BW_CHUNK]
+            self.sha256.update(chunk)
+            self.size += len(chunk)
+            self.frames.send(b"D", chunk)
+
+    def head(self, name: str, size: int = 0, info: os.stat_result | None = None,
+             kind: bytes = tarfile.REGTYPE, link: str = "") -> None:
+        member = tarfile.TarInfo(name)
+        member.type, member.size, member.linkname, member.mode = kind, size, link, 0o600
+        if info is not None:
+            member.mode = stat.S_IMODE(info.st_mode) & 0o777
+            member.uid, member.gid, member.mtime = info.st_uid, info.st_gid, max(0, int(info.st_mtime))
+        self.write(member.tobuf(tarfile.PAX_FORMAT, "utf-8", "surrogateescape"))
+
+    def pad(self, size: int) -> None:
+        if size % 512:
+            self.write(bytes(512 - size % 512))
+
+    def put(self, name: str, data: bytes, info: os.stat_result | None = None) -> None:
+        self.head(name, len(data), info)
+        self.write(data)
+        self.pad(len(data))
+
+    def close(self) -> None:
+        self.write(bytes(1024))
+        self._out(self.gzip.flush(), last=True)
+
+
+class BackupWalker:
+    """Goes through an app's folders without following links. Subclasses decide what to do."""
+
+    def __init__(self, job: dict[str, Any], frames: BackupFrames) -> None:
+        self.job = job
+        self.frames = frames
+        self.secret_names = frozenset(job["secretNames"])
+        self.secret_pattern = re.compile(job["secretPattern"], re.IGNORECASE)
+        self.skip: set[str] = set()
+        self.files = self.entries = self.bytes = self.left_out = self.done = 0
+
+    def is_secret(self, name: str) -> bool:
+        return name in self.secret_names or bool(self.secret_pattern.match(name))
+
+    def count(self, size: int, *, is_file: bool = False) -> None:
+        self.entries += 1
+        self.files += is_file
+        self.bytes += size
+        if self.bytes > self.job["maxBytes"]:
+            raise BackupWorkerError(413, "The app is larger than a backup can be.")
+        if self.entries > self.job["maxEntries"]:
+            raise BackupWorkerError(413, "The app has more files than a backup can hold.")
+
+    def beat(self) -> None:
+        self.frames.beat({"phase": "files", "files": self.files, "bytes": self.done})
+
+    def walk(self, parent: int, path: str, depth: int = 1) -> None:
+        if depth > BW_MAX_DEPTH:
+            raise BackupWorkerError(413, f"The app has folders nested more than {BW_MAX_DEPTH} deep.")
+        with os.scandir(parent) as listing:
+            for entry in listing:
+                self.beat()
+                name, inner = entry.name, f"{path}/{entry.name}"
+                if inner in self.skip:
+                    continue
+                if self.is_secret(name):
+                    self.left_out += 1
+                    continue
+                try:
+                    if entry.is_symlink():
+                        self.on_link(parent, name, inner)
+                    elif entry.is_dir(follow_symlinks=False):
+                        folder = os.open(name, BW_DIR, dir_fd=parent)
+                        try:
+                            self.walk(folder, inner, depth + 1)
+                            self.on_folder(folder, inner)
+                        finally:
+                            os.close(folder)
+                    elif entry.is_file(follow_symlinks=False):
+                        self.on_file(parent, name, inner)
+                except (FileNotFoundError, NotADirectoryError):
+                    continue  # The app deleted or replaced it since the folder was listed.
+                except OSError as error:
+                    if error.errno != errno.ELOOP:
+                        raise
+
+    def on_link(self, parent: int, name: str, path: str) -> None:
+        self.count(0)
+
+    def on_folder(self, folder: int, path: str) -> None:
+        self.count(0)
+
+    def on_file(self, parent: int, name: str, path: str) -> None:
+        self.count(os.stat(name, dir_fd=parent, follow_symlinks=False).st_size, is_file=True)
+
+
+class BackupMeasure(BackupWalker):
+    """Adds up sizes. Stops at the time limit and then says so."""
+
+    class TimeUp(Exception):
+        pass
+
+    def beat(self) -> None:
+        if time.monotonic() > self.deadline:
+            raise self.TimeUp
+
+    def count(self, size: int, *, is_file: bool = False) -> None:
+        self.entries += 1
+        self.files += is_file
+        self.bytes += size
+
+    def run(self) -> dict[str, Any]:
+        self.deadline = time.monotonic() + self.job["seconds"]
+        self.skip = set(self.job["skip"])
+        folders: dict[str, dict[str, Any]] = {}
+        root = os.open(self.job["appDir"], BW_DIR)
+        for name in self.job["folders"]:
+            self.files = self.entries = self.bytes = 0
+            is_complete = True
+            try:
+                folder = os.open(name, BW_DIR, dir_fd=root)
+                try:
+                    self.walk(folder, name)
+                finally:
+                    os.close(folder)
+            except FileNotFoundError:
+                continue
+            except self.TimeUp:
+                is_complete = False
+            folders[name] = {
+                "bytes": self.bytes, "files": self.files, "entries": self.entries,
+                "complete": is_complete,
+            }
+        return {"folders": folders, "leftOut": self.left_out}
+
+
+class BackupCollector(BackupWalker):
+    """Copies the files of a running app into the archive.
+
+    A file can change while it is read. Every file is therefore looked at before and after:
+    small ones are read again at once, larger ones are sent again at the end, when only a few
+    are left and reading takes moments. What still changes after that is reported.
+    """
+
+    def __init__(self, job: dict[str, Any], frames: BackupFrames, archive: BackupArchive) -> None:
+        super().__init__(job, frames)
+        self.archive = archive
+        self.pending: list[str] = []
+        self.pending_lost = 0
+        self.prefix = ""
+
+    # -- files -------------------------------------------------------------------------------
+
+    @staticmethod
+    def look(descriptor: int) -> os.stat_result:
+        """A stat that is sure to differ after any later change: clock ticks take a few ms."""
+        info = os.fstat(descriptor)
+        if abs(time.time() - info.st_mtime) < 0.02:
+            time.sleep(0.02)
+            info = os.fstat(descriptor)
+        return info
+
+    @staticmethod
+    def same(a: os.stat_result, b: os.stat_result) -> bool:
+        return (a.st_size, a.st_mtime_ns, a.st_ctime_ns) == (b.st_size, b.st_mtime_ns, b.st_ctime_ns)
+
+    @staticmethod
+    def read_exactly(descriptor: int, size: int) -> bytes:
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        parts: list[bytes] = []
+        while size > 0:
+            part = os.read(descriptor, min(size, 1024 * 1024))
+            if not part:
+                break
+            parts.append(part)
+            size -= len(part)
+        return b"".join(parts)
+
+    def send_file(self, descriptor: int, path: str, info: os.stat_result) -> bool:
+        """Streams `info.st_size` bytes. False if the file became shorter meanwhile."""
+        self.archive.head(self.prefix + path, info.st_size, info)
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        left = info.st_size
+        while left:
+            chunk = os.read(descriptor, min(left, BW_CHUNK))
+            if not chunk:
+                break
+            self.archive.write(chunk)
+            left -= len(chunk)
+            self.done += len(chunk)
+            self.beat()
+        is_whole = left == 0
+        while left:
+            self.archive.write(bytes(min(left, BW_CHUNK)))
+            left -= min(left, BW_CHUNK)
+        self.archive.pad(info.st_size)
+        return is_whole
+
+    def is_database(self, descriptor: int) -> bool:
+        return os.pread(descriptor, 16, 0) == b"SQLite format 3\0"
+
+    def on_file(self, parent: int, name: str, path: str) -> None:
+        for side in BW_SQLITE_SIDES:
+            if name.endswith(side) and self.side_of_database(parent, name[: -len(side)]):
+                return  # Copied together with its database.
+        source = os.open(name, BW_READ, dir_fd=parent)
+        try:
+            info = self.look(source)
+            if not stat.S_ISREG(info.st_mode):
+                return
+            if self.is_database(source):
+                self.add_database(parent, name, path, source)
+                return
+            is_settled = False
+            if info.st_size <= BW_SMALL_FILE:
+                for _attempt in range(3):
+                    data = self.read_exactly(source, info.st_size)
+                    after = self.look(source)
+                    is_settled = self.same(info, after) and len(data) == info.st_size
+                    if is_settled:
+                        break
+                    info = after
+                self.count(len(data), is_file=True)
+                self.done += len(data)
+                self.archive.put(self.prefix + path, data, info)
+            else:
+                self.count(info.st_size, is_file=True)
+                is_whole = self.send_file(source, path, info)
+                is_settled = is_whole and self.same(info, os.fstat(source))
+            if not is_settled:
+                self.look_again(path)
+        finally:
+            os.close(source)
+
+    def look_again(self, path: str) -> None:
+        if len(self.pending) < BW_MAX_PENDING:
+            self.pending.append(path)
+        else:
+            self.pending_lost += 1
+
+    def on_link(self, parent: int, name: str, path: str) -> None:
+        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        target = os.readlink(name, dir_fd=parent)
+        self.count(0)
+        self.archive.head(self.prefix + path, 0, info, tarfile.SYMTYPE, target)
+
+    def on_folder(self, folder: int, path: str) -> None:
+        self.count(0)
+        self.archive.head(path, 0, os.fstat(folder), tarfile.DIRTYPE)
+
+    # -- SQLite ------------------------------------------------------------------------------
+
+    def side_of_database(self, parent: int, name: str) -> bool:
+        try:
+            database = os.open(name, BW_READ, dir_fd=parent)
+        except OSError:
+            return False
+        try:
+            return self.is_database(database)
+        finally:
+            os.close(database)
+
+    @staticmethod
+    def open_side(parent: int, name: str) -> int | None:
+        try:
+            return os.open(name, BW_READ, dir_fd=parent)
+        except FileNotFoundError:
+            return None
+
+    def database_state(self, parent: int, name: str, database: int, wal: int | None) -> Any:
+        """Equal before and after means: the copy of the database plus its "-wal" is one moment.
+
+        Unchanged database file: nothing was moved into it. Same start of the "-wal" file: it was
+        only added to, and SQLite ignores an unfinished last addition. No active "-journal": no
+        change was half-way.
+        """
+        info = self.look(database)
+        journal = self.open_side(parent, name + "-journal")
+        is_writing = False
+        if journal is not None:
+            is_writing = os.pread(journal, 8, 0) == bytes.fromhex("d9d505f920a163d7")
+            os.close(journal)
+        named = os.stat(name, dir_fd=parent, follow_symlinks=False).st_ino == info.st_ino
+        try:
+            side = os.stat(name + "-wal", dir_fd=parent, follow_symlinks=False).st_ino
+        except FileNotFoundError:
+            side = None
+        return (
+            named and not is_writing and (os.fstat(wal).st_ino if wal is not None else None) == side,
+            info.st_size, info.st_mtime_ns, side,
+            os.pread(wal, 32, 0) if wal is not None else b"",
+        )
+
+    def add_database(self, parent: int, name: str, path: str, database: int) -> None:
+        is_settled = False
+        kept = self.prefix
+        for _attempt in range(8):
+            wal = self.open_side(parent, name + "-wal")
+            try:
+                before = self.database_state(parent, name, database, wal)
+                info = os.fstat(database)
+                wal_size = os.fstat(wal).st_size if wal is not None else 0
+                is_small = info.st_size + wal_size <= BW_SMALL_FILE
+                if is_small:
+                    data = self.read_exactly(database, info.st_size)
+                    wal_info = os.fstat(wal) if wal is not None else None
+                    wal_data = self.read_exactly(wal, wal_info.st_size) if wal is not None else b""
+                    is_settled = before[0] and before == self.database_state(parent, name, database, wal)
+                    if not is_settled and _attempt < 7:
+                        time.sleep(0.1)
+                        continue
+                    self.count(len(data), is_file=True)
+                    self.prefix = "again-db/" if kept else ""
+                    self.archive.put(self.prefix + path, data, info)
+                    self.prefix = kept
+                    if wal_data:
+                        self.count(len(wal_data), is_file=True)
+                        self.archive.put(self.prefix + path + "-wal", wal_data, wal_info)
+                else:
+                    self.count(info.st_size, is_file=True)
+                    self.prefix = "again-db/" if kept else ""
+                    is_settled = self.send_file(database, path, info)
+                    self.prefix = kept
+                    wal_info = os.fstat(wal) if wal is not None else None
+                    if wal_info is not None and wal_info.st_size:
+                        self.count(wal_info.st_size, is_file=True)
+                        is_settled = self.send_file(wal, path + "-wal", wal_info) and is_settled
+                    is_settled = (
+                        is_settled and before[0]
+                        and before == self.database_state(parent, name, database, wal)
+                    )
+                break
+            finally:
+                self.prefix = kept
+                if wal is not None:
+                    os.close(wal)
+        if not is_settled:
+            self.look_again(path)
+
+    # -- the database services -----------------------------------------------------------------
+
+    def add_dump(self, command: list[str]) -> None:
+        process = subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        errors: list[bytes] = []
+
+        def drain() -> None:
+            for line in iter(lambda: process.stderr.read1(4096), b""):
+                if len(errors) < 4:
+                    errors.append(line)
+
+        reader = threading.Thread(target=drain, daemon=True)
+        reader.start()
+        output = process.stdout.fileno()
+        piece, number, total, heard = bytearray(), 0, 0, time.monotonic()
+        try:
+            while True:
+                if not select.select([output], [], [], 5)[0]:
+                    self.frames.beat({"phase": "database", "bytes": total})
+                    if time.monotonic() - heard > BW_DUMP_SILENCE_S:
+                        raise BackupWorkerError(504, "The database stopped answering while it was copied.")
+                    continue
+                chunk = os.read(output, BW_CHUNK)
+                heard = time.monotonic()
+                if not total and chunk and not chunk.startswith(b"PGDMP"):
+                    raise BackupWorkerError(502, "The database gave an unexpected answer instead of a copy.")
+                piece += chunk
+                total += len(chunk)
+                if len(piece) >= BW_DUMP_PIECE or (not chunk and piece):
+                    self.count(len(piece))
+                    self.archive.put(f"postgres.dump/{number:06d}", bytes(piece))
+                    piece.clear()
+                    number += 1
+                self.frames.beat({"phase": "database", "bytes": total})
+                if not chunk:
+                    break
+            code = process.wait(timeout=60)
+            reader.join(timeout=5)
+            if code or not total:
+                detail = b"".join(errors).decode("utf-8", "replace").strip()[:200]
+                raise BackupWorkerError(502, "Could not copy the database" + (f": {detail}" if detail else ".") )
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+    def add_redis(self, root: int) -> None:
+        """Redis starts new files and deletes old ones, so all are opened at the same moment.
+
+        An open file stays readable after it is deleted, and the newest one is only added to.
+        """
+        for _attempt in range(40):
+            opened: list[tuple[str, int]] = []
+            try:
+                before = self.redis_files(root, opened)
+                sizes = [(path, source, os.fstat(source)) for path, source in opened]
+                if before == self.redis_files(root):
+                    for path, source, info in sizes:
+                        self.count(info.st_size, is_file=True)
+                        self.send_file(source, path, info)
+                    for path in ("data/redis/appendonlydir", "data/redis"):
+                        try:
+                            folder = backup_open_folder(root, path.split("/"))
+                        except FileNotFoundError:
+                            continue
+                        self.on_folder(folder, path)
+                        os.close(folder)
+                    self.skip.add("data/redis")
+                    return
+            except FileNotFoundError:
+                pass
+            finally:
+                for _path, source in opened:
+                    os.close(source)
+            time.sleep(0.25)
+        raise BackupWorkerError(409, "Redis kept rewriting its files. Try again in a few minutes.")
+
+    def redis_files(self, root: int, opened: list[tuple[str, int]] | None = None) -> list[Any]:
+        found: list[Any] = []
+        for path in ("data/redis", "data/redis/appendonlydir"):
+            try:
+                folder = backup_open_folder(root, path.split("/"))
+            except FileNotFoundError:
+                continue
+            try:
+                for name in sorted(os.listdir(folder)):
+                    info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+                    if name.startswith("temp") or self.is_secret(name) or not stat.S_ISREG(info.st_mode):
+                        continue
+                    is_index = name.endswith(".manifest")
+                    found.append((path, name, info.st_ino, info.st_mtime_ns if is_index else 0))
+                    if opened is not None:
+                        opened.append((f"{path}/{name}", os.open(name, BW_READ, dir_fd=folder)))
+            finally:
+                os.close(folder)
+        return found
+
+    # -- everything ----------------------------------------------------------------------------
+
+    def second_look(self, root: int) -> list[str]:
+        """Sends files again that changed while they were read. Returns those that still do."""
+        budget = BW_RESEND_BYTES
+        unsettled: list[str] = []
+        for attempt in range(BW_LOOKS):
+            if not self.pending:
+                break
+            time.sleep(1 + attempt)
+            paths, self.pending = self.pending, []
+            for path in paths:
+                self.beat()
+                parts = path.split("/")
+                try:
+                    folder = backup_open_folder(root, parts[:-1])
+                    try:
+                        size = os.stat(parts[-1], dir_fd=folder, follow_symlinks=False).st_size
+                        if size > budget:
+                            unsettled.append(path)
+                            continue
+                        budget -= size
+                        self.prefix = "again/"
+                        self.on_file(folder, parts[-1], path)
+                    finally:
+                        os.close(folder)
+                except FileNotFoundError:
+                    self.count(0)
+                    self.archive.put(f"again-gone/{path}", b"")
+                finally:
+                    self.prefix = ""
+        return unsettled + self.pending
+
+    def run(self) -> dict[str, Any]:
+        job = self.job
+        self.archive.put("manifest.json", json.dumps({
+            "format": BIG_BACKUP_FORMAT, "slug": job["slug"], "services": job["services"],
+            "folders": job["folders"],
+        }).encode())
+        self.skip = set(job["skip"])
+        root = os.open(job["appDir"], BW_DIR)
+        if job["dump"]:
+            self.add_dump(job["dump"])
+        if "redis" in job["services"] and "data" in job["folders"]:
+            self.add_redis(root)
+        self.frames.send(b"S", {})
+        for name in job["folders"]:
+            folder = os.open(name, BW_DIR, dir_fd=root)
+            self.walk(folder, name)
+            self.on_folder(folder, name)
+            os.close(folder)
+        unsettled = self.second_look(root)
+        self.archive.put("summary.json", json.dumps({"entries": self.entries, "bytes": self.bytes}).encode())
+        self.archive.close()
+        return {
+            "files": self.files, "entries": self.entries, "bytes": self.bytes,
+            "archiveBytes": self.archive.size, "sha256": self.archive.sha256.hexdigest(),
+            "leftOut": self.left_out,
+            "changed": len(unsettled) + self.pending_lost,
+            "changedNames": [name.encode("utf-8", "replace").decode()[:200] for name in unsettled[:5]],
+        }
+
+
+def backup_open_folder(root: int, parts: list[str], *, create: bool = False) -> int:
+    """Opens a folder one step at a time, so that a link anywhere on the way is refused."""
+    current = os.dup(root)
+    try:
+        for part in parts:
+            try:
+                inner = os.open(part, BW_DIR, dir_fd=current)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(part, 0o700, dir_fd=current)
+                inner = os.open(part, BW_DIR, dir_fd=current)
+            os.close(current)
+            current = inner
+        return current
+    except BaseException:
+        os.close(current)
+        raise
+
+
+class BackupTarInfo(tarfile.TarInfo):
+    """Refuses entry types and oversized headers before `tarfile` reads them into memory."""
+
+    def _proc_member(self, archive: Any) -> Any:
+        allowed = (tarfile.REGTYPE, tarfile.DIRTYPE, tarfile.SYMTYPE, tarfile.XHDTYPE)
+        if self.type not in allowed or (self.type == tarfile.XHDTYPE and not 0 < self.size <= 65536):
+            raise BackupWorkerError(400, BW_INVALID)
+        return super()._proc_member(archive)
+
+    def _refuse_sparse(self, *_args: Any) -> None:
+        raise BackupWorkerError(400, BW_INVALID)
+
+    _proc_gnusparse_00 = _proc_gnusparse_01 = _proc_gnusparse_10 = _refuse_sparse
+
+
+class BackupSource:
+    """Reads exactly the announced number of bytes and fingerprints them."""
+
+    def __init__(self, descriptor: int, length: int) -> None:
+        self.descriptor = descriptor
+        self.left = length
+        self.sha256 = hashlib.sha256()
+
+    def read(self, size: int = -1) -> bytes:
+        want = min(self.left, BW_CHUNK if size < 0 else size)
+        if not want:
+            return b""
+        data = os.read(self.descriptor, want)
+        if not data:
+            raise BackupWorkerError(400, "The recovery point was cut off on the way.")
+        self.left -= len(data)
+        self.sha256.update(data)
+        return data
+
+
+class BackupUnpacker(BackupWalker):
+    """Unpacks into a new folder next to the live data. Never touches the live data itself."""
+
+    def __init__(self, job: dict[str, Any], frames: BackupFrames) -> None:
+        super().__init__(job, frames)
+        self.is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+        self.staging = os.open(job["staging"], BW_DIR)
+        os.mkdir("new", 0o700, dir_fd=self.staging)
+        self.root = os.open("new", BW_DIR, dir_fd=self.staging)
+        self.parent: tuple[tuple[str, ...], int] | None = None
+        self.unchecked = 0
+        self.dump_pieces = 0
+
+    def folder(self, parts: tuple[str, ...]) -> int:
+        if self.parent is None or self.parent[0] != parts:
+            if self.parent is not None:
+                os.close(self.parent[1])
+                self.parent = None
+            self.parent = (parts, backup_open_folder(self.root, list(parts), create=True))
+        return self.parent[1]
+
+    def check_room(self, written: int) -> None:
+        self.unchecked += written + 4096
+        if self.unchecked >= 32 * 1024 * 1024:
+            self.unchecked = 0
+            disk = os.fstatvfs(self.staging)
+            if disk.f_bavail * disk.f_frsize < self.job["reserveBytes"]:
+                raise BackupWorkerError(507, "The disk is almost full, so the restore stopped. The app was not changed.")
+
+    def own(self, descriptor: int, member: tarfile.TarInfo) -> None:
+        if self.is_root:
+            os.fchown(descriptor, member.uid, member.gid)
+        os.fchmod(descriptor, member.mode & 0o777)
+        os.utime(descriptor, (member.mtime, member.mtime))
+
+    def write_file(self, parent: int, name: str, content: Any, flags: int) -> int:
+        target = os.open(name, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | flags, 0o600, dir_fd=parent)
+        unsynced = 0
+        try:
+            while True:
+                chunk = content.read(BW_CHUNK)
+                if not chunk:
+                    return target
+                left = memoryview(chunk)
+                while left:
+                    left = left[os.write(target, left):]
+                self.check_room(len(chunk))
+                unsynced += len(chunk)
+                if unsynced >= BW_SYNC_EVERY:
+                    # Small steps, so that other apps do not wait behind gigabytes of writes.
+                    os.fdatasync(target)
+                    unsynced = 0
+        except BaseException:
+            os.close(target)
+            raise
+
+    def unlink(self, parent: int, name: str) -> None:
+        try:
+            os.unlink(name, dir_fd=parent)
+        except FileNotFoundError:
+            pass
+
+    def add(self, member: tarfile.TarInfo, content: Any) -> None:
+        parts = member.name.split("/")
+        kind = ""
+        if parts[0] in ("again", "again-db", "again-gone"):
+            kind, parts = parts[0], parts[1:]
+        if (
+            not 1 <= len(parts) <= BW_MAX_DEPTH + 1
+            or parts[0] not in self.job["folders"]
+            or any(part in ("", ".", "..") or "\0" in part or self.is_secret(part) for part in parts)
+            or ("postgres" in self.job["services"] and parts[:2] == ["data", "postgres"])
+            or (len(parts) == 1 and not member.isdir())
+            or (kind and not member.isreg())
+        ):
+            raise BackupWorkerError(400, BW_INVALID)
+        self.check_room(0)
+        if member.isdir():
+            self.own(self.folder(tuple(parts)), member)
+            return
+        parent, name = self.folder(tuple(parts[:-1])), parts[-1]
+        if member.issym():
+            if not member.linkname or len(member.linkname) > 4096 or "\0" in member.linkname:
+                raise BackupWorkerError(400, BW_INVALID)
+            os.symlink(member.linkname, name, dir_fd=parent)
+            if self.is_root:
+                os.chown(name, member.uid, member.gid, dir_fd=parent, follow_symlinks=False)
+            return
+        if kind:
+            self.unlink(parent, name)
+            for side in BW_SQLITE_SIDES if kind != "again" else ():
+                self.unlink(parent, name + side)
+        if kind == "again-gone":
+            return
+        target = self.write_file(parent, name, content, os.O_EXCL)
+        try:
+            self.own(target, member)
+        finally:
+            os.close(target)
+
+    def add_dump(self, member: tarfile.TarInfo, content: Any) -> None:
+        if (
+            "postgres" not in self.job["services"] or not member.isreg()
+            or member.name != f"postgres.dump/{self.dump_pieces:06d}"
+        ):
+            raise BackupWorkerError(400, BW_INVALID)
+        flags = os.O_EXCL if self.dump_pieces == 0 else os.O_APPEND
+        self.dump_pieces += 1
+        os.close(self.write_file(self.staging, "postgres.dump", content, flags))
+
+    def unpack(self, source: BackupSource) -> None:
+        data = gzip.GzipFile(fileobj=source, mode="rb")
+        archive = tarfile.open(
+            fileobj=data, mode="r|", bufsize=BW_CHUNK, tarinfo=BackupTarInfo,
+            encoding="utf-8", errors="surrogateescape",
+        )
+        summary: Any = None
+        is_first = True
+        while (member := archive.next()) is not None:
+            archive.members = []  # Otherwise a million files would all stay in memory.
+            if summary is not None or member.issparse() or member.size < 0:
+                raise BackupWorkerError(400, BW_INVALID)
+            content = archive.extractfile(member) if member.isreg() else None
+            if is_first or member.name == "summary.json":
+                if not member.isreg() or member.size > 65536:
+                    raise BackupWorkerError(400, BW_INVALID)
+                details = json.loads(content.read())
+                if is_first:
+                    expected = {key: self.job[key] for key in ("slug", "services", "folders")}
+                    if member.name != "manifest.json" or details != {"format": BIG_BACKUP_FORMAT, **expected}:
+                        raise BackupWorkerError(400, BW_INVALID)
+                    is_first = False
+                else:
+                    summary = details
+                continue
+            if not member.isreg() and member.size:
+                raise BackupWorkerError(400, BW_INVALID)
+            self.count(member.size)
+            if member.name.startswith("postgres.dump/"):
+                self.add_dump(member, content)
+            else:
+                self.add(member, content)
+        if summary != {"entries": self.entries, "bytes": self.bytes}:
+            raise BackupWorkerError(400, BW_INVALID)
+        if ("postgres" in self.job["services"]) != (self.dump_pieces > 0):
+            raise BackupWorkerError(400, BW_INVALID)
+        extra = 0
+        while chunk := data.read(BW_CHUNK):
+            extra += len(chunk)
+            if extra > 2 * 1024 * 1024:
+                raise BackupWorkerError(400, BW_INVALID)
+
+    # -- what backups leave out ------------------------------------------------------------------
+
+    def keep_left_out(self) -> int:
+        """Passwords and keys are never in a backup, so the restored folders keep today's ones."""
+        app = os.open(self.job["appDir"], BW_DIR)
+        kept = 0
+        for name in self.job["folders"]:
+            try:
+                live = os.open(name, BW_DIR, dir_fd=app)
+            except FileNotFoundError:
+                continue
+            kept += self.keep_in(live, os.open(name, BW_DIR, dir_fd=self.root), name)
+        return kept
+
+    def keep_in(self, live: int, new: int, path: str, *, everything: bool = False) -> int:
+        """Links files into `new`. It costs no space, and removing one name keeps the other."""
+        kept = 0
+        try:
+            with os.scandir(live) as listing:
+                for entry in listing:
+                    name, inner = entry.name, f"{path}/{entry.name}"
+                    if inner in self.job["skip"]:
+                        continue
+                    is_kept = everything or self.is_secret(name)
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            folder = os.open(name, BW_DIR, dir_fd=live)
+                            try:
+                                if is_kept:
+                                    os.mkdir(name, 0o700, dir_fd=new)
+                                matching = os.open(name, BW_DIR, dir_fd=new)
+                            except OSError:
+                                os.close(folder)
+                                continue
+                            info = os.fstat(folder)
+                            if is_kept:
+                                if self.is_root:
+                                    os.fchown(matching, info.st_uid, info.st_gid)
+                                os.fchmod(matching, stat.S_IMODE(info.st_mode) & 0o777)
+                            kept += self.keep_in(folder, matching, inner, everything=is_kept)
+                        elif is_kept and entry.is_symlink():
+                            os.symlink(os.readlink(name, dir_fd=live), name, dir_fd=new)
+                            kept += 1
+                        elif is_kept and entry.is_file(follow_symlinks=False):
+                            os.link(name, name, src_dir_fd=live, dst_dir_fd=new, follow_symlinks=False)
+                            kept += 1
+                    except (FileNotFoundError, FileExistsError):
+                        continue
+        finally:
+            os.close(live)
+            os.close(new)
+        return kept
+
+    def run(self) -> dict[str, Any]:
+        source = BackupSource(0, self.job["length"])
+        try:
+            self.unpack(source)
+        except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile, ValueError, KeyError,
+                TypeError, RecursionError, FileExistsError, NotADirectoryError, IsADirectoryError) as error:
+            raise BackupWorkerError(400, BW_INVALID) from error
+        except OSError as error:
+            if error.errno in (errno.ELOOP, errno.ENAMETOOLONG, errno.EINVAL):
+                raise BackupWorkerError(400, BW_INVALID) from error
+            raise
+        while source.read(BW_CHUNK):
+            pass
+        if source.sha256.hexdigest() != self.job["sha256"]:
+            raise BackupWorkerError(400, "Recovery checksum mismatch.")
+        for name in self.job["folders"]:
+            self.folder((name,))
+        kept = self.keep_left_out()
+        # On the disk for certain before the live data is moved aside.
+        if subprocess.run(["sync", "-f", self.job["staging"]], check=False).returncode:
+            os.sync()
+        return {"entries": self.entries, "bytes": self.bytes, "kept": kept}
+
+
+def backup_worker_main(arguments: list[str]) -> int:
+    frames = BackupFrames(1)
+    try:
+        mode, job = arguments[0], json.loads(arguments[1])
+        if mode == "measure":
+            result = BackupMeasure(job, frames).run()
+        elif mode == "backup":
+            result = BackupCollector(job, frames, BackupArchive(frames)).run()
+        else:
+            result = BackupUnpacker(job, frames).run()
+        frames.send(b"Z", result)
+        return 0
+    except BrokenPipeError:
+        return 1
+    except BackupWorkerError as error:
+        failure = {"status": error.status, "error": str(error)}
+    except OSError as error:
+        is_full = error.errno in (errno.ENOSPC, errno.EDQUOT)
+        name = os.path.basename(str(error.filename or "")).encode("utf-8", "replace").decode()[:120]
+        failure = {
+            "status": 507 if is_full else 502,
+            "error": "The disk is full." if is_full
+            else f"Could not read or write {name or 'a file'} ({error.strerror or 'unknown error'}).",
+        }
+    except Exception:
+        traceback.print_exc()
+        failure = {"status": 500, "error": "The backup helper stopped because of an unexpected problem."}
+    try:
+        frames.send(b"E", failure)
+    except OSError:
+        pass
+    return 1
+# --- BACKUP WORKER: END ---
+
+
+MAX_BIG_BACKUP_BYTES = 50 * 1024 * 1024 * 1024
+MAX_BIG_BACKUP_ENTRIES = 2_000_000
+BIG_BACKUP_SOCKET_TIMEOUT_S = 1800
+BIG_BACKUP_BEAT_S = 5
+BIG_RESTORE_WAIT_S = 1200
+BIG_RESTORE_DB_TIMEOUT_S = 6 * 3600
+BIG_RESTORE_PREFIX = ".restoring-"
+BIG_BACKUP_DB_NAME = "vpsagent-backup"
+
+
+def _backup_worker_source() -> str:
+    """The marked part of this file, read when the bridge starts so that both always match."""
+    with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+        text = handle.read()
+    begin, end = "# --- BACKUP WORKER: BEGIN ---\n", "# --- BACKUP WORKER: END ---\n"
+    body = text.split("\n" + begin, 1)[1].split("\n" + end, 1)[0]
+    return (
+        "from __future__ import annotations\n" + body
+        + "\nraise SystemExit(backup_worker_main(sys.argv[1:]))\n"
+    )
+
+
+_BACKUP_WORKER_SOURCE = _backup_worker_source()
+
+
+def format_backup_size(size: float) -> str:
+    for unit in ("bytes", "KB", "MB"):
+        if size < 1024:
+            return f"{size:.0f} {unit}"
+        size /= 1024
+    return f"{size:.1f} GB"
+
+
+def _write_synced(path: str, text: str) -> None:
+    temporary = f"{path}.tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+    _sync_folder(os.path.dirname(path))
+
+
+def _sync_folder(path: str) -> None:
+    folder = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
+
+
+class _BigBackupJob:
+    def __init__(self, kind: str, slug: str) -> None:
+        self.kind = kind
+        self.slug = slug
+        self.stopped: str | None = None
+        self.worker: subprocess.Popen[bytes] | None = None
+
+    def stop(self, reason: str) -> None:
+        self.stopped = self.stopped or reason
+        worker = self.worker
+        if worker is not None and worker.poll() is None:
+            try:
+                os.killpg(worker.pid, signal.SIGKILL)
+            except (OSError, ProcessLookupError):
+                pass
+
+
+class BigBackups:
+    """Backups and restores of any size, as streams.
+
+    Backup: the worker reads the app's files and writes the archive straight into the answer;
+    nothing is stored on this disk. The app keeps running and is only locked while the start is
+    checked. Restore: the archive is unpacked and checked in a folder next to the live data
+    (`receive`), then `apply` stops the app, swaps the folders and starts it. A small state file
+    says how far the swap came, so that a crash or reboot in the middle is undone on start.
+    """
+
+    def __init__(self, service: "RuntimeService") -> None:
+        self.service = service
+        self._guard = threading.Lock()
+        self._job: _BigBackupJob | None = None
+        self._measuring = threading.Lock()
+        self._outcomes: dict[str, dict[str, Any]] = {}
+        self._waiting: dict[str, threading.Timer] = {}
+        self._removing: dict[str, threading.Thread] = {}
+
+    # -- jobs ----------------------------------------------------------------------------------
+
+    @contextmanager
+    def _only_job(self, kind: str, slug: str) -> Iterator[_BigBackupJob]:
+        job = _BigBackupJob(kind, slug)
+        with self._guard:
+            if self._job is not None:
+                raise BridgeRequestError(
+                    409, f'A {self._job.kind} of "{self._job.slug}" is still running on this server. Wait for it or cancel it.'
+                )
+            self._job = job
+        try:
+            yield job
+        finally:
+            job.stop("The request ended.")
+            if job.worker is not None:
+                job.worker.wait()
+                for pipe in (job.worker.stdin, job.worker.stdout):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+            with self._guard:
+                self._job = None
+
+    def stop_for(self, slug: str, reason: str) -> None:
+        """Before an app is deleted: nothing may read or write its folders any more."""
+        with self._guard:
+            job = self._job
+        if job is not None and job.slug == slug:
+            job.stop(reason)
+            deadline = time.monotonic() + 30
+            while self._job is job and time.monotonic() < deadline:
+                time.sleep(0.05)
+        with self._guard:
+            folder = os.path.join(self.service.apps_root, slug) + os.sep
+            removing = [thread for path, thread in self._removing.items() if path.startswith(folder)]
+        for thread in removing:
+            thread.join(timeout=200)
+
+    def refuse_during_job(self, slug: str) -> None:
+        with self._guard:
+            job = self._job
+        if job is not None and job.slug == slug:
+            raise BridgeRequestError(409, f"A {job.kind} of this app is still running. Wait for it or cancel it.")
+
+    def _refuse_half_restored(self, app_dir: str) -> None:
+        """While an undo is still owed, a backup would save the wrong data and a restore would be undone."""
+        for name in os.listdir(app_dir):
+            if name.startswith(BIG_RESTORE_PREFIX) and (self._load(os.path.join(app_dir, name)) or {}).get("phase") == "swapping":
+                raise BridgeRequestError(
+                    409, "An earlier restore of this app was interrupted and is not undone yet. "
+                    "Restart the server's Runtime Bridge, wait a minute and try again."
+                )
+
+    def _spawn(self, job: _BigBackupJob | None, mode: str, spec: dict[str, Any], *, stdin: Any = subprocess.DEVNULL
+               ) -> subprocess.Popen[bytes]:
+        """Starts the worker behind everything else on the server: lowest CPU and disk priority."""
+        source = os.memfd_create("vpsagent-backup-worker")
+        try:
+            with os.fdopen(os.dup(source), "w", encoding="utf-8") as handle:
+                handle.write(_BACKUP_WORKER_SOURCE)
+            os.lseek(source, 0, os.SEEK_SET)
+            behind: list[str] = []
+            if shutil.which("nice"):
+                behind += ["nice", "-n", "19"]
+            if shutil.which("ionice"):
+                behind += ["ionice", "-c", "2", "-n", "7", "-t"]
+            spec = {
+                "secretNames": sorted(SECRET_FILE_BASENAMES),
+                "secretPattern": BACKUP_SECRET_BASENAME_RE.pattern,
+                "maxBytes": MAX_BIG_BACKUP_BYTES,
+                "maxEntries": MAX_BIG_BACKUP_ENTRIES,
+                **spec,
+            }
+            worker = subprocess.Popen(
+                [*behind, sys.executable, "-I", "-B", f"/proc/self/fd/{source}", mode, json.dumps(spec)],
+                stdin=stdin, stdout=subprocess.PIPE, pass_fds=(source,),
+                env=_sanitized_subprocess_env(), start_new_session=True,
+            )
+        finally:
+            os.close(source)
+        if job is not None:
+            job.worker = worker
+            if job.stopped:
+                job.stop(job.stopped)
+        return worker
+
+    @staticmethod
+    def _read_frame(worker: subprocess.Popen[bytes]) -> tuple[bytes, bytes] | None:
+        head = worker.stdout.read(BW_FRAME.size)
+        if len(head) < BW_FRAME.size:
+            return None
+        kind, size = BW_FRAME.unpack(head)
+        body = worker.stdout.read(size)
+        return (kind, body) if len(body) == size else None
+
+    @staticmethod
+    def _failure(body: bytes) -> BridgeRequestError:
+        details = json.loads(body)
+        return BridgeRequestError(int(details["status"]), str(details["error"]))
+
+    # -- size ----------------------------------------------------------------------------------
+
+    def _folders(self, app_dir: str, slug: str, *, workspace: bool) -> list[str]:
+        names = ["data", "workspace"] if workspace else ["data"]
+        return [
+            name for name in names
+            if os.path.isdir(_validate_no_symlink_volume_source(app_dir, name, slug))
+        ]
+
+    def measure(self, payload: dict[str, Any]) -> dict[str, Any]:
+        slug = validate_slug(payload.get("slug"))
+        seconds = payload.get("seconds", 20)
+        if not isinstance(seconds, int) or isinstance(seconds, bool) or not 1 <= seconds <= 900:
+            raise BridgeRequestError(400, "Field 'seconds' must be between 1 and 900.")
+        svc = self.service
+        app_dir = resolve_scoped_app_dir(svc.apps_root, slug, require_exists=True)
+        database = None
+        with svc._validated_compose_context(app_dir, slug) as (compose, project):
+            services = self._services(compose)
+            if "postgres" in services:
+                sized = svc._run_docker(
+                    [*svc._compose_cmd_base(slug, project, compose), "exec", "-T", "postgres", "sh", "-c",
+                     'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atqc "select pg_database_size(current_database())"'],
+                    timeout=20, check=False,
+                )
+                text = (sized.stdout or "").strip()
+                database = int(text) if sized.returncode == 0 and re.fullmatch(r"\d{1,18}", text) else None
+        if not self._measuring.acquire(timeout=30):
+            raise BridgeRequestError(409, "The size of another app is still being measured. Try again in a moment.")
+        try:
+            worker = self._spawn(None, "measure", {
+                "appDir": app_dir, "folders": self._folders(app_dir, slug, workspace=True),
+                "skip": ["data/postgres"] if "postgres" in services else [], "seconds": seconds,
+            })
+            timer = threading.Timer(seconds + 30, worker.kill)
+            timer.start()
+            try:
+                frame = self._read_frame(worker)
+            finally:
+                timer.cancel()
+                worker.kill()
+                worker.wait()
+                worker.stdout.close()
+        finally:
+            self._measuring.release()
+        if frame is None:
+            raise BridgeRequestError(504, "Measuring the app took too long. Try again later.")
+        if frame[0] != b"Z":
+            raise self._failure(frame[1])
+        disk = os.statvfs(app_dir)
+        return {
+            **json.loads(frame[1]),
+            "hasDatabase": "postgres" in services, "databaseBytes": database,
+            "freeBytes": disk.f_bavail * disk.f_frsize,
+        }
+
+    @staticmethod
+    def _services(compose: str) -> list[str]:
+        with open(compose, encoding="utf-8") as handle:
+            return sorted(json.load(handle)["services"])
+
+    # -- backup --------------------------------------------------------------------------------
+
+    def stream_backup(self, payload: dict[str, Any], start: Callable[[], Callable[[bytes], Any]]) -> None:
+        """Checks the app, then answers with frames. After `start()` failures are frames too."""
+        slug = validate_slug(payload.get("slug"))
+        workspace = payload.get("workspace", False)
+        if not isinstance(workspace, bool):
+            raise BridgeRequestError(400, "Field 'workspace' must be a boolean.")
+        svc = self.service
+        with self._only_job("backup", slug) as job, ExitStack() as opened:
+            with svc._lock_for(slug):
+                # Waits for a rebuild or restore that is going on; none of them is half-way now.
+                app_dir = resolve_scoped_app_dir(svc.apps_root, slug, require_exists=True)
+                self._refuse_half_restored(app_dir)
+                folders = self._folders(app_dir, slug, workspace=workspace)
+                identity = self._keep_open(app_dir, folders, opened)
+            # Holds the app's settings in a private temporary folder until the database is copied.
+            with ExitStack() as held:
+                compose, project = held.enter_context(svc._validated_compose_context(app_dir, slug))
+                self._relay_backup(job, app_dir, folders, identity, compose, project, held, start)
+
+    def _relay_backup(
+        self, job: _BigBackupJob, app_dir: str, folders: list[str], identity: list[tuple[str, int]],
+        compose: str, project: str, held: ExitStack, start: Callable[[], Callable[[bytes], Any]],
+    ) -> None:
+        svc, slug = self.service, job.slug
+        base = svc._compose_cmd_base(slug, project, compose)
+        is_dumping = False
+        write: Callable[[bytes], Any] | None = None
+        try:
+            services = self._services(compose)
+            has_postgres = "postgres" in services
+            if has_postgres and svc._postgres_service_state(slug, project, compose) != "running":
+                raise BridgeRequestError(
+                    409, "The app's Postgres database is not running, so it cannot be copied. Start the app and try again."
+                )
+            worker = self._spawn(job, "backup", {
+                "slug": slug, "appDir": app_dir, "folders": folders, "services": services,
+                "skip": ["data/postgres"] if has_postgres else [],
+                "dump": [svc.docker_bin, *base, "exec", "-T", "postgres", "sh", "-c", self._dump_command()]
+                if has_postgres else None,
+            })
+            is_dumping = has_postgres
+            write = start()
+            while True:
+                frame = self._read_frame(worker)
+                if frame is None:
+                    self._send_failure(write, 502, job.stopped or "The backup helper stopped before it was done.")
+                    return
+                kind, body = frame
+                if kind == b"S":
+                    is_dumping = False
+                    held.close()
+                if kind == b"E":
+                    failure = self._failure(body)
+                    self._send_failure(write, failure.status_code, job.stopped or str(failure))
+                    return
+                if kind == b"Z" and (job.stopped or not self._is_same(identity)):
+                    # Half a deleted app must never pass for a complete backup.
+                    self._send_failure(write, 409, job.stopped or "The app's folders were replaced during the backup.")
+                    return
+                write(BW_FRAME.pack(kind, len(body)) + body)
+                if kind == b"Z":
+                    return
+        except OSError:
+            if write is None:
+                raise
+            return  # The control panel hung up: cancelled, or it was restarted.
+        finally:
+            job.stop("The request ended.")
+            if is_dumping:
+                self._end_dump(base)
+
+    @staticmethod
+    def _keep_open(app_dir: str, folders: list[str], held: ExitStack) -> list[tuple[str, int]]:
+        """An open folder keeps its number for itself, so a replaced one is noticed for certain."""
+        opened: list[tuple[str, int]] = []
+        for path in (app_dir, *(os.path.join(app_dir, name) for name in folders)):
+            descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            held.callback(os.close, descriptor)
+            opened.append((path, descriptor))
+        return opened
+
+    @staticmethod
+    def _is_same(opened: list[tuple[str, int]]) -> bool:
+        try:
+            return all(os.path.samestat(os.lstat(path), os.fstat(descriptor)) for path, descriptor in opened)
+        except OSError:
+            return False
+
+    @staticmethod
+    def _dump_command() -> str:
+        dump = (
+            'pg_dump -Fc -Z1 --lock-wait-timeout=60000 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+        )
+        return (
+            f"export PGAPPNAME={BIG_BACKUP_DB_NAME}; "
+            "if timeout 5 nice -n 19 true 2>/dev/null; "
+            f"then exec timeout 43200 nice -n 19 {dump}; else exec {dump}; fi"
+        )
+
+    def _end_dump(self, base: list[str]) -> None:
+        """Ends the copy inside the container too; it would otherwise wait there for a reader."""
+        query = f"select pg_terminate_backend(pid) from pg_stat_activity where application_name = '{BIG_BACKUP_DB_NAME}'"
+        try:
+            self.service._run_docker(
+                [*base, "exec", "-T", "postgres", "sh", "-c",
+                 f'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atqc "{query}"'],
+                timeout=20, check=False,
+            )
+        except BridgeRequestError:
+            pass
+
+    @staticmethod
+    def _send_failure(write: Callable[[bytes], Any], status: int, message: str) -> None:
+        body = json.dumps({"status": status, "error": redact_secrets(message)}).encode()
+        write(BW_FRAME.pack(b"E", len(body)) + body)
+
+    # -- restore, part 1: next to the live data --------------------------------------------------
+
+    def _restore_request(self, payload: dict[str, Any]) -> dict[str, Any]:
+        numbers = {}
+        for key, most in (
+            ("unpackedBytes", MAX_BIG_BACKUP_BYTES), ("entries", MAX_BIG_BACKUP_ENTRIES),
+            ("databaseBytes", 2**50), ("length", 2 * MAX_BIG_BACKUP_BYTES),
+        ):
+            value = payload.get(key)
+            if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= most:
+                raise BridgeRequestError(400, f"Field '{key}' is not valid.")
+            numbers[key] = value
+        folders, digest, transfer = payload.get("folders"), payload.get("sha256"), payload.get("transfer")
+        if folders not in ([], ["data"], ["workspace"], ["data", "workspace"]):
+            raise BridgeRequestError(400, "Field 'folders' is not valid.")
+        if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise BridgeRequestError(400, "Field 'sha256' is not valid.")
+        return {
+            "slug": validate_slug(payload.get("slug")), "transfer": self._transfer(transfer),
+            "folders": folders, "sha256": digest, **numbers,
+        }
+
+    @staticmethod
+    def _transfer(value: Any) -> str:
+        if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{32}", value):
+            raise BridgeRequestError(400, "Invalid recovery transfer.")
+        return value
+
+    @staticmethod
+    def _reserve(disk: os.statvfs_result) -> int:
+        """Space that a restore never uses, so that the rest of the server keeps working."""
+        return max(1024**3, int(disk.f_blocks * disk.f_frsize * 0.02))
+
+    def _check_room(self, app_dir: str, wanted: dict[str, Any]) -> int:
+        disk = os.statvfs(app_dir)
+        free = disk.f_bavail * disk.f_frsize
+        needed = wanted["unpackedBytes"] + wanted["entries"] * 4096
+        if wanted["databaseBytes"]:
+            needed += int(wanted["databaseBytes"] * 1.2) + 1024**3
+        needed += self._reserve(disk)
+        if free < needed:
+            raise BridgeRequestError(
+                507,
+                f"Not enough free disk space for this restore. It needs {format_backup_size(needed)}, because the "
+                f"restored files are first placed next to the current ones, and this server has "
+                f"{format_backup_size(free)} free. Nothing was changed.",
+            )
+        if disk.f_files and disk.f_favail < wanted["entries"] + 10_000:
+            raise BridgeRequestError(507, "This disk has no room for that many files. Nothing was changed.")
+        return needed
+
+    def check_restore(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Everything that can be refused before the download starts."""
+        wanted = self._restore_request(payload)
+        svc, slug = self.service, wanted["slug"]
+        self.refuse_during_job(slug)
+        app_dir = resolve_scoped_app_dir(svc.apps_root, slug, require_exists=True)
+        self._refuse_half_restored(app_dir)
+        for name in wanted["folders"]:
+            path = _validate_no_symlink_volume_source(app_dir, name, slug)
+            if os.path.ismount(path):
+                raise BridgeRequestError(409, f"The app's {name} folder is a disk of its own, so it cannot be swapped.")
+        return {"ok": True, "neededBytes": self._check_room(app_dir, wanted)}
+
+    def _staging(self, slug: str, transfer: str) -> tuple[str, str]:
+        app_dir = resolve_scoped_app_dir(self.service.apps_root, slug, require_exists=True)
+        return app_dir, os.path.join(app_dir, BIG_RESTORE_PREFIX + transfer)
+
+    def receive(self, payload: dict[str, Any], length: int, read: Callable[[int], bytes]) -> dict[str, Any]:
+        wanted = self._restore_request(payload)
+        slug, transfer = wanted["slug"], wanted["transfer"]
+        if length != wanted["length"]:
+            raise BridgeRequestError(400, "Invalid Content-Length header.")
+        try:
+            return self._receive(wanted, read)
+        except Exception as error:
+            failure = error if isinstance(error, BridgeRequestError) else None
+            message = str(failure) if failure else "The restore could not be prepared. The app was not changed."
+            self._remember(transfer, "failed", message)
+            raise failure or BridgeRequestError(502, message) from error
+        finally:
+            if self._outcomes.get(transfer, {}).get("state") != "ready":
+                self._remove_in_background(
+                    os.path.join(self.service.apps_root, slug, BIG_RESTORE_PREFIX + transfer)
+                )
+
+    def _receive(self, wanted: dict[str, Any], read: Callable[[int], bytes]) -> dict[str, Any]:
+        svc, slug, transfer = self.service, wanted["slug"], wanted["transfer"]
+        with self._only_job("restore", slug) as job:
+            self._remove_leftovers()
+            app_dir, staging = self._staging(slug, transfer)
+            self._refuse_half_restored(app_dir)
+            self.check_restore_folders(app_dir, slug, wanted["folders"])
+            self._check_room(app_dir, wanted)
+            with svc._validated_compose_context(app_dir, slug) as (compose, _project):
+                services = self._services(compose)
+            os.mkdir(staging, 0o700)
+            state = {"slug": slug, "folders": wanted["folders"], "services": services, "phase": "unpacking"}
+            self._save(staging, state)
+            worker = self._spawn(job, "unpack", {
+                "slug": slug, "appDir": app_dir, "staging": staging, "folders": wanted["folders"],
+                "services": services, "skip": ["data/postgres"] if "postgres" in services else [],
+                "length": wanted["length"], "sha256": wanted["sha256"],
+                "maxBytes": wanted["unpackedBytes"], "maxEntries": wanted["entries"],
+                "reserveBytes": self._reserve(os.statvfs(app_dir)),
+            }, stdin=subprocess.PIPE)
+            left = wanted["length"]
+            while left:
+                chunk = read(min(left, BW_CHUNK))
+                if not chunk:
+                    raise BridgeRequestError(400, "The recovery point was cut off on the way. The app was not changed.")
+                left -= len(chunk)
+                try:
+                    worker.stdin.write(chunk)
+                except OSError:
+                    break  # The worker stopped early; its last message says why.
+            try:
+                worker.stdin.close()
+            except OSError:
+                pass
+            frame = self._read_frame(worker)
+            if frame is None or job.stopped:
+                raise BridgeRequestError(502, job.stopped or "The restore helper stopped. The app was not changed.")
+            if frame[0] != b"Z":
+                raise self._failure(frame[1])
+            self._save(staging, {**state, "phase": "ready"})
+            self._remember(transfer, "ready", None)
+            timer = threading.Timer(BIG_RESTORE_WAIT_S, self._expire, (slug, transfer))
+            timer.daemon = True
+            self._waiting[transfer] = timer
+            timer.start()
+            return {"ready": True, **json.loads(frame[1])}
+
+    @staticmethod
+    def check_restore_folders(app_dir: str, slug: str, folders: list[str]) -> None:
+        for name in folders:
+            _validate_no_symlink_volume_source(app_dir, name, slug)
+
+    def _expire(self, slug: str, transfer: str) -> None:
+        try:
+            self.discard({"slug": slug, "transfer": transfer})
+        except BridgeRequestError:
+            pass
+
+    def discard(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Throws a prepared restore away. One that is being applied is left alone."""
+        slug, transfer = validate_slug(payload.get("slug")), self._transfer(payload.get("transfer"))
+        with self._guard:
+            is_ready = self._outcomes.get(transfer, {}).get("state") == "ready"
+            if is_ready:
+                self._outcomes[transfer] = {"state": "failed", "error": "The prepared restore was thrown away. The app was not changed."}
+        timer = self._waiting.pop(transfer, None)
+        if timer is not None:
+            timer.cancel()
+        if is_ready:
+            _app_dir, staging = self._staging(slug, transfer)
+            self._remove_in_background(staging)
+        return {"ok": True}
+
+    def _remember(self, transfer: str, state: str, error: str | None) -> None:
+        with self._guard:
+            self._outcomes[transfer] = {"state": state, "error": redact_secrets(error) if error else None}
+            while len(self._outcomes) > 50:
+                self._outcomes.pop(next(iter(self._outcomes)))
+
+    def outcome(self, payload: dict[str, Any]) -> dict[str, Any]:
+        transfer = self._transfer(payload.get("transfer"))
+        with self._guard:
+            return dict(self._outcomes.get(transfer) or {"state": "unknown", "error": None})
+
+    @staticmethod
+    def _save(staging: str, state: dict[str, Any]) -> None:
+        _write_synced(os.path.join(staging, "state.json"), json.dumps(state))
+
+    @staticmethod
+    def _load(staging: str) -> dict[str, Any] | None:
+        try:
+            state = json.loads(_read_regular_file_nofollow(os.path.join(staging, "state.json"), 65536, "restore state"))
+            return state if isinstance(state, dict) else None
+        except (OSError, ValueError, BridgeRequestError):
+            return None
+
+    def _remove_in_background(self, path: str) -> None:
+        def remove() -> None:
+            if os.path.isdir(path):
+                subprocess.run(["nice", "-n", "19", "rm", "-rf", "--", path], check=False, env=_sanitized_subprocess_env())
+            with self._guard:
+                self._removing.pop(path, None)
+
+        with self._guard:
+            if path in self._removing:
+                return
+            thread = self._removing[path] = threading.Thread(target=remove, daemon=True)
+            try:
+                thread.start()
+            except RuntimeError:
+                del self._removing[path]  # No thread to spare. The next restore or start tidies up.
+
+    # -- restore, part 2: the swap ---------------------------------------------------------------
+
+    def apply(self, payload: dict[str, Any], start: Callable[[], Callable[[bytes], Any]]) -> None:
+        """Swaps the prepared folders in. Goes on to the end even if the control panel hangs up."""
+        slug, transfer = validate_slug(payload.get("slug")), self._transfer(payload.get("transfer"))
+        app_dir, staging = self._staging(slug, transfer)
+        self.refuse_during_job(slug)
+        with self._guard:
+            if self._outcomes.get(transfer, {}).get("state") != "ready":
+                raise BridgeRequestError(409, "The prepared restore is gone. Start the restore again. The app was not changed.")
+            self._outcomes[transfer] = {"state": "running", "error": None}
+        timer = self._waiting.pop(transfer, None)
+        if timer is not None:
+            timer.cancel()
+        done = threading.Event()
+        try:
+            write = start()
+        except OSError:
+            write = len  # Nobody listens any more; the result can be asked for with `outcome`.
+
+        def send(data: bytes) -> None:
+            try:
+                write(data)
+            except OSError:
+                pass
+
+        def beat() -> None:
+            while not done.wait(BIG_BACKUP_BEAT_S):
+                send(BW_FRAME.pack(b"P", 2) + b"{}")
+
+        beating = threading.Thread(target=beat, daemon=True)
+        beating.start()
+        failure: str | None = None
+        status = 502
+        try:
+            with self.service._track_heavy_job("restore", slug), self.service._lock_for(slug):
+                self._swap(app_dir, staging, slug)
+        except BridgeRequestError as error:
+            failure, status = str(error), error.status_code
+        except Exception as error:
+            failure = f"The restore could not start, so the app was not changed. Reason: {redact_secrets(str(error))[:200]}"
+        done.set()
+        beating.join()
+        if failure is None:
+            self._remember(transfer, "done", None)
+            send(BW_FRAME.pack(b"Z", 17) + b'{"restored":true}')
+        else:
+            self._remember(transfer, "failed", failure)
+            self._send_failure(send, status, failure)
+
+    def _swap(self, app_dir: str, staging: str, slug: str) -> None:
+        svc = self.service
+        state = self._load(staging)
+        if state is None or state.get("phase") != "ready" or state.get("slug") != slug:
+            raise BridgeRequestError(409, "The prepared restore is gone. Start the restore again. The app was not changed.")
+        folders = state["folders"]
+        self.check_restore_folders(app_dir, slug, folders)
+        with svc._validated_compose_context(app_dir, slug) as (compose, project):
+            if self._services(compose) != state["services"]:
+                raise BridgeRequestError(409, "The app's setup changed during the restore. Start the restore again. The app was not changed.")
+            base = svc._compose_cmd_base(slug, project, compose)
+            state["wasRunning"] = svc._compose_status(slug, project, compose) == "running"
+            state["had"] = [name for name in folders if os.path.lexists(os.path.join(app_dir, name))]
+            state["phase"] = "swapping"
+            os.makedirs(os.path.join(staging, "previous"), mode=0o700, exist_ok=True)
+            self._save(staging, state)
+            try:
+                svc._run_docker([*base, "stop"], timeout=90)
+                svc._clear_host_health(slug)
+                for name in folders:
+                    if name in state["had"]:
+                        os.rename(os.path.join(app_dir, name), os.path.join(staging, "previous", name))
+                    os.rename(os.path.join(staging, "new", name), os.path.join(app_dir, name))
+                for folder in (app_dir, staging, os.path.join(staging, "previous")):
+                    _sync_folder(folder)
+                with svc._validated_compose_context(app_dir, slug, prepare_volumes=True) as (prepared, root):
+                    ready = svc._compose_cmd_base(slug, root, prepared)
+                    if "postgres" in state["services"]:
+                        svc._restore_postgres(ready, os.path.join(staging, "postgres.dump"), timeout=BIG_RESTORE_DB_TIMEOUT_S)
+                    svc._run_docker([*ready, "up", "-d", "--force-recreate", "--wait", "--wait-timeout", "300"], timeout=400)
+                    if svc._compose_status(slug, root, prepared) != "running":
+                        raise BridgeRequestError(502, "Restored app failed to start.")
+                # From here on a restart keeps the restored data. If this cannot be saved, undo now.
+                self._save(staging, {**state, "phase": "done"})
+            except Exception as error:
+                is_undone = self._undo(app_dir, staging, slug, state, base)
+                reason = str(error) if isinstance(error, BridgeRequestError) else "An unexpected problem came up."
+                raise BridgeRequestError(
+                    502,
+                    f"The restore did not work, so the app is back as it was. Reason: {reason[:300]}" if is_undone
+                    else f"The restore did not work, and putting the app back failed too. Its data is safe in {staging}. "
+                    f"Restart the server's Runtime Bridge to try again. Reason: {reason[:200]}",
+                ) from error
+        self._remove_in_background(staging)
+
+    def _undo(self, app_dir: str, staging: str, slug: str, state: dict[str, Any], base: list[str]) -> bool:
+        """Puts the previous folders back. Can be repeated; every step checks what is there."""
+        svc = self.service
+
+        def docker(arguments: list[str], timeout: int) -> None:
+            try:
+                svc._run_docker([*base, *arguments], timeout=timeout, check=False)
+            except Exception:
+                pass
+
+        docker(["stop"], 90)
+        try:
+            os.makedirs(os.path.join(staging, "failed"), mode=0o700, exist_ok=True)
+            for name in state["folders"]:
+                live, before = os.path.join(app_dir, name), os.path.join(staging, "previous", name)
+                is_moved = os.path.lexists(before)
+                is_in_place = not os.path.lexists(os.path.join(staging, "new", name))
+                if os.path.lexists(live) and (is_moved or (is_in_place and name not in state["had"])):
+                    os.rename(live, os.path.join(staging, "failed", f"{name}-{time.time_ns()}"))
+                if is_moved:
+                    os.rename(before, live)
+            _sync_folder(app_dir)
+        except OSError:
+            state["isLate"] = True
+            try:
+                self._save(staging, state)
+            except OSError:
+                pass
+            return False
+        if state.get("wasRunning"):
+            docker(["up", "-d", "--force-recreate"], 180)
+        try:
+            self._save(staging, {**state, "phase": "undone"})
+            if state.get("isLate"):
+                # The app may have been used since the first try, so what it wrote is not thrown away.
+                os.rename(staging, os.path.join(app_dir, f".before-undo-{time.time_ns()}"))
+        except OSError:
+            return True  # Undoing it once more after a restart changes nothing.
+        self._remove_in_background(staging)
+        return True
+
+    # -- after a crash or reboot -----------------------------------------------------------------
+
+    def _remove_leftovers(self) -> None:
+        """Deletes unpacked restores that nobody will finish."""
+        for app_dir, staging, state in self._stagings():
+            transfer = os.path.basename(staging)[len(BIG_RESTORE_PREFIX):]
+            is_live = self._outcomes.get(transfer, {}).get("state") in ("ready", "running")
+            previous = os.path.join(staging, "previous")
+            is_unclear = state is None and os.path.isdir(previous) and bool(os.listdir(previous))
+            if not is_live and not is_unclear and (state is None or state.get("phase") != "swapping"):
+                self._remove_in_background(staging)
+
+    def _stagings(self) -> list[tuple[str, str, dict[str, Any] | None]]:
+        found = []
+        try:
+            slugs = sorted(os.listdir(self.service.apps_root))
+        except OSError:
+            return []
+        for slug in slugs:
+            app_dir = os.path.join(self.service.apps_root, slug)
+            if not SLUG_PATTERN.match(slug) or os.path.islink(app_dir) or not os.path.isdir(app_dir):
+                continue
+            for name in os.listdir(app_dir):
+                staging = os.path.join(app_dir, name)
+                if re.fullmatch(re.escape(BIG_RESTORE_PREFIX) + r"[a-f0-9]{32}", name) and not os.path.islink(staging):
+                    found.append((app_dir, staging, self._load(staging)))
+        return found
+
+    def recover(self) -> None:
+        """On start: undoes a swap that a crash or reboot interrupted, before anything else runs."""
+        for app_dir, staging, state in self._stagings():
+            if state is None or state.get("phase") != "swapping":
+                continue
+            slug = os.path.basename(app_dir)
+            transfer = os.path.basename(staging)[len(BIG_RESTORE_PREFIX):]
+            self._remember(transfer, "running", None)
+            locked = threading.Event()
+
+            def undo(app_dir: str = app_dir, staging: str = staging, state: dict[str, Any] = state,
+                     slug: str = slug, transfer: str = transfer) -> None:
+                svc = self.service
+                message = "The server restarted during the restore, so the app is back as it was."
+                with svc._lock_for(slug):
+                    locked.set()
+                    try:
+                        with svc._validated_compose_context(app_dir, slug) as (compose, project):
+                            base = svc._compose_cmd_base(slug, project, compose)
+                            if not self._undo(app_dir, staging, slug, state, base):
+                                message = f"The server restarted during the restore. The app's data is safe in {staging}."
+                    except Exception as error:
+                        message = f"The interrupted restore could not be undone: {redact_secrets(str(error))[:200]}"
+                sys.stderr.write(f"[vpsagent-runtime] {slug}: {message}\n")
+                self._remember(transfer, "failed", message)
+
+            threading.Thread(target=undo, daemon=True).start()
+            locked.wait(timeout=10)
+        self._remove_leftovers()
+
+
 class RuntimeService:
     def __init__(
         self,
@@ -4646,6 +6316,7 @@ class RuntimeService:
         self._build_resource_limits_cache: bool | None = None
         self._heavy_jobs_lock = threading.Lock()
         self._active_heavy_jobs: dict[tuple[str, str | None], int] = {}
+        self.big_backups = BigBackups(self)
         self._io_pool = ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="vpsagent-io"
         )
@@ -6590,6 +8261,7 @@ class RuntimeService:
         remove_files = raw_remove
         network_name = f"vpsagent-{slug}_app_net"
 
+        self.big_backups.stop_for(slug, "The app was deleted meanwhile.")
         with self._lock_for(slug):
             app_dir = resolve_scoped_app_dir(
                 self.apps_root, slug, require_exists=False
@@ -7166,7 +8838,7 @@ class RuntimeService:
             if json.load(handle) != {"slug": slug, "services": services, "format": "vpsagent-recovery-1"}:
                 raise invalid
 
-    def _restore_postgres(self, base: list[str], dump: str) -> None:
+    def _restore_postgres(self, base: list[str], dump: str, *, timeout: float = 180) -> None:
         self._run_docker([*base, "up", "-d", "--force-recreate", "postgres"], timeout=90)
         execute = [*base, "exec", "-T", "postgres"]
         deadline = time.monotonic() + 60
@@ -7179,7 +8851,7 @@ class RuntimeService:
                 [self.docker_bin, *execute, "sh", "-c",
                  'exec pg_restore --single-transaction --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB"'],
                 stdin=source, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                env=_sanitized_subprocess_env(), timeout=180, check=False,
+                env=_sanitized_subprocess_env(), timeout=timeout, check=False,
             )
         if result.returncode:
             raise BridgeRequestError(502, "Postgres restore failed.")
@@ -7190,8 +8862,10 @@ class RuntimeService:
         if not isinstance(transfer, str) or not re.fullmatch(r"[a-f0-9]{32}", transfer):
             raise BridgeRequestError(400, "Invalid recovery transfer.")
         path = os.path.join(self.apps_root, ".restore-" + transfer)
+        self.big_backups.refuse_during_job(slug)
         with self._track_heavy_job("restore", slug), self._lock_for(slug):
             app_dir = resolve_scoped_app_dir(self.apps_root, slug, require_exists=True)
+            self.big_backups._refuse_half_restored(app_dir)
             data = _validate_no_symlink_volume_source(app_dir, "data", slug)
             staging = tempfile.mkdtemp(dir=app_dir, prefix=".recovery-")
             previous = os.path.join(staging, "previous")
@@ -12822,6 +14496,30 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                         break
                     self.wfile.write(chunk)
 
+        def _start_frames(self) -> Callable[[bytes], Any]:
+            """Begins an answer that can take hours; the frames themselves say when it is complete."""
+            self.connection.settimeout(BIG_BACKUP_SOCKET_TIMEOUT_S)
+            self.close_connection = self.is_streaming = True
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-vpsagent-frames")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return self.wfile.write
+
+        def _receive_restore(self) -> None:
+            """The body is the archive itself, so the details travel in a header."""
+            self.connection.settimeout(BIG_BACKUP_SOCKET_TIMEOUT_S)
+            self.close_connection = True
+            try:
+                details = json.loads(base64.b64decode(self.headers.get("X-VPSAgent-Restore", ""), validate=True))
+                length = int(self.headers.get("Content-Length", ""))
+            except ValueError as exc:
+                raise BridgeRequestError(400, "Invalid restore request.") from exc
+            if not isinstance(details, dict):
+                raise BridgeRequestError(400, "Invalid restore request.")
+            self._send_json(200, service.big_backups.receive(details, length, self.rfile.read))
+
         def _require_auth(self) -> bool:
             expected = service.runtime_token
             if not expected:
@@ -12878,6 +14576,7 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                         "service": "vpsagent-runtime",
                         "hostAdminEnabled": service.enable_host_admin,
                         "appsRoot": os.path.realpath(service.apps_root),
+                        "bigBackups": 1,
                     },
                 )
                 return
@@ -12936,7 +14635,11 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:
             if not self._require_auth():
                 return
+            self.is_streaming = False
             try:
+                if self.path == "/v1/apps/restore-stream":
+                    self._receive_restore()
+                    return
                 payload = self._read_json_body()
                 if self.path == "/v1/apps/lifecycle":
                     self._send_json(200, service.lifecycle(payload))
@@ -12962,6 +14665,18 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, service.rollback_app(payload))
                 elif self.path == "/v1/apps/restore":
                     self._send_json(200, service.restore_recovery_point(payload))
+                elif self.path == "/v1/apps/backup-size":
+                    self._send_json(200, service.big_backups.measure(payload))
+                elif self.path == "/v1/apps/backup-stream":
+                    service.big_backups.stream_backup(payload, self._start_frames)
+                elif self.path == "/v1/apps/restore-check":
+                    self._send_json(200, service.big_backups.check_restore(payload))
+                elif self.path == "/v1/apps/restore-apply":
+                    service.big_backups.apply(payload, self._start_frames)
+                elif self.path == "/v1/apps/restore-outcome":
+                    self._send_json(200, service.big_backups.outcome(payload))
+                elif self.path == "/v1/apps/restore-discard":
+                    self._send_json(200, service.big_backups.discard(payload))
                 elif self.path in ("/v1/apps/backup", "/v1/apps/recovery-point"):
                     create = service.create_app_backup if self.path == "/v1/apps/backup" else service.create_recovery_point
                     tar_path, filename = create(payload)
@@ -13012,11 +14727,15 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                 else:
                     self._send_json(404, {"error": "Not found."})
             except BridgeRequestError as exc:
+                if self.is_streaming:
+                    return  # The answer has begun; without a last frame it counts as failed.
                 err_body: dict[str, Any] = {"error": str(exc)}
                 if exc.build_log_tail:
                     err_body["buildLogTail"] = exc.build_log_tail
                 self._send_json(exc.status_code, err_body)
             except Exception as exc:  # pragma: no cover - defensive fallback
+                if self.is_streaming:
+                    return
                 self._send_json(500, {"error": redact_secrets(str(exc))})
 
     return RuntimeBridgeHandler
@@ -13580,6 +15299,7 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
 
+    service.big_backups.recover()
     service.start_health_monitor()
     try:
         server.serve_forever()
