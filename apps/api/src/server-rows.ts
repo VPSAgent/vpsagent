@@ -122,6 +122,7 @@ const ApprovalRow = z
       path: text(4_096).optional(),
       cwd: text(4_096).nullable().optional(),
       service: text(64).optional(),
+      schedule: text(400).optional(),
       payloadSha256: text(64),
     }).optional(),
     truncated: z.boolean(),

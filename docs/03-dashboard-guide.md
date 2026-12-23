@@ -76,6 +76,7 @@ At the top: **Start / Stop**, **Restart**, **Rebuild**, **Go back a version** (w
 | **Previews** | Try out a branch of a GitHub app at a temporary address. It deletes itself after the time you choose. |
 | **Pairing** | Only for T3 Code apps: create a one-time link to connect a device. |
 | **Logs** | Read recent messages from the app. Passwords and tokens are removed. |
+| **Tasks** | Run a command inside the app at set times. See [Scheduled tasks](#scheduled-tasks). |
 | **Address** | Connect your own domain with automatic `https://`, or remove it to keep the app private. One app can have [several addresses](#several-addresses-for-one-app). |
 | **Variables** | Add or change settings and secrets of the app. Secrets are stored encrypted. |
 | **Health** | See whether the app answers and is safely separated from others. Turn **Restart automatically** on or off. |
@@ -94,6 +95,35 @@ Every address needs its own DNS record pointing to the server. An address can be
 
 On a managed server with an older version, the page offers one address until you update that server.
 
+#### Scheduled Tasks
+
+A task runs a command inside the app by itself, for example to send a report every morning or clean up every night. The app must be running. Under **Tasks**, click **Add a task** and fill in:
+
+- **Name** and **Command**. The command can use the app's **Variables**. Do not write passwords into it.
+- **Repeat:** every day, on certain days of the week, once a month, or every few minutes or hours. **Advanced** accepts a cron expression, a short code for schedules that some tools give you.
+- **Time zone.** It starts with the one of your browser. The task keeps that time zone, also in summer and winter time.
+- **Stop it if it takes longer than:** 5 minutes, unless you choose another limit up to 30 minutes.
+
+Before you save, the page says in plain words when the task will run next.
+
+Each task has a switch to turn it on or off, **Run now**, **Change**, **Delete** and **History**. The history shows when it ran, how long it took and the last part of what the command wrote:
+
+| Result | Meaning |
+| :--- | :--- |
+| **Worked** | The command ended without an error. |
+| **Failed** | It ended with an error, took too long, or the app itself went down. You get an alert if alerts are on. |
+| **Skipped** | It did not start, for example because the app was stopped or the run before it was still going. |
+| **Interrupted** | The app was updated or restarted meanwhile, or VPSAgent was. This is not counted as a failure. It runs again at its next time. |
+
+Good to know:
+
+- **Turning a task off or deleting it** does not stop a run that is already going.
+- **Tasks saved by an AI** show which access key saved them. If you did not approve a task yourself, it is switched off when you turn off that key. Click **I checked it, keep it** to make it yours.
+- **Previews start without tasks**, so a test copy never sends your real reports. You can add tasks to a preview. They are deleted with it.
+- **Deleting an app** deletes its tasks and their history.
+
+How missed runs, clock changes and limits work is in the [operations guide](06-api-and-operations.md#6-scheduled-tasks).
+
 ---
 
 ## 4. Approvals
@@ -103,6 +133,7 @@ When your AI wants to do something that needs your say, it waits here. There is 
 - which server and app it is for, and which access key asked
 - how risky it is
 - the exact command or file content that will run
+- for a scheduled task, when it will run
 
 Click **Approve** or **Reject**. The name of the server is on the Approve button. Requests you do not answer expire after 24 hours.
 
@@ -151,7 +182,7 @@ For each key you choose:
 - **What it may do:** Read only, Ask first, Deploy freely, Trusted, or Full admin. The form starts with **Deploy freely**, the quickest way to start. **Ask first** is the safest way to start: every change waits for your approval.
 - **Only for certain apps,** if you like. This is possible when the key works on exactly one server.
 
-The key is shown once. Below it you find ready-made instructions for your AI tool and a **Check connection** button. **Turn off** stops a key on every server and cancels its waiting requests.
+The key is shown once. Below it you find ready-made instructions for your AI tool and a **Check connection** button. **Turn off** stops a key on every server, cancels its waiting requests and switches off the scheduled tasks it saved without asking you.
 
 See [Connecting Your AI Agent](04-connecting-ai-agents.md) for details.
 
@@ -194,8 +225,9 @@ You set up alerts once, on the main server. They cover all managed servers and s
 - an app goes down or is back
 - a managed server has been out of reach for about 5 minutes, or is back
 - a new version of an app fails, or a backup fails
+- a scheduled task starts to fail, or works again
 
-If one server sends more than 30 alerts in 10 minutes, the rest are held back and you get one message about it. Click **Send test alert** after setting it up. Watch-only servers do not send their alerts here.
+If one server sends more than 30 alerts in 10 minutes, the rest are held back and you get one message about it. A scheduled task that keeps failing sends one alert, not one for every run. Click **Send test alert** after setting it up. Watch-only servers do not send their alerts here.
 
 ---
 

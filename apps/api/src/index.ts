@@ -161,6 +161,7 @@ function startServerFromEnv(): void {
   if (process.env.VPSAGENT_BACKUP_SCHEDULER !== "0") {
     backupScheduler.start();
   }
+  executor.tasks.runner.start({ schedule: process.env.VPSAGENT_TASK_SCHEDULER !== "0" });
 
   if (generatedClaimToken) {
     console.log(
@@ -217,6 +218,7 @@ function startServerFromEnv(): void {
   // Release waiting relay polls at once so managed servers reconnect without a long wait,
   // and give running requests a moment to answer.
   const shutdown = () => {
+    executor.tasks.runner.stop();
     relayClient.stop();
     relayHub.close();
     managedAlerts?.stop();

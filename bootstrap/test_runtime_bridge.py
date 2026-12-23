@@ -1562,6 +1562,242 @@ sys.exit(0)
         self.assertFalse(os.path.exists(parent_marker))
         self.assertFalse(os.path.exists(child_marker))
 
+    # -- Scheduled tasks (exec_task) ------------------------------------------
+
+    def _task_service(self, slug: str = "task-app") -> tuple[Any, str]:
+        """A service whose fake Docker runs `docker exec` commands in a local shell."""
+        os.makedirs(os.path.join(self.apps_root, slug), exist_ok=True)
+        state_path = os.path.join(self.tmp, "task-container.json")
+        self._write_task_container(state_path, slug)
+        fake_py = os.path.join(self.tmp, "task_docker.py")
+        Path(fake_py).write_text(
+            """import os, subprocess, sys
+args = sys.argv[1:]
+state = os.environ.get("TASK_STATE") or os.path.join(os.path.dirname(__file__), "task-container.json")
+if args[0] == "inspect":
+    if not os.path.exists(state):
+        sys.stderr.write("No such container")
+        sys.exit(1)
+    print(open(state).read())
+    sys.exit(0)
+if args[0] == "exec":
+    sys.exit(subprocess.run(args[2:]).returncode)
+sys.exit(9)
+""",
+            encoding="utf-8",
+        )
+        fake = os.path.join(self.tmp, "task-docker")
+        Path(fake).write_text(
+            f'#!/usr/bin/env sh\nexec "{sys.executable}" "{fake_py}" "$@"\n',
+            encoding="utf-8",
+        )
+        os.chmod(fake, 0o755)
+        svc = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=self.caddy_dir,
+            caddy_container="vpsagent-caddy",
+            docker_bin=fake,
+            allow_unauthenticated=True,
+            allowed_file_roots=[self.apps_root],
+        )
+        return svc, state_path
+
+    def _write_task_container(
+        self,
+        state_path: str,
+        slug: str,
+        *,
+        container_id: str = "abc123",
+        running: bool = True,
+        project: str | None = None,
+    ) -> None:
+        Path(state_path).write_text(
+            json.dumps(
+                [
+                    {
+                        "Id": container_id,
+                        "State": {
+                            "Running": running,
+                            "Paused": False,
+                            "Restarting": False,
+                            "StartedAt": "2026-12-23T10:00:00Z",
+                        },
+                        "Config": {
+                            "Labels": {
+                                "com.docker.compose.project": project
+                                or f"vpsagent-{slug}"
+                            }
+                        },
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+    def test_exec_task_returns_result_and_keeps_the_end_of_the_output(self) -> None:
+        svc, _ = self._task_service()
+        ok = svc.exec_task(
+            {
+                "slug": "task-app",
+                "command": "echo done; echo note >&2",
+                "timeoutSeconds": 20,
+            }
+        )
+        self.assertEqual(
+            (ok["exitCode"], ok["stdout"], ok["stderr"]), (0, "done\n", "note\n")
+        )
+        self.assertFalse(ok["timedOut"] or ok["containerChanged"] or ok["truncated"])
+
+        long_output = svc.exec_task(
+            {
+                "slug": "task-app",
+                "command": "i=0; while [ $i -lt 9000 ]; do echo line-$i; i=$((i+1)); done; exit 3",
+                "timeoutSeconds": 20,
+            }
+        )
+        self.assertEqual(long_output["exitCode"], 3)
+        self.assertTrue(long_output["truncated"])
+        self.assertTrue(long_output["stdout"].endswith("line-8999\n"))
+        self.assertLessEqual(len(long_output["stdout"]), rb.MAX_TASK_OUTPUT_BYTES)
+        self.assertFalse(long_output["containerChanged"])
+
+    def test_exec_task_redacts_and_never_shows_half_a_secret(self) -> None:
+        svc, _ = self._task_service()
+        res = svc.exec_task(
+            {
+                "slug": "task-app",
+                "command": "echo API_TOKEN=supersecretvalue123",
+                "timeoutSeconds": 20,
+            }
+        )
+        self.assertNotIn("supersecretvalue123", res["stdout"])
+        self.assertIn("[REDACTED]", res["stdout"])
+
+        tail = rb.RuntimeService._redacted_tail
+        text, was_cut = tail(b"rsecretvalue123\nnext line\n", True)
+        self.assertEqual((text, was_cut), ("next line\n", True))
+        text, _ = tail(
+            b"cut\nMIIabc\n-----END RSA PRIVATE KEY-----\nafter\n", True
+        )
+        self.assertEqual(text, "[REDACTED_PRIVATE_KEY]\nafter\n")
+        text, _ = tail(b"before\n-----BEGIN PRIVATE KEY-----\nMIIabc", False)
+        self.assertEqual(text, "before\n[REDACTED_PRIVATE_KEY]")
+
+    def test_exec_task_stops_at_the_time_limit_and_leaves_nothing_behind(self) -> None:
+        svc, _ = self._task_service()
+        marker = os.path.join(self.apps_root, "late.marker")
+        res = svc.exec_task(
+            {
+                "slug": "task-app",
+                "command": f"echo started; (sleep 3; touch {marker}) & sleep 30",
+                "timeoutSeconds": 1,
+            }
+        )
+        self.assertTrue(res["timedOut"])
+        self.assertEqual(res["stdout"], "started\n")
+        self.assertNotIn("VPSAGENT_TASK_TIMEOUT", res["stderr"])
+
+        # A command that ends early takes its background work and the watcher's sleep along.
+        limit = 1234
+        started = time.monotonic()
+        res = svc.exec_task(
+            {
+                "slug": "task-app",
+                "command": f"(sleep 3; touch {marker}) & echo ok",
+                "timeoutSeconds": limit,
+            }
+        )
+        self.assertEqual((res["exitCode"], res["stdout"]), (0, "ok\n"))
+        self.assertLess(time.monotonic() - started, 2)
+        time.sleep(0.2)
+        running = subprocess.run(
+            ["pgrep", "-f", f"^sleep {limit}$"], capture_output=True, text=True
+        )
+        self.assertEqual(running.stdout, "")
+        time.sleep(3)
+        self.assertFalse(os.path.exists(marker))
+
+    def test_exec_task_ordinary_exit_codes_are_not_timeouts(self) -> None:
+        svc, _ = self._task_service()
+        for code in (124, 143):
+            res = svc.exec_task(
+                {"slug": "task-app", "command": f"exit {code}", "timeoutSeconds": 20}
+            )
+            self.assertEqual((res["exitCode"], res["timedOut"]), (code, False))
+
+    def test_exec_task_refuses_stopped_missing_and_foreign_containers(self) -> None:
+        svc, state = self._task_service()
+        call = {"slug": "task-app", "command": "true", "timeoutSeconds": 5}
+
+        def status(payload: dict[str, Any]) -> int:
+            with self.assertRaises(rb.BridgeRequestError) as ctx:
+                svc.exec_task(payload)
+            return ctx.exception.status_code
+
+        self._write_task_container(state, "task-app", running=False)
+        self.assertEqual(status(call), 409)
+        self._write_task_container(state, "task-app", project="someone-else")
+        self.assertEqual(status(call), 409)
+        os.unlink(state)
+        self.assertEqual(status(call), 409)
+        for bad in (
+            {"timeoutSeconds": 1801},
+            {"timeoutSeconds": 0},
+            {"timeoutSeconds": True},
+            {"timeoutSeconds": "5"},
+            {"command": " "},
+            {"command": "a\x00b"},
+            {"slug": "../etc"},
+        ):
+            self.assertEqual(status({**call, **bad}), 400, bad)
+
+    def test_exec_task_does_not_hold_the_app_lock_and_notices_a_new_container(self) -> None:
+        svc, state = self._task_service()
+        flag = os.path.join(self.apps_root, "go.flag")
+        results: list[dict[str, Any]] = []
+        worker = threading.Thread(
+            target=lambda: results.append(
+                svc.exec_task(
+                    {
+                        "slug": "task-app",
+                        "command": f"while [ ! -e {flag} ]; do sleep 0.05; done; exit 137",
+                        "timeoutSeconds": 20,
+                    }
+                )
+            )
+        )
+        worker.start()
+        time.sleep(0.4)
+        # A build takes the app lock at once although the task is still running.
+        started = time.monotonic()
+        with svc._lock_for("task-app"):
+            self.assertLess(time.monotonic() - started, 0.5)
+            self._write_task_container(state, "task-app", container_id="def456")
+            Path(flag).write_text("", encoding="utf-8")
+            worker.join(timeout=10)
+        self.assertEqual(results[0]["exitCode"], 137)
+        self.assertTrue(results[0]["containerChanged"])
+
+    def test_exec_task_says_busy_during_a_build_and_when_slots_are_full(self) -> None:
+        svc, _ = self._task_service()
+        call = {"slug": "task-app", "command": "true", "timeoutSeconds": 5}
+        with svc._lock_for("task-app"):
+            with self.assertRaises(rb.BridgeRequestError) as ctx:
+                with svc._brief_lock_for("task-app", 0.05):
+                    pass
+        self.assertEqual(ctx.exception.status_code, 423)
+        self.assertEqual(svc._slug_locks, {})
+        for _slot in range(rb.MAX_TASKS_AT_ONCE):
+            svc._task_slots.acquire()
+        with self.assertRaises(rb.BridgeRequestError) as ctx:
+            svc.exec_task(call)
+        self.assertEqual(ctx.exception.status_code, 423)
+        for _slot in range(rb.MAX_TASKS_AT_ONCE):
+            svc._task_slots.release()
+        # Every way out gives its slot back.
+        for _again in range(rb.MAX_TASKS_AT_ONCE + 1):
+            self.assertEqual(svc.exec_task(call)["exitCode"], 0)
+
     def test_core_update_check_and_apply_and_dirty_guard(self) -> None:
         import subprocess
 

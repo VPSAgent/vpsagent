@@ -29,7 +29,7 @@ export const SCOPES: ReadonlyArray<{
     id: "safe-auto-deploy",
     title: "Deploy freely",
     detail:
-      "Launches, updates and changes apps right away, without asking. Deleting an app, or running commands on the server itself, still waits for your approval.",
+      "Launches, updates and changes apps right away, without asking. Deleting an app, saving a scheduled task, or running commands on the server itself, still waits for your approval.",
     hint: "Quickest way to start",
     dot: "bg-info",
     text: "text-info",

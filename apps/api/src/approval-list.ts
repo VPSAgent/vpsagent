@@ -6,6 +6,8 @@ import {
   redactSecrets,
 } from "@vpsagent/shared";
 
+import { buildTaskReview } from "./task-approvals.js";
+
 /** Longest command, file or detail shown in a list; the full request is loaded on its own. */
 const MAX_LISTED_REVIEW_BYTES = 1_500;
 const MAX_LISTED_PAYLOAD_BYTES = 2_000;
@@ -186,6 +188,10 @@ function buildOwnerApprovalExecutionReview(
       containsPossibleSecrets: redactSecrets(text) !== text,
       payloadSha256: peeked.sha256,
     };
+  }
+
+  if (approval.action === "save_task" || approval.action === "run_task") {
+    return buildTaskReview(approval.action, raw, peeked.sha256);
   }
 
   if (approval.action === "write_file") {

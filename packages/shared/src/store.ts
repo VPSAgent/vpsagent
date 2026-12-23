@@ -18,6 +18,7 @@ import {
 import { AdmissionStore } from "./admission-store.js";
 import { FleetStore } from "./fleet-store.js";
 import { SelfHealingStore } from "./self-healing.js";
+import { TaskStore } from "./task-store.js";
 import {
   type CreateMcpTokenInput,
   type McpTokenRecord,
@@ -317,6 +318,8 @@ export const APPROVAL_EXPIRED_NOTE =
   "Expired automatically: no decision was made in time. Ask the agent to request it again.";
 export const APPROVAL_TOKEN_REVOKED_NOTE =
   "Cancelled: AI pass was revoked.";
+export const TASK_PASS_REVOKED_NOTE =
+  "Switched off: the AI pass that saved this task was revoked. Check the command, then switch it on again if you want to keep it.";
 const APPROVAL_TOKEN_EXPIRED_NOTE = "Cancelled: AI pass expired.";
 const APPROVAL_SELECT = `SELECT a.*, t.expires_at AS token_expires_at
   FROM approval_requests a LEFT JOIN mcp_tokens t ON t.id = a.token_id`;
@@ -410,6 +413,7 @@ export class RegistryStore {
   readonly selfHealing: SelfHealingStore;
   readonly fleet: FleetStore;
   readonly admission: AdmissionStore;
+  readonly tasks: TaskStore;
   private readonly db: DatabaseSync;
   private readonly encryptionKey: Buffer | null;
   private readonly stmts = new Map<string, StatementSync>();
@@ -457,6 +461,10 @@ export class RegistryStore {
     this.selfHealing = new SelfHealingStore(this.db);
     this.fleet = new FleetStore(this.db);
     this.admission = new AdmissionStore(this.db);
+    this.tasks = new TaskStore(this.db, {
+      encrypt: (value) => encryptValue(value, this.encryptionKey),
+      decrypt: (stored) => decryptValue(stored, this.encryptionKey),
+    });
   }
 
   private stmt(sql: string): StatementSync {
@@ -2961,6 +2969,21 @@ export class RegistryStore {
         }
       }
 
+      for (const task of this.tasks.switchOffUnreviewed(
+        id,
+        TASK_PASS_REVOKED_NOTE,
+        Date.parse(now),
+      )) {
+        this.recordAudit({
+          actor: "system",
+          actorTokenId: id,
+          action: "task.switched_off_pass_revoked",
+          targetSlug: task.slug,
+          summary: `Switched off the task "${task.name}" of "${task.slug}": the AI pass that saved it was revoked, and you had not looked at the task yet`,
+          riskLevel: "medium",
+        });
+      }
+
       this.db.exec("COMMIT;");
     } catch (err) {
       try {
@@ -3734,6 +3757,7 @@ export class RegistryStore {
     notifyOnApproval: boolean;
     notifyOnAppDown: boolean;
     notifyOnDeployFailure: boolean;
+    notifyOnTaskFailure: boolean;
     lastSentAt: string | null;
     lastError: string | null;
   } {
@@ -3750,6 +3774,7 @@ export class RegistryStore {
         notifyOnApproval: true,
         notifyOnAppDown: true,
         notifyOnDeployFailure: true,
+        notifyOnTaskFailure: true,
         lastSentAt: null,
         lastError: null,
       };
@@ -3776,6 +3801,10 @@ export class RegistryStore {
       notifyOnDeployFailure:
         typeof raw.notifyOnDeployFailure === "boolean"
           ? raw.notifyOnDeployFailure
+          : true,
+      notifyOnTaskFailure:
+        typeof raw.notifyOnTaskFailure === "boolean"
+          ? raw.notifyOnTaskFailure
           : true,
       lastSentAt: typeof raw.lastSentAt === "string" ? raw.lastSentAt : null,
       lastError: typeof raw.lastError === "string" ? raw.lastError : null,
@@ -3823,6 +3852,7 @@ export class RegistryStore {
       notifyOnApproval: stored.notifyOnApproval,
       notifyOnAppDown: stored.notifyOnAppDown,
       notifyOnDeployFailure: stored.notifyOnDeployFailure,
+      notifyOnTaskFailure: stored.notifyOnTaskFailure,
       lastSentAt: stored.lastSentAt,
       lastError: stored.lastError,
     });
@@ -3844,6 +3874,7 @@ export class RegistryStore {
       notifyOnApproval: stored.notifyOnApproval,
       notifyOnAppDown: stored.notifyOnAppDown,
       notifyOnDeployFailure: stored.notifyOnDeployFailure,
+      notifyOnTaskFailure: stored.notifyOnTaskFailure,
     };
   }
 
@@ -3856,6 +3887,7 @@ export class RegistryStore {
     notifyOnApproval?: boolean;
     notifyOnAppDown?: boolean;
     notifyOnDeployFailure?: boolean;
+    notifyOnTaskFailure?: boolean;
   }): NotificationSettings {
     const current = this.readStoredNotificationSettings();
     const nextChannel = input.channel ?? current.channel;
@@ -3905,6 +3937,8 @@ export class RegistryStore {
       notifyOnAppDown: input.notifyOnAppDown ?? current.notifyOnAppDown,
       notifyOnDeployFailure:
         input.notifyOnDeployFailure ?? current.notifyOnDeployFailure,
+      notifyOnTaskFailure:
+        input.notifyOnTaskFailure ?? current.notifyOnTaskFailure,
       lastSentAt: current.lastSentAt,
       lastError: null,
     });

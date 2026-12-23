@@ -1,8 +1,8 @@
 # Complete MCP Tools & Resources Reference
 
-VPSAgent exposes **45 MCP tools** and **4 MCP resources** over Streamable HTTP at `POST /mcp`. Every tool respects your Visitor Pass scope (`read-only`, `approval-required`, `safe-auto-deploy`, `auto-approve`, `host-admin`), its optional `allowedSlugs` restriction, and the servers it covers.
+VPSAgent exposes **49 MCP tools** and **4 MCP resources** over Streamable HTTP at `POST /mcp`. Every tool respects your Visitor Pass scope (`read-only`, `approval-required`, `safe-auto-deploy`, `auto-approve`, `host-admin`), its optional `allowedSlugs` restriction, and the servers it covers.
 
-43 tools work on one server. The other two, `list_servers` and `find_room`, appear only for passes that cover something other than the main server alone (see [Working with several servers](#6-working-with-several-servers)).
+47 tools work on one server. The other two, `list_servers` and `find_room`, appear only for passes that cover something other than the main server alone (see [Working with several servers](#6-working-with-several-servers)).
 
 ---
 
@@ -19,9 +19,9 @@ Resources always describe the main server. A pass that does not cover it sees no
 
 ---
 
-## 2. Read-Only Inspection Tools (21 Tools)
+## 2. Read-Only Inspection Tools (22 Tools)
 
-All 21 tools below are available to **every** Visitor Pass scope, including `read-only` (subject to `allowedSlugs` restrictions where noted).
+All 22 tools below are available to **every** Visitor Pass scope, including `read-only` (subject to `allowedSlugs` restrictions where noted).
 
 | Tool | Description | Parameters |
 | :--- | :--- | :--- |
@@ -40,6 +40,7 @@ All 21 tools below are available to **every** Visitor Pass scope, including `rea
 | `get_app_logs` | Read recent container logs for an app (automatically secret-scrubbed and byte-budgeted). | `slug: string` *(required)*, `tail?: integer` (`1..500`, default `100`) |
 | `inspect_app` | Inspect live container health, Locked Apartment security compliance, masked env variable names, missing `.env.example` keys, and `envSettingsUrl`. | `slug: string` *(required)*, `probeHttp?: boolean` (default `false`), `probePath?: string` (default `"/"`) |
 | `list_previews` | List active temporary branch previews with their links and expiry times. | `parentSlug?: string` |
+| `list_app_tasks` | List the [scheduled tasks](#scheduled-tasks-3-tools) of an app with their next run and last result. With `taskId`: one task with its history and the last part of each run's output. | `slug: string` *(required)*, `taskId?: string` |
 | `list_approvals` | List pending and recent approval requests in the dashboard queue. | `status?: "pending" \| "approved" \| "rejected" \| "executed" \| "failed"` |
 | `wait_for_approval` | Wait up to 60s for a queued human approval request to be decided and executed. | `approvalId: string` *(required)*, `timeoutSeconds?: integer` (`1..60`, default `30`) |
 | `get_audit_history` | Search and read recent activity and audit history (app-locked passes only see events for their `allowedSlugs` and cannot query other apps or global events). | `query?: string`, `targetSlug?: string`, `limit?: integer` (`1..200`, default `50`) |
@@ -53,7 +54,7 @@ All 21 tools below are available to **every** Visitor Pass scope, including `rea
 
 ## 3. App Lifecycle & Configuration Tools (12 Tools)
 
-Blocked for `read-only`. Queued for approval under `approval-required`. Run immediately under `safe-auto-deploy` (except `delete_app`), `auto-approve`, and `host-admin`.
+Blocked for `read-only`. Queued for approval under `approval-required`. Run immediately under `safe-auto-deploy` (except `delete_app`), `auto-approve`, and `host-admin`. The three tools for [scheduled tasks](#scheduled-tasks-3-tools) are listed below with their own rules.
 
 | Tool | Description | Parameters |
 | :--- | :--- | :--- |
@@ -103,6 +104,44 @@ Good to know:
 - **Browser sandbox.** The template turns off Chrome's own sandbox (`T3CODE_SERVER_BROWSER_SANDBOX=0`) because Locked Apartment containers drop the kernel capabilities it needs. The container itself is the security boundary.
 
 You may still set `name`, `gitBranch`, `cpuLimit`, `memoryLimitMb`, `pidsLimit`, `shmSizeMb`, `domain`/`noDomain` and `envVars`. The repository, Dockerfile, port, user and kept folders are fixed by the template.
+
+### Scheduled tasks (3 tools)
+
+A scheduled task is a command that runs inside one app at set times, like `exec_in_app` but again and again. `list_app_tasks` is in section 2.
+
+| Tool | Description | Parameters |
+| :--- | :--- | :--- |
+| `save_app_task` | Add a task, or change one by passing its `taskId` (fields you leave out stay as they are). | `slug: string` *(required)*, `taskId?: string`, `name?: string` (needed for a new task, max 60 characters), `command?: string` (needed for a new task, max 8000 characters), `schedule?: object` (needed for a new task, see below), `timeZone?: string` (needed for a new task, e.g. `"Europe/Madrid"`), `timeoutSeconds?: integer` (`5..1800`, default `300`), `enabled?: boolean` (default `true`) |
+| `delete_app_task` | Delete a task and its history. | `slug: string` *(required)*, `taskId: string` *(required)* |
+| `run_app_task` | Run a saved task once, now. Returns the result, or says after a few seconds that it is still running. | `slug: string` *(required)*, `taskId: string` *(required)* |
+
+`schedule` is one of:
+
+| Schedule | Example |
+| :--- | :--- |
+| Every few minutes (1, 2, 3, 5, 10, 15, 20 or 30) | `{ "kind": "minutes", "every": 15 }` |
+| Every few hours (1, 2, 3, 4, 6, 8 or 12) | `{ "kind": "hours", "every": 6 }` |
+| Every day | `{ "kind": "daily", "time": "08:00" }` |
+| On certain weekdays | `{ "kind": "weekly", "days": ["mon", "fri"], "time": "08:00" }` |
+| Once a month (a day the month does not have becomes its last day) | `{ "kind": "monthly", "day": 31, "time": "08:00" }` |
+| Cron expression with five parts | `{ "kind": "cron", "expression": "0 8 * * 1-5" }` |
+
+**Permissions.** Nobody watches a task when it runs, so saving one is stricter than `exec_in_app`:
+
+| Pass | `save_app_task` | `run_app_task`, `delete_app_task` |
+| :--- | :---: | :---: |
+| **`read-only`** | Blocked | Blocked |
+| **`approval-required`** | Waits for approval | Waits for approval |
+| **`safe-auto-deploy`** | Waits for approval | Runs immediately |
+| **`auto-approve`**, **`host-admin`** | Runs immediately | Runs immediately |
+
+- Every change needs the same approval as a new task, also a new name or switching it on.
+- The request shows the owner the exact command, the schedule, the next run and the time limit. If the task changes before the owner decides, the request fails and nothing is saved.
+- An app-locked pass only sees and changes tasks of its own apps.
+- Commands and output come back with secrets removed. If a command says it was shortened or had secrets removed, do not save it back.
+- When a pass is revoked, the tasks it saved without the owner's approval are switched off. See [Security](02-architecture-and-security.md#scheduled-tasks).
+
+An app can have 10 tasks. Limits, missed runs and clock changes are explained in the [operations guide](06-api-and-operations.md#6-scheduled-tasks).
 
 ---
 

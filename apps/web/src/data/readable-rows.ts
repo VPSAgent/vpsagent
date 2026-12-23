@@ -50,7 +50,7 @@ export function isRequest(row: unknown): row is ApprovalRequest {
       review === null ||
       (isObject(review) &&
         areTexts(review, ["kind", "label", "text", "payloadSha256"]) &&
-        areTextsOrEmpty(review, ["path", "cwd", "service"])))
+        areTextsOrEmpty(review, ["path", "cwd", "service", "schedule"])))
   );
 }
 

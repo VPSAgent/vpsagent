@@ -268,7 +268,12 @@ function alertLink(serverId: string, { kind, slug }: RelayAlert): string {
   if (kind === "approval") return "/#approvals";
   if (kind === "backup_failed") return `/${serverPageHash(serverId, "settings/backups")}`;
   if (!slug) return `/${serverPageHash(serverId, "apps")}`;
-  const section = kind === "deploy_failed" ? "deployments" : "security";
+  const section =
+    kind === "deploy_failed"
+      ? "deployments"
+      : kind === "task_failed" || kind === "task_recovered"
+        ? "tasks"
+        : "security";
   return `/${serverPageHash(serverId, `apps/${encodeURIComponent(slug)}/${section}`)}`;
 }
 
