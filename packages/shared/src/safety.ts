@@ -35,6 +35,7 @@ const RESERVED_SLUGS = new Set([
   "admin",
 ]);
 
+const BCRYPT_HASH_PATTERN = /\$2[abxy]\$\d{2}\$[./A-Za-z0-9]{53}/g;
 const ENV_OR_YAML_SECRET_PATTERN =
   /\b([A-Za-z0-9_]*(?:key|token|secret|password|passwd|pass|passphrase|credential|auth)[A-Za-z0-9_]*)\s*([:=])\s*(?!\[REDACTED\]@)("[^"]*"|'[^']*'|[^\s,;]+)/gi;
 const JSON_SECRET_PATTERN =
@@ -1094,6 +1095,9 @@ export function redactSecrets(input: string): string {
   }
   if (out.includes("eyJ") && out.includes(".")) {
     out = out.replace(JWT_PATTERN, "[REDACTED]");
+  }
+  if (out.includes("$2")) {
+    out = out.replace(BCRYPT_HASH_PATTERN, "[REDACTED]");
   }
   if (
     out.includes("-") ||

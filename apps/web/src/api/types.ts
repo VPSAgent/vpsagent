@@ -347,6 +347,26 @@ export interface ExtraDomain {
   redirect: boolean;
 }
 
+/** Who can open an app, and the IP address its web addresses must point to. */
+export interface AppAccess {
+  /** The address of the server that runs the app, or null when it is not known. */
+  serverIp: string | null;
+  password: {
+    state: "on" | "off" | "missing" | "unavailable";
+    user: string | null;
+    /** The main app whose password this preview has. */
+    fromApp: string | null;
+  };
+}
+
+/** What a server says about one web address. Read it with `readAddressChecks`. */
+export interface AddressCheck {
+  domain: string;
+  state: "working" | "not_pointing" | "tls_failed" | "unprotected" | "unknown";
+  reason: string;
+  message: string;
+}
+
 export interface AppRecord {
   slug: string;
   name: string;
@@ -358,6 +378,8 @@ export interface AppRecord {
   domain: string | null;
   /** Missing when the server's version only knows one address per app. */
   extraDomains?: ExtraDomain[];
+  /** Visitors must enter a password. Missing when the server's version cannot do that. */
+  passwordProtected?: boolean;
   folderPath: string;
   internalPort: number;
   probeHttp?: boolean;

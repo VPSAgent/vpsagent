@@ -1,7 +1,9 @@
 import { createSend, downloadBackupArchive, type Send } from "./http.ts";
 import type {
+  AddressCheck,
   AllApprovalsResponse,
   AllAppsResponse,
+  AppAccess,
   AppEnvEntry,
   AppEnvRequest,
   AppRecord,
@@ -341,6 +343,24 @@ const serverCalls = (send: Send, remote: boolean) => ({
         body: JSON.stringify({ domain, extraDomains }),
       },
     ),
+  /** The server visits every saved address of the app. This can take 20 seconds. */
+  checkAppAddresses: (slug: string, signal: AbortSignal) =>
+    send<{ addresses: AddressCheck[] }>(
+      `/api/apps/${encodeURIComponent(slug)}/address-check`,
+      { method: "POST", signal },
+    ),
+  getAppAccess: (slug: string, signal: AbortSignal) =>
+    send<AppAccess>(`/api/apps/${encodeURIComponent(slug)}/access`, { signal }),
+  /** Turns the password for visitors on, or replaces it. */
+  setAppPassword: (slug: string, login: { user: string; password: string }) =>
+    send<{ app: AppRecord }>(`/api/apps/${encodeURIComponent(slug)}/password`, {
+      method: "PUT",
+      body: JSON.stringify(login),
+    }),
+  removeAppPassword: (slug: string) =>
+    send<{ app: AppRecord }>(`/api/apps/${encodeURIComponent(slug)}/password`, {
+      method: "DELETE",
+    }),
   getAppEnv: (slug: string, signal?: AbortSignal) =>
     send<{
       envVars: AppEnvEntry[];

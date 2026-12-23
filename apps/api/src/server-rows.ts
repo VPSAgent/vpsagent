@@ -43,6 +43,8 @@ const AppRow = z.object({
     z.object({ domain: text(253), redirect: z.boolean() }),
     MAX_EXTRA_DOMAINS,
   ).optional(),
+  /** Missing when that server's version has no passwords for apps. */
+  passwordProtected: z.boolean().optional(),
   folderPath: text(1_000),
   internalPort: z.number(),
   probeHttp: z.boolean().default(true),

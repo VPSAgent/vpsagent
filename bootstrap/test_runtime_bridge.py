@@ -6573,8 +6573,13 @@ sys.exit(0)
         with mock.patch.object(svc, "_run_docker", return_value=ok) as docker:
             # The main server's part may be older and send no extra addresses.
             self.assertEqual(svc.route_caddy(base)["extraDomains"], [])
+            def without_marker(text: str) -> str:
+                return "".join(
+                    line for line in text.splitlines(True) if "@vpsagent_check" not in line
+                )
+
             self.assertEqual(
-                route_file.read_text(encoding="utf-8"),
+                without_marker(route_file.read_text(encoding="utf-8")),
                 "# Managed by VPSAgent Runtime Bridge for app: blog\n"
                 "blog.com {\n\tencode zstd gzip\n\treverse_proxy vpsagent-app-blog:3000\n}\n",
             )
@@ -6593,7 +6598,7 @@ sys.exit(0)
                 '\theader Cache-Control "max-age=3600"\n'
                 "\tredir https://blog.com{uri} 308\n"
                 "}\n",
-                routes,
+                without_marker(routes),
             )
             self.assertEqual(svc._caddy_routed_app_slugs(), ["blog"])
 
@@ -7812,6 +7817,372 @@ class TestVersionResetUpdateOffers(unittest.TestCase):
         res = self._status("0.0.1", releases, latest=None)
         self.assertEqual(res["latestReleaseTag"], "v0.0.2-alpha.1")
         self.assertTrue(res["updateAvailable"])
+
+
+class AppPasswordAndAddressCheckTests(unittest.TestCase):
+    HASH = "$2a$10$RccE7U9llzbjBExgqinOAOiPIosYzEOOF7gFt7MRJfXcfvIKGi1ae"
+    PASSWORD = "correct horse 'battery\" 9"
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="vpsagent-access-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.apps_root = os.path.join(self.tmp, "apps")
+        self.routes = Path(self.tmp) / "caddy" / "apps.d"
+        os.makedirs(self.apps_root)
+        self.routes.mkdir(parents=True)
+        self.svc = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=str(self.routes),
+            caddy_container="vpsagent-caddy",
+            vpsagent_root=self.tmp,
+            runtime_token="app-password-test-token-1234",
+        )
+        self.calls: list[tuple[list[str], str | None]] = []
+        self.caddy_error: str | None = None
+        self.old_caddy = False
+        self.svc._run_cmd = self._fake_cmd  # type: ignore[method-assign]
+        self.route = {"slug": "blog", "domain": "blog.com", "internalPort": 3000}
+
+    def _fake_cmd(self, cmd: list[str], *, stdin_text: str | None = None, check: bool = True, **_: Any):
+        self.calls.append((list(cmd), stdin_text))
+        code, out, err = 0, "", ""
+        if "hash-password" in cmd:
+            if self.old_caddy and "--algorithm" in cmd:
+                code, err = 1, "Error: unknown flag: --algorithm"
+            else:
+                out = f"{self.HASH}\n"
+        elif any("caddy validate" in part for part in cmd) and self.caddy_error:
+            code, err = 1, self.caddy_error
+        if check and code:
+            raise rb.BridgeRequestError(502, err)
+        return subprocess.CompletedProcess(cmd, code, stdout=out, stderr=err)
+
+    def _text(self, slug: str = "blog") -> str:
+        return (self.routes / f"{slug}.caddy").read_text(encoding="utf-8")
+
+    def _turn_on(self, **more: Any) -> dict[str, Any]:
+        return self.svc.app_password(
+            {"slug": "blog", "action": "set", "user": "visitor", "password": self.PASSWORD, **more}
+        )
+
+    def _files(self) -> dict[str, str]:
+        root = Path(self.tmp) / "caddy"
+        return {str(f.relative_to(root)): f.read_text() for f in root.rglob("*") if f.is_file()}
+
+    def test_password_is_hashed_through_stdin_and_never_leaves(self) -> None:
+        self.svc.route_caddy(self.route)
+        answer = self._turn_on()
+        self.assertEqual(
+            answer, {"slug": "blog", "passwordProtected": True, "passwordUser": "visitor"}
+        )
+        self.assertNotIn(self.PASSWORD, json.dumps([cmd for cmd, _ in self.calls]))
+        self.assertIn(f"{self.PASSWORD}\n", [text for _, text in self.calls])
+        self.assertNotIn(self.PASSWORD, json.dumps(self._files()))
+
+        saved = Path(self.svc.app_passwords_dir) / "blog.json"
+        self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(saved.parent.stat().st_mode), 0o700)
+        self.assertIn(f"\t\tvisitor {self.HASH}\n", self._text())
+        self.assertIn("header_up -Authorization", self._text())
+        # Errors of Caddy can quote a line of its settings.
+        self.assertNotIn("$2a", str(rb.BridgeRequestError(422, f"wrong argument '{self.HASH}'")))
+
+        self.old_caddy = True
+        self.assertTrue(self._turn_on()["passwordProtected"])
+
+    def test_refuses_unsafe_names_and_passwords_before_running_anything(self) -> None:
+        for user, password in [
+            ("a:b", self.PASSWORD),
+            ("a b", self.PASSWORD),
+            ("x {", self.PASSWORD),
+            ("import", self.PASSWORD),
+            ("", self.PASSWORD),
+            ("visitor", "short"),
+            ("visitor", "a" * 73),
+            ("visitor", "twelve\nlines12"),
+            ("visitor", "contraseña-larga"),
+            ("visitor", None),
+        ]:
+            with self.subTest(user=user), self.assertRaises(rb.BridgeRequestError) as ctx:
+                self._turn_on(user=user, password=password)
+            self.assertEqual(ctx.exception.status_code, 400)
+            if password:
+                self.assertNotIn(password, str(ctx.exception))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self._files(), {})
+
+    def test_every_later_route_keeps_the_password(self) -> None:
+        self._turn_on()
+        extras = [
+            {"domain": "www.blog.com", "redirect": True},
+            {"domain": "shop.blog.com", "redirect": False},
+        ]
+        # Also a request of an older dashboard, which does not know about passwords.
+        for change in (
+            {},
+            {"internalPort": 8080},
+            {"domain": "new.com"},
+            {"extraDomains": extras},
+        ):
+            res = self.svc.route_caddy({**self.route, **change})
+            self.assertTrue(res["passwordProtected"])
+            self.assertNotIn("$2a", json.dumps(res))
+            text = self._text()
+            self.assertEqual(text.count("reverse_proxy"), text.count("basic_auth bcrypt"))
+        self.assertEqual(text.count("basic_auth bcrypt"), 2)
+
+        self.assertTrue(self.svc.route_caddy({**self.route, "domain": None})["passwordProtected"])
+        self.assertTrue(self.svc.route_caddy(self.route)["passwordProtected"])
+        self.assertIn("basic_auth", self._text())
+
+    def test_missing_or_damaged_password_keeps_the_address_off(self) -> None:
+        with self.assertRaises(rb.BridgeRequestError) as ctx:
+            self.svc.route_protected_app(self.route)
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.assertFalse((self.routes / "blog.caddy").exists())
+
+        self._turn_on()
+        saved = Path(self.svc.app_passwords_dir) / "blog.json"
+        for damaged in ("", "{}", "null", '{"user":"visitor","hash":"x"}'):
+            saved.write_text(damaged, encoding="utf-8")
+            with self.subTest(damaged=damaged), self.assertRaises(rb.BridgeRequestError):
+                self.svc.route_caddy(self.route)
+            self.assertFalse((self.routes / "blog.caddy").exists())
+
+    def test_failed_reload_changes_nothing(self) -> None:
+        self.svc.route_caddy(self.route)
+        public = self._files()
+        self.caddy_error = f"adapt: unexpected {self.HASH}"
+        with self.assertRaises(rb.BridgeRequestError) as ctx:
+            self._turn_on()
+        self.assertEqual(ctx.exception.status_code, 422)
+        self.assertNotIn("$2a", str(ctx.exception))
+        self.assertEqual(self._files(), public)
+
+        self.caddy_error = None
+        self._turn_on()
+        protected = self._files()
+        self.caddy_error = "boom"
+        for run in (
+            lambda: self.svc.app_password({"slug": "blog", "action": "remove"}),
+            lambda: self._turn_on(user="other"),
+            lambda: self.svc.route_caddy({**self.route, "domain": "new.com"}),
+        ):
+            with self.assertRaises(rb.BridgeRequestError):
+                run()
+            self.assertEqual(self._files(), protected)
+
+    def test_previews_get_change_and_lose_the_same_password(self) -> None:
+        self.svc.route_caddy(self.route)
+        preview = {"slug": "blog-pr", "domain": "pr.blog.com", "internalPort": 3000}
+        with self.assertRaises(rb.BridgeRequestError) as ctx:
+            self.svc.app_password({"slug": "blog-pr", "action": "copy", "copyFrom": "blog"})
+        self.assertEqual(ctx.exception.status_code, 409)
+
+        self._turn_on()
+        self.svc.app_password({"slug": "blog-pr", "action": "copy", "copyFrom": "blog"})
+        self.svc.route_protected_app(preview)
+        self.assertIn("basic_auth", self._text("blog-pr"))
+        self._turn_on(user="team", alsoSlugs=["blog-pr"])
+        self.assertIn(f"team {self.HASH}", self._text("blog-pr"))
+        self.svc.app_password({"slug": "blog", "action": "remove", "alsoSlugs": ["blog-pr"]})
+        self.assertNotIn("basic_auth", self._text() + self._text("blog-pr"))
+        self.assertEqual(os.listdir(self.svc.app_passwords_dir), [])
+
+    def test_deleting_an_app(self) -> None:
+        def status() -> bool:
+            return self.svc.app_password({"slug": "blog", "action": "status"})["passwordProtected"]
+
+        self._turn_on()
+        for kept in ({"removeFiles": False}, {"removeFiles": True, "keepPassword": True}):
+            self.svc.remove_workload({"slug": "blog", **kept})
+            self.assertTrue(status())
+        self.svc.remove_workload({"slug": "blog", "removeFiles": True})
+        self.assertFalse(status())
+
+    def test_server_backup_and_file_tools_leave_the_hash_out(self) -> None:
+        self.svc.route_caddy(self.route)
+        self.svc.route_caddy({"slug": "shop", "domain": "shop.com", "internalPort": 3000})
+        self._turn_on()
+        archive, _ = self.svc.create_core_backup({})
+        self.addCleanup(os.unlink, archive)
+        with tarfile.open(archive) as tar:
+            names = tar.getnames()
+            for member in tar.getmembers():
+                if member.isfile():
+                    self.assertNotIn(b"$2a", tar.extractfile(member).read())
+        self.assertTrue(any(name.endswith("apps.d/shop.caddy") for name in names))
+        self.assertFalse(any("blog" in name for name in names))
+        for path in ("caddy", "caddy/apps.d/blog.caddy", "caddy/app-passwords/blog.json"):
+            self.assertTrue(rb.RuntimeService._is_secret_path(f"/var/lib/vpsagent/{path}"))
+        self.assertFalse(rb.RuntimeService._is_secret_path("/var/lib/vpsagent/caddyshack"))
+
+    # ----- Address check -----
+
+    def _check(
+        self,
+        ips: list[str] | Exception,
+        reply: Any,
+        *,
+        redirect: bool = False,
+        needs_password: bool = False,
+        server_ips: tuple[str, ...] = ("203.0.114.9",),
+    ) -> tuple[str, str]:
+        def resolver(_domain: str, _port: int) -> list[str]:
+            if isinstance(ips, Exception):
+                raise ips
+            return ips
+
+        def probe(domain: str, ip: str, path: str, *, verify: bool) -> dict[str, Any]:
+            answer = reply(ip, f"https://{domain}{path}", verify) if callable(reply) else reply
+            return {"status": 200, "headers": {}, **answer}
+
+        res = rb._check_address(
+            {"domain": "www.blog.com" if redirect else "blog.com", "redirect": redirect},
+            main_domain="blog.com",
+            token="tok",
+            needs_password=needs_password,
+            server_ips=set(server_ips),
+            resolver=resolver,
+            probe=probe,
+        )
+        self.assertLessEqual(len(res["pointsTo"]), 4)
+        return res["state"], res["reason"]
+
+    def test_address_check_tells_real_and_false_success_apart(self) -> None:
+        import socket
+
+        own, proxy = ["203.0.114.9"], ["104.16.1.1"]
+        mark = {"x-vpsagent-check": "tok"}
+
+        def answer(status: int = 200, **headers: str) -> dict[str, Any]:
+            return {
+                "kind": "answer",
+                "status": status,
+                "headers": {k.replace("_", "-"): v for k, v in headers.items()},
+            }
+
+        def ours(status: int = 200, **headers: str) -> dict[str, Any]:
+            res = answer(status, **headers)
+            return {**res, "headers": {**res["headers"], **mark}}
+
+        here = {"redirect": True}
+        locked = {"needs_password": True}
+        unknown_ip = {"server_ips": ()}
+        for expected, ips, reply, options in [
+            (("working", "ok"), own, ours(), {}),
+            (("working", "ok"), proxy, ours(cf_ray="1"), {}),
+            (("working", "app_down"), own, ours(502), {}),
+            (("not_pointing", "other_site"), proxy, answer(), {}),
+            (("not_pointing", "other_site"), proxy, answer(x_vpsagent_check="another"), {}),
+            (("not_pointing", "other_site"), proxy, answer(302, location="https://parked.example/"), {}),
+            (("not_pointing", "no_record"), socket.gaierror(socket.EAI_NONAME, ""), {}, {}),
+            (("unknown", "dns_failed"), socket.gaierror(socket.EAI_AGAIN, ""), {}, {}),
+            (("unknown", "own_name"), ["127.0.1.1"], {}, {}),
+            (("not_pointing", "private_ip"), ["10.0.0.4"], {}, {}),
+            (("not_pointing", "private_ip"), ["169.254.169.254"], {}, {}),
+            (("unknown", "unexpected_answer"), own, answer(), {}),
+            (("tls_failed", "not_ready"), own, {"kind": "tls"}, {}),
+            (("not_pointing", "other_ip"), proxy, {"kind": "tls"}, {}),
+            (("tls_failed", "not_ready_or_elsewhere"), proxy, {"kind": "tls"}, unknown_ip),
+            (("unknown", "port_closed"), own, {"kind": "closed"}, {}),
+            (("not_pointing", "other_ip"), proxy, {"kind": "closed"}, {}),
+            (("unknown", "no_answer"), proxy, {"kind": "closed"}, unknown_ip),
+            (("unknown", "no_answer"), proxy, {"kind": "slow"}, {}),
+            (("unknown", "proxy_blocked"), proxy, answer(403, cf_ray="1"), {}),
+            (("not_pointing", "proxy_no_server"), proxy, answer(522, cf_ray="1"), {}),
+            (("tls_failed", "proxy_tls"), proxy, answer(526, cf_ray="1"), {}),
+            (("working", "forwards"), own, ours(308, location="https://blog.com/x"), here),
+            (("unknown", "wrong_forward"), own, ours(308, location="https://blog.com.evil.net/"), here),
+            (("unknown", "wrong_forward"), own, ours(200), here),
+            (("working", "forwards_elsewhere"), proxy, answer(301, location="https://blog.com/"), here),
+            (("not_pointing", "other_site"), proxy, answer(301, location="https://other.com/"), here),
+            (("working", "asks_password"), own, ours(401), locked),
+            (("unprotected", "no_password"), own, ours(200), locked),
+        ]:
+            with self.subTest(expected=expected, ips=ips, reply=reply):
+                self.assertEqual(self._check(ips, reply, **options), expected)
+
+        # Cloudflare set to talk to this server without encryption sends visitors in circles.
+        circle = lambda ip, url, verify: answer(308, location=url)
+        self.assertEqual(self._check(proxy, circle), ("tls_failed", "proxy_unencrypted"))
+        # A bad certificate in front of this very server.
+        bad = lambda ip, url, verify: {"kind": "tls"} if verify else ours()
+        self.assertEqual(self._check(proxy, bad), ("tls_failed", "not_ready"))
+
+    def test_address_check_sees_a_leftover_record(self) -> None:
+        mark = {"kind": "answer", "headers": {"x-vpsagent-check": "tok"}}
+        own, old, v6 = "203.0.114.9", "198.41.0.4", "2606:4700::1"
+        old_site = lambda ip, *_: mark if ip == own else {"kind": "answer"}
+        self.assertEqual(self._check([own, old], old_site), ("not_pointing", "mixed"))
+        no_v6 = lambda ip, *_: {"kind": "no_route"} if ":" in ip else mark
+        self.assertEqual(self._check([own, v6], no_v6), ("not_pointing", "mixed"))
+        # Behind a proxy neither address is this server's, so an unreachable one says nothing.
+        self.assertEqual(self._check([old, v6], no_v6), ("working", "ok"))
+        closed_v6 = lambda ip, *_: {"kind": "closed"} if ":" in ip else mark
+        self.assertEqual(
+            self._check([own, v6], closed_v6, server_ips=(own, v6)), ("working", "ok")
+        )
+
+    def test_only_saved_addresses_are_checked_and_time_is_limited(self) -> None:
+        asked: list[str] = []
+        active = most = 0
+        lock = threading.Lock()
+
+        def resolver(domain: str, _port: int) -> list[str]:
+            nonlocal active, most
+            with lock:
+                asked.append(domain)
+                active += 1
+                most = max(most, active)
+            time.sleep(0.01)
+            with lock:
+                active -= 1
+            return ["10.0.0.1"]
+
+        self.svc.address_resolver = resolver
+        request = {"slug": "blog", "domain": "victim.net", "addresses": ["victim.net"]}
+        self.assertEqual(self.svc.check_app_addresses(request)["addresses"], [])
+        self.assertEqual(asked, [])
+
+        extras = [{"domain": f"a{n}.blog.com", "redirect": False} for n in range(10)]
+        self.svc.route_caddy({**self.route, "extraDomains": extras})
+        res = self.svc.check_app_addresses(request)["addresses"]
+        self.assertEqual([a["domain"] for a in res], ["blog.com", *(e["domain"] for e in extras)])
+        self.assertEqual(sorted(asked), sorted(a["domain"] for a in res))
+        self.assertLessEqual(most, 6)
+
+    def test_route_from_an_older_version_gets_its_marker_first(self) -> None:
+        self.svc.address_resolver = lambda _domain, _port: ["93.184.215.14"]
+        seen: list[str] = []
+
+        def probe(domain: str, ip: str, path: str, *, verify: bool) -> dict[str, Any]:
+            token = rb._parse_app_route("blog", self._text())["checkToken"]
+            seen.append(token)
+            return {"kind": "answer", "status": 200, "headers": {"x-vpsagent-check": token}}
+
+        self.svc.address_probe = probe
+        old = (
+            "# Managed by VPSAgent Runtime Bridge for app: blog\n"
+            "blog.com {\n\tencode zstd gzip\n\treverse_proxy vpsagent-app-blog:3000\n}\n"
+            'www.blog.com {\n\theader Cache-Control "max-age=3600"\n'
+            "\tredir https://blog.com{uri} 308\n}\n"
+        )
+        (self.routes / "blog.caddy").write_text(old, encoding="utf-8")
+        res = self.svc.check_app_addresses({"slug": "blog"})["addresses"]
+        self.assertEqual(res[0]["state"], "working")
+        self.assertTrue(res[1]["redirect"])
+        token = seen[0]
+        self.svc.route_caddy({**self.route, "internalPort": 4000})
+        self.assertIn(token, self._text())
+
+        # When Caddy refuses, the route stays as it was and the answer says "not known".
+        (self.routes / "blog.caddy").write_text(old, encoding="utf-8")
+        self.caddy_error = "boom"
+        self.svc.address_probe = lambda *_a, **_k: {"kind": "answer", "status": 200, "headers": {}}
+        res = self.svc.check_app_addresses({"slug": "blog"})["addresses"]
+        self.assertEqual((res[0]["state"], res[0]["reason"]), ("unknown", "no_marker"))
+        self.assertEqual(self._text(), old)
 
 
 class RecoveryAndSelfHealingTests(unittest.TestCase):

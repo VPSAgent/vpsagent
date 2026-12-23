@@ -36,6 +36,8 @@ export const TAILSCALE_RECONCILE_COOLDOWN_MS = 5_000;
 export interface McpToolDeps {
   store: RegistryStore;
   bridge: RuntimeBridge;
+  /** This server's own public IP address. */
+  serverIp: string | null;
   executor: AppExecutor;
   links: DashboardLinks;
   appVersion: string | null;
@@ -564,6 +566,7 @@ export function createMcpContext(deps: McpToolDeps) {
   return {
     store,
     bridge,
+    serverIp: deps.serverIp,
     executor,
     links,
     appVersion: deps.appVersion,

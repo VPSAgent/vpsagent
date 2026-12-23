@@ -507,13 +507,19 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "inspect_app",
     description:
-      "Inspect an app's live container health, Locked Apartment security compliance, masked env variable names, missing .env.example keys, and direct dashboard secrets link.",
+      "Inspect an app's live container health, Locked Apartment security compliance, masked env variable names, missing .env.example keys, and direct dashboard secrets link. app.passwordProtected means visitors need a password on every address; only the owner can change that, in the dashboard.",
     inputSchema: {
       type: "object",
       properties: {
         slug: { type: "string" },
         probeHttp: { type: "boolean", default: false },
         probePath: { type: "string", default: "/" },
+        checkAddresses: {
+          type: "boolean",
+          default: false,
+          description:
+            "true also visits every saved web address (up to 20 s) and returns addressCheck: working, not_pointing, tls_failed, unprotected or unknown, with a reason. No addressCheck in the answer means that server's version cannot do this yet.",
+        },
       },
       required: ["slug"],
     },

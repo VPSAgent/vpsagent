@@ -76,7 +76,7 @@ At the top: **Start / Stop**, **Restart**, **Rebuild**, **Go back a version** (w
 | **Previews** | Try out a branch of a GitHub app at a temporary address. It deletes itself after the time you choose. |
 | **Pairing** | Only for T3 Code apps: create a one-time link to connect a device. |
 | **Logs** | Watch what the app writes, [as it happens](#live-logs). Passwords and tokens are removed. |
-| **Address** | Connect your own domain with automatic `https://`, or remove it to keep the app private. One app can have [several addresses](#several-addresses-for-one-app). |
+| **Address** | Connect your own domain with automatic `https://`, or remove it to keep the app private. One app can have [several addresses](#several-addresses-for-one-app). See [whether they work](#is-the-address-working) and ask visitors for [a password](#a-password-for-visitors). |
 | **Variables** | Add or change settings and secrets of the app. Secrets are stored encrypted. |
 | **Health** | See whether the app answers and is safely separated from others. Turn **Restart automatically** on or off. |
 | **Settings** | Change limits, port, branch or image, add a database, turn on updates after every GitHub push, and save, check or restore **recovery points**. |
@@ -107,6 +107,37 @@ Under **Address**, an app has one **main web address** and up to 10 more. Click 
 Every address needs its own DNS record pointing to the server. An address can belong to only one app. If you change an address that forwards, browsers that used it before can take up to an hour to notice.
 
 On a managed server with an older version, the page offers one address until you update that server.
+
+#### Is the Address Working?
+
+The page shows the IP address your DNS record needs, with a **Copy** button. Next to each saved address you see whether visitors get through:
+
+| You see | What it means |
+| :--- | :--- |
+| **Working** | Visitors reach your app, or are forwarded to the main address. |
+| **App does not answer** | The address is fine, but the app has a problem. Look at **Logs**. |
+| **Not pointing here yet** | The DNS record is missing or leads to another server. The page shows where it leads. After a change this can take from a few minutes to a day. |
+| **Secure connection failed** | The name leads here, but `https://` is not ready. Right after saving this is normal for a few minutes. If it stays, open ports 80 and 443 in your firewall. |
+| **Open without a password** | The app should ask for a password, but this address does not. Set the password again. |
+| **Could not check** | The server cannot tell. Open the address yourself to see. |
+
+The page checks when you open it, and a few times during the first two minutes after you save. After that, click **Check again**. The check runs from the server itself, so in rare cases it sees something else than your visitors.
+
+With Cloudflare in front, set its encryption mode to **Full (strict)**.
+
+#### A Password for Visitors
+
+Use this for an app that not everyone should see, such as a draft or a tool for your team. Under **Address**, click **Turn on password**. Choose a user name (`visitor` is filled in) and a password of at least 12 characters, or click **Suggest a password**. Save it right away: it is shown only once. If it gets lost, set a new one.
+
+Visitors then see a small window of their browser that asks for both. After that, the app works as usual until they close the browser. The password counts for every address of the app and for its previews.
+
+**Before you turn it on:**
+
+- Everything that opens the app without a person at a browser stops working: phone apps, payment services, and other websites that send it messages (webhooks).
+- Apps that use the "Authorization" header (a sign-in hidden in each request) for their own sign-in do not work with it either. If you are not sure, turn the password on and try the app.
+- Nothing slows down strangers who try many passwords. Use a long one that you use nowhere else.
+
+An AI can see that the password is on, but it cannot set, change or remove it. After a restore on a new server, set the password again; until then the app is not published. More details: [A Password on an App](02-architecture-and-security.md#a-password-on-an-app).
 
 ---
 

@@ -59,6 +59,7 @@ import {
   type AdmissionController,
   CapacityAdmissionError,
 } from "./admission-controller.js";
+import { routeApp } from "./app-access.js";
 import { describeExtraDomains } from "./app-addresses.js";
 import { listGithubReposForToken } from "./github.js";
 import type { NotificationService } from "./notifications.js";
@@ -1673,7 +1674,7 @@ export class AppExecutor {
               this.store.getApp(slug)?.extraDomains ?? [],
               safeDomain,
             );
-            await this.bridge.routeCaddy({
+            await routeApp(this.store, this.bridge, {
               slug,
               domain: safeDomain,
               extraDomains,
@@ -1739,7 +1740,8 @@ export class AppExecutor {
 
           if (!existing) {
             try {
-              await this.bridge.removeWorkload(slug, { removeFiles: true });
+              // A password under this name can only be from an app that was deleted before.
+              await this.bridge.removeWorkload(slug, { removeFiles: true, keepPassword: true });
             } catch {
               // Best-effort cleanup on failed initial deploy
             }
@@ -2815,7 +2817,7 @@ export class AppExecutor {
           }
         }
         if (current.domain && nextInternalPort !== current.internalPort) {
-          await this.bridge.routeCaddy({
+          await routeApp(this.store, this.bridge, {
             slug,
             domain: current.domain,
             extraDomains: current.extraDomains,
@@ -3243,10 +3245,17 @@ export class AppExecutor {
       const { internalPort } = current;
       const extraDomains = newExtras ?? keepExtraDomains(current.extraDomains, safeDomain);
       try {
-        await this.bridge.routeCaddy({ slug, domain: safeDomain, extraDomains, internalPort });
+        await routeApp(this.store, this.bridge, {
+          slug,
+          domain: safeDomain,
+          extraDomains,
+          internalPort,
+        });
       } catch (err) {
-        // An outdated Runtime Bridge has already switched the main address by now.
-        if (err instanceof RuntimeBridgeError && err.statusCode === 501) {
+        // An outdated Runtime Bridge has already switched the main address by now. For an app
+        // with a password it refused before that, and must not be asked to route without it.
+        const isPublicApp = this.store.appPasswords.getUser(slug) === null;
+        if (isPublicApp && err instanceof RuntimeBridgeError && err.statusCode === 501) {
           await this.bridge
             .routeCaddy({ slug, domain: current.domain, internalPort })
             .catch(() => undefined);
@@ -3327,8 +3336,14 @@ export class AppExecutor {
 
     return this.withSlugLock(slug, async () => {
       this.onIntentionalStop?.(slug);
-      await this.bridge.removeWorkload(slug, { removeFiles });
+      // An AI must not make an app public by deleting it and creating it again.
+      const forgetPassword = removeFiles && actor !== "agent";
+      await this.bridge.removeWorkload(slug, {
+        removeFiles,
+        ...(forgetPassword ? {} : { keepPassword: true }),
+      });
       this.store.deleteApp(slug);
+      if (forgetPassword) this.store.appPasswords.setUser(slug, null);
       this.pendingWebhookRebuilds.delete(slug);
       this.clearWebhookRetryState(slug);
       this.store.recordAudit({

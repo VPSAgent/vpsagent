@@ -1,12 +1,17 @@
 import { useRef, useState } from "react";
 import type { AppRecord, ExtraDomain } from "../../api";
-import { Plus, X } from "../../components/Icons";
+import { Plus, RefreshCw, X } from "../../components/Icons";
 import { buttonGhost, buttonPrimary, buttonSecondary } from "../../components/PageHeader";
 import { TextField } from "../../components/TextField";
 import { errorMessage } from "../../errors";
 import { useApi } from "../../server/ServerScope";
-import { MAX_EXTRA_ADDRESSES, readAddressForm } from "../addresses";
+import { AddressState } from "../AddressState";
+import { AppPasswordSection } from "../AppPasswordSection";
+import { cleanAddress, MAX_EXTRA_ADDRESSES, readAddressForm } from "../addresses";
+import { DnsInstructions } from "../DnsInstructions";
 import type { SectionProps } from "../types";
+import { useAddressChecks } from "../useAddressChecks";
+import { useAppAccess } from "../useAppAccess";
 
 type Row = ExtraDomain & { id: number };
 
@@ -20,6 +25,16 @@ export function DomainSection({ app, onRefresh, setError, setNotice }: SectionPr
   const [busy, setBusy] = useState(false);
   // Servers with an older version leave this out and only know one address.
   const canHaveMore = app.extraDomains !== undefined;
+  const checks = useAddressChecks(app);
+  const access = useAppAccess(app);
+
+  /** Only for addresses that are saved exactly as they are in the form. */
+  const renderState = (text: string, isSaved: (address: string) => boolean) => {
+    const address = cleanAddress(text);
+    return isSaved(address) ? (
+      <AddressState status={checks.statuses.get(address)} checking={checks.checking} />
+    ) : null;
+  };
 
   const change = (id: number, patch: Partial<ExtraDomain>) =>
     setRows((all) => all.map((row) => (row.id === id ? { ...row, ...patch } : row)));
@@ -43,9 +58,10 @@ export function DomainSection({ app, onRefresh, setError, setNotice }: SectionPr
       const more = saved.extraDomains?.length ?? 0;
       setNotice(
         saved.domain
-          ? `Saved: ${saved.domain}${more > 0 ? ` and ${more} more` : ""}. The secure connection (HTTPS) is set up by itself.`
+          ? `Saved: ${saved.domain}${more > 0 ? ` and ${more} more` : ""}. The page now checks whether visitors get through.`
           : `${app.slug} has no public address any more.`,
       );
+      checks.checkAfterSave();
       await onRefresh();
     } catch (err) {
       setError(errorMessage(err, "The address could not be saved."));
@@ -54,7 +70,7 @@ export function DomainSection({ app, onRefresh, setError, setNotice }: SectionPr
     }
   };
 
-  return (
+  const renderForm = () => (
     <form
       className="space-y-5"
       onSubmit={(e) => {
@@ -62,14 +78,17 @@ export function DomainSection({ app, onRefresh, setError, setNotice }: SectionPr
         void save(false);
       }}
     >
-      <TextField
-        label={canHaveMore ? "Main web address" : "Public web address"}
-        value={domain}
-        onChange={setDomain}
-        placeholder="yourdomain.com"
-        autoCapitalize="none"
-        spellCheck={false}
-      />
+      <div className="space-y-2">
+        <TextField
+          label={canHaveMore ? "Main web address" : "Public web address"}
+          value={domain}
+          onChange={setDomain}
+          placeholder="yourdomain.com"
+          autoCapitalize="none"
+          spellCheck={false}
+        />
+        {renderState(domain, (address) => address === app.domain)}
+      </div>
 
       {canHaveMore ? (
         <fieldset className="space-y-3">
@@ -104,6 +123,13 @@ export function DomainSection({ app, onRefresh, setError, setNotice }: SectionPr
               >
                 <X className="h-4 w-4" />
               </button>
+              <div className="basis-full empty:hidden">
+                {renderState(row.domain, (address) =>
+                  (app.extraDomains ?? []).some(
+                    (extra) => extra.domain === address && extra.redirect === row.redirect,
+                  ),
+                )}
+              </div>
             </div>
           ))}
           {rows.length < MAX_EXTRA_ADDRESSES && (
@@ -123,11 +149,9 @@ export function DomainSection({ app, onRefresh, setError, setNotice }: SectionPr
         </p>
       )}
 
-      <p className="text-[13px] text-muted">
-        Every address must point to this server. Where you bought the domain, add a DNS record of type A
-        (an entry that points a name to a server) with this server’s IP address, one for each address.
-        The secure connection (HTTPS) is then set up by itself.
-      </p>
+      {checks.problem && <p className="text-[13px] text-warn">{checks.problem}</p>}
+
+      <DnsInstructions serverIp={access.access?.serverIp ?? null} />
 
       <div className="flex flex-wrap gap-2">
         <button type="submit" disabled={busy} className={buttonPrimary}>
@@ -143,7 +167,31 @@ export function DomainSection({ app, onRefresh, setError, setNotice }: SectionPr
             {(app.extraDomains?.length ?? 0) > 0 ? "Remove all addresses" : "Remove address"}
           </button>
         )}
+        {app.domain && app.passwordProtected !== undefined && (
+          <button
+            type="button"
+            disabled={checks.checking}
+            onClick={checks.checkAgain}
+            className={buttonGhost}
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${checks.checking ? "animate-spin" : ""}`} />
+            {checks.checking ? "Checking…" : "Check again"}
+          </button>
+        )}
       </div>
     </form>
+  );
+
+  return (
+    <div className="space-y-8">
+      {renderForm()}
+      <AppPasswordSection
+        app={app}
+        access={access}
+        onRefresh={onRefresh}
+        setError={setError}
+        setNotice={setNotice}
+      />
+    </div>
   );
 }

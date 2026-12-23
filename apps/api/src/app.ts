@@ -92,6 +92,8 @@ import { shortenBuildLogs } from "./deployment-list.js";
 import { readBoundedBody } from "./http-body.js";
 import { ManagedServerAlerts } from "./managed-alerts.js";
 import { McpSessionStore, buildMcpSetupSnippets } from "./mcp-clients.js";
+import { AppAccess } from "./app-access.js";
+import { registerAppAccessRoutes } from "./app-access-routes.js";
 import { createMcpContext } from "./mcp-context.js";
 import { createMcpToolRunner } from "./mcp-dispatch.js";
 import {
@@ -750,9 +752,11 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         offlineAfterMs: options.serverOfflineAlertMs,
         offlineRetryMs: options.serverOfflineAlertRetryMs,
       });
+  const appAccess = new AppAccess(store, bridge, options.publicIp);
   const mcpContext = createMcpContext({
     store,
     bridge,
+    serverIp: appAccess.serverIp,
     executor,
     links,
     appVersion: installedVersion,
@@ -2443,6 +2447,8 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     handleFleetError,
     maxWebhookBytes: MAX_GITHUB_WEBHOOK_BYTES,
   });
+
+  registerAppAccessRoutes(app, { store, bridge, access: appAccess, executor, handleError });
 
   // Tab 2 — Apps
   app.get("/api/apps", async (c) => {
