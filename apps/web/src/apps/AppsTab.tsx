@@ -72,6 +72,9 @@ export function AppsTab({
     };
   }, [openSlug]);
 
+  // A ready-made app that was just launched here: its first steps open when it runs.
+  const firstStepsForRef = useRef<string | null>(null);
+
   const { tracked, track, trackById } = useTrackedDeployment({
     onRefresh,
     onFinished: (deployment, missingEnvKeys) => {
@@ -86,7 +89,11 @@ export function AppsTab({
           : `${slug} is running.`,
       );
       const view = viewRef.current;
-      if (missingEnvKeys.length > 0 && (view === "" || view === slug)) {
+      const showFirstSteps = firstStepsForRef.current === slug;
+      if (showFirstSteps) firstStepsForRef.current = null;
+      if (showFirstSteps && (view === "" || view === slug)) {
+        nav.openApp(slug, "start");
+      } else if (missingEnvKeys.length > 0 && (view === "" || view === slug)) {
         nav.openApp(slug, "env");
       }
     },
@@ -251,12 +258,15 @@ export function AppsTab({
         appsBaseDomain={appsBaseDomain}
         git={git}
         onClose={closeForm}
-        onLaunched={(deployment) => {
+        onLaunched={(deployment, readyMade) => {
+          firstStepsForRef.current = readyMade && deployment ? deployment.slug : null;
           if (viewRef.current === "") nav.go("apps");
           if (deployment) track(deployment);
           setNotice(
             deployment
-              ? `${deployment.slug} is being built. You can follow it here.`
+              ? readyMade
+                ? `${deployment.slug} is being downloaded and started. Its first steps open here when it runs.`
+                : `${deployment.slug} is being built. You can follow it here.`
               : "The app is running.",
           );
           void onRefresh();

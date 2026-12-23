@@ -8,6 +8,7 @@ import {
   T3_CODE_TEMPLATE,
   applyAppTemplate,
   getAppTemplate,
+  templateNextSteps,
 } from "./app-templates.js";
 import {
   MAX_APP_PIDS_LIMIT,
@@ -26,6 +27,11 @@ const REPO_ROOT = path.resolve(
   "../../..",
 );
 const TEMPLATE_DIR = path.join(REPO_ROOT, "templates", "t3-code");
+const T3_CODE_SOURCE = T3_CODE_TEMPLATE.source as Extract<
+  typeof T3_CODE_TEMPLATE.source,
+  { type: "git" }
+>;
+const T3_CODE_STEPS = templateNextSteps(T3_CODE_TEMPLATE, null);
 
 describe("app runtime options in the Locked Apartment blueprint", () => {
   const base = {
@@ -117,9 +123,9 @@ describe("app runtime options in the Locked Apartment blueprint", () => {
         name: "T3",
         sourceType: "git" as const,
         image: null,
-        gitRepoUrl: T3_CODE_TEMPLATE.gitRepoUrl,
+        gitRepoUrl: T3_CODE_SOURCE.repoUrl,
         gitBranch: "main",
-        dockerfilePath: T3_CODE_TEMPLATE.dockerfilePath,
+        dockerfilePath: T3_CODE_SOURCE.dockerfilePath,
         domain: null,
         folderPath: "/tmp/t3",
         internalPort: 3773,
@@ -149,7 +155,7 @@ describe("app runtime options in the Locked Apartment blueprint", () => {
 describe("t3-code template definition", () => {
   it("is registered with the agreed defaults", () => {
     expect(getAppTemplate("t3-code")).toBe(T3_CODE_TEMPLATE);
-    expect(Object.keys(APP_TEMPLATES)).toEqual(["t3-code"]);
+    expect(Object.keys(APP_TEMPLATES)[0]).toBe("t3-code");
     expect(() => getAppTemplate("wordpress")).toThrow(/Unknown app template/);
     expect(T3_CODE_TEMPLATE).toMatchObject({
       internalPort: 3773,
@@ -165,7 +171,7 @@ describe("t3-code template definition", () => {
       },
     });
     expect(T3_CODE_PAIR_COMMAND).toBe("t3 pair --base-dir /home/dev/.t3");
-    const steps = T3_CODE_TEMPLATE.nextSteps.join("\n");
+    const steps = T3_CODE_STEPS.join("\n");
     // T3 Connect sign-in comes before pairing, and pairing never goes through exec_in_app.
     expect(steps.indexOf("t3 connect --for")).toBeGreaterThan(-1);
     expect(steps.indexOf("t3 connect --for")).toBeLessThan(steps.indexOf("Pairing"));

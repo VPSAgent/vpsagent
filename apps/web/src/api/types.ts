@@ -154,7 +154,7 @@ export interface FleetStatusOverviewResponse {
 
 export interface FleetRecommendRequest {
   sourceType?: "image" | "git";
-  template?: "t3-code" | null;
+  template?: string | null;
   cpuLimit?: string;
   memoryLimitMb?: number;
   companions?: Array<{ type: "postgres" | "redis" }>;
@@ -379,7 +379,8 @@ export interface AppRecord {
   previewBranch?: string | null;
   previewExpiresAt?: string | null;
   runtimeOptions?: {
-    template: "t3-code" | null;
+    /** A built-in template. A newer server can know more of them than this page. */
+    template: string | null;
     runAsUser: string | null;
     dataMountTarget: string | null;
     mountWorkspace: boolean;

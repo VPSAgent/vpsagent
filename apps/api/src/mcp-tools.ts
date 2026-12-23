@@ -1,7 +1,11 @@
 import {
+  AppTemplateIdSchema,
   MAX_EXTRA_DOMAINS,
+  READY_MADE_APP_LIST,
   T3_CODE_CONNECT_REQUEST_COMMAND,
 } from "@vpsagent/shared";
+
+const TEMPLATE_IDS = AppTemplateIdSchema.options;
 
 export interface McpToolAnnotations {
   title: string;
@@ -529,15 +533,20 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "deploy_app",
     description:
-      `Deploy a prebuilt Docker image or a public/private HTTPS GitHub repo (with a Dockerfile OR auto-detected Next.js/Vite/Node/Python/static site) into a Locked Apartment. Long builds continue in the background and return a deploymentId to poll via get_deployment. Built-in preset: pass template "t3-code" with just a slug to spin up a full T3 Code server (Ubuntu, Node 24, pnpm, Python + uv, gh, build tools, headless Chrome libraries; private by default; 2 CPUs / 4 GB). After it is running, follow the returned afterDeploySteps: turn on T3 Connect with exec_in_app "${T3_CODE_CONNECT_REQUEST_COMMAND}", send the owner pairingDashboardUrl for pairing links (never mint them via exec_in_app), and use request_app_env for keys like GH_TOKEN.`,
+      `Deploy a prebuilt Docker image or a public/private HTTPS GitHub repo (with a Dockerfile OR auto-detected Next.js/Vite/Node/Python/static site) into a Locked Apartment. Long builds continue in the background and return a deploymentId to poll via get_deployment. Built-in preset: pass template "t3-code" with just a slug to spin up a full T3 Code server (Ubuntu, Node 24, pnpm, Python + uv, gh, build tools, headless Chrome libraries; private by default; 2 CPUs / 4 GB). After it is running, follow the returned afterDeploySteps: turn on T3 Connect with exec_in_app "${T3_CODE_CONNECT_REQUEST_COMMAND}", send the owner pairingDashboardUrl for pairing links (never mint them via exec_in_app), and use request_app_env for keys like GH_TOKEN. Ready-made apps: ${READY_MADE_APP_LIST}. Pass one of these as template with a slug (and a domain when there is no apps base domain); image, port, user, database and safe settings are filled in and passwords are made up on the server, where only the owner can see them. Then pass the returned afterDeploySteps on to the owner right away, because in some apps the first visitor becomes the administrator. Calling deploy_app again with the same template and slug updates the app to the version this server offers and keeps its data.`,
     inputSchema: {
       type: "object",
       properties: {
         template: {
           type: "string",
-          enum: ["t3-code"],
+          enum: TEMPLATE_IDS,
           description:
-            "Built-in preset. 't3-code' fills in everything (sourceType, repo, Dockerfile, port, user, kept home folder) so only slug is required. You may still set name, gitBranch, cpuLimit, memoryLimitMb, pidsLimit, shmSizeMb, domain/noDomain and envVars.",
+            "Built-in preset. It fills in everything (source, port, user, kept folder, database) so only slug is required. You may still set name, cpuLimit, memoryLimitMb, pidsLimit, shmSizeMb, domain/noDomain, envVars and, for 't3-code', gitBranch.",
+        },
+        allowMajorUpdate: {
+          type: "boolean",
+          description:
+            "Only when updating a ready-made app: the owner agreed to a big version step. Never set it without asking them first.",
         },
         slug: { type: "string" },
         name: { type: "string" },
@@ -1234,7 +1243,7 @@ const FIND_ROOM_TOOL: McpToolDefinition = {
   inputSchema: {
     type: "object",
     properties: {
-      template: { type: "string", enum: ["t3-code"] },
+      template: { type: "string", enum: TEMPLATE_IDS },
       sourceType: { type: "string", enum: ["image", "git"] },
       cpuLimit: { type: "string", description: "Default '0.5'." },
       memoryLimitMb: { type: "integer", minimum: 64, maximum: 131072, description: "Default 512." },

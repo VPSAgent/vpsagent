@@ -55,6 +55,11 @@ const FindRoomInputSchema = ProposedWorkloadInputSchema.pick({
 
 const quoted = ({ name, id }: CoveredServer) => `${JSON.stringify(name)} (id: ${id})`;
 const result = (value: McpToolResult): ToolOutcome => ({ kind: "result", result: value });
+/** How any version since templates exist refuses a template that is new to it. */
+const lacksTemplate = (outcome: ToolOutcome): boolean =>
+  outcome.kind === "result" &&
+  outcome.result.isError === true &&
+  outcome.result.content.some(({ text }) => text.includes("Unknown app template"));
 
 export interface McpServerRouterDeps {
   store: RegistryStore;
@@ -159,7 +164,16 @@ export class McpServerRouter {
     );
     if (!isRead) directory.invalidate(server.id);
     if (isRead && Date.now() >= passExpiresAtMs(token)) return { kind: "pass_expired" };
-    return readRemoteOutcome(server, outcome, isRead);
+    const answer = readRemoteOutcome(server, outcome, isRead);
+    return toolName === "deploy_app" && lacksTemplate(answer)
+      ? result(
+          toolErr(
+            `Server ${quoted(server)} runs an older VPSAgent that does not know the ready-made app ${JSON.stringify(
+              String(args.template).slice(0, 64),
+            )}. Nothing was changed. Ask the owner to update VPSAgent on that server first (Settings, then Updates), then try again.`,
+          ),
+        )
+      : answer;
   }
 
   private async listServers(token: McpTokenRecord): Promise<McpToolResult> {

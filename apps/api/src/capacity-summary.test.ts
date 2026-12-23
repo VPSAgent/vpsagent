@@ -17,6 +17,11 @@ import {
 } from "./capacity-summary.js";
 import { TelemetryCollector } from "./telemetry.js";
 
+const T3_CODE_SOURCE = T3_CODE_TEMPLATE.source as Extract<
+  typeof T3_CODE_TEMPLATE.source,
+  { type: "git" }
+>;
+
 function makeStats(overrides?: {
   platform?: string;
   cpuCount?: number;
@@ -262,9 +267,9 @@ describe("PR 2: local read-only capacity summary", () => {
         name: "Dev T3",
         sourceType: "git",
         image: "vpsagent-app-dev-t3:latest",
-        gitRepoUrl: T3_CODE_TEMPLATE.gitRepoUrl,
-        gitBranch: T3_CODE_TEMPLATE.gitBranch,
-        dockerfilePath: T3_CODE_TEMPLATE.dockerfilePath,
+        gitRepoUrl: T3_CODE_SOURCE.repoUrl,
+        gitBranch: T3_CODE_SOURCE.branch,
+        dockerfilePath: T3_CODE_SOURCE.dockerfilePath,
         domain: null,
         folderPath: path.join(tmp, "dev-t3"),
         internalPort: T3_CODE_TEMPLATE.internalPort,
@@ -277,9 +282,9 @@ describe("PR 2: local read-only capacity summary", () => {
       const bp2 = generateApartmentBlueprint({
         slug: "dev-t3",
         sourceType: "git",
-        gitRepoUrl: T3_CODE_TEMPLATE.gitRepoUrl,
-        gitBranch: T3_CODE_TEMPLATE.gitBranch,
-        dockerfilePath: T3_CODE_TEMPLATE.dockerfilePath,
+        gitRepoUrl: T3_CODE_SOURCE.repoUrl,
+        gitBranch: T3_CODE_SOURCE.branch,
+        dockerfilePath: T3_CODE_SOURCE.dockerfilePath,
         cpuLimit: T3_CODE_TEMPLATE.cpuLimit,
         memoryLimitMb: T3_CODE_TEMPLATE.memoryLimitMb,
         shmSizeMb: T3_CODE_TEMPLATE.runtimeOptions.shmSizeMb,

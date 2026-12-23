@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import {
   type McpTokenRecord,
+  READY_MADE_APP_LIST,
   T3_CODE_CONNECT_REQUEST_COMMAND,
   T3_CODE_CONNECT_STATUS_COMMAND,
 } from "@vpsagent/shared";
@@ -15,6 +16,7 @@ export const MCP_SERVER_INSTRUCTIONS = [
   "5. Long builds continue safely in the background and return status 'deploying' with a deploymentId so your tool call never times out. Poll get_deployment(deploymentId) until status is 'succeeded' or 'failed' and inspect buildLogs if anything fails.",
   "6. Security rule for secrets: NEVER ask the user to paste secret API keys, database passwords, or GitHub tokens into chat. Call request_app_env to pre-populate a secure Variables checklist in the dashboard and share the returned envSettingsUrl (or share githubSettingsUrl for GitHub tokens). Note: NEXT_PUBLIC_*, VITE_*, PUBLIC_*, NUXT_PUBLIC_*, REACT_APP_*, EXPO_PUBLIC_*, and GATSBY_* variables are baked into frontend builds as Docker --build-args, so rebuild_app is required after changing them.",
   `7. Built-in presets: deploy_app({ template: "t3-code", slug: "t3" }) spins up a full T3 Code server (private by default, 2 CPUs / 4 GB RAM, kept /home/dev and /workspace folders). When it is running, follow afterDeploySteps: turn on T3 Connect with exec_in_app "${T3_CODE_CONNECT_REQUEST_COMMAND}" (the owner approves from a signed-in T3 device), confirm with "${T3_CODE_CONNECT_STATUS_COMMAND}", and for pairing links send the owner pairingDashboardUrl (pairing credentials are never returned over MCP). Use request_app_env for keys such as GH_TOKEN.`,
+  `8. Ready-made apps: ${READY_MADE_APP_LIST}. Prefer these over writing your own recipe: deploy_app({ template: "miniflux", slug: "news" }). When it is running, tell the owner the afterDeploySteps straight away and give them firstStepsUrl; generated passwords are only shown there, never to you.`,
 ].join("\n");
 
 export const MCP_TOKEN_PLACEHOLDER = "vpsmcp_YOUR_TOKEN_HERE";

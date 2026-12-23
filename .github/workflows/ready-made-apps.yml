@@ -1,0 +1,69 @@
+# Starts every ready-made app from the shelf in "New app" for real, with the same code and the
+# same Compose file a VPSAgent server uses, and checks that it stays locked down and keeps its
+# data and secrets. See scripts/ready-made-apps/check.mjs.
+#
+# It downloads other projects' images from the internet, so a hiccup there can turn it red.
+# That is why it is separate from ci.yml and not part of what a release waits for.
+name: Ready-made apps
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/ready-made-apps.yml
+      - scripts/ready-made-apps/**
+      - packages/shared/src/app-templates.ts
+      - packages/shared/src/ready-made-apps.ts
+      - packages/shared/src/compose.ts
+      - apps/api/src/template-apps.ts
+      - bootstrap/runtime-bridge.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A new push to a pull request cancels the older run.
+  group: ready-made-apps-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  run-app:
+    name: ${{ matrix.app }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      # One broken app must not hide how the others are doing.
+      fail-fast: false
+      matrix:
+        app:
+          - uptime-kuma
+          - vaultwarden
+          - miniflux
+          - actual-budget
+          - trilium
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm (version from package.json)
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build the server
+        run: pnpm --filter "@vpsagent/api..." build
+
+      - name: Start the app and check it
+        env:
+          APP: ${{ matrix.app }}
+        # Root, as on a real server: each app's folder is handed to that app's own user.
+        run: sudo env "PATH=${PATH}" node scripts/ready-made-apps/check.mjs "${APP}"

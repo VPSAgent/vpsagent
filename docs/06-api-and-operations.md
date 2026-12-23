@@ -243,6 +243,8 @@ All `/api/*` endpoints require an authenticated dashboard session cookie, except
 | | `POST /api/setup/apps-base-domain` | Set default base domain for auto app subdomains |
 | **Overview & Apps** | `GET /api/overview` | Live CPU, RAM, disk, uptime, and app list |
 | | `GET /api/apps` / `POST /api/apps` | List apps or deploy a new app |
+| | `GET /api/apps/_ready-made` | List the ready-made apps this server offers |
+| | `GET /api/apps/:slug/first-steps` / `POST /api/apps/:slug/first-password` | A ready-made app's first steps and version / its first password (owner only, noted in the activity log) |
 | | `GET` / `PATCH` / `DELETE /api/apps/:slug` | Get details, update settings, or delete an app |
 | | `POST /api/apps/:slug/{start,stop,restart,rebuild,rollback}` | App lifecycle controls & one-click rollback |
 | | `POST` / `DELETE /api/apps/:slug/webhook` | Enable/rotate or disable GitHub push auto-deploy webhook |

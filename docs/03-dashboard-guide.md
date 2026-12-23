@@ -62,9 +62,36 @@ Then choose what to launch:
    - If the project has a `Dockerfile` (a build recipe), VPSAgent uses it. Otherwise it recognizes **Next.js, Vite, Node.js, Python or plain web pages** and builds a safe image itself.
    - If you set a base domain for apps (for example `apps.yourdomain.com`), a new app gets `https://<name>.apps.yourdomain.com` unless you choose another address or none. Each server has its own base domain.
    - Private projects need GitHub access on the server that builds them. If only the main server has it, the form offers to copy it.
-2. **A Docker image** (a ready-made app), for example `ghcr.io/your-org/app:latest`.
+2. **A Docker image** (a finished app package), for example `ghcr.io/your-org/app:latest`.
+3. **A ready-made app** from a short list of well-known open-source apps. See [Ready-Made Apps](#ready-made-apps).
 
-You can add a private **Postgres** database or **Redis** storage. Neither is reachable from the internet, and VPSAgent creates the passwords.
+With the first two you can add a private **Postgres** database or **Redis** storage. Neither is reachable from the internet, and VPSAgent creates the passwords. A ready-made app brings the database it needs.
+
+#### Ready-Made Apps
+
+Click **New app**, then **Ready-made**. Pick an app, give it a name and a web address, and click **Launch app**.
+
+| App | What it is for | Memory it may use | Database |
+| :--- | :--- | :--- | :--- |
+| **[Uptime Kuma](https://uptime.kuma.pet)** | Watches your websites and apps, and warns you when one goes down. | 512 MB | none |
+| **[Vaultwarden](https://github.com/dani-garcia/vaultwarden)** | Your own password manager. Works with the free Bitwarden apps and browser add-ons. | 256 MB | none |
+| **[Miniflux](https://miniflux.app)** | A calm news reader: follow websites and blogs in one place. | 512 MB | Postgres, included |
+| **[Actual Budget](https://actualbudget.org)** | Keeps track of your money with a simple monthly budget. | 512 MB | none |
+| **[Trilium Notes](https://triliumnotes.org)** | Your personal notebook. | 512 MB | none |
+
+**After the launch, the app opens on its First steps page.** Follow it right away. With Uptime Kuma, Actual Budget and Trilium Notes, the first person who opens the address chooses the password, and that should be you. Vaultwarden and Miniflux come with a password your server made up: click **Show password** to see it. Your AI never gets to see it.
+
+**Every app needs a web address** before you can open it. You can add or change it later under **Address**. Vaultwarden and Miniflux must know their own address, so VPSAgent tells them the new one and restarts them once.
+
+**Updates never come by surprise.** Each VPSAgent version offers one exact, fixed version of each app. When an update of VPSAgent brings a newer one, the app's **First steps** page offers it, and nothing happens until you click **Update**. Your data, settings and passwords stay. For a big step to a new main version you see a warning first. Keep the box **Save a recovery point first** ticked: **Go back a version** returns the old program, but only a recovery point also returns the old data. The version of the included database never changes.
+
+**Good to know:**
+
+- **Rebuild** starts the version you already have again. It is not an update.
+- In Uptime Kuma, monitors of the type "Ping" do not work, because every app is locked down. Use "HTTP(s)" or "TCP Port".
+- Change Vaultwarden's settings under **Variables** in VPSAgent, not on Vaultwarden's own admin page. What you save there wins, also over a new address.
+- After you restore a recovery point of Vaultwarden, everyone has to sign in again. The saved passwords are not affected.
+- A managed server with an older VPSAgent does not have this list. Update that server first.
 
 ### The Page of an App
 
@@ -72,6 +99,7 @@ At the top: **Start / Stop**, **Restart**, **Rebuild**, **Go back a version** (w
 
 | Section | What you can do |
 | :--- | :--- |
+| **First steps** | Only for ready-made apps: what to do after the launch, the first password, and updates. |
 | **Versions** | Follow a build step by step and read earlier build logs. |
 | **Previews** | Try out a branch of a GitHub app at a temporary address. It deletes itself after the time you choose. |
 | **Pairing** | Only for T3 Code apps: create a one-time link to connect a device. |
