@@ -17,6 +17,7 @@ import {
 } from "./backups.js";
 import { AdmissionStore } from "./admission-store.js";
 import { FleetStore } from "./fleet-store.js";
+import { AppPasswordStore } from "./app-passwords.js";
 import { SelfHealingStore } from "./self-healing.js";
 import {
   type CreateMcpTokenInput,
@@ -408,6 +409,7 @@ export type StoreChange = "apps" | "approvals";
  */
 export class RegistryStore {
   readonly selfHealing: SelfHealingStore;
+  readonly appPasswords: AppPasswordStore;
   readonly fleet: FleetStore;
   readonly admission: AdmissionStore;
   private readonly db: DatabaseSync;
@@ -455,6 +457,7 @@ export class RegistryStore {
     this.db.exec("PRAGMA mmap_size = 67108864;");
     this.migrate();
     this.selfHealing = new SelfHealingStore(this.db);
+    this.appPasswords = new AppPasswordStore(this.db, () => this.emitDataChanged("apps"));
     this.fleet = new FleetStore(this.db);
     this.admission = new AdmissionStore(this.db);
   }
@@ -1153,6 +1156,7 @@ export class RegistryStore {
       | "previewExpiresAt"
       | "runtimeOptions"
       | "extraDomains"
+      | "passwordProtected"
     > & {
       extraDomains?: ExtraDomain[];
       probeHttp?: boolean;
@@ -1186,6 +1190,7 @@ export class RegistryStore {
       extraDomains: input.extraDomains
         ? validateExtraDomains(safeDomain, input.extraDomains)
         : keepExtraDomains(existing?.extraDomains ?? [], safeDomain),
+      passwordProtected: this.appPasswords.getUser(safeSlug) !== null,
       probeHttp: input.probeHttp ?? existing?.probeHttp ?? true,
       probePath: input.probePath ?? existing?.probePath ?? "/",
       lastCommitSha:
@@ -1559,6 +1564,7 @@ export class RegistryStore {
       dockerfilePath: row.dockerfile_path,
       domain: row.domain,
       extraDomains: parseExtraDomainsJson(row.extra_domains_json, row.domain),
+      passwordProtected: this.appPasswords.getUser(row.slug) !== null,
       folderPath: row.folder_path,
       internalPort: row.internal_port,
       probeHttp: row.probe_http !== 0,

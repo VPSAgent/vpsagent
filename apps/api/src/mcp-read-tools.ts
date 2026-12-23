@@ -15,6 +15,7 @@ import {
   scrubAppLogLines,
   validateAppSlug,
 } from "@vpsagent/shared";
+import { checkAddresses } from "./address-check.js";
 import { InspectGitInputSchema } from "./executor.js";
 import {
   type McpContext,
@@ -82,6 +83,7 @@ export function createReadTools(context: McpContext): McpToolHandler {
   const {
     store,
     bridge,
+    serverIp,
     executor,
     links,
     telemetryCollector,
@@ -500,9 +502,14 @@ export function createReadTools(context: McpContext): McpToolHandler {
         const recentDeployments = store
           .listDeployments({ slug, limit: 5 })
           .map((d) => scrubAppDeploymentRecord(d, appSecrets));
+        const addressCheck =
+          app && args.checkAddresses === true
+            ? await checkAddresses(store, bridge, slug, serverIp)
+            : null;
         callResult = toolOk({
           app,
           inspect,
+          ...(addressCheck ? { addressCheck } : {}),
           envVars,
           liveUrl: app?.domain ? `https://${app.domain}` : null,
           missingEnvKeys,

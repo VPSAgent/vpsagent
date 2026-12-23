@@ -109,6 +109,8 @@ export const AppRecordSchema = z.object({
   domain: z.string().min(1).max(253).nullable(),
   /** Always empty for an app without a main `domain`. */
   extraDomains: ExtraDomainsSchema.default([]),
+  /** Visitors must enter a password on every address. Only the owner can change this. */
+  passwordProtected: z.boolean().default(false),
   folderPath: z.string().min(1),
   internalPort: z.number().int().min(1).max(65535),
   probeHttp: z.boolean().default(true),

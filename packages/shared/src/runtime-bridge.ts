@@ -27,6 +27,7 @@ import {
   DiskMetricsSchema,
   type ExtraDomain,
   ExtraDomainsSchema,
+  MAX_EXTRA_DOMAINS,
   HostFilesystemMetricsSchema,
   HostProcessStatSchema,
   SystemMetricsSchema,
@@ -67,10 +68,42 @@ export const RuntimeRouteCaddyResultSchema = z.object({
   /** Missing in the answer of a Runtime Bridge that only knows the main address. */
   extraDomains: ExtraDomainsSchema.optional(),
   routed: z.boolean(),
+  /** True when the bridge knows that these addresses ask for a password. */
+  passwordProtected: z.boolean().optional(),
+  passwordUser: z.string().max(64).nullable().optional(),
 });
 export type RuntimeRouteCaddyResult = z.infer<
   typeof RuntimeRouteCaddyResultSchema
 >;
+
+export const RuntimeAppPasswordResultSchema = z.object({
+  slug: z.string(),
+  passwordProtected: z.boolean(),
+  passwordUser: z.string().max(64).nullable(),
+});
+export type RuntimeAppPasswordResult = z.infer<typeof RuntimeAppPasswordResultSchema>;
+
+/** `alsoSlugs` are the previews of the app, which always have the same password. */
+export type RuntimeAppPasswordInput =
+  | { action: "status"; slug: string }
+  | { action: "set"; slug: string; user: string; password: string; alsoSlugs: readonly string[] }
+  | { action: "copy"; slug: string; copyFrom: string }
+  | { action: "remove"; slug: string; alsoSlugs: readonly string[] };
+
+export const RuntimeAddressCheckSchema = z.object({
+  domain: z.string().max(253),
+  redirect: z.boolean(),
+  state: z.enum(["working", "not_pointing", "tls_failed", "unprotected", "unknown"]),
+  reason: z.string().max(64),
+  /** IP addresses the domain leads to, or only the wrong ones when some are right. */
+  pointsTo: z.array(z.string().max(64)).max(4),
+});
+export type RuntimeAddressCheck = z.infer<typeof RuntimeAddressCheckSchema>;
+export const RuntimeAddressChecksSchema = z.object({
+  slug: z.string(),
+  addresses: z.array(RuntimeAddressCheckSchema).max(MAX_EXTRA_DOMAINS + 1),
+});
+export type RuntimeAddressChecks = z.infer<typeof RuntimeAddressChecksSchema>;
 
 export const RuntimeCoreDomainResultSchema = z.object({
   ok: z.boolean(),
@@ -737,13 +770,21 @@ export interface RuntimeBridge {
   inspectGitRepo?(input: RuntimeInspectGitInput): Promise<RuntimeInspectGitResult>;
   getLogs(slug: string, tail: number): Promise<string[]>;
   getLogsDetailed?(slug: string, tail: number): Promise<RuntimeLogsResult>;
-  /** Replaces every web address of an app. */
+  /**
+   * Replaces every web address of an app. Use `routeApp` in the API instead: it knows
+   * whether the app needs `requirePassword` and what to do when that is not confirmed.
+   */
   routeCaddy(input: {
     slug: string;
     domain: string | null;
     extraDomains?: readonly ExtraDomain[];
     internalPort: number;
+    requirePassword?: boolean;
   }): Promise<RuntimeRouteCaddyResult>;
+  /** Never log the input: "set" carries the password itself. */
+  appPassword?(input: RuntimeAppPasswordInput): Promise<RuntimeAppPasswordResult>;
+  /** Checks the addresses that are saved on the host for this app. */
+  checkAppAddresses?(slug: string, serverIp: string | null): Promise<RuntimeAddressChecks>;
   routeCoreDomain(input: {
     domain: string | null;
     acmeEmail?: string | null | undefined;
@@ -751,7 +792,7 @@ export interface RuntimeBridge {
   checkCoreTls?(domain: string): Promise<RuntimeTlsCheckResult>;
   removeWorkload(
     slug: string,
-    options?: { removeFiles?: boolean | undefined },
+    options?: { removeFiles?: boolean | undefined; keepPassword?: boolean | undefined },
   ): Promise<RuntimeRemoveResult>;
   getStatuses(slugs: string[]): Promise<Record<string, AppStatus>>;
   inspectWorkload(
@@ -857,9 +898,26 @@ export interface HttpRuntimeBridgeClientOptions {
   maxResponseBytes?: number | undefined;
 }
 
+/** A bridge that does not know a path answers 404, and these paths never use 404 themselves. */
+function explainOutdatedBridge(before: string): (err: unknown) => never {
+  return (err) => {
+    if (err instanceof RuntimeBridgeError && err.statusCode === 404) {
+      throw new RuntimeBridgeError(
+        501,
+        `The host Runtime Bridge needs a one-time update before ${before}. Nothing was changed.`,
+      );
+    }
+    throw err;
+  };
+}
+
 const DEFAULT_TIMEOUT_MS = 240_000;
 const BUILD_TIMEOUT_MS = 630_000;
 const SHORT_TIMEOUT_MS = 30_000;
+/** The bridge hashes, tests and reloads, and may wait for another change first. */
+const APP_PASSWORD_TIMEOUT_MS = 120_000;
+/** The bridge stops after 20 seconds, and may first wait as long for another check. */
+const ADDRESS_CHECK_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_STATUS_BATCH = 100;
 
@@ -1173,6 +1231,7 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
     domain: string | null;
     extraDomains?: readonly ExtraDomain[];
     internalPort: number;
+    requirePassword?: boolean;
   }): Promise<RuntimeRouteCaddyResult> {
     const safeSlug = validateAppSlug(input.slug);
     const safeDomain = input.domain ? validateDomain(input.domain) : null;
@@ -1183,9 +1242,11 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       .min(1)
       .max(65535)
       .parse(input.internalPort);
-    const raw = await this.requestJson(
+    const isProtected = input.requirePassword === true && safeDomain !== null;
+    // An outdated bridge refuses the other path, where it would ignore a new field.
+    const answer = this.requestJson(
       "POST",
-      "/v1/apps/route-caddy",
+      isProtected ? "/v1/apps/route-protected" : "/v1/apps/route-caddy",
       {
         slug: safeSlug,
         domain: safeDomain,
@@ -1194,6 +1255,9 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       },
       this.defaultTimeoutMs,
     );
+    const raw = await (isProtected
+      ? answer.catch(explainOutdatedBridge("it can publish an app that has a password"))
+      : answer);
     const result = RuntimeRouteCaddyResultSchema.parse(raw);
     if (safeExtras.length > 0 && !result.extraDomains) {
       throw new RuntimeBridgeError(
@@ -1202,6 +1266,26 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       );
     }
     return result;
+  }
+
+  async appPassword(input: RuntimeAppPasswordInput): Promise<RuntimeAppPasswordResult> {
+    const raw = await this.requestJson(
+      "POST",
+      "/v1/apps/password",
+      { ...input, slug: validateAppSlug(input.slug) },
+      APP_PASSWORD_TIMEOUT_MS,
+    ).catch(explainOutdatedBridge("an app can have a password"));
+    return RuntimeAppPasswordResultSchema.parse(raw);
+  }
+
+  async checkAppAddresses(slug: string, serverIp: string | null): Promise<RuntimeAddressChecks> {
+    const raw = await this.requestJson(
+      "POST",
+      "/v1/apps/check-addresses",
+      { slug: validateAppSlug(slug), ...(serverIp ? { serverIp } : {}) },
+      ADDRESS_CHECK_TIMEOUT_MS,
+    ).catch(explainOutdatedBridge("it can check web addresses"));
+    return RuntimeAddressChecksSchema.parse(raw);
   }
 
   async routeCoreDomain(input: {
@@ -1235,7 +1319,7 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
 
   async removeWorkload(
     slug: string,
-    options?: { removeFiles?: boolean | undefined },
+    options?: { removeFiles?: boolean | undefined; keepPassword?: boolean | undefined },
   ): Promise<RuntimeRemoveResult> {
     const safeSlug = validateAppSlug(slug);
     const raw = await this.requestJson(
@@ -1244,6 +1328,7 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       {
         slug: safeSlug,
         removeFiles: Boolean(options?.removeFiles),
+        ...(options?.keepPassword ? { keepPassword: true } : {}),
       },
       this.defaultTimeoutMs,
     );

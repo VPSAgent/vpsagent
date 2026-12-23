@@ -14,6 +14,7 @@ Exposes a strict, schema-validated allowlist of operations:
   - POST /v1/apps/build-git    (DNS-checked HTTPS Git clone + Dockerfile build with timeout)
   - POST /v1/apps/logs         (tail bounded & secret-redacted logs)
   - POST /v1/apps/route-caddy  (attach network, write scoped .caddy, validate & reload)
+  - POST /v1/apps/route-protected, /v1/apps/password, /v1/apps/check-addresses
   - POST /v1/apps/remove       (compose down, remove route, optional folder cleanup)
   - POST /v1/apps/statuses     (batch live Compose status lookup with overall deadline)
   - POST /v1/apps/inspect      (live container, Locked Apartment security audit, HTTP probe)
@@ -47,6 +48,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX
     pwd = None  # type: ignore[assignment]
 import re
+import secrets
 import select
 import shlex
 import shutil
@@ -221,6 +223,15 @@ DOMAIN_PATTERN = re.compile(
     r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
 )
 MAX_EXTRA_DOMAINS = 10
+# `import` is read as a command inside a Caddy file, wherever a line starts with it.
+APP_PASSWORD_USER_PATTERN = re.compile(r"^(?!import$)[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$")
+# Browsers disagree on how to send other characters, and bcrypt reads 72 at most.
+APP_PASSWORD_PATTERN = re.compile(r"^[\x21-\x7e][\x20-\x7e]{10,70}[\x21-\x7e]$")
+# Every wrong try costs the server this much work, so more would help a flood of them.
+APP_PASSWORD_BCRYPT_COST = 10
+BCRYPT_HASH_RE = re.compile(r"\$2[abxy]\$\d{2}\$[./A-Za-z0-9]{53}")
+ADDRESS_CHECK_PATH = "/.well-known/vpsagent-check/"
+ADDRESS_CHECK_HEADER = "X-VPSAgent-Check"
 EMAIL_PATTERN = re.compile(
     r"^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,63}$"
 )
@@ -546,6 +557,8 @@ def redact_secrets(text: str) -> str:
         )
     if "eyJ" in result and "." in result:
         result = JWT_RE.sub("[REDACTED]", result)
+    if "$2" in result:
+        result = BCRYPT_HASH_RE.sub("[REDACTED]", result)
     if (
         "-" in result
         or "_" in result
@@ -2962,19 +2975,44 @@ def _extract_domains_from_caddy_text(text: str) -> set[str]:
 
 
 def _render_app_route(
-    slug: str, domain: str, extra_domains: list[dict[str, Any]], internal_port: int
+    slug: str,
+    domain: str,
+    extra_domains: list[dict[str, Any]],
+    internal_port: int,
+    password: dict[str, str] | None = None,
+    check_token: str | None = None,
 ) -> str:
     """
     One Caddy block per address, so `_extract_domains_from_caddy_text` finds them all and a
     certificate that cannot be issued for one address does not affect the others.
     """
-    serve = (
-        "\tencode zstd gzip\n"
-        f"\treverse_proxy vpsagent-app-{slug}:{internal_port}\n"
+    # Lets `check_app_addresses` recognise an answer of this server behind any proxy.
+    # `header` runs before the password and the forwarding, so all of them carry it.
+    check = (
+        f"\t@vpsagent_check path {ADDRESS_CHECK_PATH}*\n"
+        f"\theader @vpsagent_check {ADDRESS_CHECK_HEADER} {check_token or secrets.token_hex(16)}\n"
     )
+    upstream = f"\treverse_proxy vpsagent-app-{slug}:{internal_port}"
+    if password is None:
+        serve = f"{check}\tencode zstd gzip\n{upstream}\n"
+    else:
+        serve = (
+            f"{check}"
+            "\tencode zstd gzip\n"
+            '\tbasic_auth bcrypt "Private app" {\n'
+            f"\t\t{password['user']} {password['hash']}\n"
+            "\t}\n"
+            f"{upstream} {{\n"
+            # The app must not learn the password, and no proxy in front may keep a copy of
+            # a page and show it to somebody who never entered it.
+            "\t\theader_up -Authorization\n"
+            "\t\theader_down CDN-Cache-Control no-store\n"
+            "\t}\n"
+        )
     # Browsers remember a permanent redirect. The time limit lets the owner swap addresses
     # later without sending returning visitors in circles.
     forward = (
+        f"{check}"
         '\theader Cache-Control "max-age=3600"\n'
         f"\tredir https://{domain}{{uri}} 308\n"
     )
@@ -2983,6 +3021,243 @@ def _render_app_route(
         body = forward if extra["redirect"] else serve
         blocks.append(f"{extra['domain']} {{\n{body}}}\n")
     return f"# Managed by VPSAgent Runtime Bridge for app: {slug}\n" + "".join(blocks)
+
+
+def _parse_app_route(slug: str, text: str) -> dict[str, Any] | None:
+    """Reads a file of `_render_app_route`, also an older one. None if it has another shape."""
+    upstream = re.compile(rf"reverse_proxy vpsagent-app-{re.escape(slug)}:(\d{{1,5}})(?: \{{)?")
+    blocks: list[dict[str, Any]] = []
+    port: int | None = None
+    token: str | None = None
+    for line in text.splitlines():
+        if not line or line.startswith(("#", "}")):
+            continue
+        if not line[0].isspace():
+            host = line[:-2] if line.endswith(" {") else ""
+            if not DOMAIN_PATTERN.match(host):
+                return None
+            blocks.append({"domain": host, "redirect": None})
+            continue
+        words = line.split()
+        served = upstream.fullmatch(line.strip())
+        if not blocks:
+            return None
+        if served:
+            blocks[-1]["redirect"] = False
+            port = int(served.group(1))
+        elif words[0] == "redir":
+            blocks[-1]["redirect"] = True
+        elif words[0] == "header" and ADDRESS_CHECK_HEADER in words:
+            token = words[-1]
+    if port is None or blocks[0]["redirect"] or any(b["redirect"] is None for b in blocks):
+        return None
+    return {
+        "domain": blocks[0]["domain"],
+        "extraDomains": blocks[1:],
+        "internalPort": port,
+        "checkToken": token,
+    }
+
+
+def _host_public_ips() -> set[str]:
+    """Public addresses this machine itself has. Empty behind the NAT of some clouds."""
+    found: list[str] = []
+    for family, target in ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1")):
+        try:
+            # Connecting a UDP socket sends nothing. It only picks the outgoing address.
+            with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                sock.connect((target, 9))
+                found.append(sock.getsockname()[0])
+        except OSError:
+            continue
+    try:
+        with open("/proc/net/if_inet6", encoding="ascii") as fh:
+            found.extend(str(ipaddress.IPv6Address(int(line.split()[0], 16))) for line in fh)
+    except (OSError, ValueError, IndexError):
+        pass
+    return {ip for ip in found if ipaddress.ip_address(ip).is_global}
+
+
+def _https_probe(domain: str, ip: str, path: str, *, verify: bool, port: int = 443) -> dict[str, Any]:
+    """
+    One HTTPS request to exactly this IP address, without following redirects. `kind` is
+    "answer", "slow" (secure connection, but no answer), "tls", "closed" or "no_route".
+    """
+    deadline = time.monotonic() + 6.0
+    context = ssl.create_default_context()
+    if not verify:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    try:
+        raw_sock = socket.create_connection((ip, port), timeout=3.0)
+    except OSError as exc:
+        unreachable = (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EADDRNOTAVAIL)
+        return {"kind": "no_route" if exc.errno in unreachable else "closed"}
+    with raw_sock:
+        try:
+            sock = context.wrap_socket(raw_sock, server_hostname=domain)
+        except (OSError, ValueError):
+            return {"kind": "tls"}
+        with sock:
+            data = b""
+            try:
+                sock.sendall(
+                    f"GET {path} HTTP/1.1\r\nHost: {domain}\r\nAccept: */*\r\n"
+                    "User-Agent: VPSAgent-address-check\r\nConnection: close\r\n\r\n".encode("ascii")
+                )
+                while b"\r\n\r\n" not in data and len(data) < 32_768:
+                    sock.settimeout(max(0.05, deadline - time.monotonic()))
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+            except OSError:
+                pass
+    head, found, _ = data.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    status = re.match(r"HTTP/1\.[01] (\d{3})\b", lines[0])
+    if not found or status is None:
+        return {"kind": "slow"}
+    headers = {
+        name.strip().lower(): value.strip()
+        for name, colon, value in (line.partition(":") for line in lines[1:])
+        if colon
+    }
+    return {"kind": "answer", "status": int(status.group(1)), "headers": headers}
+
+
+def _judge_address_probe(
+    reply: dict[str, Any],
+    *,
+    url: str,
+    token: str | None,
+    forward_to: str | None,
+    needs_password: bool,
+    is_own_ip: bool | None,
+) -> tuple[str, str]:
+    """State and reason for one IP address of a domain. `is_own_ip` is None when not known."""
+    kind = reply["kind"]
+    if kind == "answer":
+        status = reply["status"]
+        headers = reply["headers"]
+        location = headers.get("location", "") if 300 <= status < 400 else ""
+        forwards = forward_to is not None and location.startswith(f"https://{forward_to}/")
+        if token is not None and headers.get(ADDRESS_CHECK_HEADER.lower()) == token:
+            if forward_to is not None:
+                return ("working", "forwards") if forwards else ("unknown", "wrong_forward")
+            if needs_password:
+                return ("working", "asks_password") if status == 401 else ("unprotected", "no_password")
+            return ("working", "app_down" if status in (502, 503, 504) else "ok")
+        if location == url:
+            return "tls_failed", "proxy_unencrypted"
+        if forwards:
+            return "working", "forwards_elsewhere"
+        # Cloudflare sets this header on every answer, and uses 52x for "no server behind me".
+        if "cf-ray" in headers:
+            if status in (525, 526):
+                return "tls_failed", "proxy_tls"
+            if 520 <= status <= 530:
+                return "not_pointing", "proxy_no_server"
+            if status in (403, 429, 503):
+                return "unknown", "proxy_blocked"
+        if token is None:
+            return "unknown", "no_marker"
+        return ("unknown", "unexpected_answer") if is_own_ip else ("not_pointing", "other_site")
+    if kind == "slow":
+        return ("working", "app_down") if is_own_ip else ("unknown", "no_answer")
+    if kind == "tls":
+        if is_own_ip is None:
+            return "tls_failed", "not_ready_or_elsewhere"
+        return ("tls_failed", "not_ready") if is_own_ip else ("not_pointing", "other_ip")
+    if is_own_ip:
+        return "unknown", "port_closed"
+    return ("unknown", "no_answer") if is_own_ip is None else ("not_pointing", "other_ip")
+
+
+def _check_address(
+    address: dict[str, Any],
+    *,
+    main_domain: str,
+    token: str | None,
+    needs_password: bool,
+    server_ips: set[str],
+    resolver: DnsResolver,
+    probe: Callable[..., dict[str, Any]],
+) -> dict[str, Any]:
+    """Visits one saved address the way a visitor would and says where it ends up."""
+    domain = address["domain"]
+    forward_to = main_domain if address["redirect"] else None
+
+    def result(state: str, reason: str, points_to: list[str] | None = None) -> dict[str, Any]:
+        return {
+            "domain": domain,
+            "redirect": address["redirect"],
+            "state": state,
+            "reason": reason,
+            "pointsTo": points_to or [],
+        }
+
+    try:
+        found = list(dict.fromkeys(ip.split("%", 1)[0] for ip in resolver(domain, 443)))
+    except socket.gaierror as exc:
+        missing = (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", socket.EAI_NONAME))
+        if exc.errno in missing:
+            return result("not_pointing", "no_record")
+        return result("unknown", "dns_failed")
+    except (OSError, UnicodeError):
+        return result("unknown", "dns_failed")
+    # Two of each kind are enough to notice an old record that was left behind.
+    ips = [ip for ip in found if ":" not in ip][:2] + [ip for ip in found if ":" in ip][:2]
+    if not ips:
+        return result("not_pointing", "no_record")
+    if any(ipaddress.ip_address(ip).is_loopback for ip in ips):
+        # The name of this machine in /etc/hosts. Other computers get another answer.
+        return result("unknown", "own_name")
+    for ip in ips:
+        try:
+            _assert_public_ip_address(ip, domain)
+        except BridgeRequestError:
+            return result("not_pointing", "private_ip", ips)
+
+    path = f"{ADDRESS_CHECK_PATH}{secrets.token_hex(8)}"
+    verdicts: dict[str, tuple[str, str]] = {}
+    unreachable: list[str] = []
+    for ip in ips:
+        reply = probe(domain, ip, path, verify=True)
+        if reply["kind"] == "no_route":
+            unreachable.append(ip)
+            continue
+        verdict = _judge_address_probe(
+            reply,
+            url=f"https://{domain}{path}",
+            token=token,
+            forward_to=forward_to,
+            needs_password=needs_password,
+            is_own_ip=(ip in server_ips) if server_ips else None,
+        )
+        if reply["kind"] == "tls" and ip not in server_ips:
+            # Browsers refuse a bad certificate too, but it can still be this server.
+            again = probe(domain, ip, path, verify=False)
+            if token and again.get("headers", {}).get(ADDRESS_CHECK_HEADER.lower()) == token:
+                verdict = ("tls_failed", "not_ready")
+        verdicts[ip] = verdict
+
+    if not verdicts:
+        return result("unknown", "no_answer", ips)
+    good = [ip for ip, (state, _) in verdicts.items() if state == "working"]
+    # Browsers skip a closed address of this same server and use the one that works.
+    bad = [ip for ip, (_, why) in verdicts.items() if ip not in good and why != "port_closed"]
+    if any(ip in server_ips for ip in good):
+        # Nobody but this server is behind its own IP address, so a second one that cannot
+        # be reached from here (often IPv6) is a leftover that some visitors do get.
+        bad += [ip for ip in unreachable if ip not in server_ips]
+    if good and bad:
+        return result("not_pointing", "mixed", bad)
+    here = [ip for ip in verdicts if ip in server_ips]
+    if here and len(here) < len(verdicts):
+        return result("not_pointing", "mixed", [ip for ip in verdicts if ip not in here])
+    state, reason = verdicts[good[0] if good else next(iter(verdicts))]
+    return result(state, reason, ips)
 
 
 WHOLE_DISK_DEVICE_RE = re.compile(
@@ -4627,6 +4902,13 @@ class RuntimeService:
         self._locks_guard = threading.Lock()
         self._slug_locks: dict[str, _SlugLockEntry] = {}
         self._caddy_lock = threading.Lock()
+        # Next to apps.d, which Caddy's container can read, but not inside it.
+        self.app_passwords_dir = os.path.join(
+            os.path.dirname(os.path.abspath(caddy_apps_dir)), "app-passwords"
+        )
+        self._address_check_lock = threading.Lock()
+        self.address_resolver: DnsResolver = default_dns_resolver
+        self.address_probe: Callable[..., dict[str, Any]] = _https_probe
         self._host_health_lock = threading.Lock()
         self._host_health: dict[str, dict[str, Any]] = {}
         self._health_stop_event = threading.Event()
@@ -5129,10 +5411,12 @@ class RuntimeService:
         check: bool = True,
         cwd: str | None = None,
         extra_env: dict[str, str] | None = None,
+        stdin_text: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         try:
             proc = subprocess.run(
                 cmd,
+                input=stdin_text,
                 cwd=cwd,
                 shell=False,
                 env=_sanitized_subprocess_env(extra_env),
@@ -6497,7 +6781,15 @@ class RuntimeService:
                         "domain": None,
                         "extraDomains": [],
                         "routed": False,
+                        "passwordProtected": self._read_app_password(slug) is not None,
                     }
+
+                password = self._read_app_password(slug)
+                if password is None and payload.get("requirePassword") is True:
+                    raise BridgeRequestError(
+                        409,
+                        f'The password of "{slug}" is no longer on this server, so its address stays off. Turn the password on again on the app\'s Address page.',
+                    )
 
                 for wanted in [domain, *(extra["domain"] for extra in extra_domains)]:
                     owner = self._find_domain_owner(real_caddy_dir, wanted, slug)
@@ -6539,8 +6831,14 @@ class RuntimeService:
                             ),
                         )
 
+                previous_route = _parse_app_route(slug, previous_content or "")
                 route_body = _render_app_route(
-                    slug, domain, extra_domains, internal_port
+                    slug,
+                    domain,
+                    extra_domains,
+                    internal_port,
+                    password,
+                    previous_route["checkToken"] if previous_route else None,
                 )
 
                 try:
@@ -6580,7 +6878,283 @@ class RuntimeService:
                     "domain": domain,
                     "extraDomains": extra_domains,
                     "routed": True,
+                    "passwordProtected": password is not None,
+                    "passwordUser": password["user"] if password else None,
                 }
+
+    def _app_password_path(self, slug: str) -> str:
+        return os.path.join(self.app_passwords_dir, f"{validate_slug(slug)}.json")
+
+    def _read_app_password(self, slug: str) -> dict[str, str] | None:
+        """
+        User name and password hash of an app, or None without a password. An unreadable
+        file stops the caller: it must never count as "no password".
+        """
+        path = self._app_password_path(slug)
+        if not os.path.lexists(path):
+            return None
+        text = _read_regular_file_nofollow(path, 4096, f'Password file of "{slug}"')
+        try:
+            saved = json.loads(text)
+            user, hashed = saved["user"], saved["hash"]
+            if APP_PASSWORD_USER_PATTERN.match(user) and BCRYPT_HASH_RE.fullmatch(hashed):
+                return {"user": user, "hash": hashed}
+        except (ValueError, KeyError, TypeError):
+            pass
+        raise BridgeRequestError(
+            409,
+            f'The saved password of "{slug}" is damaged. Set a new one on the app\'s Address page.',
+        )
+
+    def _write_app_password(self, slug: str, record: dict[str, str] | None) -> None:
+        path = self._app_password_path(slug)
+        if record is None:
+            if os.path.lexists(path):
+                os.unlink(path)
+            return
+        os.makedirs(self.app_passwords_dir, mode=0o700, exist_ok=True)
+        ensure_real_directory(self.app_passwords_dir, "app passwords")
+        self._replace_file(path, json.dumps(record), 0o600)
+
+    @staticmethod
+    def _replace_file(path: str, text: str, mode: int) -> None:
+        """Swaps the whole file at once, so a full disk never leaves half of one."""
+        tmp_path = f"{path}.{secrets.token_hex(6)}.tmp"
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.chmod(tmp_path, mode)
+            os.replace(tmp_path, path)
+        except BaseException:
+            os.unlink(tmp_path)
+            raise
+
+    def _hash_app_password(self, password: str) -> str:
+        """Hashes with Caddy's own command. The password goes in through stdin only."""
+        base = [self.docker_bin, "exec", "-i", self.caddy_container, "caddy", "hash-password"]
+        proc = None
+        # Older Caddy versions always use bcrypt and do not know these options.
+        for options in (
+            ["--algorithm", "bcrypt", "--bcrypt-cost", str(APP_PASSWORD_BCRYPT_COST)],
+            [],
+        ):
+            proc = self._run_cmd(
+                [*base, *options],
+                label="Docker",
+                timeout=30,
+                check=False,
+                stdin_text=f"{password}\n",
+            )
+            if proc.returncode == 0 or "unknown flag" not in (proc.stderr or ""):
+                break
+        hashed = (proc.stdout or "").strip() if proc and proc.returncode == 0 else ""
+        if not BCRYPT_HASH_RE.fullmatch(hashed):
+            raise BridgeRequestError(
+                502, "Caddy, the web server of VPSAgent, could not prepare the password. Is it running?"
+            )
+        return hashed
+
+    def _rewrite_app_routes(self, passwords: dict[str, dict[str, str] | None]) -> None:
+        """
+        Gives each app this password (None for none) and writes its route again, all or
+        nothing. The caller holds `_caddy_lock`.
+        """
+        old_routes: dict[str, str] = {}
+        new_routes: dict[str, str] = {}
+        old_files: dict[str, str | None] = {}
+        for slug, record in passwords.items():
+            path = self._app_password_path(slug)
+            old_files[slug] = (
+                _read_regular_file_nofollow(path, 4096, f'Password file of "{slug}"')
+                if os.path.lexists(path)
+                else None
+            )
+            route_path = self._resolve_caddy_route_path(slug)
+            if not os.path.exists(route_path):
+                continue
+            old_routes[slug] = _read_regular_file_nofollow(
+                route_path, MAX_BODY_BYTES, f'Caddy route for "{slug}"'
+            )
+            route = _parse_app_route(slug, old_routes[slug])
+            if route is None:
+                raise BridgeRequestError(
+                    409, f'The address of "{slug}" was changed by hand. Save it again on its Address page first.'
+                )
+            new_routes[slug] = _render_app_route(
+                slug,
+                route["domain"],
+                route["extraDomains"],
+                route["internalPort"],
+                record,
+                route["checkToken"],
+            )
+
+        def write_routes(routes: dict[str, str]) -> None:
+            for name, text in routes.items():
+                self._replace_file(self._resolve_caddy_route_path(name), text, 0o644)
+
+        try:
+            # A password is saved before the route uses it and deleted after, so that a crash
+            # in between can only leave an app closed.
+            for slug, record in passwords.items():
+                if record is not None:
+                    self._write_app_password(slug, record)
+            write_routes(new_routes)
+            if new_routes:
+                self._validate_and_reload_caddy()
+            for slug, record in passwords.items():
+                if record is None:
+                    self._write_app_password(slug, None)
+        except Exception as exc:
+            write_routes(old_routes)
+            for slug, text in old_files.items():
+                self._write_app_password(slug, json.loads(text) if text else None)
+            if old_routes:
+                try:
+                    # After a time limit Caddy may already use the new files.
+                    self._validate_and_reload_caddy()
+                except BridgeRequestError:
+                    pass
+            raise BridgeRequestError(
+                422, f"Caddy did not accept the change, so nothing was changed: {exc}"
+            ) from exc
+
+    def route_protected_app(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """
+        `route_caddy` for an app that has a password. It has its own path so that an older
+        bridge refuses the request instead of ignoring the password.
+        """
+        return self.route_caddy({**payload, "requirePassword": True})
+
+    def app_password(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """
+        Reads (`action` "status"), sets ("set"), copies ("copy", from `copyFrom`) or removes
+        ("remove") the password of an app. `alsoSlugs` are its previews, which always have
+        the same one. The answer never contains the hash.
+        """
+        slug = validate_slug(payload.get("slug"))
+        action = payload.get("action")
+        also = payload.get("alsoSlugs", [])
+        if not isinstance(also, list) or len(also) > MAX_STATUS_SLUGS:
+            raise BridgeRequestError(400, "Field 'alsoSlugs' must be a short list.")
+        slugs = list(dict.fromkeys([slug, *(validate_slug(item) for item in also)]))
+
+        record: dict[str, str] | None = None
+        if action == "set":
+            user = payload.get("user")
+            password = payload.get("password")
+            if not isinstance(user, str) or not APP_PASSWORD_USER_PATTERN.match(user):
+                raise BridgeRequestError(400, "The user name has characters that are not allowed.")
+            if not isinstance(password, str) or not APP_PASSWORD_PATTERN.match(password):
+                raise BridgeRequestError(400, "The password must have 12 to 72 plain characters.")
+            record = {"user": user, "hash": self._hash_app_password(password)}
+        elif action not in ("status", "copy", "remove"):
+            raise BridgeRequestError(400, "Field 'action' is not known.")
+
+        with self._caddy_lock:
+            if action == "status":
+                record = self._read_app_password(slug)
+            else:
+                if action == "copy":
+                    source = validate_slug(payload.get("copyFrom"))
+                    record = self._read_app_password(source)
+                    if record is None:
+                        raise BridgeRequestError(
+                            409,
+                            f'The password of "{source}" is no longer on this server. Turn it on again on its Address page.',
+                        )
+                self._rewrite_app_routes(dict.fromkeys(slugs, record))
+        return {
+            "slug": slug,
+            "passwordProtected": record is not None,
+            "passwordUser": record["user"] if record else None,
+        }
+
+    def check_app_addresses(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """
+        Visits every saved address of an app. The addresses come from the app's own route
+        file and never from the request, so this cannot be used to look at other servers.
+        """
+        slug = validate_slug(payload.get("slug"))
+        server_ips = _host_public_ips()
+        raw_ip = payload.get("serverIp")
+        if isinstance(raw_ip, str):
+            try:
+                server_ips.add(str(ipaddress.ip_address(raw_ip)))
+            except ValueError:
+                pass
+        if not self._address_check_lock.acquire(timeout=20):
+            raise BridgeRequestError(429, "Another address check is still running. Try again shortly.")
+        try:
+            with self._caddy_lock:
+                password = self._read_app_password(slug)
+                route = self._read_checkable_route(slug, password)
+            if route is None:
+                return {"slug": slug, "addresses": []}
+            addresses = [{"domain": route["domain"], "redirect": False}, *route["extraDomains"]]
+            results: dict[str, dict[str, Any]] = {}
+            waiting = list(reversed(addresses))
+
+            def work() -> None:
+                while waiting:
+                    try:
+                        address = waiting.pop()
+                    except IndexError:
+                        return
+                    results[address["domain"]] = _check_address(
+                        address,
+                        main_domain=route["domain"],
+                        token=route["checkToken"],
+                        needs_password=password is not None,
+                        server_ips=server_ips,
+                        resolver=self.address_resolver,
+                        probe=self.address_probe,
+                    )
+
+            threads = [
+                threading.Thread(target=work, daemon=True, name="vpsagent-address")
+                for _ in range(min(6, len(addresses)))
+            ]
+            deadline = time.monotonic() + 20.0
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(max(0.0, deadline - time.monotonic()))
+            waiting.clear()
+            return {
+                "slug": slug,
+                "addresses": [
+                    results.get(address["domain"])
+                    or {**address, "state": "unknown", "reason": "too_slow", "pointsTo": []}
+                    for address in addresses
+                ],
+            }
+        finally:
+            self._address_check_lock.release()
+
+    def _read_checkable_route(
+        self, slug: str, password: dict[str, str] | None
+    ) -> dict[str, Any] | None:
+        """The app's route. One from before this check existed first gets its marker."""
+        route_path = self._resolve_caddy_route_path(slug)
+
+        def read() -> dict[str, Any] | None:
+            if not os.path.exists(route_path):
+                return None
+            text = _read_regular_file_nofollow(
+                route_path, MAX_BODY_BYTES, f'Caddy route for "{slug}"'
+            )
+            return _parse_app_route(slug, text)
+
+        route = read()
+        if route is not None and route["checkToken"] is None:
+            try:
+                self._rewrite_app_routes({slug: password})
+            except BridgeRequestError:
+                return route
+            route = read()
+        return route
 
     def remove_workload(self, payload: dict[str, Any]) -> dict[str, Any]:
         slug = validate_slug(payload.get("slug"))
@@ -6637,6 +7211,10 @@ class RuntimeService:
                             fh.write(previous_content)
                         os.chmod(route_path, 0o644)
                         raise
+                # Kept with the app's files, and also when an AI deletes the app: creating
+                # it again must not be a way around the password.
+                if remove_files and payload.get("keepPassword") is not True:
+                    self._write_app_password(slug, None)
 
             if remove_files and os.path.exists(app_dir):
                 shutil.rmtree(app_dir)
@@ -7378,6 +7956,7 @@ class RuntimeService:
                         413, "Registry database exceeds backup staging size limit."
                     )
 
+            password_apps: list[str] = []
             for sub_name, dir_path in (
                 ("core.d", self.caddy_core_dir),
                 ("apps.d", self.caddy_apps_dir),
@@ -7385,6 +7964,11 @@ class RuntimeService:
                 if dir_path and os.path.isdir(dir_path) and not os.path.islink(dir_path):
                     for fname in sorted(os.listdir(dir_path)):
                         if not fname.endswith(".caddy"):
+                            continue
+                        if sub_name == "apps.d" and os.path.lexists(
+                            os.path.join(self.app_passwords_dir, f"{fname[:-6]}.json")
+                        ):
+                            password_apps.append(fname[:-6])
                             continue
                         self._copy_regular_file_for_backup(
                             os.path.join(dir_path, fname),
@@ -7436,6 +8020,7 @@ class RuntimeService:
                 "excludesSecrets": True,
                 "includeAppData": include_app_data,
                 "registryDbIncluded": registry_included,
+                "routesLeftOutBecauseOfPassword": password_apps,
                 "apps": app_summaries,
             }
             with open(
@@ -7457,7 +8042,8 @@ class RuntimeService:
                     "decrypt your saved app variables, alert webhooks, and GitHub tokens.\n\n"
                     "Contents:\n"
                     "- registry.db: clean SQLite snapshot of apps, deployments, approvals, and settings\n"
-                    "- caddy/: reverse-proxy site routes\n"
+                    "- caddy/: reverse-proxy site routes (without those of apps that have a password:\n"
+                    "  turn the password on again on the new server, then save the address again)\n"
                     "- apps/<slug>/: compose blueprints (plus /data and postgres.sql if selected)\n"
                 )
             tar_path = self._package_staging_dir_to_tar_gz(staging_dir, archive_stem)
@@ -8337,6 +8923,8 @@ class RuntimeService:
                 or candidate == "/var/lib/vpsagent/run"
                 or candidate.startswith("/var/lib/vpsagent/data/")
                 or candidate == "/var/lib/vpsagent/data"
+                # Password hashes of apps. Changing these files could also remove a password.
+                or f"{candidate}/".startswith("/var/lib/vpsagent/caddy/")
             ):
                 return True
             for part in candidate.split(os.sep):
@@ -12948,6 +13536,12 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, service.logs(payload))
                 elif self.path == "/v1/apps/route-caddy":
                     self._send_json(200, service.route_caddy(payload))
+                elif self.path == "/v1/apps/route-protected":
+                    self._send_json(200, service.route_protected_app(payload))
+                elif self.path == "/v1/apps/password":
+                    self._send_json(200, service.app_password(payload))
+                elif self.path == "/v1/apps/check-addresses":
+                    self._send_json(200, service.check_app_addresses(payload))
                 elif self.path == "/v1/core/route-domain":
                     self._send_json(200, service.route_core_domain(payload))
                 elif self.path == "/v1/core/tls-check":

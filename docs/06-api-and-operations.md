@@ -118,7 +118,7 @@ For safety, host-level administration (`run_host_command`, `write_file`, `delete
 
 **With several servers,** both downloads only work for the main server for now. For apps on managed servers, use the recovery points below. You can set them up, check them and restore them from the main dashboard. To download a file anyway, sign in on that server directly through [emergency access](01-getting-started.md#emergency-access).
 
-> **Security Note:** Downloadable backups intentionally **exclude** `/var/lib/vpsagent/.env` and per-app `.env` files so encryption keys and secrets never travel in archive downloads. If you plan to migrate to a brand-new server, store an offline copy of `/var/lib/vpsagent/.env` separately.
+> **Security Note:** Downloadable backups intentionally **exclude** `/var/lib/vpsagent/.env` and per-app `.env` files so encryption keys and secrets never travel in archive downloads. [Passwords for visitors](03-dashboard-guide.md#a-password-for-visitors) and the web server files of those apps are left out too: after a restore on a new server, set each password again under **Address**. Until then these apps are not published. If you plan to migrate to a brand-new server, store an offline copy of `/var/lib/vpsagent/.env` separately.
 
 ### Verified recovery points
 
@@ -256,6 +256,9 @@ All `/api/*` endpoints require an authenticated dashboard session cookie, except
 | | `GET /api/apps/:slug/logs` | Read redacted container logs |
 | | `GET /api/apps/:slug/inspect` | Inspect container health & Locked Apartment status |
 | | `PUT /api/apps/:slug/domain` | Connect or remove the main domain and extra domains (`extraDomains`; leave it out to keep them) |
+| | `POST /api/apps/:slug/address-check` | Visit every saved domain of the app and say whether it works (up to 20 seconds). The request cannot name a domain |
+| | `GET /api/apps/:slug/access` | Read the server's public IP, whether visitors need a password, and their user name. Never returns the password or its hash |
+| | `PUT` / `DELETE /api/apps/:slug/password` | Set (`user`, `password`) or remove the password for visitors of the app and its previews |
 | | `GET` / `PUT` / `DELETE /api/apps/:slug/env` | Manage encrypted environment variables |
 | **Deployments** | `GET /api/deployments` / `GET /api/deployments/:id` | List or poll build deployments. The list cuts very long build logs; a single deployment has the full log |
 | **GitHub** | `POST /api/git/inspect` | Inspect a public/private GitHub repo |

@@ -145,10 +145,46 @@ VPSAgent enforces multiple layers of secret hygiene (`packages/shared/src/safety
    - PEM private keys (`-----BEGIN ... PRIVATE KEY-----`)
    - Embedded URL credentials (`https://user:pass@...`)
    - Key/value secrets (`PASSWORD=...`, `SECRET=...`, `API_KEY=...`)
-3. **Protected Host Files:** `read_file` and `write_file` block reading or modifying `.env`, `.env.*`, SSH keys, TLS private keys, and `/var/lib/vpsagent/.env` or `registry.db`.
+   - Password hashes (bcrypt)
+3. **Protected Host Files:** `read_file` and `write_file` block reading or modifying `.env`, `.env.*`, SSH keys, TLS private keys, everything in `/var/lib/vpsagent/caddy/`, and `/var/lib/vpsagent/.env` or `registry.db`.
 4. **Forbidden App Env Keys:** Apps cannot override `VPSAGENT_*`, `VPS_OS_*`, `DOCKER_*`, `LD_*`, `PATH`, `HOME`, `HOSTALIASES`, `IFS`, `ENV`, or `BASH_ENV`.
 5. **SSRF & Path Traversal Prevention:** All app slugs (`2–48` lowercase alphanumeric + hyphens), domain names, Git branches, and container paths are strictly validated. Cloud metadata IPs (`169.254.169.254`, `100.100.100.200`, `metadata.google.internal`) and private/loopback IPs are blocked for external probes.
 6. **Remote MCP Transport Security:** `POST /mcp` requires `https://` (or `X-Forwarded-Proto: https`) for all non-loopback requests and validates the `Host` / `Origin` headers against your configured domain or Tailscale domain.
+
+### A Password on an App
+
+You can ask visitors for a user name and a password before they see anything of an app (see [Dashboard Guide](03-dashboard-guide.md#a-password-for-visitors)). Caddy, the web server in front of all apps, does the asking.
+
+**Where the password is.** It is not kept. The server only stores a bcrypt hash: a scrambled form that can confirm the password but does not reveal it. The hash stays on that server, in files that only root and the web server can open. It is never sent to the dashboard, an AI, another server or a log, and it is not in any download backup.
+
+**An app with a password never becomes public by accident:**
+
+- The host Runtime Bridge adds the password to every address it switches on, also after a rebuild, a rollback, or a change of port or address, and also when an older dashboard asks.
+- If the bridge cannot confirm the password, the address is switched off and you get a message.
+- An outdated bridge refuses to publish such an app.
+- If a change fails halfway, the settings from before come back.
+- Previews always get the password of their main app.
+- If the server lost the password, for example after a restore, the app is not published again until you set a new one or turn the password off.
+- If an app is deleted and created again with the same short ID, the password is still on. Only you can end that: turn the password off, or delete the app together with its files in the dashboard.
+
+**What an AI can do.** It sees that the password is on, but no tool can set, change or remove it. Exception: a `host-admin` pass has full control of the server while host administration is on, so it could change the files of the web server.
+
+**Limits you should know:**
+
+- **Guessing is not slowed down.** That is why the password needs at least 12 characters and easy ones are refused.
+- **Only people with a browser get in.** Webhooks (messages from other websites), phone apps and other programs are locked out.
+- **The `Authorization` header is removed** before a visit reaches the app, so the app never sees the password. An app that uses this header for its own sign-in does not work with a password in front.
+- Addresses that only forward do not ask. The main address does.
+- A service in front of your server, such as Cloudflare, can still show pages it saved before you turned the password on. Empty its cache once.
+- VPSAgent versions from before this feature do not know the password. If you go back to one, remove the app's address first.
+
+### Checking Web Addresses
+
+The dashboard says for each address of an app whether visitors get through. The server looks the name up and opens the address over HTTPS, like a visitor. Then it looks for a random mark that only its own web server adds for this app. So a parked domain does not count as working, even with a valid certificate, and a site behind Cloudflare does. When the server cannot tell, it says so.
+
+- Only addresses saved on that app are visited. The request cannot name one.
+- Private and internal IP addresses are never contacted, and forwarding is not followed.
+- One check runs at a time and stops after 20 seconds.
 
 ---
 
