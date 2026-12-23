@@ -693,6 +693,8 @@ export interface RuntimeBuildGitInput {
   allowAutoDetect?: boolean | undefined;
   timeoutSeconds?: number | undefined;
   previousMode?: "save" | "preserve" | "clear" | undefined;
+  /** The kind this app has now. It keeps a working app from changing its kind on a rebuild. */
+  previousRuntime?: string | undefined;
   buildArgs?: Record<string, string> | undefined;
   memoryLimitMb?: number | undefined;
   cpuLimit?: string | undefined;
@@ -1047,6 +1049,7 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
             ? { timeoutSeconds: safeTimeoutSeconds }
             : {}),
           ...(input.previousMode ? { previousMode: input.previousMode } : {}),
+          ...(input.previousRuntime ? { previousRuntime: input.previousRuntime } : {}),
           ...(safeBuildArgs && Object.keys(safeBuildArgs).length > 0
             ? { buildArgs: safeBuildArgs }
             : {}),

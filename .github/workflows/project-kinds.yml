@@ -1,0 +1,53 @@
+# Builds every sample project (Go, Rust, PHP, Ruby, Bun, Deno) with its generated Dockerfile,
+# starts it under real Locked Apartment rules, and checks its HTTP response.
+# Separate from ci.yml and NOT part of the release gate.
+name: Project Kinds (Docker)
+
+on:
+  pull_request:
+    paths:
+      - "bootstrap/runtime-bridge.py"
+      - "bootstrap/check_project_kinds.py"
+      - "bootstrap/test-fixtures/project-kinds/**"
+      - ".github/workflows/project-kinds.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: project-kinds-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  docker-samples:
+    name: Build and run sample projects under Locked Apartment rules
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm (version from package.json)
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies and build @vpsagent/shared
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @vpsagent/shared build
+
+      - name: Build and run every sample project
+        run: sudo env "PATH=$PATH" python3 bootstrap/check_project_kinds.py

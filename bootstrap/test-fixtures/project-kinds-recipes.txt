@@ -1,0 +1,649 @@
+=== bun-next
+FROM node:22-alpine
+WORKDIR /app
+ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0
+COPY --from=oven/bun:1.5-alpine /usr/local/bin/bun /usr/local/bin/bun
+COPY package.json bun.lock* bun.lockb* ./
+RUN NODE_ENV=development bun install --frozen-lockfile || NODE_ENV=development bun install
+COPY . .
+RUN bun run build && rm -rf .next/cache
+RUN chown -R node:node /app
+USER node
+EXPOSE 3000
+CMD ["sh", "-c", "npx next start -H 0.0.0.0 -p ${PORT:-3000}"]
+
+=== bun-server
+FROM oven/bun:1.5-alpine AS builder
+WORKDIR /app
+COPY package.json bun.lock* bun.lockb* bunfig.toml* .npmrc* ./
+RUN --mount=type=cache,id=bun-fb330821130b,target=/root/.bun/install/cache,sharing=locked bun install --frozen-lockfile --production || bun install --production
+COPY . .
+
+FROM oven/bun:1.5-alpine
+WORKDIR /app
+ENV NODE_ENV=production PORT=4100 HOST=0.0.0.0 HOME=/tmp
+COPY --from=builder --chown=1000:1000 /app /app
+RUN chown 1000:1000 /app
+USER 1000:1000
+EXPOSE 4100
+ENTRYPOINT []
+CMD ["bun", "run", "index.ts"]
+
+=== bun-vite
+FROM node:22-alpine AS builder
+WORKDIR /app
+COPY --from=oven/bun:1.5-alpine /usr/local/bin/bun /usr/local/bin/bun
+COPY package.json bun.lock* bun.lockb* ./
+RUN NODE_ENV=development bun install --frozen-lockfile || NODE_ENV=development bun install
+COPY . .
+RUN bun run build
+
+FROM nginxinc/nginx-unprivileged:alpine
+COPY --from=builder /app/dist /usr/share/nginx/html
+RUN printf "server {\n  listen 8080;\n  server_name _;\n  root /usr/share/nginx/html;\n  index index.html;\n  location / {\n    try_files \$uri \$uri/ /index.html;\n  }\n}\n" > /etc/nginx/conf.d/default.conf
+EXPOSE 8080
+
+=== deno-export
+FROM denoland/deno:debian-2.9.10 AS builder
+WORKDIR /app
+ENV DENO_DIR=/deno-dir DENO_NO_UPDATE_CHECK=1
+COPY deno.json* deno.lock* ./
+RUN deno install
+COPY . .
+RUN deno cache main.ts
+
+FROM denoland/deno:debian-2.9.10
+WORKDIR /app
+ENV DENO_DIR=/deno-dir DENO_NO_UPDATE_CHECK=1 PORT=8000 HOST=0.0.0.0 HOME=/tmp
+COPY --from=builder --chown=1000:1000 /deno-dir /deno-dir
+COPY --from=builder --chown=1000:1000 /app /app
+RUN chown 1000:1000 /app /deno-dir
+USER 1000:1000
+EXPOSE 8000
+ENTRYPOINT []
+CMD exec deno serve -A --host 0.0.0.0 --port "$PORT" main.ts
+
+=== deno-task
+FROM denoland/deno:debian-2.9.10 AS builder
+WORKDIR /app
+ENV DENO_DIR=/deno-dir DENO_NO_UPDATE_CHECK=1
+COPY deno.json* deno.lock* ./
+RUN deno install
+COPY . .
+RUN deno cache main.ts
+
+FROM denoland/deno:debian-2.9.10
+WORKDIR /app
+ENV DENO_DIR=/deno-dir DENO_NO_UPDATE_CHECK=1 PORT=4200 HOST=0.0.0.0 HOME=/tmp
+COPY --from=builder --chown=1000:1000 /deno-dir /deno-dir
+COPY --from=builder --chown=1000:1000 /app /app
+RUN chown 1000:1000 /app /deno-dir
+USER 1000:1000
+EXPOSE 4200
+ENTRYPOINT []
+CMD DENO_SERVE_ADDRESS="tcp:0.0.0.0:$PORT" exec deno task start
+
+=== go-cmd
+FROM golang:1.26-trixie AS builder
+WORKDIR /src
+ENV CGO_ENABLED=1 GOTOOLCHAIN=auto GOPROXY=https://proxy.golang.org
+COPY go.mod go.sum* ./
+RUN --mount=type=cache,id=go-modules-e4536de58b15,target=/go/pkg/mod,sharing=locked go mod download || { echo 'Some Go modules could not be downloaded. Private modules are not supported.'; exit 1; }
+COPY . .
+RUN --mount=type=cache,id=go-modules-e4536de58b15,target=/go/pkg/mod,sharing=locked --mount=type=cache,id=go-build-e4536de58b15,target=/root/.cache/go-build,sharing=locked go build -p 2 -trimpath -buildvcs=false -ldflags="-s -w" -o /out/app ./cmd/server && find . -type f -name '*.go' -delete
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+ENV PORT=8080 HOST=0.0.0.0 HOME=/tmp
+COPY --from=builder /out/app /usr/local/bin/app
+COPY --from=builder --chown=1000:1000 /src /app
+RUN chown 1000:1000 /app
+USER 1000:1000
+EXPOSE 8080
+CMD ["/usr/local/bin/app"]
+
+=== go-root
+FROM golang:1.26-alpine AS builder
+WORKDIR /src
+ENV CGO_ENABLED=0 GOTOOLCHAIN=auto GOPROXY=https://proxy.golang.org
+COPY go.mod go.sum* ./
+RUN --mount=type=cache,id=go-modules-07df30ec8ee0,target=/go/pkg/mod,sharing=locked go mod download || { echo 'Some Go modules could not be downloaded. Private modules are not supported.'; exit 1; }
+COPY . .
+RUN --mount=type=cache,id=go-modules-07df30ec8ee0,target=/go/pkg/mod,sharing=locked --mount=type=cache,id=go-build-07df30ec8ee0,target=/root/.cache/go-build,sharing=locked go build -p 2 -trimpath -buildvcs=false -ldflags="-s -w" -o /out/app . && find . -type f -name '*.go' -delete
+
+FROM alpine:3.25
+RUN apk add --no-cache ca-certificates tzdata
+WORKDIR /app
+ENV PORT=9090 HOST=0.0.0.0 HOME=/tmp
+COPY --from=builder /out/app /usr/local/bin/app
+COPY --from=builder --chown=1000:1000 /src /app
+RUN chown 1000:1000 /app
+USER 1000:1000
+EXPOSE 9090
+CMD ["/usr/local/bin/app"]
+
+=== php-laravel
+FROM php:8.4-apache-trixie AS builder
+WORKDIR /app
+ENV COMPOSER_ALLOW_SUPERUSER=1 COMPOSER_HOME=/root/.composer
+ENV APP_ENV=production APP_DEBUG=false LOG_CHANNEL=stderr
+RUN apt-get update && apt-get install -y --no-install-recommends git unzip libpq-dev && rm -rf /var/lib/apt/lists/*
+RUN docker-php-ext-install -j2 bcmath pdo_mysql pdo_pgsql
+COPY --from=composer:2 /usr/bin/composer /usr/local/bin/composer
+COPY --from=node:22-trixie-slim /usr/local/bin/ /usr/local/bin/
+COPY --from=node:22-trixie-slim /usr/local/lib/node_modules/ /usr/local/lib/node_modules/
+COPY --from=node:22-trixie-slim /opt/ /opt/
+COPY composer.json composer.lock* ./
+RUN --mount=type=cache,id=composer-aab70701ee8d,target=/root/.composer/cache,sharing=locked composer install --no-dev --no-interaction --no-progress --prefer-dist --no-scripts --no-autoloader
+COPY . .
+RUN composer install --no-dev --no-interaction --no-progress --prefer-dist --optimize-autoloader
+RUN --mount=type=cache,id=npm,target=/root/.npm if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+RUN npm run build
+RUN rm -rf node_modules
+RUN mv storage storage.first && ln -s /app/data/storage storage && ln -sfn /app/data/storage/app/public public/storage
+
+FROM php:8.4-apache-trixie
+RUN apt-get update && apt-get install -y --no-install-recommends libpq5 && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /usr/local/lib/php/extensions/ /usr/local/lib/php/extensions/
+COPY --from=builder /usr/local/etc/php/conf.d/ /usr/local/etc/php/conf.d/
+RUN a2enmod rewrite headers expires && sed -i 's/^Listen 80$/Listen ${PORT}/' /etc/apache2/ports.conf
+RUN printf '%s\n' '<VirtualHost *:${PORT}>' '  ServerName localhost' '  DocumentRoot /app/public' '  SetEnvIf X-Forwarded-Proto "^https$" HTTPS=on' '  <Directory /app>' '    Options -Indexes +FollowSymLinks' '    AllowOverride All' '    Require all granted' '    FallbackResource /index.php' '  </Directory>' '  <LocationMatch "/\.(?!well-known(?:/|$))">' '    Require all denied' '  </LocationMatch>' '  <LocationMatch "^/storage/">' '    php_admin_flag engine off' '  </LocationMatch>' '</VirtualHost>' 'StartServers 2' 'MinSpareServers 1' 'MaxSpareServers 3' 'MaxRequestWorkers 16' > /etc/apache2/sites-available/000-default.conf
+RUN printf '%s\n' expose_php=Off display_errors=Off log_errors=On variables_order=EGPCS upload_max_filesize=32M post_max_size=34M > /usr/local/etc/php/conf.d/zz-app.ini
+WORKDIR /app
+ENV PORT=8080 HOME=/tmp
+ENV APP_ENV=production APP_DEBUG=false LOG_CHANNEL=stderr
+COPY --from=builder --chown=1000:1000 /app /app
+RUN chown 1000:1000 /app
+USER 1000:1000
+EXPOSE 8080
+CMD mkdir -p /app/data/storage && cp -rn storage.first/. /app/data/storage/ \
+  && if [ -n "$DATABASE_URL" ]; then export DB_CONNECTION="${DB_CONNECTION:-pgsql}" DB_URL="${DB_URL:-$DATABASE_URL}"; fi \
+  && if [ "${DB_CONNECTION:-sqlite}" = sqlite ]; then export DB_CONNECTION=sqlite DB_DATABASE="${DB_DATABASE:-/app/data/database.sqlite}"; touch "$DB_DATABASE"; fi \
+  && php artisan migrate --force --no-interaction && exec apache2-foreground
+
+=== php-plain
+FROM php:8.4-apache-trixie AS builder
+WORKDIR /app
+ENV COMPOSER_ALLOW_SUPERUSER=1 COMPOSER_HOME=/root/.composer
+RUN apt-get update && apt-get install -y --no-install-recommends git unzip libpq-dev && rm -rf /var/lib/apt/lists/*
+RUN docker-php-ext-install -j2 mysqli pdo_mysql pdo_pgsql
+COPY . .
+
+FROM php:8.4-apache-trixie
+RUN apt-get update && apt-get install -y --no-install-recommends libpq5 && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /usr/local/lib/php/extensions/ /usr/local/lib/php/extensions/
+COPY --from=builder /usr/local/etc/php/conf.d/ /usr/local/etc/php/conf.d/
+RUN a2enmod rewrite headers expires && sed -i 's/^Listen 80$/Listen ${PORT}/' /etc/apache2/ports.conf
+RUN printf '%s\n' '<VirtualHost *:${PORT}>' '  ServerName localhost' '  DocumentRoot /app' '  SetEnvIf X-Forwarded-Proto "^https$" HTTPS=on' '  <Directory /app>' '    Options -Indexes +FollowSymLinks' '    AllowOverride All' '    Require all granted' '  </Directory>' '  <LocationMatch "/\.(?!well-known(?:/|$))|^/data(?:/|$)|^/vendor/.*\.php$|/composer\.(?:json|lock)$|\.(?:sql|sqlite3?|db|log|sh|bak|ini)$">' '    Require all denied' '  </LocationMatch>' '</VirtualHost>' 'StartServers 2' 'MinSpareServers 1' 'MaxSpareServers 3' 'MaxRequestWorkers 16' > /etc/apache2/sites-available/000-default.conf
+RUN printf '%s\n' expose_php=Off display_errors=Off log_errors=On variables_order=EGPCS upload_max_filesize=32M post_max_size=34M > /usr/local/etc/php/conf.d/zz-app.ini
+WORKDIR /app
+ENV PORT=8080 HOME=/tmp
+COPY --from=builder --chown=1000:1000 /app /app
+RUN chown 1000:1000 /app
+USER 1000:1000
+EXPOSE 8080
+CMD exec apache2-foreground
+
+=== php-symfony
+FROM php:8.4-apache-trixie AS builder
+WORKDIR /app
+ENV COMPOSER_ALLOW_SUPERUSER=1 COMPOSER_HOME=/root/.composer
+ENV APP_ENV=prod APP_DEBUG=0
+RUN apt-get update && apt-get install -y --no-install-recommends git unzip libicu-dev && rm -rf /var/lib/apt/lists/*
+RUN docker-php-ext-install -j2 intl
+COPY --from=composer:2 /usr/bin/composer /usr/local/bin/composer
+COPY composer.json composer.lock* ./
+RUN --mount=type=cache,id=composer-955a5e0e94ac,target=/root/.composer/cache,sharing=locked composer install --no-dev --no-interaction --no-progress --prefer-dist --no-scripts --no-autoloader
+COPY . .
+RUN touch .env && sed -i '/^APP_SECRET=/d' .env
+RUN APP_SECRET=only-for-this-build-step composer install --no-dev --no-interaction --no-progress --prefer-dist --optimize-autoloader
+RUN mkdir -p var
+
+FROM php:8.4-apache-trixie
+RUN apt-get update && apt-get install -y --no-install-recommends libicu76 && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /usr/local/lib/php/extensions/ /usr/local/lib/php/extensions/
+COPY --from=builder /usr/local/etc/php/conf.d/ /usr/local/etc/php/conf.d/
+RUN a2enmod rewrite headers expires && sed -i 's/^Listen 80$/Listen ${PORT}/' /etc/apache2/ports.conf
+RUN printf '%s\n' '<VirtualHost *:${PORT}>' '  ServerName localhost' '  DocumentRoot /app/public' '  SetEnvIf X-Forwarded-Proto "^https$" HTTPS=on' '  <Directory /app>' '    Options -Indexes +FollowSymLinks' '    AllowOverride All' '    Require all granted' '    FallbackResource /index.php' '  </Directory>' '  <LocationMatch "/\.(?!well-known(?:/|$))">' '    Require all denied' '  </LocationMatch>' '</VirtualHost>' 'StartServers 2' 'MinSpareServers 1' 'MaxSpareServers 3' 'MaxRequestWorkers 16' > /etc/apache2/sites-available/000-default.conf
+RUN printf '%s\n' expose_php=Off display_errors=Off log_errors=On variables_order=EGPCS upload_max_filesize=32M post_max_size=34M > /usr/local/etc/php/conf.d/zz-app.ini
+WORKDIR /app
+ENV PORT=8080 HOME=/tmp
+ENV APP_ENV=prod APP_DEBUG=0
+COPY --from=builder --chown=1000:1000 /app /app
+RUN chown 1000:1000 /app
+USER 1000:1000
+EXPOSE 8080
+CMD exec apache2-foreground
+
+=== ruby-rack
+FROM ruby:3.3-slim-trixie AS base
+WORKDIR /app
+ENV RACK_ENV=production APP_ENV=production BUNDLE_WITHOUT=development:test MALLOC_ARENA_MAX=2 PORT=3000 HOME=/tmp
+RUN apt-get update && apt-get install -y --no-install-recommends tzdata libpq5 && rm -rf /var/lib/apt/lists/*
+
+FROM base AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential git libyaml-dev pkg-config libpq-dev && rm -rf /var/lib/apt/lists/*
+COPY Gemfile Gemfile.lock* ./
+RUN --mount=type=cache,id=bundle-6de3ee9abced,target=/usr/local/bundle/cache,sharing=locked sed -i -E '/^[[:space:]]*ruby[[:space:](]/d' Gemfile && { BUNDLE_FROZEN=true bundle install || bundle install; } && cp Gemfile Gemfile.lock /tmp/
+COPY . .
+RUN cp /tmp/Gemfile /tmp/Gemfile.lock .
+
+FROM base
+COPY --from=builder /usr/local/bundle/ /usr/local/bundle/
+COPY --from=builder --chown=1000:1000 /app /app
+RUN chown 1000:1000 /app
+USER 1000:1000
+EXPOSE 3000
+CMD exec bundle exec puma -b "tcp://0.0.0.0:$PORT"
+
+=== ruby-rails
+FROM ruby:3.4-slim-trixie AS base
+WORKDIR /app
+ENV RAILS_ENV=production RAILS_LOG_TO_STDOUT=1 RAILS_SERVE_STATIC_FILES=1 BUNDLE_WITHOUT=development:test MALLOC_ARENA_MAX=2 PORT=3000 HOME=/tmp
+RUN apt-get update && apt-get install -y --no-install-recommends tzdata && rm -rf /var/lib/apt/lists/*
+
+FROM base AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential git libyaml-dev pkg-config && rm -rf /var/lib/apt/lists/*
+COPY --from=node:22-trixie-slim /usr/local/bin/ /usr/local/bin/
+COPY --from=node:22-trixie-slim /usr/local/lib/node_modules/ /usr/local/lib/node_modules/
+COPY --from=node:22-trixie-slim /opt/ /opt/
+COPY Gemfile Gemfile.lock* ./
+RUN --mount=type=cache,id=bundle-d104c8508936,target=/usr/local/bundle/cache,sharing=locked sed -i -E '/^[[:space:]]*ruby[[:space:](]/d' Gemfile && { BUNDLE_FROZEN=true bundle install || bundle install; } && cp Gemfile Gemfile.lock /tmp/
+COPY . .
+RUN cp /tmp/Gemfile /tmp/Gemfile.lock .
+RUN --mount=type=cache,id=npm,target=/root/.npm if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+RUN bundle exec bootsnap precompile --gemfile app/ lib/
+RUN SECRET_KEY_BASE=only-for-this-build-step bundle exec rails assets:precompile
+RUN rm -rf node_modules && mkdir -p storage tmp log && mv storage storage.first && ln -s /app/data/storage storage
+
+FROM base
+COPY --from=builder /usr/local/bundle/ /usr/local/bundle/
+COPY --from=builder --chown=1000:1000 /app /app
+RUN chown 1000:1000 /app
+USER 1000:1000
+EXPOSE 3000
+CMD rm -f tmp/pids/server.pid && mkdir -p /app/data/storage && cp -rn storage.first/. /app/data/storage/ && bundle exec rails db:prepare \
+  && exec bundle exec rails server -b 0.0.0.0 -p "$PORT"
+
+=== ruby-sinatra
+FROM ruby:3.4-slim-trixie AS base
+WORKDIR /app
+ENV RACK_ENV=production APP_ENV=production BUNDLE_WITHOUT=development:test MALLOC_ARENA_MAX=2 PORT=3000 HOME=/tmp
+RUN apt-get update && apt-get install -y --no-install-recommends tzdata && rm -rf /var/lib/apt/lists/*
+
+FROM base AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential git libyaml-dev pkg-config && rm -rf /var/lib/apt/lists/*
+COPY Gemfile Gemfile.lock* ./
+RUN --mount=type=cache,id=bundle-42e5561e06ae,target=/usr/local/bundle/cache,sharing=locked sed -i -E '/^[[:space:]]*ruby[[:space:](]/d' Gemfile && { BUNDLE_FROZEN=true bundle install || bundle install; } && cp Gemfile Gemfile.lock /tmp/
+COPY . .
+RUN cp /tmp/Gemfile /tmp/Gemfile.lock .
+
+FROM base
+COPY --from=builder /usr/local/bundle/ /usr/local/bundle/
+COPY --from=builder --chown=1000:1000 /app /app
+RUN chown 1000:1000 /app
+USER 1000:1000
+EXPOSE 3000
+CMD exec bundle exec ruby app.rb -o 0.0.0.0 -p "$PORT"
+
+=== rust-axum
+FROM rust:1-slim-trixie AS builder
+WORKDIR /src
+ENV CARGO_TARGET_DIR=/cache/target CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_DEBUG=0
+COPY . .
+RUN --mount=type=cache,id=cargo-registry-98226341c65d,target=/usr/local/cargo/registry,sharing=locked --mount=type=cache,id=cargo-target-98226341c65d,target=/cache/target,sharing=locked find . -type f -exec touch {} + && cargo build --release -p hello-axum --bin hello-axum && mkdir -p /out && cp /cache/target/release/hello-axum /out/app && find . -type f -name '*.rs' -delete
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+ENV PORT=8080 HOST=0.0.0.0 HOME=/tmp
+COPY --from=builder /out/app /usr/local/bin/app
+COPY --from=builder --chown=1000:1000 /src /app
+RUN chown 1000:1000 /app
+USER 1000:1000
+EXPOSE 8080
+CMD ["/usr/local/bin/app"]
+
+=== rust-workspace
+FROM rust:1-slim-trixie AS builder
+WORKDIR /src
+ENV CARGO_TARGET_DIR=/cache/target CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_DEBUG=0
+COPY . .
+RUN --mount=type=cache,id=cargo-registry-97e780d5d5e0,target=/usr/local/cargo/registry,sharing=locked --mount=type=cache,id=cargo-target-97e780d5d5e0,target=/cache/target,sharing=locked find . -type f -exec touch {} + && cargo build --release -p shop-api --bin api && mkdir -p /out && cp /cache/target/release/api /out/app && find . -type f -name '*.rs' -delete
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+ENV PORT=7070 HOST=0.0.0.0 HOME=/tmp
+COPY --from=builder /out/app /usr/local/bin/app
+COPY --from=builder --chown=1000:1000 /src /app
+RUN chown 1000:1000 /app
+USER 1000:1000
+EXPOSE 7070
+CMD ["/usr/local/bin/app"]
+
+=== bun-next, without build cache
+FROM node:22-alpine
+WORKDIR /app
+ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0
+COPY --from=oven/bun:1.5-alpine /usr/local/bin/bun /usr/local/bin/bun
+COPY package.json bun.lock* bun.lockb* ./
+RUN NODE_ENV=development bun install --frozen-lockfile || NODE_ENV=development bun install
+COPY . .
+RUN bun run build && rm -rf .next/cache
+RUN chown -R node:node /app
+USER node
+EXPOSE 3000
+CMD ["sh", "-c", "npx next start -H 0.0.0.0 -p ${PORT:-3000}"]
+
+=== bun-server, without build cache
+FROM oven/bun:1.5-alpine AS builder
+WORKDIR /app
+COPY package.json bun.lock* bun.lockb* bunfig.toml* .npmrc* ./
+RUN bun install --frozen-lockfile --production || bun install --production
+COPY . .
+
+FROM oven/bun:1.5-alpine
+WORKDIR /app
+ENV NODE_ENV=production PORT=4100 HOST=0.0.0.0 HOME=/tmp
+COPY --from=builder --chown=1000:1000 /app /app
+RUN chown 1000:1000 /app
+USER 1000:1000
+EXPOSE 4100
+ENTRYPOINT []
+CMD ["bun", "run", "index.ts"]
+
+=== bun-vite, without build cache
+FROM node:22-alpine AS builder
+WORKDIR /app
+COPY --from=oven/bun:1.5-alpine /usr/local/bin/bun /usr/local/bin/bun
+COPY package.json bun.lock* bun.lockb* ./
+RUN NODE_ENV=development bun install --frozen-lockfile || NODE_ENV=development bun install
+COPY . .
+RUN bun run build
+
+FROM nginxinc/nginx-unprivileged:alpine
+COPY --from=builder /app/dist /usr/share/nginx/html
+RUN printf "server {\n  listen 8080;\n  server_name _;\n  root /usr/share/nginx/html;\n  index index.html;\n  location / {\n    try_files \$uri \$uri/ /index.html;\n  }\n}\n" > /etc/nginx/conf.d/default.conf
+EXPOSE 8080
+
+=== deno-export, without build cache
+FROM denoland/deno:debian-2.9.10 AS builder
+WORKDIR /app
+ENV DENO_DIR=/deno-dir DENO_NO_UPDATE_CHECK=1
+COPY deno.json* deno.lock* ./
+RUN deno install
+COPY . .
+RUN deno cache main.ts
+
+FROM denoland/deno:debian-2.9.10
+WORKDIR /app
+ENV DENO_DIR=/deno-dir DENO_NO_UPDATE_CHECK=1 PORT=8000 HOST=0.0.0.0 HOME=/tmp
+COPY --from=builder --chown=1000:1000 /deno-dir /deno-dir
+COPY --from=builder --chown=1000:1000 /app /app
+RUN chown 1000:1000 /app /deno-dir
+USER 1000:1000
+EXPOSE 8000
+ENTRYPOINT []
+CMD exec deno serve -A --host 0.0.0.0 --port "$PORT" main.ts
+
+=== deno-task, without build cache
+FROM denoland/deno:debian-2.9.10 AS builder
+WORKDIR /app
+ENV DENO_DIR=/deno-dir DENO_NO_UPDATE_CHECK=1
+COPY deno.json* deno.lock* ./
+RUN deno install
+COPY . .
+RUN deno cache main.ts
+
+FROM denoland/deno:debian-2.9.10
+WORKDIR /app
+ENV DENO_DIR=/deno-dir DENO_NO_UPDATE_CHECK=1 PORT=4200 HOST=0.0.0.0 HOME=/tmp
+COPY --from=builder --chown=1000:1000 /deno-dir /deno-dir
+COPY --from=builder --chown=1000:1000 /app /app
+RUN chown 1000:1000 /app /deno-dir
+USER 1000:1000
+EXPOSE 4200
+ENTRYPOINT []
+CMD DENO_SERVE_ADDRESS="tcp:0.0.0.0:$PORT" exec deno task start
+
+=== go-cmd, without build cache
+FROM golang:1.26-trixie AS builder
+WORKDIR /src
+ENV CGO_ENABLED=1 GOTOOLCHAIN=auto GOPROXY=https://proxy.golang.org
+COPY go.mod go.sum* ./
+RUN go mod download || { echo 'Some Go modules could not be downloaded. Private modules are not supported.'; exit 1; }
+COPY . .
+RUN go build -p 1 -trimpath -buildvcs=false -ldflags="-s -w" -o /out/app ./cmd/server && find . -type f -name '*.go' -delete
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+ENV PORT=8080 HOST=0.0.0.0 HOME=/tmp
+COPY --from=builder /out/app /usr/local/bin/app
+COPY --from=builder --chown=1000:1000 /src /app
+RUN chown 1000:1000 /app
+USER 1000:1000
+EXPOSE 8080
+CMD ["/usr/local/bin/app"]
+
+=== go-root, without build cache
+FROM golang:1.26-alpine AS builder
+WORKDIR /src
+ENV CGO_ENABLED=0 GOTOOLCHAIN=auto GOPROXY=https://proxy.golang.org
+COPY go.mod go.sum* ./
+RUN go mod download || { echo 'Some Go modules could not be downloaded. Private modules are not supported.'; exit 1; }
+COPY . .
+RUN go build -p 1 -trimpath -buildvcs=false -ldflags="-s -w" -o /out/app . && find . -type f -name '*.go' -delete
+
+FROM alpine:3.25
+RUN apk add --no-cache ca-certificates tzdata
+WORKDIR /app
+ENV PORT=9090 HOST=0.0.0.0 HOME=/tmp
+COPY --from=builder /out/app /usr/local/bin/app
+COPY --from=builder --chown=1000:1000 /src /app
+RUN chown 1000:1000 /app
+USER 1000:1000
+EXPOSE 9090
+CMD ["/usr/local/bin/app"]
+
+=== php-laravel, without build cache
+FROM php:8.4-apache-trixie AS builder
+WORKDIR /app
+ENV COMPOSER_ALLOW_SUPERUSER=1 COMPOSER_HOME=/root/.composer
+ENV APP_ENV=production APP_DEBUG=false LOG_CHANNEL=stderr
+RUN apt-get update && apt-get install -y --no-install-recommends git unzip libpq-dev && rm -rf /var/lib/apt/lists/*
+RUN docker-php-ext-install -j1 bcmath pdo_mysql pdo_pgsql
+COPY --from=composer:2 /usr/bin/composer /usr/local/bin/composer
+COPY --from=node:22-trixie-slim /usr/local/bin/ /usr/local/bin/
+COPY --from=node:22-trixie-slim /usr/local/lib/node_modules/ /usr/local/lib/node_modules/
+COPY --from=node:22-trixie-slim /opt/ /opt/
+COPY composer.json composer.lock* ./
+RUN composer install --no-dev --no-interaction --no-progress --prefer-dist --no-scripts --no-autoloader
+COPY . .
+RUN composer install --no-dev --no-interaction --no-progress --prefer-dist --optimize-autoloader
+RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+RUN npm run build
+RUN rm -rf node_modules
+RUN mv storage storage.first && ln -s /app/data/storage storage && ln -sfn /app/data/storage/app/public public/storage
+
+FROM php:8.4-apache-trixie
+RUN apt-get update && apt-get install -y --no-install-recommends libpq5 && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /usr/local/lib/php/extensions/ /usr/local/lib/php/extensions/
+COPY --from=builder /usr/local/etc/php/conf.d/ /usr/local/etc/php/conf.d/
+RUN a2enmod rewrite headers expires && sed -i 's/^Listen 80$/Listen ${PORT}/' /etc/apache2/ports.conf
+RUN printf '%s\n' '<VirtualHost *:${PORT}>' '  ServerName localhost' '  DocumentRoot /app/public' '  SetEnvIf X-Forwarded-Proto "^https$" HTTPS=on' '  <Directory /app>' '    Options -Indexes +FollowSymLinks' '    AllowOverride All' '    Require all granted' '    FallbackResource /index.php' '  </Directory>' '  <LocationMatch "/\.(?!well-known(?:/|$))">' '    Require all denied' '  </LocationMatch>' '  <LocationMatch "^/storage/">' '    php_admin_flag engine off' '  </LocationMatch>' '</VirtualHost>' 'StartServers 2' 'MinSpareServers 1' 'MaxSpareServers 3' 'MaxRequestWorkers 16' > /etc/apache2/sites-available/000-default.conf
+RUN printf '%s\n' expose_php=Off display_errors=Off log_errors=On variables_order=EGPCS upload_max_filesize=32M post_max_size=34M > /usr/local/etc/php/conf.d/zz-app.ini
+WORKDIR /app
+ENV PORT=8080 HOME=/tmp
+ENV APP_ENV=production APP_DEBUG=false LOG_CHANNEL=stderr
+COPY --from=builder --chown=1000:1000 /app /app
+RUN chown 1000:1000 /app
+USER 1000:1000
+EXPOSE 8080
+CMD mkdir -p /app/data/storage && cp -rn storage.first/. /app/data/storage/ \
+  && if [ -n "$DATABASE_URL" ]; then export DB_CONNECTION="${DB_CONNECTION:-pgsql}" DB_URL="${DB_URL:-$DATABASE_URL}"; fi \
+  && if [ "${DB_CONNECTION:-sqlite}" = sqlite ]; then export DB_CONNECTION=sqlite DB_DATABASE="${DB_DATABASE:-/app/data/database.sqlite}"; touch "$DB_DATABASE"; fi \
+  && php artisan migrate --force --no-interaction && exec apache2-foreground
+
+=== php-plain, without build cache
+FROM php:8.4-apache-trixie AS builder
+WORKDIR /app
+ENV COMPOSER_ALLOW_SUPERUSER=1 COMPOSER_HOME=/root/.composer
+RUN apt-get update && apt-get install -y --no-install-recommends git unzip libpq-dev && rm -rf /var/lib/apt/lists/*
+RUN docker-php-ext-install -j1 mysqli pdo_mysql pdo_pgsql
+COPY . .
+
+FROM php:8.4-apache-trixie
+RUN apt-get update && apt-get install -y --no-install-recommends libpq5 && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /usr/local/lib/php/extensions/ /usr/local/lib/php/extensions/
+COPY --from=builder /usr/local/etc/php/conf.d/ /usr/local/etc/php/conf.d/
+RUN a2enmod rewrite headers expires && sed -i 's/^Listen 80$/Listen ${PORT}/' /etc/apache2/ports.conf
+RUN printf '%s\n' '<VirtualHost *:${PORT}>' '  ServerName localhost' '  DocumentRoot /app' '  SetEnvIf X-Forwarded-Proto "^https$" HTTPS=on' '  <Directory /app>' '    Options -Indexes +FollowSymLinks' '    AllowOverride All' '    Require all granted' '  </Directory>' '  <LocationMatch "/\.(?!well-known(?:/|$))|^/data(?:/|$)|^/vendor/.*\.php$|/composer\.(?:json|lock)$|\.(?:sql|sqlite3?|db|log|sh|bak|ini)$">' '    Require all denied' '  </LocationMatch>' '</VirtualHost>' 'StartServers 2' 'MinSpareServers 1' 'MaxSpareServers 3' 'MaxRequestWorkers 16' > /etc/apache2/sites-available/000-default.conf
+RUN printf '%s\n' expose_php=Off display_errors=Off log_errors=On variables_order=EGPCS upload_max_filesize=32M post_max_size=34M > /usr/local/etc/php/conf.d/zz-app.ini
+WORKDIR /app
+ENV PORT=8080 HOME=/tmp
+COPY --from=builder --chown=1000:1000 /app /app
+RUN chown 1000:1000 /app
+USER 1000:1000
+EXPOSE 8080
+CMD exec apache2-foreground
+
+=== php-symfony, without build cache
+FROM php:8.4-apache-trixie AS builder
+WORKDIR /app
+ENV COMPOSER_ALLOW_SUPERUSER=1 COMPOSER_HOME=/root/.composer
+ENV APP_ENV=prod APP_DEBUG=0
+RUN apt-get update && apt-get install -y --no-install-recommends git unzip libicu-dev && rm -rf /var/lib/apt/lists/*
+RUN docker-php-ext-install -j1 intl
+COPY --from=composer:2 /usr/bin/composer /usr/local/bin/composer
+COPY composer.json composer.lock* ./
+RUN composer install --no-dev --no-interaction --no-progress --prefer-dist --no-scripts --no-autoloader
+COPY . .
+RUN touch .env && sed -i '/^APP_SECRET=/d' .env
+RUN APP_SECRET=only-for-this-build-step composer install --no-dev --no-interaction --no-progress --prefer-dist --optimize-autoloader
+RUN mkdir -p var
+
+FROM php:8.4-apache-trixie
+RUN apt-get update && apt-get install -y --no-install-recommends libicu76 && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /usr/local/lib/php/extensions/ /usr/local/lib/php/extensions/
+COPY --from=builder /usr/local/etc/php/conf.d/ /usr/local/etc/php/conf.d/
+RUN a2enmod rewrite headers expires && sed -i 's/^Listen 80$/Listen ${PORT}/' /etc/apache2/ports.conf
+RUN printf '%s\n' '<VirtualHost *:${PORT}>' '  ServerName localhost' '  DocumentRoot /app/public' '  SetEnvIf X-Forwarded-Proto "^https$" HTTPS=on' '  <Directory /app>' '    Options -Indexes +FollowSymLinks' '    AllowOverride All' '    Require all granted' '    FallbackResource /index.php' '  </Directory>' '  <LocationMatch "/\.(?!well-known(?:/|$))">' '    Require all denied' '  </LocationMatch>' '</VirtualHost>' 'StartServers 2' 'MinSpareServers 1' 'MaxSpareServers 3' 'MaxRequestWorkers 16' > /etc/apache2/sites-available/000-default.conf
+RUN printf '%s\n' expose_php=Off display_errors=Off log_errors=On variables_order=EGPCS upload_max_filesize=32M post_max_size=34M > /usr/local/etc/php/conf.d/zz-app.ini
+WORKDIR /app
+ENV PORT=8080 HOME=/tmp
+ENV APP_ENV=prod APP_DEBUG=0
+COPY --from=builder --chown=1000:1000 /app /app
+RUN chown 1000:1000 /app
+USER 1000:1000
+EXPOSE 8080
+CMD exec apache2-foreground
+
+=== ruby-rack, without build cache
+FROM ruby:3.3-slim-trixie AS base
+WORKDIR /app
+ENV RACK_ENV=production APP_ENV=production BUNDLE_WITHOUT=development:test MALLOC_ARENA_MAX=2 PORT=3000 HOME=/tmp
+RUN apt-get update && apt-get install -y --no-install-recommends tzdata libpq5 && rm -rf /var/lib/apt/lists/*
+
+FROM base AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential git libyaml-dev pkg-config libpq-dev && rm -rf /var/lib/apt/lists/*
+COPY Gemfile Gemfile.lock* ./
+RUN sed -i -E '/^[[:space:]]*ruby[[:space:](]/d' Gemfile && { BUNDLE_FROZEN=true bundle install || bundle install; } && cp Gemfile Gemfile.lock /tmp/ && rm -rf /usr/local/bundle/cache
+COPY . .
+RUN cp /tmp/Gemfile /tmp/Gemfile.lock .
+
+FROM base
+COPY --from=builder /usr/local/bundle/ /usr/local/bundle/
+COPY --from=builder --chown=1000:1000 /app /app
+RUN chown 1000:1000 /app
+USER 1000:1000
+EXPOSE 3000
+CMD exec bundle exec puma -b "tcp://0.0.0.0:$PORT"
+
+=== ruby-rails, without build cache
+FROM ruby:3.4-slim-trixie AS base
+WORKDIR /app
+ENV RAILS_ENV=production RAILS_LOG_TO_STDOUT=1 RAILS_SERVE_STATIC_FILES=1 BUNDLE_WITHOUT=development:test MALLOC_ARENA_MAX=2 PORT=3000 HOME=/tmp
+RUN apt-get update && apt-get install -y --no-install-recommends tzdata && rm -rf /var/lib/apt/lists/*
+
+FROM base AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential git libyaml-dev pkg-config && rm -rf /var/lib/apt/lists/*
+COPY --from=node:22-trixie-slim /usr/local/bin/ /usr/local/bin/
+COPY --from=node:22-trixie-slim /usr/local/lib/node_modules/ /usr/local/lib/node_modules/
+COPY --from=node:22-trixie-slim /opt/ /opt/
+COPY Gemfile Gemfile.lock* ./
+RUN sed -i -E '/^[[:space:]]*ruby[[:space:](]/d' Gemfile && { BUNDLE_FROZEN=true bundle install || bundle install; } && cp Gemfile Gemfile.lock /tmp/ && rm -rf /usr/local/bundle/cache
+COPY . .
+RUN cp /tmp/Gemfile /tmp/Gemfile.lock .
+RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+RUN bundle exec bootsnap precompile --gemfile app/ lib/
+RUN SECRET_KEY_BASE=only-for-this-build-step bundle exec rails assets:precompile
+RUN rm -rf node_modules && mkdir -p storage tmp log && mv storage storage.first && ln -s /app/data/storage storage
+
+FROM base
+COPY --from=builder /usr/local/bundle/ /usr/local/bundle/
+COPY --from=builder --chown=1000:1000 /app /app
+RUN chown 1000:1000 /app
+USER 1000:1000
+EXPOSE 3000
+CMD rm -f tmp/pids/server.pid && mkdir -p /app/data/storage && cp -rn storage.first/. /app/data/storage/ && bundle exec rails db:prepare \
+  && exec bundle exec rails server -b 0.0.0.0 -p "$PORT"
+
+=== ruby-sinatra, without build cache
+FROM ruby:3.4-slim-trixie AS base
+WORKDIR /app
+ENV RACK_ENV=production APP_ENV=production BUNDLE_WITHOUT=development:test MALLOC_ARENA_MAX=2 PORT=3000 HOME=/tmp
+RUN apt-get update && apt-get install -y --no-install-recommends tzdata && rm -rf /var/lib/apt/lists/*
+
+FROM base AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential git libyaml-dev pkg-config && rm -rf /var/lib/apt/lists/*
+COPY Gemfile Gemfile.lock* ./
+RUN sed -i -E '/^[[:space:]]*ruby[[:space:](]/d' Gemfile && { BUNDLE_FROZEN=true bundle install || bundle install; } && cp Gemfile Gemfile.lock /tmp/ && rm -rf /usr/local/bundle/cache
+COPY . .
+RUN cp /tmp/Gemfile /tmp/Gemfile.lock .
+
+FROM base
+COPY --from=builder /usr/local/bundle/ /usr/local/bundle/
+COPY --from=builder --chown=1000:1000 /app /app
+RUN chown 1000:1000 /app
+USER 1000:1000
+EXPOSE 3000
+CMD exec bundle exec ruby app.rb -o 0.0.0.0 -p "$PORT"
+
+=== rust-axum, without build cache
+FROM rust:1-slim-trixie AS builder
+WORKDIR /src
+ENV CARGO_TARGET_DIR=/cache/target CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_DEBUG=0
+COPY . .
+RUN find . -type f -exec touch {} + && cargo build --release -p hello-axum --bin hello-axum && mkdir -p /out && cp /cache/target/release/hello-axum /out/app && rm -rf /cache/target && find . -type f -name '*.rs' -delete
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+ENV PORT=8080 HOST=0.0.0.0 HOME=/tmp
+COPY --from=builder /out/app /usr/local/bin/app
+COPY --from=builder --chown=1000:1000 /src /app
+RUN chown 1000:1000 /app
+USER 1000:1000
+EXPOSE 8080
+CMD ["/usr/local/bin/app"]
+
+=== rust-workspace, without build cache
+FROM rust:1-slim-trixie AS builder
+WORKDIR /src
+ENV CARGO_TARGET_DIR=/cache/target CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_DEBUG=0
+COPY . .
+RUN find . -type f -exec touch {} + && cargo build --release -p shop-api --bin api && mkdir -p /out && cp /cache/target/release/api /out/app && rm -rf /cache/target && find . -type f -name '*.rs' -delete
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+ENV PORT=7070 HOST=0.0.0.0 HOME=/tmp
+COPY --from=builder /out/app /usr/local/bin/app
+COPY --from=builder --chown=1000:1000 /src /app
+RUN chown 1000:1000 /app
+USER 1000:1000
+EXPOSE 7070
+CMD ["/usr/local/bin/app"]

@@ -1,0 +1,3 @@
+services:
+    App\HelloController:
+        tags: ['controller.service_arguments']

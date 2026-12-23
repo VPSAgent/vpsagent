@@ -59,7 +59,7 @@ Click **New app**. With several servers you first choose where it should run. VP
 Then choose what to launch:
 
 1. **A GitHub project (public or private).** Paste a link or pick one of your connected projects.
-   - If the project has a `Dockerfile` (a build recipe), VPSAgent uses it. Otherwise it recognizes **Next.js, Vite, Node.js, Python or plain web pages** and builds a safe image itself.
+   - If the project has a `Dockerfile` (a build recipe), VPSAgent uses it. Otherwise it recognizes **Next.js, Vite, Node.js, Python, Go, Rust, PHP, Ruby, Bun, Deno or plain web pages** and builds a safe image itself.
    - If you set a base domain for apps (for example `apps.yourdomain.com`), a new app gets `https://<name>.apps.yourdomain.com` unless you choose another address or none. Each server has its own base domain.
    - Private projects need GitHub access on the server that builds them. If only the main server has it, the form offers to copy it.
 2. **A Docker image** (a ready-made app), for example `ghcr.io/your-org/app:latest`.

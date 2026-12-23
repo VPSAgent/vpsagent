@@ -1,0 +1,6 @@
+{
+  "name": "ruby-rails",
+  "private": true,
+  "scripts": { "build:css": "mkdir -p app/assets/builds && cp app/assets/stylesheets/source.css app/assets/builds/application.css" },
+  "devDependencies": {}
+}

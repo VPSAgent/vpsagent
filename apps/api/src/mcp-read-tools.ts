@@ -31,6 +31,7 @@ import {
   toolErr,
   toolOk,
 } from "./mcp-results.js";
+import { LAUNCHABLE_KINDS } from "./project-kinds.js";
 
 // --- get_setup_status tailscale memo ---------------------------------------
 // Caches bridge.getTailscaleStatus() for TAILSCALE_RECONCILE_COOLDOWN_MS keyed
@@ -139,14 +140,7 @@ export function createReadTools(context: McpContext): McpToolHandler {
                   isDefault: c.isDefault,
                 })),
             githubSettingsUrl: links.page("keys/github"),
-            autoDetectedRuntimes: [
-              "dockerfile",
-              "nextjs",
-              "vite-static",
-              "node",
-              "python",
-              "static",
-            ],
+            autoDetectedRuntimes: LAUNCHABLE_KINDS,
             supportedCompanions: ["postgres", "redis"],
             defaultLimits: { cpuLimit: "0.5", memoryLimitMb: 512 },
           },

@@ -2,6 +2,7 @@ import {
   MAX_EXTRA_DOMAINS,
   T3_CODE_CONNECT_REQUEST_COMMAND,
 } from "@vpsagent/shared";
+import { AUTO_BUILD_KINDS } from "./project-kinds.js";
 
 export interface McpToolAnnotations {
   title: string;
@@ -417,7 +418,7 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "inspect_git_repo",
     description:
-      "Inspect a public or private HTTPS GitHub repository before deploying. Automatically uses saved GitHub access tokens when needed (or an optional gitCredentialId). Detects Dockerfile or auto-build runtime (Next.js, Vite, Node.js, Python, static HTML), suggested port, slug/name, database hints, preview domain, and .env.example key names (never values).",
+      `Inspect a public or private HTTPS GitHub repository before deploying. Automatically uses saved GitHub access tokens when needed (or an optional gitCredentialId). Detects Dockerfile or auto-build runtime (${AUTO_BUILD_KINDS}), suggested port, slug/name, database hints, preview domain, and .env.example key names (never values). When it cannot tell how to start the project, detectedRuntime is "unknown" and buildPlanSummary says what to add to the repo.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -529,7 +530,7 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "deploy_app",
     description:
-      `Deploy a prebuilt Docker image or a public/private HTTPS GitHub repo (with a Dockerfile OR auto-detected Next.js/Vite/Node/Python/static site) into a Locked Apartment. Long builds continue in the background and return a deploymentId to poll via get_deployment. Built-in preset: pass template "t3-code" with just a slug to spin up a full T3 Code server (Ubuntu, Node 24, pnpm, Python + uv, gh, build tools, headless Chrome libraries; private by default; 2 CPUs / 4 GB). After it is running, follow the returned afterDeploySteps: turn on T3 Connect with exec_in_app "${T3_CODE_CONNECT_REQUEST_COMMAND}", send the owner pairingDashboardUrl for pairing links (never mint them via exec_in_app), and use request_app_env for keys like GH_TOKEN.`,
+      `Deploy a prebuilt Docker image or a public/private HTTPS GitHub repo (with a Dockerfile OR auto-detected: ${AUTO_BUILD_KINDS}) into a Locked Apartment. Long builds continue in the background and return a deploymentId to poll via get_deployment. Built-in preset: pass template "t3-code" with just a slug to spin up a full T3 Code server (Ubuntu, Node 24, pnpm, Python + uv, gh, build tools, headless Chrome libraries; private by default; 2 CPUs / 4 GB). After it is running, follow the returned afterDeploySteps: turn on T3 Connect with exec_in_app "${T3_CODE_CONNECT_REQUEST_COMMAND}", send the owner pairingDashboardUrl for pairing links (never mint them via exec_in_app), and use request_app_env for keys like GH_TOKEN.`,
     inputSchema: {
       type: "object",
       properties: {
