@@ -57,6 +57,8 @@ export class TaskRunner {
   private readonly sleep: (ms: number) => Promise<void>;
   /** Tasks that are due but cannot start yet, with the reason in plain words. */
   private readonly waiting = new Map<string, string>();
+  /** Earliest timestamp to retry a task that failed to start on the bridge (avoids busy-looping). */
+  private readonly retryAfter = new Map<string, number>();
   private readonly running = new Map<TaskRunTrigger, number>();
   private readonly settled = new Set<Promise<unknown>>();
   private timer: NodeJS.Timeout | null = null;
@@ -133,6 +135,9 @@ export class TaskRunner {
     for (const id of this.waiting.keys()) {
       if (!due.some((task) => task.id === id)) this.waiting.delete(id);
     }
+    for (const id of this.retryAfter.keys()) {
+      if (!due.some((task) => task.id === id)) this.retryAfter.delete(id);
+    }
     for (const { id, dueAt } of due) {
       try {
         this.startDue(id, dueAt, now);
@@ -140,6 +145,7 @@ export class TaskRunner {
         // One task that cannot be read must not stop the others.
         console.error(`[vpsagent-api] Task ${id} could not start:`, describe(error));
         this.waiting.delete(id);
+        this.retryAfter.delete(id);
         this.store.tasks.setNextRun(id, now + 60 * 60_000);
       }
     }
@@ -147,7 +153,11 @@ export class TaskRunner {
     if (!this.isScheduling) return;
     const next = this.store.tasks.nextDueAfter(now);
     const untilNext = next === null ? MAX_SLEEP_MS : next - now;
-    const longest = this.waiting.size > 0 ? RETRY_MS : MAX_SLEEP_MS;
+    let earliestRetry = MAX_SLEEP_MS;
+    for (const retryAt of this.retryAfter.values()) {
+      earliestRetry = Math.min(earliestRetry, Math.max(20, retryAt - now));
+    }
+    const longest = this.waiting.size > 0 ? Math.min(RETRY_MS, earliestRetry) : MAX_SLEEP_MS;
     this.arm(Math.max(20, Math.min(untilNext, longest)));
   }
 
@@ -181,6 +191,7 @@ export class TaskRunner {
     const next = this.nextRunOf(task, now);
     const skip = (detail: string) => {
       this.waiting.delete(id);
+      this.retryAfter.delete(id);
       this.store.tasks.recordSkip(id, detail, now);
       this.store.tasks.setNextRun(id, next);
     };
@@ -192,6 +203,10 @@ export class TaskRunner {
           ? `It could not start within ${TASK_LIMITS.lateStartMs / 60_000} minutes: ${reason}.`
           : "VPSAgent was not running at the time.",
       );
+    }
+    const retryAt = this.retryAfter.get(id);
+    if (retryAt !== undefined && now < retryAt) {
+      return;
     }
     if (this.store.tasks.isStillGoing(id, now)) {
       return skip("The run before it was still going, or may have been.");
@@ -206,12 +221,14 @@ export class TaskRunner {
       return;
     }
     this.waiting.delete(id);
+    this.retryAfter.delete(id);
     this.store.tasks.setNextRun(id, next);
     this.begin(task, "schedule", (reason) => {
       // Nothing ran, so this time still counts, unless the task changed meanwhile.
       if (this.store.tasks.get(id)?.revision !== task.revision) return;
       this.store.tasks.setNextRun(id, dueAt);
       this.waiting.set(id, reason);
+      this.retryAfter.set(id, this.now() + RETRY_MS);
     });
   }
 

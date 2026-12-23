@@ -78,10 +78,14 @@ export function runsTemplateImage(
  * Deploying a ready-made app again is how it is updated. Whatever that request leaves out
  * stays as the owner has it now, instead of going back to the template's first defaults.
  */
-export function keepInstalledTemplateValues(store: RegistryStore, raw: unknown): unknown {
+export function keepInstalledTemplateValues(
+  store: RegistryStore,
+  raw: unknown,
+  lookup: (slug: string) => AppRecord | null = (slug) => store.getApp(slug),
+): unknown {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
   const input = raw as Record<string, unknown>;
-  const app = typeof input.slug === "string" ? store.getApp(input.slug) : null;
+  const app = typeof input.slug === "string" ? lookup(input.slug) : null;
   const template = readyMadeOf(app);
   if (!app || !template || template.id !== input.template) return raw;
   const saysAddress =

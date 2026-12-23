@@ -1198,6 +1198,9 @@ export class AppExecutor {
         });
       }
 
+      if (actor === "agent" && existing) {
+        assertAgentLeavesTemplateSecrets(existing, Object.keys(input.envVars));
+      }
       // Preserve existing companion passwords on re-deploy so DB access never breaks.
       const existingEnv = existing
         ? this.store.getAppEnvMapForRuntime(slug)

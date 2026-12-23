@@ -395,6 +395,17 @@ describe("an AI with the shelf", () => {
       envVars: { ADMIN_TOKEN: "known-to-the-ai" },
     });
     expect(mine.text).toContain("sets ADMIN_TOKEN itself");
+    // Even without passing `template`, an AI cannot overwrite the server-generated secret.
+    const bypass = await tool(node, pass.raw, "deploy_app", {
+      slug: "safe",
+      name: "Vaultwarden",
+      sourceType: "image",
+      image: imageOf(VAULTWARDEN_TEMPLATE),
+      internalPort: VAULTWARDEN_TEMPLATE.internalPort,
+      envVars: { ADMIN_TOKEN: "known-to-the-ai" },
+    });
+    expect(bypass.isError).toBe(true);
+    expect(bypass.text).toContain("Only the owner can change or remove ADMIN_TOKEN");
     expect(node.store.listApprovals()).toEqual([]);
     expect(env("safe")).toEqual(before);
     expect(() => assertAgentLeavesTemplateSecrets(null, ["ADMIN_TOKEN"])).not.toThrow();

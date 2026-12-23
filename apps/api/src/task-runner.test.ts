@@ -283,6 +283,10 @@ describe("the app is not ready", () => {
       await at(clock + MINUTE);
       expect(store.tasks.runs(task.id)).toEqual([]);
       expect(tasks.list("shop")[0]?.waitingReason).toBeTruthy();
+      const callsAfterFail = calls.length;
+      // Calling tick() again before RETRY_MS must NOT busy-loop against the bridge.
+      await at(clock + 100);
+      expect(calls.length).toBe(callsAfterFail);
       answer = () => ({});
       await at(clock + 10_000);
       expect(last(task.id).status).toBe("succeeded");

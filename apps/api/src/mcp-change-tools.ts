@@ -68,8 +68,11 @@ export function createChangeTools(context: McpContext): McpToolHandler {
     let callResult: McpToolResult;
     switch (toolName) {
       case "deploy_app": {
-        const input = DeployAppInputSchema.parse(keepInstalledTemplateValues(store, args));
+        const input = DeployAppInputSchema.parse(
+          keepInstalledTemplateValues(store, args, (slug) => visibleApp(token, slug)),
+        );
         const slug = validateAppSlug(input.slug);
+        assertAgentLeavesTemplateSecrets(visibleApp(token, slug), Object.keys(input.envVars));
         const templateSteps = () =>
           input.template
             ? templateFollowUp(
