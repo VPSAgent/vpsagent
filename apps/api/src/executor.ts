@@ -10,6 +10,8 @@ import {
   type CompanionService,
   CompanionServiceSchema,
   type DeploymentRecord,
+  type ExtraDomain,
+  ExtraDomainsSchema,
   type GithubRepoSummary,
   type HostLookupFn,
   type RegistryStore,
@@ -34,6 +36,7 @@ import {
   getAppTemplate,
   isBuildTimePublicEnvKey,
   isGithubHttpsRepoUrl,
+  keepExtraDomains,
   normalizeAppRuntimeOptions,
   parseGithubRepoOwnerAndName,
   T3_CODE_VERSION_COMMAND,
@@ -47,6 +50,7 @@ import {
   validateDockerfilePath,
   validateDomain,
   validateEnvKey,
+  validateExtraDomains,
   validateGitBranch,
   validateGitRepoUrl,
   writeApartmentBlueprint,
@@ -55,6 +59,7 @@ import {
   type AdmissionController,
   CapacityAdmissionError,
 } from "./admission-controller.js";
+import { describeExtraDomains } from "./app-addresses.js";
 import { listGithubReposForToken } from "./github.js";
 import type { NotificationService } from "./notifications.js";
 import { restartUnhealthyApp } from "./self-healing.js";
@@ -1664,12 +1669,17 @@ export class AppExecutor {
           }
 
           if (safeDomain) {
+            const extraDomains = keepExtraDomains(
+              this.store.getApp(slug)?.extraDomains ?? [],
+              safeDomain,
+            );
             await this.bridge.routeCaddy({
               slug,
               domain: safeDomain,
+              extraDomains,
               internalPort: resolvedPort,
             });
-            this.store.updateAppDomain(slug, safeDomain);
+            this.store.updateAppDomain(slug, safeDomain, extraDomains);
           }
 
           this.onAppStarted?.(slug);
@@ -2808,6 +2818,7 @@ export class AppExecutor {
           await this.bridge.routeCaddy({
             slug,
             domain: current.domain,
+            extraDomains: current.extraDomains,
             internalPort: nextInternalPort,
           });
         }
@@ -3209,33 +3220,49 @@ export class AppExecutor {
     });
   }
 
+  /**
+   * Sets the web addresses of an app. Extra addresses that are left out stay as they are;
+   * without a main address there are none.
+   */
   async setAppDomain(
     slugRaw: string,
-    domain: string | null,
+    addresses: { domain: string | null; extraDomains?: readonly ExtraDomain[] | undefined },
     actor: Actor,
     actorTokenId?: string | null,
   ): Promise<AppRecord> {
     const slug = validateAppSlug(slugRaw);
-    const safeDomain = domain ? validateDomain(domain) : null;
-    const existing = this.store.getApp(slug);
-    if (!existing) {
-      throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
-    }
+    const safeDomain = addresses.domain ? validateDomain(addresses.domain) : null;
+    const newExtras =
+      addresses.extraDomains && validateExtraDomains(safeDomain, addresses.extraDomains);
 
     return this.withSlugLock(slug, async () => {
-      await this.bridge.routeCaddy({
-        slug,
-        domain: safeDomain,
-        internalPort: existing.internalPort,
-      });
-      const updated = this.store.updateAppDomain(slug, safeDomain)!;
+      const current = this.store.getApp(slug);
+      if (!current) {
+        throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
+      }
+      const { internalPort } = current;
+      const extraDomains = newExtras ?? keepExtraDomains(current.extraDomains, safeDomain);
+      try {
+        await this.bridge.routeCaddy({ slug, domain: safeDomain, extraDomains, internalPort });
+      } catch (err) {
+        // An outdated Runtime Bridge has already switched the main address by now.
+        if (err instanceof RuntimeBridgeError && err.statusCode === 501) {
+          await this.bridge
+            .routeCaddy({ slug, domain: current.domain, internalPort })
+            .catch(() => undefined);
+        }
+        throw err;
+      }
+      const updated = this.store.updateAppDomain(slug, safeDomain, extraDomains)!;
       this.store.recordAudit({
         actor,
         actorTokenId: actorTokenId ?? null,
         action: "set_domain",
         targetSlug: slug,
         summary: safeDomain
-          ? `Connected domain ${safeDomain} to "${slug}"`
+          ? `Connected domain ${safeDomain} to "${slug}"${
+              extraDomains.length > 0 ? `, plus ${describeExtraDomains(extraDomains)}` : ""
+            }`
           : `Removed public domain from "${slug}"`,
         riskLevel: "medium",
       });
@@ -4067,7 +4094,13 @@ export class AppExecutor {
             execPayload.domain === null || execPayload.domain === undefined
               ? null
               : String(execPayload.domain);
-          const app = await this.setAppDomain(slug, domain, "agent", tokenId);
+          const extraDomains = ExtraDomainsSchema.optional().parse(execPayload.extraDomains);
+          const app = await this.setAppDomain(
+            slug,
+            { domain, extraDomains },
+            "agent",
+            tokenId,
+          );
           data = app;
           summary = domain
             ? `Bound domain ${domain} to "${app.slug}"`

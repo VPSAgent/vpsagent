@@ -86,6 +86,18 @@ export const DEFAULT_APP_RUNTIME_OPTIONS: AppRuntimeOptions = Object.freeze({
   shmSizeMb: null,
 }) as AppRuntimeOptions;
 
+/** Most web addresses one app may have besides its main one. */
+export const MAX_EXTRA_DOMAINS = 10;
+
+/** One more web address of an app, next to its main `domain`. */
+export const ExtraDomainSchema = z.object({
+  domain: z.string().trim().min(1).max(253),
+  /** True sends visitors on to the main address. False shows the app at this address too. */
+  redirect: z.boolean().default(false),
+});
+export type ExtraDomain = z.infer<typeof ExtraDomainSchema>;
+export const ExtraDomainsSchema = z.array(ExtraDomainSchema).max(MAX_EXTRA_DOMAINS);
+
 export const AppRecordSchema = z.object({
   slug: z.string().min(2).max(48),
   name: z.string().min(1).max(100),
@@ -95,6 +107,8 @@ export const AppRecordSchema = z.object({
   gitBranch: z.string().min(1).max(120).nullable(),
   dockerfilePath: z.string().min(1).max(200).default("Dockerfile"),
   domain: z.string().min(1).max(253).nullable(),
+  /** Always empty for an app without a main `domain`. */
+  extraDomains: ExtraDomainsSchema.default([]),
   folderPath: z.string().min(1),
   internalPort: z.number().int().min(1).max(65535),
   probeHttp: z.boolean().default(true),

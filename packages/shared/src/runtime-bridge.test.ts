@@ -613,6 +613,33 @@ describe("RuntimeBridge Unix-socket client + bootstrap/runtime-bridge.py", () =>
           err instanceof RuntimeBridgeError && err.statusCode === 409,
       );
 
+      // Several addresses: each extra one shows the app or forwards to the main one
+      const extraDomains = [
+        { domain: "www.crm.example.com", redirect: true },
+        { domain: "sales.example.com", redirect: false },
+      ];
+      const several = await client.routeCaddy({
+        slug: "crm-portal",
+        domain: "crm.example.com",
+        extraDomains,
+        internalPort: apiPort,
+      });
+      expect(several.extraDomains).toEqual(extraDomains);
+      const severalRoutes = fs.readFileSync(caddyFile, "utf8");
+      expect(severalRoutes).toContain("redir https://crm.example.com{uri} 308");
+      expect(severalRoutes.split(`reverse_proxy vpsagent-app-crm-portal:${apiPort}`)).toHaveLength(3);
+      for (const clash of [
+        { domain: "sales.example.com" },
+        {
+          domain: "other.example.com",
+          extraDomains: [{ domain: "www.crm.example.com", redirect: false }],
+        },
+      ]) {
+        await expect(
+          client.routeCaddy({ slug: "other-app", internalPort: 8080, ...clash }),
+        ).rejects.toThrow(/already routed to app "crm-portal"/);
+      }
+
       // Git Dockerfile build over Unix socket (using public IP literal so test is offline-safe)
       const built = await client.buildGitImage({
         slug: "git-demo",
@@ -1053,6 +1080,27 @@ sys.exit(0)
       await new Promise<void>((resolve) => mockServer.close(() => resolve()));
     }
   });
+});
+
+it("says so when an outdated Runtime Bridge ignores extra web addresses", async () => {
+  const server = http.createServer((_req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ ok: true, slug: "blog", domain: "blog.com", routed: true }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const client = new HttpRuntimeBridgeClient({
+      baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      token: "outdated-bridge-token",
+    });
+    const input = { slug: "blog", domain: "blog.com", internalPort: 80 };
+    expect((await client.routeCaddy(input)).routed).toBe(true);
+    await expect(
+      client.routeCaddy({ ...input, extraDomains: [{ domain: "www.blog.com", redirect: true }] }),
+    ).rejects.toMatchObject({ statusCode: 501, message: expect.stringMatching(/one-time update/) });
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 
 describe("HttpRuntimeBridgeClient streaming backups", () => {

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  ExtraDomainsSchema,
   canScopeMutate,
   getAppTemplate,
   isBuildTimePublicEnvKey,
@@ -9,6 +10,7 @@ import {
   redactStructuredValue,
   scrubAppDeploymentRecord,
   validateAppSlug,
+  validateExtraDomains,
 } from "@vpsagent/shared";
 import {
   CreatePreviewInputSchema,
@@ -25,6 +27,7 @@ import {
   UpdateAppSettingsInputSchema,
   WriteHostFileInputSchema,
 } from "./executor.js";
+import { describeExtraDomains } from "./app-addresses.js";
 import {
   type McpContext,
   type McpToolHandler,
@@ -32,6 +35,11 @@ import {
   toolArguments,
 } from "./mcp-context.js";
 import { type McpToolResult, toolErr, toolOk } from "./mcp-results.js";
+
+function validateExtraDomainsIfGiven(domain: string | null, raw: unknown) {
+  const extraDomains = ExtraDomainsSchema.optional().parse(raw);
+  return extraDomains && validateExtraDomains(domain, extraDomains);
+}
 
 /** Tools that change something. All but `request_app_env` pass the approval gate. */
 export function createChangeTools(context: McpContext): McpToolHandler {
@@ -352,15 +360,22 @@ export function createChangeTools(context: McpContext): McpToolHandler {
           args.domain === null || args.domain === undefined
             ? null
             : String(args.domain);
+        const extraDomains = validateExtraDomainsIfGiven(domain, args.extraDomains);
+        const extrasNote = !extraDomains
+          ? ""
+          : extraDomains.length > 0
+            ? `, plus ${describeExtraDomains(extraDomains)}`
+            : " as its only web address";
         callResult = await handleMutation(token, {
           action: "set_domain",
           targetSlug: slug,
           summary: domain
-            ? `Connect domain ${domain} to "${slug}"`
+            ? `Connect domain ${domain} to "${slug}"${extrasNote}`
             : `Remove domain from "${slug}"`,
-          payload: { slug, domain },
+          payload: { slug, domain, ...(extraDomains ? { extraDomains } : {}) },
           riskLevel: "medium",
-          run: () => executor.setAppDomain(slug, domain, "agent", token.id),
+          run: () =>
+            executor.setAppDomain(slug, { domain, extraDomains }, "agent", token.id),
         });
         break;
       }

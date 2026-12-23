@@ -220,6 +220,7 @@ SLUG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,46}[a-z0-9]$")
 DOMAIN_PATTERN = re.compile(
     r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
 )
+MAX_EXTRA_DOMAINS = 10
 EMAIL_PATTERN = re.compile(
     r"^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,63}$"
 )
@@ -612,6 +613,35 @@ def validate_domain(raw: Any) -> str:
     except ValueError:
         pass
     return normalized
+
+
+def validate_extra_domains(raw: Any, main_domain: str | None) -> list[dict[str, Any]]:
+    """Extra web addresses of an app. `redirect` sends visitors on to the main address."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise BridgeRequestError(400, "Field 'extraDomains' must be a list.")
+    if raw and main_domain is None:
+        raise BridgeRequestError(
+            400, "A main web address is required before adding extra ones."
+        )
+    if len(raw) > MAX_EXTRA_DOMAINS:
+        raise BridgeRequestError(
+            400, f"An app cannot have more than {MAX_EXTRA_DOMAINS} extra web addresses."
+        )
+    seen = {main_domain}
+    extras: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("redirect"), bool):
+            raise BridgeRequestError(
+                400, "Each extra address needs a 'domain' and a true or false 'redirect'."
+            )
+        domain = validate_domain(item.get("domain"))
+        if domain in seen:
+            raise BridgeRequestError(400, f'Duplicate web address "{domain}".')
+        seen.add(domain)
+        extras.append({"domain": domain, "redirect": item["redirect"]})
+    return extras
 
 
 def validate_email(raw: Any) -> str | None:
@@ -2929,6 +2959,30 @@ def _extract_domains_from_caddy_text(text: str) -> set[str]:
             if DOMAIN_PATTERN.match(host):
                 domains.add(host)
     return domains
+
+
+def _render_app_route(
+    slug: str, domain: str, extra_domains: list[dict[str, Any]], internal_port: int
+) -> str:
+    """
+    One Caddy block per address, so `_extract_domains_from_caddy_text` finds them all and a
+    certificate that cannot be issued for one address does not affect the others.
+    """
+    serve = (
+        "\tencode zstd gzip\n"
+        f"\treverse_proxy vpsagent-app-{slug}:{internal_port}\n"
+    )
+    # Browsers remember a permanent redirect. The time limit lets the owner swap addresses
+    # later without sending returning visitors in circles.
+    forward = (
+        '\theader Cache-Control "max-age=3600"\n'
+        f"\tredir https://{domain}{{uri}} 308\n"
+    )
+    blocks = [f"{domain} {{\n{serve}}}\n"]
+    for extra in extra_domains:
+        body = forward if extra["redirect"] else serve
+        blocks.append(f"{extra['domain']} {{\n{body}}}\n")
+    return f"# Managed by VPSAgent Runtime Bridge for app: {slug}\n" + "".join(blocks)
 
 
 WHOLE_DISK_DEVICE_RE = re.compile(
@@ -6408,6 +6462,7 @@ class RuntimeService:
         slug = validate_slug(payload.get("slug"))
         raw_domain = payload.get("domain")
         domain = None if raw_domain is None else validate_domain(raw_domain)
+        extra_domains = validate_extra_domains(payload.get("extraDomains"), domain)
         internal_port = validate_port(payload.get("internalPort"))
         network_name = f"vpsagent-{slug}_app_net"
 
@@ -6436,14 +6491,21 @@ class RuntimeService:
                         timeout=15,
                         check=False,
                     )
-                    return {"ok": True, "slug": slug, "domain": None, "routed": False}
+                    return {
+                        "ok": True,
+                        "slug": slug,
+                        "domain": None,
+                        "extraDomains": [],
+                        "routed": False,
+                    }
 
-                owner = self._find_domain_owner(real_caddy_dir, domain, slug)
-                if owner is not None:
-                    raise BridgeRequestError(
-                        409,
-                        f'Domain "{domain}" is already routed to app "{owner}".',
-                    )
+                for wanted in [domain, *(extra["domain"] for extra in extra_domains)]:
+                    owner = self._find_domain_owner(real_caddy_dir, wanted, slug)
+                    if owner is not None:
+                        raise BridgeRequestError(
+                            409,
+                            f'Domain "{wanted}" is already routed to app "{owner}".',
+                        )
 
                 connected_here = False
                 connect_proc = self._run_docker(
@@ -6477,12 +6539,8 @@ class RuntimeService:
                             ),
                         )
 
-                route_body = (
-                    f"# Managed by VPSAgent Runtime Bridge for app: {slug}\n"
-                    f"{domain} {{\n"
-                    f"\tencode zstd gzip\n"
-                    f"\treverse_proxy vpsagent-app-{slug}:{internal_port}\n"
-                    f"}}\n"
+                route_body = _render_app_route(
+                    slug, domain, extra_domains, internal_port
                 )
 
                 try:
@@ -6516,7 +6574,13 @@ class RuntimeService:
                         500, f"Failed writing Caddy route: {exc}"
                     ) from exc
 
-                return {"ok": True, "slug": slug, "domain": domain, "routed": True}
+                return {
+                    "ok": True,
+                    "slug": slug,
+                    "domain": domain,
+                    "extraDomains": extra_domains,
+                    "routed": True,
+                }
 
     def remove_workload(self, payload: dict[str, Any]) -> dict[str, Any]:
         slug = validate_slug(payload.get("slug"))

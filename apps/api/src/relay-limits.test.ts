@@ -68,7 +68,13 @@ describe("lists from a managed server", () => {
     const apps = (rows: unknown) => readServerList("apps", JSON.stringify({ apps: rows }));
     expect(apps([app("blog")])?.rows).toMatchObject([{ slug: "blog", companions: [], domain: null }]);
     expect(apps([{ ...app("blog"), extra: [{}] }])?.rows[0]).not.toHaveProperty("extra");
+    const extraDomains = [{ domain: "www.blog.com", redirect: true }];
+    expect(apps([{ ...app("blog"), extraDomains }])?.rows[0]).toMatchObject({ extraDomains });
+    // Left out by older versions. The dashboard then offers one address only.
+    expect(apps([app("blog")])?.rows[0]).not.toHaveProperty("extraDomains");
     for (const bad of [
+      [{ ...app("blog"), extraDomains: ["www.blog.com"] }],
+      [{ ...app("blog"), extraDomains: Array(11).fill(extraDomains[0]) }],
       [app("blog"), { ...app("shop"), name: { toString: 1 } }],
       [{ ...app("blog"), domain: ["x"] }],
       [{ ...app("blog"), status: "hacked" }],

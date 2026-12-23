@@ -255,7 +255,7 @@ All `/api/*` endpoints require an authenticated dashboard session cookie, except
 | | `DELETE /api/apps/:slug/recovery-points/:id` | Remove the stored point and its local record |
 | | `GET /api/apps/:slug/logs` | Read redacted container logs |
 | | `GET /api/apps/:slug/inspect` | Inspect container health & Locked Apartment status |
-| | `PUT /api/apps/:slug/domain` | Connect or remove custom domain |
+| | `PUT /api/apps/:slug/domain` | Connect or remove the main domain and extra domains (`extraDomains`; leave it out to keep them) |
 | | `GET` / `PUT` / `DELETE /api/apps/:slug/env` | Manage encrypted environment variables |
 | **Deployments** | `GET /api/deployments` / `GET /api/deployments/:id` | List or poll build deployments. The list cuts very long build logs; a single deployment has the full log |
 | **GitHub** | `POST /api/git/inspect` | Inspect a public/private GitHub repo |

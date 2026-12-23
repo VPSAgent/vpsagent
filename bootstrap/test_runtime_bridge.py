@@ -6555,6 +6555,74 @@ sys.exit(0)
             server.shutdown()
             server.server_close()
 
+    def test_route_caddy_serves_and_forwards_extra_addresses(self) -> None:
+        from unittest import mock
+
+        svc = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=self.caddy_dir,
+            caddy_container="vpsagent-caddy",
+            runtime_token="caddy-extra-test-token-1234",
+        )
+        route_file = Path(self.caddy_dir) / "blog.caddy"
+        ok = subprocess.CompletedProcess(["docker"], 0, stdout="", stderr="")
+        base = {"slug": "blog", "domain": "blog.com", "internalPort": 3000}
+        www = {"domain": "WWW.blog.com", "redirect": True}
+        shop = {"domain": "shop.blog.com", "redirect": False}
+
+        with mock.patch.object(svc, "_run_docker", return_value=ok) as docker:
+            # The main server's part may be older and send no extra addresses.
+            self.assertEqual(svc.route_caddy(base)["extraDomains"], [])
+            self.assertEqual(
+                route_file.read_text(encoding="utf-8"),
+                "# Managed by VPSAgent Runtime Bridge for app: blog\n"
+                "blog.com {\n\tencode zstd gzip\n\treverse_proxy vpsagent-app-blog:3000\n}\n",
+            )
+
+            res = svc.route_caddy({**base, "extraDomains": [www, shop]})
+            self.assertEqual(
+                res["extraDomains"], [{"domain": "www.blog.com", "redirect": True}, shop]
+            )
+            routes = route_file.read_text(encoding="utf-8")
+            self.assertEqual(
+                rb._extract_domains_from_caddy_text(routes),
+                {"blog.com", "www.blog.com", "shop.blog.com"},
+            )
+            self.assertIn(
+                "www.blog.com {\n"
+                '\theader Cache-Control "max-age=3600"\n'
+                "\tredir https://blog.com{uri} 308\n"
+                "}\n",
+                routes,
+            )
+            self.assertEqual(svc._caddy_routed_app_slugs(), ["blog"])
+
+            too_many = [
+                {"domain": f"a{n}.blog.com", "redirect": False}
+                for n in range(rb.MAX_EXTRA_DOMAINS + 1)
+            ]
+            docker.reset_mock()
+            for domain, extras in [
+                ("blog.com", "www.blog.com"),
+                ("blog.com", ["www.blog.com"]),
+                ("blog.com", [{"domain": "www.blog.com"}]),
+                ("blog.com", [{"domain": "www.blog.com", "redirect": "no"}]),
+                ("blog.com", [{"domain": "x.com {\n}\nevil.com", "redirect": False}]),
+                ("blog.com", [{"domain": "blog.com", "redirect": True}]),
+                ("blog.com", [www, www]),
+                ("blog.com", too_many),
+                (None, [www]),
+            ]:
+                with self.subTest(domain=domain, extras=extras):
+                    with self.assertRaises(rb.BridgeRequestError) as ctx:
+                        svc.route_caddy({**base, "domain": domain, "extraDomains": extras})
+                    self.assertEqual(ctx.exception.status_code, 400)
+            docker.assert_not_called()
+            self.assertEqual(route_file.read_text(encoding="utf-8"), routes)
+
+            self.assertFalse(svc.route_caddy({**base, "domain": None})["routed"])
+            self.assertFalse(route_file.exists())
+
     def test_route_caddy_direct_network_connect_and_auto_node_dockerignore(self) -> None:
         from unittest import mock
 

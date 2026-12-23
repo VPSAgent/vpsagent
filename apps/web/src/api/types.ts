@@ -340,6 +340,13 @@ export interface GithubRepoSummary {
   credentialLabel: string;
 }
 
+/** One more web address of an app, next to its main one. */
+export interface ExtraDomain {
+  domain: string;
+  /** True sends visitors on to the main address. False shows the app here too. */
+  redirect: boolean;
+}
+
 export interface AppRecord {
   slug: string;
   name: string;
@@ -349,6 +356,8 @@ export interface AppRecord {
   gitBranch: string | null;
   dockerfilePath: string;
   domain: string | null;
+  /** Missing when the server's version only knows one address per app. */
+  extraDomains?: ExtraDomain[];
   folderPath: string;
   internalPort: number;
   probeHttp?: boolean;

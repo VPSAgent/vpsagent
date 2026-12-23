@@ -58,6 +58,84 @@ describe("RegistryStore (SQLite WAL)", () => {
     expect(store.getApp("blog-api")).toBeNull();
   });
 
+  it("keeps the extra web addresses of an app until its addresses are changed", () => {
+    const base = {
+      slug: "blog",
+      name: "Blog",
+      sourceType: "image" as const,
+      image: "nginx:alpine",
+      gitRepoUrl: null,
+      gitBranch: null,
+      dockerfilePath: "Dockerfile",
+      folderPath: "/apps/blog",
+      internalPort: 8080,
+      status: "running" as const,
+      cpuLimit: "0.5",
+      memoryLimitMb: 256,
+      companions: [],
+    };
+    expect(store.upsertApp({ ...base, domain: "blog.com" }).extraDomains).toEqual([]);
+
+    const www = { domain: "www.blog.com", redirect: true };
+    const shop = { domain: "shop.blog.com", redirect: false };
+    const saved = store.updateAppDomain("blog", "blog.com", [
+      { ...www, domain: " WWW.Blog.com " },
+      shop,
+    ]);
+    expect(saved?.extraDomains).toEqual([www, shop]);
+    // Rebuilds and settings changes save the whole app again without naming them.
+    expect(store.upsertApp({ ...base, domain: "blog.com" }).extraDomains).toEqual([www, shop]);
+    expect(store.listApps()[0]?.extraDomains).toEqual([www, shop]);
+    // An extra address that becomes the main one is not listed twice.
+    expect(store.upsertApp({ ...base, domain: shop.domain }).extraDomains).toEqual([www]);
+
+    expect(() => store.updateAppDomain("blog", null, [www])).toThrow(/main web address is required/);
+    expect(() => store.updateAppDomain("blog", "blog.com", [www, www])).toThrow(/Duplicate/);
+    expect(() => store.updateAppDomain("blog", "www.blog.com", [www])).toThrow(/Duplicate/);
+    expect(() =>
+      store.updateAppDomain("blog", "blog.com", [{ domain: "x.com {", redirect: false }]),
+    ).toThrow(/Invalid domain/);
+    expect(store.getApp("blog")?.extraDomains).toEqual([www]);
+
+    expect(store.updateAppDomain("blog", null)).toMatchObject({ domain: null, extraDomains: [] });
+  });
+
+  it("adds extra web addresses to a database from before them, and reads damaged ones as none", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-addresses-"));
+    const file = path.join(tmp, "registry.db");
+    const edit = (sql: string) => {
+      const db = new DatabaseSync(file);
+      db.exec(sql);
+      db.close();
+    };
+    const read = () => {
+      const opened = new RegistryStore(file);
+      const app = opened.getApp("blog");
+      opened.close();
+      return app;
+    };
+    try {
+      new RegistryStore(file).close();
+      edit(`
+        ALTER TABLE apps DROP COLUMN extra_domains_json;
+        INSERT INTO apps (slug, name, source_type, domain, folder_path, internal_port, status,
+          cpu_limit, memory_limit_mb, created_at, updated_at)
+        VALUES ('blog', 'Blog', 'image', 'blog.com', '/apps/blog', 80, 'running', '0.5', 256,
+          '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+      `);
+      expect(read()).toMatchObject({ domain: "blog.com", extraDomains: [] });
+
+      // Version 0.2.1 (after going back a version) changes the main address only.
+      edit(`UPDATE apps SET domain = 'www.blog.com',
+        extra_domains_json = '[{"domain":"www.blog.com","redirect":true}]'`);
+      expect(read()?.extraDomains).toEqual([]);
+      edit("UPDATE apps SET extra_domains_json = '{broken'");
+      expect(read()).toMatchObject({ domain: "www.blog.com", extraDomains: [] });
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("upgrades pre-verification backups without losing records on app deletion or restart", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-recovery-"));
     const file = path.join(tmp, "registry.db");

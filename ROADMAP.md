@@ -32,7 +32,7 @@
 
 - [x] **Locked apartments and the trusted handyman.** Every app runs in its own locked apartment with limits on power and memory. A small helper on the server (the Runtime Bridge) does a short list of allowed jobs, so your AI never gets raw server access. Full server control stays switched off unless you turn it on yourself.
 - [x] **The AI doorway.** One secure link and a visitor pass with five levels of trust. Passes can be limited to certain apps or expire on their own. Your AI gets up to 45 tools, and anything that needs your say waits in one **Approve / Reject** list.
-- [x] **Launching apps.** From a GitHub link (public or private) or a ready-made image, with an optional private database, automatic `https://`, a fresh launch on every code push, one-click rollback, temporary preview links, and a safe way to hand over passwords without pasting them into a chat.
+- [x] **Launching apps.** From a GitHub link (public or private) or a ready-made image, with an optional private database, automatic `https://`, a fresh launch on every code push, one-click rollback, several web addresses per app (including "www" forwarding), temporary preview links, and a safe way to hand over passwords without pasting them into a chat.
 - [x] **Looking after apps.** Live health, a Monitor page with 24 hours of history, a check-up tool for your AI, apps that restart themselves after a crash, and a safe "restart the whole server" that brings every app back.
 - [x] **Protecting you.** Two-step login (2FA), passwords locked when saved and scrubbed from logs, instant alerts (Discord, Slack, Telegram or any web address you choose), and encrypted daily backups to your own storage with one-click restore.
 - [x] **Staying current and private.** One-click updates with a download check, and private access through Tailscale with no domain name needed.
@@ -122,7 +122,7 @@ The theme: when something goes wrong (a dead server, a bad update, a full disk) 
 Ideas, roughly in the order people are likely to need them. Pick by demand. None of these are promised.
 
 - [ ] **17. Understand more kinds of apps.** Go, Rust, PHP, Ruby, Bun and Deno projects launch without extra setup (today: Dockerfile, Next.js, Vite, Node.js, Python and plain web pages). Private image stores, such as GitHub's, work too.
-- [ ] **18. Everyday app conveniences.** More than one web address per app (and "www" redirects), scheduled tasks, logs that stream live, updates without a blip of downtime, and a password in front of an app.
+- [ ] **18. Everyday app conveniences.** Scheduled tasks, logs that stream live, updates without a blip of downtime, and a password in front of an app.
 - [ ] **19. A small shelf of ready-made apps** beyond T3 Code. Only ones that fit the existing apartment: one app plus an optional Postgres or Redis.
 - [ ] **20. Several servers, next steps.**
   - Test adding, updating, restarting and disconnecting on two real servers, once with a real domain and once with real Tailscale. So far this is only covered by automatic tests on one machine. **Do this before the next release.**

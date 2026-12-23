@@ -37,9 +37,11 @@ import {
   redactSecrets,
   redactStructuredValue,
   scrubSecretValuesFromText,
+  keepExtraDomains,
   validateAppSlug,
   validateDomain,
   validateEnvKey,
+  validateExtraDomains,
   validateGitAccessToken,
 } from "./safety.js";
 import { verifyRecoveryCode, verifyTotpCode } from "./totp.js";
@@ -63,6 +65,8 @@ import {
   type DeploymentRecord,
   DeploymentRecordSchema,
   type DeploymentStatus,
+  type ExtraDomain,
+  ExtraDomainsSchema,
   type GitCredentialRecord,
   type GitProvider,
   type NotificationChannel,
@@ -90,6 +94,19 @@ function parseRuntimeOptionsJson(raw: string | null | undefined): AppRuntimeOpti
   }
 }
 
+function parseExtraDomainsJson(
+  raw: string | null | undefined,
+  mainDomain: string | null,
+): ExtraDomain[] {
+  if (!raw) return [];
+  try {
+    const parsed = ExtraDomainsSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? keepExtraDomains(parsed.data, mainDomain) : [];
+  } catch {
+    return [];
+  }
+}
+
 interface AppRow {
   slug: string;
   name: string;
@@ -99,6 +116,7 @@ interface AppRow {
   git_branch: string | null;
   dockerfile_path: string;
   domain: string | null;
+  extra_domains_json: string | null;
   folder_path: string;
   internal_port: number;
   probe_http: number;
@@ -461,6 +479,7 @@ export class RegistryStore {
         git_branch TEXT,
         dockerfile_path TEXT NOT NULL DEFAULT 'Dockerfile',
         domain TEXT,
+        extra_domains_json TEXT NOT NULL DEFAULT '[]',
         folder_path TEXT NOT NULL,
         internal_port INTEGER NOT NULL,
         probe_http INTEGER NOT NULL DEFAULT 1,
@@ -684,6 +703,7 @@ export class RegistryStore {
     this.ensureColumn("apps", "preview_branch", "TEXT");
     this.ensureColumn("apps", "preview_expires_at", "TEXT");
     this.ensureColumn("apps", "runtime_options_json", "TEXT");
+    this.ensureColumn("apps", "extra_domains_json", "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn("approval_requests", "token_id", "TEXT");
     this.ensureColumn("audit_events", "actor_token_id", "TEXT");
     this.ensureColumn(
@@ -1132,7 +1152,9 @@ export class RegistryStore {
       | "previewBranch"
       | "previewExpiresAt"
       | "runtimeOptions"
+      | "extraDomains"
     > & {
+      extraDomains?: ExtraDomain[];
       probeHttp?: boolean;
       probePath?: string;
       lastCommitSha?: string | null;
@@ -1161,6 +1183,9 @@ export class RegistryStore {
       ...input,
       slug: safeSlug,
       domain: safeDomain,
+      extraDomains: input.extraDomains
+        ? validateExtraDomains(safeDomain, input.extraDomains)
+        : keepExtraDomains(existing?.extraDomains ?? [], safeDomain),
       probeHttp: input.probeHttp ?? existing?.probeHttp ?? true,
       probePath: input.probePath ?? existing?.probePath ?? "/",
       lastCommitSha:
@@ -1216,13 +1241,13 @@ export class RegistryStore {
       .prepare(
         `INSERT INTO apps (
           slug, name, source_type, image, git_repo_url, git_branch, dockerfile_path,
-          domain, folder_path, internal_port, probe_http, probe_path, status, cpu_limit,
-          memory_limit_mb, companions_json, last_commit_sha, detected_runtime,
+          domain, extra_domains_json, folder_path, internal_port, probe_http, probe_path,
+          status, cpu_limit, memory_limit_mb, companions_json, last_commit_sha, detected_runtime,
           env_example_keys_json, git_credential_id, webhook_enabled,
           webhook_last_triggered_at, previous_commit_sha, previous_image,
           rollback_available, preview_of_slug, preview_branch, preview_expires_at,
           runtime_options_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(slug) DO UPDATE SET
           name = excluded.name,
           source_type = excluded.source_type,
@@ -1231,6 +1256,7 @@ export class RegistryStore {
           git_branch = excluded.git_branch,
           dockerfile_path = excluded.dockerfile_path,
           domain = excluded.domain,
+          extra_domains_json = excluded.extra_domains_json,
           folder_path = excluded.folder_path,
           internal_port = excluded.internal_port,
           probe_http = excluded.probe_http,
@@ -1263,6 +1289,7 @@ export class RegistryStore {
         record.gitBranch,
         record.dockerfilePath,
         record.domain,
+        JSON.stringify(record.extraDomains),
         record.folderPath,
         record.internalPort,
         record.probeHttp ? 1 : 0,
@@ -1334,12 +1361,18 @@ export class RegistryStore {
     return this.getApp(slug);
   }
 
-  updateAppDomain(slug: string, domain: string | null): AppRecord | null {
+  /** Replaces every web address of an app: the main one and the extra ones. */
+  updateAppDomain(
+    slug: string,
+    domain: string | null,
+    extraDomains: readonly ExtraDomain[] = [],
+  ): AppRecord | null {
     const safeDomain = domain ? validateDomain(domain) : null;
+    const safeExtras = validateExtraDomains(safeDomain, extraDomains);
     const now = new Date().toISOString();
     const res = this.stmt(
-      "UPDATE apps SET domain = ?, updated_at = ? WHERE slug = ?",
-    ).run(safeDomain, now, slug);
+      "UPDATE apps SET domain = ?, extra_domains_json = ?, updated_at = ? WHERE slug = ?",
+    ).run(safeDomain, JSON.stringify(safeExtras), now, slug);
     if (res.changes === 0) {
       return null;
     }
@@ -1525,6 +1558,7 @@ export class RegistryStore {
       gitBranch: row.git_branch,
       dockerfilePath: row.dockerfile_path,
       domain: row.domain,
+      extraDomains: parseExtraDomainsJson(row.extra_domains_json, row.domain),
       folderPath: row.folder_path,
       internalPort: row.internal_port,
       probeHttp: row.probe_http !== 0,

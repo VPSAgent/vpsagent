@@ -76,12 +76,23 @@ At the top: **Start / Stop**, **Restart**, **Rebuild**, **Go back a version** (w
 | **Previews** | Try out a branch of a GitHub app at a temporary address. It deletes itself after the time you choose. |
 | **Pairing** | Only for T3 Code apps: create a one-time link to connect a device. |
 | **Logs** | Read recent messages from the app. Passwords and tokens are removed. |
-| **Address** | Connect your own domain with automatic `https://`, or remove it to keep the app private. |
+| **Address** | Connect your own domain with automatic `https://`, or remove it to keep the app private. One app can have [several addresses](#several-addresses-for-one-app). |
 | **Variables** | Add or change settings and secrets of the app. Secrets are stored encrypted. |
 | **Health** | See whether the app answers and is safely separated from others. Turn **Restart automatically** on or off. |
 | **Settings** | Change limits, port, branch or image, add a database, turn on updates after every GitHub push, and save, check or restore **recovery points**. |
 
 An app's download backup is only available on the main server for now. On other servers, use recovery points (see [Backups](06-api-and-operations.md#2-backups-restore--password-recovery)).
+
+#### Several Addresses for One App
+
+Under **Address**, an app has one **main web address** and up to 10 more. Click **Add an address** and choose what it does:
+
+- **Shows the app:** visitors see the app at this address too.
+- **Forwards to the main address:** visitors are sent on to the same page at the main address. This is the usual choice for `www.yourdomain.com`.
+
+Every address needs its own DNS record pointing to the server. An address can belong to only one app. If you change an address that forwards, browsers that used it before can take up to an hour to notice.
+
+On a managed server with an older version, the page offers one address until you update that server.
 
 ---
 

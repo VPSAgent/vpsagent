@@ -13,6 +13,7 @@ import type {
   CapacityAdmissionStatusResponse,
   CompanionService,
   DeploymentRecord,
+  ExtraDomain,
   FleetManagementMode,
   FleetRecommendRequest,
   FleetRecommendResponse,
@@ -331,12 +332,13 @@ const serverCalls = (send: Send, remote: boolean) => ({
       `/api/apps/${encodeURIComponent(slug)}/inspect`,
       signal ? { signal } : undefined,
     ),
-  setAppDomain: (slug: string, domain: string | null) =>
+  /** Extra addresses that are left out stay as they are. */
+  setAppDomain: (slug: string, domain: string | null, extraDomains?: ExtraDomain[]) =>
     send<{ app: AppRecord }>(
       `/api/apps/${encodeURIComponent(slug)}/domain`,
       {
         method: "PUT",
-        body: JSON.stringify({ domain }),
+        body: JSON.stringify({ domain, extraDomains }),
       },
     ),
   getAppEnv: (slug: string, signal?: AbortSignal) =>

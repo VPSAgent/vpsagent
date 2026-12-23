@@ -1,4 +1,5 @@
 import {
+  MAX_EXTRA_DOMAINS,
   T3_CODE_CONNECT_REQUEST_COMMAND,
 } from "@vpsagent/shared";
 
@@ -752,12 +753,31 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: "set_app_domain",
-    description: "Connect a public HTTPS domain to an app, or pass null to unroute it.",
+    description:
+      "Connect public HTTPS domains to an app: one main domain and optional extra ones (e.g. www). Pass domain null to unroute them all.",
     inputSchema: {
       type: "object",
       properties: {
         slug: { type: "string" },
-        domain: { type: ["string", "null"] },
+        domain: { type: ["string", "null"], description: "Main domain." },
+        extraDomains: {
+          type: "array",
+          maxItems: MAX_EXTRA_DOMAINS,
+          description:
+            "Replaces the full list of extra domains. Omit to keep the current ones, pass [] to remove them. Each needs its own DNS record.",
+          items: {
+            type: "object",
+            properties: {
+              domain: { type: "string" },
+              redirect: {
+                type: "boolean",
+                default: false,
+                description: "true forwards visitors to the main domain, false serves the app here too.",
+              },
+            },
+            required: ["domain"],
+          },
+        },
       },
       required: ["slug", "domain"],
     },

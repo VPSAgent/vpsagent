@@ -131,6 +131,20 @@ describe("apps of all servers", () => {
       filterAppRows(rows, { query, serverId: "", state: "all" }).map((r) => r.app.serverId);
     assert.deepEqual(search("shop paris"), ["paris"]);
     assert.deepEqual(search("blog.example"), ["main"]);
+    const withExtra = rows.map((row) =>
+      row.app.serverId === "paris"
+        ? {
+            ...row,
+            app: {
+              ...row.app,
+              domain: "shop.fr",
+              extraDomains: [{ domain: "boutique.fr", redirect: true }],
+            },
+          }
+        : row,
+    );
+    const found = filterAppRows(withExtra, { query: "boutique", serverId: "", state: "all" });
+    assert.deepEqual(found.map((r) => r.app.serverId), ["paris"]);
   });
 
   it("counts apps per server", () => {

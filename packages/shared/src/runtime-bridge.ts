@@ -11,6 +11,7 @@ import {
   validateAppSlug,
   validateDockerfilePath,
   validateDomain,
+  validateExtraDomains,
   validateGitAccessToken,
   validateGitBranch,
   validateHttpBaseUrl,
@@ -24,6 +25,8 @@ import {
   ContainerResourceStatSchema,
   type DeploymentRecord,
   DiskMetricsSchema,
+  type ExtraDomain,
+  ExtraDomainsSchema,
   HostFilesystemMetricsSchema,
   HostProcessStatSchema,
   SystemMetricsSchema,
@@ -61,6 +64,8 @@ export const RuntimeRouteCaddyResultSchema = z.object({
   ok: z.boolean(),
   slug: z.string(),
   domain: z.string().nullable(),
+  /** Missing in the answer of a Runtime Bridge that only knows the main address. */
+  extraDomains: ExtraDomainsSchema.optional(),
   routed: z.boolean(),
 });
 export type RuntimeRouteCaddyResult = z.infer<
@@ -732,9 +737,11 @@ export interface RuntimeBridge {
   inspectGitRepo?(input: RuntimeInspectGitInput): Promise<RuntimeInspectGitResult>;
   getLogs(slug: string, tail: number): Promise<string[]>;
   getLogsDetailed?(slug: string, tail: number): Promise<RuntimeLogsResult>;
+  /** Replaces every web address of an app. */
   routeCaddy(input: {
     slug: string;
     domain: string | null;
+    extraDomains?: readonly ExtraDomain[];
     internalPort: number;
   }): Promise<RuntimeRouteCaddyResult>;
   routeCoreDomain(input: {
@@ -1164,10 +1171,12 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
   async routeCaddy(input: {
     slug: string;
     domain: string | null;
+    extraDomains?: readonly ExtraDomain[];
     internalPort: number;
   }): Promise<RuntimeRouteCaddyResult> {
     const safeSlug = validateAppSlug(input.slug);
     const safeDomain = input.domain ? validateDomain(input.domain) : null;
+    const safeExtras = validateExtraDomains(safeDomain, input.extraDomains ?? []);
     const safePort = z
       .number()
       .int()
@@ -1180,11 +1189,19 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       {
         slug: safeSlug,
         domain: safeDomain,
+        extraDomains: safeExtras,
         internalPort: safePort,
       },
       this.defaultTimeoutMs,
     );
-    return RuntimeRouteCaddyResultSchema.parse(raw);
+    const result = RuntimeRouteCaddyResultSchema.parse(raw);
+    if (safeExtras.length > 0 && !result.extraDomains) {
+      throw new RuntimeBridgeError(
+        501,
+        "The host Runtime Bridge needs a one-time update before an app can have several web addresses.",
+      );
+    }
+    return result;
   }
 
   async routeCoreDomain(input: {

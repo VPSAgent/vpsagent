@@ -13,6 +13,7 @@ import {
   ApprovalPayloadMismatchError,
   ApprovalTokenRevokedError,
   CreateMcpTokenInputSchema,
+  ExtraDomainsSchema,
   FLEET_MAX_REPORT_BYTES,
   FleetKeyFileStore,
   type HostLookupFn,
@@ -214,6 +215,7 @@ const SetupAppsBaseDomainSchema = z.object({
 
 const SetAppDomainBodySchema = z.object({
   domain: z.string().trim().min(1).max(253).nullable(),
+  extraDomains: ExtraDomainsSchema.optional(),
 });
 
 const DecisionBodySchema = z.object({
@@ -2869,7 +2871,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       const body = SetAppDomainBodySchema.parse(await c.req.json());
       const updated = await executor.setAppDomain(
         c.req.param("slug"),
-        body.domain,
+        body,
         "user",
       );
       return c.json({ app: updated });
