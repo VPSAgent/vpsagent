@@ -1114,6 +1114,94 @@ it("says so when an outdated Runtime Bridge ignores extra web addresses", async 
   }
 });
 
+describe("HttpRuntimeBridgeClient.execTask", () => {
+  const withBridge = async (
+    answer: (url: string, body: unknown) => { status?: number; json: unknown },
+    work: (client: HttpRuntimeBridgeClient) => Promise<void>,
+  ) => {
+    const server = http.createServer((req, res) => {
+      let raw = "";
+      req.on("data", (chunk) => (raw += chunk));
+      req.on("end", () => {
+        const { status = 200, json } = answer(req.url ?? "", JSON.parse(raw));
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(json));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const client = new HttpRuntimeBridgeClient({
+      baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      token: "task-bridge-token",
+    });
+    try {
+      await work(client);
+    } finally {
+      client.close();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  };
+  const input = { slug: "shop", command: "node report.js", timeoutSeconds: 1800 };
+  const result = {
+    ok: false,
+    exitCode: 1,
+    stdout: "sent",
+    stderr: "login with Bearer abcdefghijklmnopqrstuvwxyz0123456789 failed",
+    truncated: false,
+    durationMs: 1200,
+    timedOut: false,
+    containerChanged: true,
+  };
+
+  it("sends the command with its own time limit and redacts what comes back", async () => {
+    const seen: unknown[] = [];
+    await withBridge(
+      (url, body) => {
+        seen.push(url, body);
+        return { json: result };
+      },
+      async (client) => {
+        const answer = await client.execTask(input);
+        expect(answer).toMatchObject({ exitCode: 1, containerChanged: true, timedOut: false });
+        expect(answer.stderr).not.toContain("abcdefghijklmnopqrstuvwxyz");
+      },
+    );
+    expect(seen).toEqual(["/v1/apps/exec-task", input]);
+  });
+
+  it("says so when the Runtime Bridge is from before scheduled tasks", async () => {
+    await withBridge(
+      () => ({ status: 404, json: { error: "Not found." } }),
+      (client) =>
+        expect(client.execTask(input)).rejects.toMatchObject({
+          statusCode: 501,
+          message: expect.stringMatching(/one-time update/),
+        }),
+    );
+  });
+
+  it("keeps other errors, and refuses an answer that says too little", async () => {
+    await withBridge(
+      () => ({ status: 409, json: { error: "The app is not running." } }),
+      (client) => expect(client.execTask(input)).rejects.toMatchObject({ statusCode: 409 }),
+    );
+    const { containerChanged: _missing, ...incomplete } = result;
+    await withBridge(
+      () => ({ json: incomplete }),
+      (client) => expect(client.execTask(input)).rejects.toThrow(),
+    );
+  });
+
+  it("never asks for more than the longest time limit", async () => {
+    await withBridge(
+      () => ({ json: result }),
+      async (client) => {
+        await expect(client.execTask({ ...input, timeoutSeconds: 1801 })).rejects.toThrow();
+        await expect(client.execTask({ ...input, command: "  " })).rejects.toThrow();
+      },
+    );
+  });
+});
+
 describe("HttpRuntimeBridgeClient streaming backups", () => {
   it("streams a backup archive chunk-by-chunk without buffering, preserving the filename header", async () => {
     const payload = Buffer.alloc(256 * 1024, 7);

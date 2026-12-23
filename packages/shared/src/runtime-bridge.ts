@@ -27,6 +27,7 @@ import {
   validateTailscaleAuthKey,
 } from "./safety.js";
 import type { RegistryStore } from "./store.js";
+import { TASK_LIMITS } from "./tasks.js";
 import {
   type AppRecord,
   type AppStatus,
@@ -371,6 +372,14 @@ export const RuntimeCommandResultSchema = z.object({
 });
 export type RuntimeCommandResult = z.infer<typeof RuntimeCommandResultSchema>;
 
+export const RuntimeTaskResultSchema = RuntimeCommandResultSchema.extend({
+  /** The command was stopped at its time limit. */
+  timedOut: z.boolean(),
+  /** The app's container was stopped, restarted or replaced under the command. */
+  containerChanged: z.boolean(),
+});
+export type RuntimeTaskResult = z.infer<typeof RuntimeTaskResultSchema>;
+
 export const RuntimeFileEntrySchema = z.object({
   name: z.string(),
   path: z.string(),
@@ -635,6 +644,12 @@ export interface RuntimeExecInAppInput {
   timeoutSeconds?: number | undefined;
 }
 
+export interface RuntimeExecTaskInput {
+  slug: string;
+  command: string;
+  timeoutSeconds: number;
+}
+
 export interface RuntimeT3PairingLink {
   pairingUrl: string;
   token: string;
@@ -823,6 +838,8 @@ export interface RuntimeBridge {
     options: RuntimeReadinessOptions,
   ): Promise<RuntimeReadinessResult>;
   execInApp(input: RuntimeExecInAppInput): Promise<RuntimeCommandResult>;
+  /** `execInApp` for a scheduled task: may take longer, and never holds up other work on the app. */
+  execTask?(input: RuntimeExecTaskInput): Promise<RuntimeTaskResult>;
   /**
    * Owner-only: runs the bridge's fixed `t3 pair` operation in a t3-code app and returns the
    * parsed pairing link. Never call this from MCP, and never log or store its result.
@@ -1507,6 +1524,45 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       ...parsed,
       stdout: redactSecrets(parsed.stdout),
       stderr: redactSecrets(parsed.stderr),
+    };
+  }
+
+  async execTask(input: RuntimeExecTaskInput): Promise<RuntimeTaskResult> {
+    const slug = validateAppSlug(input.slug);
+    const command = z.string().trim().min(1).max(8000).parse(input.command);
+    const timeoutSeconds = z
+      .number()
+      .int()
+      .min(1)
+      .max(TASK_LIMITS.maxTimeoutSeconds)
+      .parse(input.timeoutSeconds);
+    let raw: unknown;
+    try {
+      raw = await this.requestJson(
+        "POST",
+        "/v1/apps/exec-task",
+        { slug, command, timeoutSeconds },
+        // Room for the lookup of the container before and after the command.
+        (timeoutSeconds + 60) * 1000,
+      );
+    } catch (error) {
+      if (
+        error instanceof RuntimeBridgeError &&
+        error.statusCode === 404 &&
+        error.message === "Not found."
+      ) {
+        throw new RuntimeBridgeError(
+          501,
+          "The host Runtime Bridge needs a one-time update before scheduled tasks can run.",
+        );
+      }
+      throw error;
+    }
+    const result = RuntimeTaskResultSchema.parse(raw);
+    return {
+      ...result,
+      stdout: redactSecrets(result.stdout),
+      stderr: redactSecrets(result.stderr),
     };
   }
 

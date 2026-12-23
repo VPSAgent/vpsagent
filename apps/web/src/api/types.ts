@@ -672,6 +672,8 @@ export interface ApprovalExecutionReview {
   path?: string;
   cwd?: string | null;
   service?: string;
+  /** When a scheduled task will run. Missing from servers without scheduled tasks. */
+  schedule?: string;
   append?: boolean;
   createDirs?: boolean;
   bytes?: number;
@@ -947,6 +949,58 @@ export interface NotificationSettings {
   notifyOnApproval: boolean;
   notifyOnAppDown: boolean;
   notifyOnDeployFailure: boolean;
+  notifyOnTaskFailure: boolean;
   lastSentAt: string | null;
   lastError: string | null;
+}
+
+export type TaskSchedule =
+  | { kind: "minutes" | "hours"; every: number }
+  | { kind: "daily"; time: string }
+  | { kind: "weekly"; days: Array<"mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun">; time: string }
+  | { kind: "monthly"; day: number; time: string }
+  | { kind: "cron"; expression: string };
+
+export interface AppTaskRun {
+  id: number;
+  trigger: "schedule" | "manual";
+  status: "running" | "succeeded" | "failed" | "skipped" | "interrupted";
+  startedAt: string;
+  finishedAt: string | null;
+  durationMs: number | null;
+  exitCode: number | null;
+  detail: string | null;
+  output: string | null;
+  outputCut: boolean;
+  repeatCount: number;
+}
+
+/** A scheduled task, after `apps/tasks.ts` checked the server's answer. */
+export interface AppTask {
+  id: string;
+  name: string;
+  command: string;
+  schedule: TaskSchedule;
+  timeZone: string;
+  timeoutSeconds: number;
+  enabled: boolean;
+  offReason: string | null;
+  revision: number;
+  savedBy: { isAi: boolean; name: string; reviewed: boolean };
+  scheduleText: string;
+  nextRunAt: string | null;
+  nextRunText: string | null;
+  isRunning: boolean;
+  waitingReason: string | null;
+  lastRun: AppTaskRun | null;
+}
+
+/** What the form sends. In a change, only the fields that are present change. */
+export interface TaskFields {
+  name: string;
+  command: string;
+  schedule: TaskSchedule;
+  timeZone: string;
+  timeoutSeconds: number;
+  enabled: boolean;
 }

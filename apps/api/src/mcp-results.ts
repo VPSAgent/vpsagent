@@ -3,6 +3,7 @@ import {
   redactSecrets,
   redactStructuredValue,
 } from "@vpsagent/shared";
+import { buildTaskApprovalPreview } from "./task-approvals.js";
 
 const MAX_MCP_LOG_REPLY_BYTES = 48 * 1024;
 
@@ -113,6 +114,18 @@ export function buildSafeApprovalPreview(
       });
     }
     return redactStructuredValue(copy) as Record<string, unknown>;
+  }
+
+  if (action === "save_task") {
+    return buildTaskApprovalPreview(rawPayload);
+  }
+
+  if (action === "delete_task" || action === "run_task") {
+    return redactStructuredValue({
+      slug: rawPayload.slug,
+      task: rawPayload.name,
+      command: rawPayload.command,
+    }) as Record<string, unknown>;
   }
 
   if (action === "write_file") {

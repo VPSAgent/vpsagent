@@ -256,6 +256,11 @@ All `/api/*` endpoints require an authenticated dashboard session cookie, except
 | | `POST /api/apps/:slug/recovery-points/:id/restore` | Recheck and restore the selected point |
 | | `DELETE /api/apps/:slug/recovery-points/:id` | Remove the stored point and its local record |
 | | `GET /api/apps/:slug/logs` | Read redacted container logs. With `since=start`, and then `since=<cursor>` from the last answer, it returns only new lines, plus `cursor`, `skipped` (lines are missing), `restartAt` (how many of the lines are from before a restart) and `state`. An answer without `cursor` comes from an older server. At most 3 of these requests at once and 120 a minute per server; above that `429` |
+| | `GET` / `POST /api/apps/:slug/tasks` | List the scheduled tasks of an app, or add one |
+| | `POST /api/apps/:slug/tasks/check` | Say in plain words when a schedule runs next. Saves nothing |
+| | `PATCH` / `DELETE /api/apps/:slug/tasks/:id` | Change a task (send the `revision` you saw; 409 if it changed since) or delete it |
+| | `POST /api/apps/:slug/tasks/:id/run` | Run a task now. Answers at once; follow it in the history |
+| | `GET /api/apps/:slug/tasks/:id/runs` | History of a task, newest first |
 | | `GET /api/apps/:slug/inspect` | Inspect container health & Locked Apartment status |
 | | `PUT /api/apps/:slug/domain` | Connect or remove the main domain and extra domains (`extraDomains`; leave it out to keep them) |
 | | `POST /api/apps/:slug/address-check` | Visit every saved domain of the app and say whether it works (up to 20 seconds). The request cannot name a domain |
@@ -321,3 +326,61 @@ These run on a managed server, in its own dashboard:
 - **409 `watch_only`:** management is not turned on for that server.
 
 **Removed since 0.1.0:** everything under `/api/fleet/grants`, `/api/fleet/proposals` and `/api/fleet/member/proposals`, plus `POST /api/fleet/member/proposal-policy`, `POST /api/fleet/hub/enable`, `POST /api/fleet/invites` (now `join-codes`) and `POST /api/fleet/member/pair` (now `member/join`). Three old message routes under `/api/fleet/ingress/` still answer, only so that servers on 0.1.0 keep reporting.
+
+---
+
+## 6. Scheduled Tasks
+
+How to add a task is in the [dashboard guide](03-dashboard-guide.md#scheduled-tasks). Who may do what is in the [security guide](02-architecture-and-security.md#scheduled-tasks). This part says how tasks behave.
+
+### Limits
+
+| What | Limit |
+| :--- | :--- |
+| Tasks per app | 10 |
+| Shortest interval | 1 minute |
+| How long a command may take | 5 minutes, up to 30 if you choose so |
+| Scheduled commands running at once | 2 per server, so a small server is not overloaded. One more can run through **Run now** |
+| History per task | The newest 20 runs. The last 3 failures stay, even if they are older |
+| Saved output per run | The last 4,000 characters |
+
+A single command (`exec_in_app`) still ends after 180 seconds at most. Tasks may take longer because they do not hold up anything: you can rebuild, restart or back up the app while a task runs.
+
+### When a Task Does Not Run as Planned
+
+| Situation | What happens |
+| :--- | :--- |
+| The app is stopped | The run is skipped. No alert. |
+| The app is being built, restarted or backed up | The task waits and starts when that is done, up to 15 minutes late. After that it is skipped. |
+| The app is rebuilt, restarted or stopped during a run | The run ends as **Interrupted**. No failure, no alert, no second try before its next time. |
+| The app goes down by itself during a run, for example out of memory | The run **failed**, with an alert. |
+| The run before it is still going | The new run is skipped. Runs never pile up. |
+| Many tasks are due at once | Two run, the others wait their turn, up to 15 minutes. |
+| VPSAgent or the server was off | Missed runs are not made up for. One run that is less than 15 minutes late still starts. |
+| VPSAgent restarts during a run | The run is marked **Interrupted**, because nobody saw how it ended. The next one waits until the old one must be over. |
+| The app is deleted | Its tasks and history are deleted too. |
+
+The next time is written down before a command starts. So after a crash a run can be missing, but it never happens twice.
+
+### Clock Changes and Short Months
+
+- **When the clock goes forward,** a time can be missing. A task at 02:30 then runs at 03:30.
+- **When the clock goes back,** a time happens twice. The task runs the first time only.
+- Tasks that run every few minutes or hours around the clock simply keep their pace.
+- **Once a month on the 29th, 30th or 31st:** in a shorter month the task runs on its last day. A cron expression with day 31 skips shorter months, as cron always does.
+
+### Alerts
+
+You get one alert when a task starts to fail and one when it works again, not one per run. If a task keeps switching between the two, you hear about it at most once an hour. The switch is in **Settings → Alerts**.
+
+### Backups and Moving a Server
+
+- The **server backup** and the manual shell backup contain all tasks and their history, because they are in `registry.db`. Commands are encrypted with `VPSAGENT_ENCRYPTION_SECRET`, so without that key they cannot be read.
+- **App backups** and **recovery points** do not contain tasks. Restoring one leaves the app's current tasks as they are.
+- If you restore a server backup on a second server while the first is still running, both run the same tasks. Turn them off on one of the two.
+
+### Several Servers and Updates
+
+Every server runs its own tasks, also while the main server is away. Alerts go through the main server.
+
+Tasks need the Runtime Bridge of the same version. The one-click update installs it. If a task says that the Runtime Bridge needs a one-time update, install the update again under **Settings → Updates**, or run the installer. If a managed server is too old for tasks, its app page says so.

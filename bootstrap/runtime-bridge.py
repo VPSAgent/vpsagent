@@ -73,6 +73,10 @@ MAX_BODY_BYTES = 512 * 1024
 MAX_COMMAND_OUTPUT_BYTES = 48 * 1024
 MAX_HOST_CMD_TIMEOUT_S = 180
 DEFAULT_HOST_CMD_TIMEOUT_S = 30
+# Scheduled tasks run without the app lock, so they may last longer than other commands.
+MAX_TASK_TIMEOUT_S = 1800
+MAX_TASK_OUTPUT_BYTES = 16 * 1024
+MAX_TASKS_AT_ONCE = 4
 MAX_READ_FILE_BYTES = 128 * 1024
 MAX_WRITE_FILE_BYTES = 256 * 1024
 MAX_BACKUP_ARCHIVE_BYTES = 100 * 1024 * 1024
@@ -5017,6 +5021,7 @@ class RuntimeService:
         self._build_resource_limits_cache: bool | None = None
         self._heavy_jobs_lock = threading.Lock()
         self._active_heavy_jobs: dict[tuple[str, str | None], int] = {}
+        self._task_slots = threading.BoundedSemaphore(MAX_TASKS_AT_ONCE)
         self._io_pool = ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="vpsagent-io"
         )
@@ -9669,6 +9674,240 @@ class RuntimeService:
                     "truncated": truncated,
                 }
 
+    # -- Scheduled tasks ------------------------------------------------------
+
+    @contextmanager
+    def _brief_lock_for(self, slug: str, wait_s: float) -> Iterator[None]:
+        """Like `_lock_for`, but gives up when a build or another change holds the app."""
+        with self._locks_guard:
+            entry = self._slug_locks.setdefault(slug, _SlugLockEntry())
+            entry.refs += 1
+        try:
+            if not entry.lock.acquire(timeout=wait_s):
+                raise BridgeRequestError(
+                    423, f'App "{slug}" is busy with another change.'
+                )
+            try:
+                yield
+            finally:
+                entry.lock.release()
+        finally:
+            with self._locks_guard:
+                entry.refs -= 1
+                if entry.refs == 0:
+                    self._slug_locks.pop(slug, None)
+
+    def _app_container_state(self, slug: str) -> dict[str, Any] | None:
+        """The app's own container, or None when there is none that VPSAgent made."""
+        res = self._run_docker(
+            ["inspect", "--type", "container", f"vpsagent-app-{slug}"],
+            timeout=15,
+            check=False,
+        )
+        if res.returncode != 0:
+            return None
+        try:
+            found = json.loads(res.stdout)[0]
+            labels = found["Config"].get("Labels") or {}
+            state = found["State"]
+            if labels.get("com.docker.compose.project") != f"vpsagent-{slug}":
+                return None
+            return {
+                "id": str(found["Id"]),
+                "running": bool(state["Running"])
+                and not state.get("Paused")
+                and not state.get("Restarting"),
+                "startedAt": str(state.get("StartedAt")),
+            }
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            return None
+
+    @staticmethod
+    def _task_wrapper(timeout_s: int, sentinel: str) -> str:
+        """
+        The same time limit inside the container as `exec_in_app`: the command gets its own
+        process group, which is stopped when the time is up. Because a task runs again and
+        again, nothing may stay behind: the watcher takes its own `sleep` with it, and
+        whatever the command left in the background is stopped when the command ends.
+        """
+        return (
+            'if command -v setsid >/dev/null 2>&1; then '
+            'setsid sh -lc "$1" & pid=$!; '
+            'else sh -lc "$1" & pid=$!; fi; '
+            "(trap 'kill \"$!\" 2>/dev/null; wait \"$!\" 2>/dev/null; exit 0' TERM; "
+            f'sleep {timeout_s} & wait "$!"; '
+            'if kill -0 "$pid" 2>/dev/null; then '
+            f'printf "\\n{sentinel}\\n" >&2; '
+            'kill -TERM -"$pid" 2>/dev/null; kill -TERM "$pid" 2>/dev/null; '
+            'sleep 1; '
+            'kill -KILL -"$pid" 2>/dev/null; kill -KILL "$pid" 2>/dev/null; '
+            'fi) & watcher=$!; '
+            'wait "$pid"; rc=$?; '
+            'kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null; '
+            'kill -KILL -"$pid" 2>/dev/null; '
+            'exit "$rc"'
+        )
+
+    @staticmethod
+    def _redacted_tail(raw: bytes, was_cut: bool) -> tuple[str, bool]:
+        """
+        The last part of the output, redacted. Where the start is missing, a secret could be
+        cut in half and no longer be recognised, so the first, incomplete line goes too.
+        """
+        text = raw.decode("utf-8", errors="replace").replace("\x00", "")
+        if was_cut:
+            newline = text.find("\n")
+            text = text[newline + 1 :] if 0 <= newline < len(text) - 1 else text[1024:]
+        end = re.search(r"-----END [A-Z0-9 ]*PRIVATE KEY-----", text)
+        if end and "PRIVATE KEY" not in text[: end.start()]:
+            text = "[REDACTED_PRIVATE_KEY]" + text[end.end() :]
+        redacted = redact_secrets(text)
+        redacted = re.sub(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*",
+            "[REDACTED_PRIVATE_KEY]",
+            redacted,
+            flags=re.S,
+        )
+        encoded = redacted.encode("utf-8", errors="replace")
+        if len(encoded) <= MAX_TASK_OUTPUT_BYTES:
+            return redacted, was_cut
+        return encoded[-MAX_TASK_OUTPUT_BYTES:].decode("utf-8", errors="ignore"), True
+
+    def exec_task(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """
+        Runs one scheduled task inside the app's own container: the same shell, user,
+        container limits and redaction as `exec_in_app`. The differences:
+
+        - The app lock is held only while the container is looked up, never while the command
+          runs, so a long task cannot hold up a build, a restart or a backup. When one of
+          those replaces the container, the command ends with it and `containerChanged` says so.
+        - It may take up to MAX_TASK_TIMEOUT_S. Reaching the limit is an answer, not an error.
+        - The END of the output is kept, because that is where a script says how it went.
+        """
+        slug = validate_slug(payload.get("slug"))
+        command = payload.get("command")
+        if not isinstance(command, str) or not command.strip() or len(command) > 8000:
+            raise BridgeRequestError(
+                400, "Field 'command' must be a non-empty string (max 8000 chars)."
+            )
+        if "\x00" in command:
+            raise BridgeRequestError(400, "Field 'command' is invalid.")
+        timeout_s = payload.get("timeoutSeconds")
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, int)
+            or not 1 <= timeout_s <= MAX_TASK_TIMEOUT_S
+        ):
+            raise BridgeRequestError(
+                400,
+                f"Field 'timeoutSeconds' must be a whole number from 1 to {MAX_TASK_TIMEOUT_S}.",
+            )
+        if not self._task_slots.acquire(blocking=False):
+            raise BridgeRequestError(423, "Too many tasks are running on this server.")
+        try:
+            with self._brief_lock_for(slug, 5):
+                resolve_scoped_app_dir(self.apps_root, slug)
+                before = self._app_container_state(slug)
+            if before is None or not before["running"]:
+                raise BridgeRequestError(409, f'App "{slug}" is not running.')
+            return self._run_task(slug, command, timeout_s, before)
+        finally:
+            self._task_slots.release()
+
+    def _run_task(
+        self, slug: str, command: str, timeout_s: int, before: dict[str, Any]
+    ) -> dict[str, Any]:
+        sentinel = f"__VPSAGENT_TASK_TIMEOUT_{os.urandom(8).hex()}__"
+        keep = 2 * MAX_TASK_OUTPUT_BYTES
+        tails = [bytearray(), bytearray()]
+        cut = [False, False]
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.Popen(
+                [
+                    self.docker_bin,
+                    "exec",
+                    before["id"],
+                    "sh",
+                    "-c",
+                    self._task_wrapper(timeout_s, sentinel),
+                    "vpsagent-task",
+                    command,
+                ],
+                shell=False,
+                env=_sanitized_subprocess_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+        except FileNotFoundError as exc:
+            raise BridgeRequestError(503, "Docker CLI binary not found.") from exc
+
+        def _drain(stream: Any, index: int) -> None:
+            tail = tails[index]
+            with stream:
+                while chunk := stream.read1(65536):
+                    tail += chunk
+                    if len(tail) > keep:
+                        del tail[: len(tail) - keep]
+                        cut[index] = True
+
+        readers = [
+            threading.Thread(target=_drain, args=(stream, index), daemon=True)
+            for index, stream in enumerate((proc.stdout, proc.stderr))
+        ]
+        for reader in readers:
+            reader.start()
+        timed_out = False
+        try:
+            # The limit inside the container comes first; this one is for a stuck Docker.
+            proc.wait(timeout=timeout_s + 10)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        for reader in readers:
+            reader.join(timeout=2)
+        elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
+
+        stdout, out_cut = self._redacted_tail(bytes(tails[0]), cut[0])
+        stderr, err_cut = self._redacted_tail(bytes(tails[1]), cut[1])
+        if sentinel.encode() in tails[1]:
+            timed_out = True
+            stderr = stderr.replace(f"\n{sentinel}\n", "")
+        exit_code = -9 if proc.returncode is None else int(proc.returncode)
+        # A command that was ended from outside (128 + signal) can finish a moment before
+        # Docker reports that the container stopped.
+        changed = False
+        if exit_code != 0 and not timed_out:
+            changed = self._task_container_changed(slug, before)
+            if not changed and (exit_code < 0 or exit_code in (137, 143)):
+                time.sleep(1)
+                changed = self._task_container_changed(slug, before)
+        return {
+            "exitCode": exit_code,
+            "stdout": stdout,
+            "stderr": stderr,
+            "durationMs": elapsed_ms,
+            "truncated": out_cut or err_cut,
+            "timedOut": timed_out,
+            "containerChanged": changed,
+        }
+
+    def _task_container_changed(self, slug: str, before: dict[str, Any]) -> bool:
+        try:
+            return self._app_container_state(slug) != before
+        except BridgeRequestError:
+            # Docker does not answer: it is not known whether the app is still the same.
+            return True
+
     def t3_pair(self, payload: dict[str, Any]) -> dict[str, Any]:
         """
         Owner-only T3 Code pairing: runs the FIXED argv
@@ -13883,6 +14122,8 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, service.check_readiness(payload))
                 elif self.path == "/v1/apps/exec":
                     self._send_json(200, service.exec_in_app(payload))
+                elif self.path == "/v1/apps/exec-task":
+                    self._send_json(200, service.exec_task(payload))
                 elif self.path == "/v1/apps/t3-pair":
                     self._send_json(200, service.t3_pair(payload))
                 elif self.path == "/v1/host/exec":

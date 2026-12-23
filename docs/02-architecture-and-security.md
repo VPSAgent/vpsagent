@@ -117,6 +117,37 @@ Every AI key you create is a **Visitor Pass** with one of five permission levels
 - `read_file` and `list_files` are restricted strictly to the allowed apps' own directories (enforced with symlink-resolving `realpath` checks in the Host Runtime Bridge).
 - `get_audit_history`, `list_approvals`, `list_apps`, `list_deployments`, `get_host_health`, `get_server_info`, and all three MCP resources (`vpsagent://apps/list`, `vpsagent://audit/recent`, `vpsagent://server/overview`) only return records and counts belonging to the pass's allowed apps (excluding global host events, other apps, and private owner setup details).
 
+### Scheduled Tasks
+
+A scheduled task is a command that runs inside one app at set times, without anyone watching. So it has its own rules.
+
+**Where it runs.** Only inside the app's own running container, as the app's own user, with the app's own limits. The Runtime Bridge has one fixed action for it (`/v1/apps/exec-task`). There is no crontab, no command on the server itself and no extra container. When the time limit is reached, the command is stopped. When it ends, anything it left running in the background inside the app is stopped too.
+
+**What an AI may do:**
+
+| Visitor Pass Level | Add or change a task | Run now or delete |
+| :--- | :---: | :---: |
+| **`read-only`** | Blocked | Blocked |
+| **`approval-required`** | Queued for 1-click Approval | Queued for 1-click Approval |
+| **`safe-auto-deploy`** | Queued for 1-click Approval | Runs immediately |
+| **`auto-approve`**, **`host-admin`** | Runs immediately | Runs immediately |
+
+This is stricter than a single command: `safe-auto-deploy` may run `exec_in_app` by itself, but may not make a command repeat without you.
+
+- **You approve the whole task.** The request shows the exact command, the schedule with its next run, the time limit and, for a change, the command it replaces. Command and schedule are sealed together with a SHA-256 checksum. What you approve is what is saved.
+- **No change without the same check.** Changing a task follows the same rules as adding one, also when you approved it before. So with `approval-required` and `safe-auto-deploy`, every change is a new request. If `auto-approve` or `host-admin` changes a task you approved, it counts as not checked by you again, and its page says so.
+- **Nothing outdated is approved.** If the task was changed after the request was made, approving it does nothing and says so.
+- **App-locked passes** only see and change the tasks of their own apps.
+
+**When you revoke a pass,** its tasks are handled by one rule: *what you have seen stays, what you have not seen stops.*
+
+- Tasks the pass saved **without asking you** (`auto-approve`, `host-admin`) are switched off at once. They are not deleted. The task and **Activity** say why.
+- Tasks you approved, saved yourself, or marked with **I checked it, keep it** go on.
+- A pass that only runs out does not switch off its tasks. They stay marked as not checked by you, and you can switch them off under **Tasks**.
+- On a managed server this happens when the main server tells it that the pass is gone. If that server is out of reach, it happens once it is connected again.
+
+**What is stored.** Commands are encrypted, like app secrets. Output is scrubbed before it is saved: first by the Runtime Bridge, then again for the values of the app's own secret variables. Only the last 4,000 characters are kept. An AI sees commands and output with secrets removed. Even so, do not write passwords into a command: put them under **Variables** and use them from there.
+
 ```mermaid
 flowchart TD
     Req["AI calls an MCP Tool"] --> Auth{"Valid vpsmcp_ Token<br/>& Allowed App Slug?"}
@@ -138,7 +169,7 @@ flowchart TD
 
 VPSAgent enforces multiple layers of secret hygiene (`packages/shared/src/safety.ts`):
 
-1. **At-Rest Encryption:** App environment secrets and saved GitHub personal access tokens are encrypted with **AES-256-GCM** using `VPSAGENT_ENCRYPTION_SECRET` before being written to SQLite.
+1. **At-Rest Encryption:** App environment secrets, the commands of scheduled tasks and saved GitHub personal access tokens are encrypted with **AES-256-GCM** using `VPSAGENT_ENCRYPTION_SECRET` before being written to SQLite.
 2. **Automatic Log & Output Redaction:** All container logs, build logs, host command output, MCP replies, and audit summaries are scrubbed for:
    - `Bearer` / `Basic` authorization headers
    - Known token prefixes (`vpsmcp_`, `ghp_`, `github_pat_`, `sk-`, `sk-ant-`, `xoxb-`, `AIza...`, `tskey-`, etc.)
@@ -243,7 +274,7 @@ An approval request is stored on the server that will run it. What you approve i
 
 ### If a server is down
 
-- **Main server down:** apps, automatic restarts and backups on the others go on. You cannot change or approve anything from the main dashboard until it is back.
+- **Main server down:** apps, automatic restarts, scheduled tasks and backups on the others go on. You cannot change or approve anything from the main dashboard until it is back.
 - **Managed server down:** you see its last known data. Nothing is moved, queued or repeated.
 - **Main server lost for good:** the connection keys are not part of any backup. Set up a new main server and add the other servers again. Use [emergency access](01-getting-started.md#emergency-access) meanwhile.
 

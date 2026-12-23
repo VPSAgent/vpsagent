@@ -62,6 +62,13 @@ import {
 } from "./admission-controller.js";
 import { routeApp } from "./app-access.js";
 import { describeExtraDomains } from "./app-addresses.js";
+import { AppChangeLog, type AppChangeKind } from "./app-changes.js";
+import {
+  AppTasks,
+  type SaveTaskPayload,
+  type TaskActionPayload,
+  type TaskRequester,
+} from "./app-tasks.js";
 import { listGithubReposForToken } from "./github.js";
 import type { NotificationService } from "./notifications.js";
 import { restartUnhealthyApp } from "./self-healing.js";
@@ -448,6 +455,15 @@ function raceWithGrace<T>(
 /** Longest readiness wait the Runtime Bridge accepts; used for built-in templates. */
 const TEMPLATE_READINESS_TIMEOUT_SECONDS = 60;
 
+function approvedBy(approval: { tokenId: string | null; requestedBy: string }): TaskRequester {
+  return {
+    actor: "agent",
+    tokenId: approval.tokenId,
+    name: approval.requestedBy,
+    isApproved: true,
+  };
+}
+
 export class AppBusyError extends RuntimeBridgeError {
   constructor(slug: string) {
     super(
@@ -460,6 +476,8 @@ export class AppBusyError extends RuntimeBridgeError {
 
 export class AppExecutor {
   readonly restartRecovery: RestartRecovery;
+  readonly tasks: AppTasks;
+  private readonly appChanges = new AppChangeLog();
   private readonly store: RegistryStore;
   private readonly bridge: RuntimeBridge;
   private readonly appsRoot: string;
@@ -495,6 +513,13 @@ export class AppExecutor {
     this.githubApiBaseUrl = options.githubApiBaseUrl;
     this.githubFetchFn = options.githubFetchFn;
     this.notifier = options.notifier;
+    this.tasks = new AppTasks({
+      store: options.store,
+      bridge: options.bridge,
+      changes: this.appChanges,
+      isAppBusy: (slug) => this.activeSlugs.has(slug),
+      notifier: options.notifier,
+    });
     this.admissionController = options.admissionController;
     this.onIntentionalStop = options.onIntentionalStop;
     this.onAppStarted = options.onAppStarted;
@@ -663,11 +688,12 @@ export class AppExecutor {
     this.pendingWebhookRetryTimers.set(slug, timer);
   }
 
-  private acquireSlugLock(slug: string): () => void {
+  private acquireSlugLock(slug: string, kind: AppChangeKind = "restart"): () => void {
     if (this.activeSlugs.has(slug)) {
       throw new AppBusyError(slug);
     }
     this.activeSlugs.add(slug);
+    this.appChanges.begin(slug, kind);
     let released = false;
     return () => {
       if (!released) {
@@ -739,8 +765,12 @@ export class AppExecutor {
     }
   }
 
-  private async withSlugLock<T>(slug: string, fn: () => Promise<T>): Promise<T> {
-    const release = this.acquireSlugLock(slug);
+  private async withSlugLock<T>(
+    slug: string,
+    fn: () => Promise<T>,
+    kind?: AppChangeKind,
+  ): Promise<T> {
+    const release = this.acquireSlugLock(slug, kind);
     try {
       return await fn();
     } finally {
@@ -3303,7 +3333,7 @@ export class AppExecutor {
   }
 
   async runExclusiveForApp<T>(slug: string, fn: () => Promise<T>): Promise<T> {
-    return this.withSlugLock(slug, fn);
+    return this.withSlugLock(slug, fn, "backup");
   }
 
   async lifecycleApp(
@@ -4225,6 +4255,31 @@ export class AppExecutor {
           }
           const outSnippet = redactSecrets(res.stdout.trim()).slice(0, 200);
           summary = `Ran command in "${slug}" (exit 0)${outSnippet ? `: ${outSnippet}` : ""}`;
+          break;
+        }
+        case "save_task": {
+          const task = this.tasks.save(execPayload as SaveTaskPayload, approvedBy(claimed));
+          data = task;
+          summary = `Saved the scheduled task "${task.name}" of "${task.slug}": ${task.scheduleText}`;
+          break;
+        }
+        case "delete_task": {
+          const payload = execPayload as TaskActionPayload;
+          this.tasks.delete(payload, approvedBy(claimed));
+          summary = `Deleted the scheduled task "${payload.name}" of "${payload.slug}"`;
+          break;
+        }
+        case "run_task": {
+          const payload = execPayload as TaskActionPayload;
+          const res = await this.tasks.runForAgent(payload, approvedBy(claimed), 10_000);
+          data = res;
+          if (!res.ok) {
+            throw new Error(`The task "${payload.name}" did not succeed. ${res.run.detail ?? ""}`);
+          }
+          summary =
+            res.run.status === "succeeded"
+              ? `Ran the task "${payload.name}" of "${payload.slug}"`
+              : `Started the task "${payload.name}" of "${payload.slug}"; its result will be in the task's history`;
           break;
         }
         case "run_host_command": {

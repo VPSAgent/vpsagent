@@ -4,6 +4,7 @@ import {
   READY_MADE_APP_LIST,
   T3_CODE_CONNECT_REQUEST_COMMAND,
 } from "@vpsagent/shared";
+import { TASK_TOOLS, TASK_TOOL_ANNOTATIONS } from "./mcp-task-definitions.js";
 
 const TEMPLATE_IDS = AppTemplateIdSchema.options;
 
@@ -23,6 +24,7 @@ export interface McpToolDefinition {
 }
 
 const TOOL_ANNOTATIONS: Record<string, McpToolAnnotations> = {
+  ...TASK_TOOL_ANNOTATIONS,
   diagnose: {
     title: "Diagnose Server or App",
     readOnlyHint: true,
@@ -1218,7 +1220,7 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
   },
 ];
 
-export const MCP_TOOLS: McpToolDefinition[] = RAW_MCP_TOOLS.map((tool) => ({
+export const MCP_TOOLS: McpToolDefinition[] = [...RAW_MCP_TOOLS, ...TASK_TOOLS].map((tool) => ({
   ...tool,
   ...(TOOL_ANNOTATIONS[tool.name]
     ? { annotations: TOOL_ANNOTATIONS[tool.name] }

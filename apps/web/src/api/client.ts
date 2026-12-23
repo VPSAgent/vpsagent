@@ -47,6 +47,7 @@ import type {
   SessionInfo,
   SetupState,
   SystemUpdateStatus,
+  TaskFields,
   TailscaleStatus,
   TailscaleStatusResponse,
   TelemetryRange,
@@ -338,6 +339,7 @@ const serverCalls = (send: Send, remote: boolean) => ({
     notifyOnApproval?: boolean;
     notifyOnAppDown?: boolean;
     notifyOnDeployFailure?: boolean;
+    notifyOnTaskFailure?: boolean;
   }) =>
     send<{ settings: NotificationSettings }>("/api/notifications", {
       method: "PUT",
@@ -458,6 +460,43 @@ const serverCalls = (send: Send, remote: boolean) => ({
         method: "PUT",
         body: JSON.stringify({ enabled }),
       },
+    ),
+  // The answers about tasks are checked by `apps/tasks.ts` before they are shown.
+  listTasks: (slug: string) => send<unknown>(`/api/apps/${encodeURIComponent(slug)}/tasks`),
+  checkTaskSchedule: (
+    slug: string,
+    schedule: Pick<TaskFields, "schedule" | "timeZone">,
+    signal?: AbortSignal,
+  ) =>
+    send<unknown>(`/api/apps/${encodeURIComponent(slug)}/tasks/check`, {
+      method: "POST",
+      body: JSON.stringify(schedule),
+      signal,
+    }),
+  createTask: (slug: string, fields: Omit<TaskFields, "enabled">) =>
+    send<unknown>(`/api/apps/${encodeURIComponent(slug)}/tasks`, {
+      method: "POST",
+      body: JSON.stringify(fields),
+    }),
+  updateTask: (slug: string, taskId: string, fields: Partial<TaskFields> & { revision: number }) =>
+    send<unknown>(
+      `/api/apps/${encodeURIComponent(slug)}/tasks/${encodeURIComponent(taskId)}`,
+      { method: "PATCH", body: JSON.stringify(fields) },
+    ),
+  deleteTask: (slug: string, taskId: string) =>
+    send<unknown>(
+      `/api/apps/${encodeURIComponent(slug)}/tasks/${encodeURIComponent(taskId)}`,
+      { method: "DELETE" },
+    ),
+  runTask: (slug: string, taskId: string) =>
+    send<unknown>(
+      `/api/apps/${encodeURIComponent(slug)}/tasks/${encodeURIComponent(taskId)}/run`,
+      { method: "POST" },
+    ),
+  listTaskRuns: (slug: string, taskId: string, signal?: AbortSignal) =>
+    send<unknown>(
+      `/api/apps/${encodeURIComponent(slug)}/tasks/${encodeURIComponent(taskId)}/runs`,
+      { signal },
     ),
   getBackupStorageSettings: () =>
     send<{ settings: BackupStorageSettings; runs: BackupRunRecord[] }>(

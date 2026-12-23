@@ -117,6 +117,7 @@ import { BackupScheduler } from "./scheduled-backups.js";
 import { ServerDirectory } from "./server-directory.js";
 import { keepInstalledTemplateValues } from "./template-apps.js";
 import { registerTemplateRoutes } from "./template-routes.js";
+import { registerTaskRoutes } from "./task-routes.js";
 import {
   TelemetryCollector,
   getCoalescedHostPerformance,
@@ -343,6 +344,7 @@ const UpdateNotificationsBodySchema = z.object({
   notifyOnApproval: z.boolean().optional(),
   notifyOnAppDown: z.boolean().optional(),
   notifyOnDeployFailure: z.boolean().optional(),
+  notifyOnTaskFailure: z.boolean().optional(),
 });
 
 const MAX_GITHUB_WEBHOOK_BYTES = 1024 * 1024;
@@ -2887,6 +2889,8 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     return c.json({ selfHealing });
   });
 
+  registerTaskRoutes(app, { tasks: executor.tasks, handleError });
+
   app.put("/api/apps/:slug/domain", async (c) => {
     try {
       const body = SetAppDomainBodySchema.parse(await c.req.json());
@@ -4167,6 +4171,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           : {}),
         ...(body.notifyOnDeployFailure !== undefined
           ? { notifyOnDeployFailure: body.notifyOnDeployFailure }
+          : {}),
+        ...(body.notifyOnTaskFailure !== undefined
+          ? { notifyOnTaskFailure: body.notifyOnTaskFailure }
           : {}),
       });
       store.recordAudit({

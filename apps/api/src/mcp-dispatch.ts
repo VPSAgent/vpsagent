@@ -2,6 +2,7 @@ import { createChangeTools } from "./mcp-change-tools.js";
 import { type McpContext, type McpToolCall, passExpiresAtMs } from "./mcp-context.js";
 import { createReadTools } from "./mcp-read-tools.js";
 import { type McpToolResult, toolErr } from "./mcp-results.js";
+import { createTaskTools } from "./mcp-task-tools.js";
 import { isReadOnlyTool } from "./mcp-tools.js";
 
 export type ToolOutcome =
@@ -16,9 +17,10 @@ export type McpToolRunner = (call: McpToolCall) => Promise<ToolOutcome>;
 export function createMcpToolRunner(context: McpContext): McpToolRunner {
   const readTools = createReadTools(context);
   const changeTools = createChangeTools(context);
+  const taskTools = createTaskTools(context);
   return async (call) => {
     try {
-      const result = (await readTools(call)) ?? (await changeTools(call));
+      const result = (await readTools(call)) ?? (await changeTools(call)) ?? (await taskTools(call));
       if (!result) return { kind: "unknown_tool" };
       if (isReadOnlyTool(call.toolName) && Date.now() >= passExpiresAtMs(call.token)) {
         return { kind: "pass_expired" };

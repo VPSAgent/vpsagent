@@ -267,6 +267,9 @@ export const ApprovalActionTypeSchema = z.enum([
   "promote_preview",
   "delete_preview",
   "exec_in_app",
+  "save_task",
+  "delete_task",
+  "run_task",
   "run_host_command",
   "write_file",
   "delete_file",
@@ -288,6 +291,8 @@ export const ApprovalExecutionReviewSchema = z.object({
   path: z.string().optional(),
   cwd: z.string().nullable().optional(),
   service: z.string().optional(),
+  /** For a command that will run again and again: when, in plain words. */
+  schedule: z.string().optional(),
   append: z.boolean().optional(),
   createDirs: z.boolean().optional(),
   bytes: z.number().int().nonnegative().optional(),
@@ -567,6 +572,7 @@ export const NotificationSettingsSchema = z.object({
   notifyOnApproval: z.boolean().default(true),
   notifyOnAppDown: z.boolean().default(true),
   notifyOnDeployFailure: z.boolean().default(true),
+  notifyOnTaskFailure: z.boolean().default(true),
   lastSentAt: z.string().nullable().default(null),
   lastError: z.string().nullable().default(null),
 });
@@ -581,4 +587,5 @@ export interface NotificationRuntimeConfig {
   notifyOnApproval: boolean;
   notifyOnAppDown: boolean;
   notifyOnDeployFailure: boolean;
+  notifyOnTaskFailure: boolean;
 }

@@ -24,6 +24,7 @@ import { LogsSection } from "./sections/LogsSection";
 import { SettingsSection } from "./sections/SettingsSection";
 import { FirstStepsSection } from "./sections/FirstStepsSection";
 import { isReadyMade, shortImage } from "./ready-made";
+import { TasksSection } from "./sections/TasksSection";
 import type { SectionProps } from "./types";
 import type { AppAction, AppActions } from "./useAppActions";
 import { useAppSection } from "./useAppSection";
@@ -92,6 +93,7 @@ export function AppDetail({
   if (app.runtimeOptions?.template === "t3-code") sections.push(["pairing", "Pairing"]);
   sections.push(
     ["logs", "Logs"],
+    ["tasks", "Tasks"],
     ["domain", "Address"],
     ["env", "Variables"],
     ["security", "Health"],
@@ -127,7 +129,10 @@ export function AppDetail({
         </div>
       );
     }
-    if (!reachable && (!data.loaded || section === "previews" || section === "pairing")) {
+    if (
+      !reachable &&
+      (!data.loaded || section === "previews" || section === "pairing" || section === "tasks")
+    ) {
       return (
         <p className="text-[13px] text-muted">
           You can see this again when {server.name} is reachable.
@@ -174,6 +179,8 @@ export function AppDetail({
         );
       case "logs":
         return <LogsSection app={app} />;
+      case "tasks":
+        return <TasksSection app={app} setError={setError} setNotice={setNotice} />;
       case "domain":
         return <DomainSection app={app} {...common} />;
       case "env":
