@@ -75,13 +75,27 @@ At the top: **Start / Stop**, **Restart**, **Rebuild**, **Go back a version** (w
 | **Versions** | Follow a build step by step and read earlier build logs. |
 | **Previews** | Try out a branch of a GitHub app at a temporary address. It deletes itself after the time you choose. |
 | **Pairing** | Only for T3 Code apps: create a one-time link to connect a device. |
-| **Logs** | Read recent messages from the app. Passwords and tokens are removed. |
+| **Logs** | Watch what the app writes, [as it happens](#live-logs). Passwords and tokens are removed. |
 | **Address** | Connect your own domain with automatic `https://`, or remove it to keep the app private. One app can have [several addresses](#several-addresses-for-one-app). |
 | **Variables** | Add or change settings and secrets of the app. Secrets are stored encrypted. |
 | **Health** | See whether the app answers and is safely separated from others. Turn **Restart automatically** on or off. |
 | **Settings** | Change limits, port, branch or image, add a database, turn on updates after every GitHub push, and save, check or restore **recovery points**. |
 
 An app's download backup is only available on the main server for now. On other servers, use recovery points (see [Backups](06-api-and-operations.md#2-backups-restore--password-recovery)).
+
+#### Live Logs
+
+Under **Logs**, new messages appear by themselves while the page is open. The line above the list always says what is going on:
+
+- **Live:** you see new messages within a few seconds. In quiet times the page looks less often, down to once every 10 seconds.
+- **Paused:** you clicked **Pause**, or you are reading older messages and the list is full. **Continue** shows what was written since.
+- **App is stopped** or **App is restarting:** new messages appear when the app runs again. A line in the list shows where the app was restarted.
+- **Not connected:** the server cannot be reached. The page tries again by itself, so you do not have to do anything.
+- **Not live:** this server has an older version of VPSAgent. Click **Refresh** to see new messages, or update the server.
+
+Scroll up to read older messages; the list then stays where it is until you click **Jump to newest**. **Find in these messages** shows only the lines with a certain text, and **Copy** copies the lines you see.
+
+The page keeps the newest 1,000 lines. If an app writes too many at once, a line in the list says that some are missing. Nothing is loaded while another browser tab is in front or another section is open.
 
 #### Several Addresses for One App
 

@@ -589,6 +589,17 @@ describe("RuntimeBridge Unix-socket client + bootstrap/runtime-bridge.py", () =>
       expect(joinedLogs).not.toContain("supersecret_token_value");
       expect(joinedLogs).toContain("[REDACTED_PRIVATE_KEY]");
 
+      // Live logs: this Docker has no containers with a real id, so there is nothing to follow
+      expect(await client.getLogsSince("crm-portal", 30)).toEqual({
+        slug: "crm-portal",
+        lines: [],
+        truncated: false,
+        cursor: "1",
+        skipped: false,
+        restartAt: null,
+        state: "stopped",
+      });
+
       // Caddy routing + uniqueness + atomic rollback
       const routed = await client.routeCaddy({
         slug: "crm-portal",

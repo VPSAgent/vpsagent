@@ -253,7 +253,7 @@ All `/api/*` endpoints require an authenticated dashboard session cookie, except
 | | `POST /api/apps/:slug/recovery-points/:id/verify` | Owner-only check. A completed check returns `{ verified, recoveryPoint }`; check `verified`, not just HTTP status |
 | | `POST /api/apps/:slug/recovery-points/:id/restore` | Recheck and restore the selected point |
 | | `DELETE /api/apps/:slug/recovery-points/:id` | Remove the stored point and its local record |
-| | `GET /api/apps/:slug/logs` | Read redacted container logs |
+| | `GET /api/apps/:slug/logs` | Read redacted container logs. With `since=start`, and then `since=<cursor>` from the last answer, it returns only new lines, plus `cursor`, `skipped` (lines are missing), `restartAt` (how many of the lines are from before a restart) and `state`. An answer without `cursor` comes from an older server. At most 3 of these requests at once and 120 a minute per server; above that `429` |
 | | `GET /api/apps/:slug/inspect` | Inspect container health & Locked Apartment status |
 | | `PUT /api/apps/:slug/domain` | Connect or remove the main domain and extra domains (`extraDomains`; leave it out to keep them) |
 | | `GET` / `PUT` / `DELETE /api/apps/:slug/env` | Manage encrypted environment variables |

@@ -495,6 +495,11 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
           default: 100,
           description: "Number of recent log lines to return",
         },
+        since: {
+          type: "string",
+          description:
+            'Only return lines written after an earlier call: pass "start" first, then the `cursor` of the last answer. `skipped` means lines are missing in between. An answer without `cursor` comes from an older server and has the newest lines again.',
+        },
       },
       required: ["slug"],
     },

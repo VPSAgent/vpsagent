@@ -15,6 +15,7 @@ import {
   scrubAppLogLines,
   validateAppSlug,
 } from "@vpsagent/shared";
+import { readAppLogsSince } from "./app-logs.js";
 import { InspectGitInputSchema } from "./executor.js";
 import {
   type McpContext,
@@ -458,6 +459,23 @@ export function createReadTools(context: McpContext): McpToolHandler {
           typeof args.tail === "number"
             ? Math.min(Math.max(Math.trunc(args.tail), 1), 500)
             : 100;
+        if (args.since !== undefined) {
+          const { lines, truncated, restartAt, ...news } = await readAppLogsSince(
+            store,
+            bridge,
+            slug,
+            tail,
+            String(args.since),
+          );
+          const kept = budgetWireLogsResponse(wireId, slug, lines, Boolean(truncated), 46 * 1024);
+          callResult = toolOk({
+            ...news,
+            ...kept,
+            skipped: Boolean(news.skipped) || kept.lines.length < lines.length,
+            restarted: typeof restartAt === "number",
+          });
+          break;
+        }
         const detailed = bridge.getLogsDetailed
           ? await bridge.getLogsDetailed(slug, tail)
           : { slug, lines: await bridge.getLogs(slug, tail), truncated: false };

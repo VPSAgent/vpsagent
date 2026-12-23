@@ -322,10 +322,10 @@ const serverCalls = (send: Send, remote: boolean) => ({
       method: "POST",
       body: JSON.stringify({}),
     }),
-  getAppLogs: (slug: string, tail = 100, signal?: AbortSignal) =>
-    send<{ slug: string; lines: string[] }>(
-      `/api/apps/${encodeURIComponent(slug)}/logs?tail=${tail}`,
-      signal ? { signal } : undefined,
+  /** What an app wrote since a place in its log. The answer is checked in `readLogAnswer`. */
+  getAppLogs: (slug: string, tail: number, since: string) =>
+    send<unknown>(
+      `/api/apps/${encodeURIComponent(slug)}/logs?tail=${tail}&since=${encodeURIComponent(since)}`,
     ),
   inspectApp: (slug: string, signal?: AbortSignal) =>
     send<{ inspect: InspectResult }>(

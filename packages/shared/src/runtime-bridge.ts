@@ -2,6 +2,15 @@ import http from "node:http";
 import https from "node:https";
 import { z } from "zod";
 import {
+  CUT_LINE_CHARS,
+  LOG_START,
+  type RuntimeLogsSinceResult,
+  hideCutSecret,
+  readLogsSince,
+  validateLogCursor,
+  withSecretLines,
+} from "./app-logs.js";
+import {
   extractBuildTimePublicEnvVars,
   isBuildTimePublicEnvKey,
   isGithubHttpsRepoUrl,
@@ -737,6 +746,12 @@ export interface RuntimeBridge {
   inspectGitRepo?(input: RuntimeInspectGitInput): Promise<RuntimeInspectGitResult>;
   getLogs(slug: string, tail: number): Promise<string[]>;
   getLogsDetailed?(slug: string, tail: number): Promise<RuntimeLogsResult>;
+  /** New lines since a cursor from an earlier answer. Without a cursor: the newest lines. */
+  getLogsSince?(
+    slug: string,
+    tail: number,
+    since?: string,
+  ): Promise<RuntimeLogsSinceResult>;
   /** Replaces every web address of an app. */
   routeCaddy(input: {
     slug: string;
@@ -1161,6 +1176,22 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
         ? { truncated: parsed.truncated }
         : {}),
     };
+  }
+
+  async getLogsSince(
+    slug: string,
+    tail: number,
+    since: string = LOG_START,
+  ): Promise<RuntimeLogsSinceResult> {
+    const safeSlug = validateAppSlug(slug);
+    const safeTail = z.number().int().min(1).max(500).parse(tail);
+    const raw = await this.requestJson(
+      "POST",
+      "/v1/apps/logs",
+      { slug: safeSlug, tail: safeTail, since: validateLogCursor(since) },
+      SHORT_TIMEOUT_MS,
+    );
+    return readLogsSince(raw, safeTail);
   }
 
   async getLogs(slug: string, tail: number): Promise<string[]> {
@@ -2708,7 +2739,11 @@ export function scrubAppLogLines(
   lines: readonly string[],
   secretValues: readonly string[],
 ): string[] {
-  return lines.map((line) => scrubSecretValuesFromText(line, secretValues));
+  const values = withSecretLines(secretValues);
+  return lines.map((line) => {
+    const scrubbed = scrubSecretValuesFromText(line, values);
+    return line.length < CUT_LINE_CHARS ? scrubbed : hideCutSecret(scrubbed, values);
+  });
 }
 
 /** Scrubs both regex-matched secrets and an app's known secret env values from command stdout/stderr. */
