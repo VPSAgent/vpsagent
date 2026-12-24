@@ -1097,7 +1097,12 @@ describe("VPSAgent v2 End-to-End Flow (HTTPS Caddy reload, Security Boundaries, 
         method: "tools/list",
       });
       const roToolsListBody = (await roToolsListRes.json()) as {
-        result: { tools: Array<{ name: string }> };
+        result: {
+          tools: Array<{
+            name: string;
+            inputSchema?: { properties?: { action?: { enum?: string[] } } };
+          }>;
+        };
       };
       const roToolNames = roToolsListBody.result.tools.map((t) => t.name);
       expect(roToolNames).toEqual(
@@ -1107,8 +1112,13 @@ describe("VPSAgent v2 End-to-End Flow (HTTPS Caddy reload, Security Boundaries, 
           "list_files",
           "read_file",
           "list_services",
+          "manage_service",
         ]),
       );
+      expect(
+        roToolsListBody.result.tools.find((t) => t.name === "manage_service")
+          ?.inputSchema?.properties?.action?.enum,
+      ).toEqual(["status"]);
       expect(roToolNames).not.toContain("start_app");
       expect(roToolNames).not.toContain("run_host_command");
       expect(roToolNames).not.toContain("write_file");

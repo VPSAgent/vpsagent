@@ -576,6 +576,9 @@ export class S3CompatibleClient {
         req.once("close", () => clearTimeout(timer));
       }
       req.on("error", (err) => {
+        if (cacheKey) {
+          this.resolvedHostCache.delete(cacheKey);
+        }
         reject(new Error(redactSecrets(err.message)));
       });
     });

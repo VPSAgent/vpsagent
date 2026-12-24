@@ -63,8 +63,12 @@ describe("which servers a pass covers", () => {
     expect((await createPass(main, { serverAccess: ["main", "main"] })).token.serverAccess).toBe("main");
 
     const list = await rpc(main, pass.raw, "tools/list");
-    const expectedMainTools = MCP_TOOLS.filter((t) => !isHostAdminAction(t.name));
-    expect(list.body.result.tools).toEqual(JSON.parse(JSON.stringify(expectedMainTools)));
+    const expectedMainNames = MCP_TOOLS
+      .filter((t) => !isHostAdminAction(t.name) || t.name === "manage_service")
+      .map((t) => t.name);
+    expect(list.body.result.tools.map((t: any) => t.name)).toEqual(expectedMainNames);
+    const manageServiceTool = list.body.result.tools.find((t: any) => t.name === "manage_service");
+    expect(manageServiceTool.inputSchema.properties.action.enum).toEqual(["status"]);
     const init = await rpc(main, pass.raw, "initialize", {});
     expect(init.body.result.instructions).not.toContain("London");
     expect(init.body.result.serverInfo.version).toMatch(/^\d+\.\d+\.\d+/);
@@ -134,7 +138,9 @@ describe("which servers a pass covers", () => {
     expect((await tool(main, two.raw, "list_apps")).text).toContain("Say which server");
 
     const tools = (await rpc(main, all.raw, "tools/list")).body.result.tools;
-    const expectedServerToolCount = MCP_TOOLS.filter((t) => !isHostAdminAction(t.name)).length;
+    const expectedServerToolCount = MCP_TOOLS.filter(
+      (t) => !isHostAdminAction(t.name) || t.name === "manage_service",
+    ).length;
     expect(tools).toHaveLength(expectedServerToolCount + 2);
     expect(tools.slice(0, expectedServerToolCount).every((t: any) => t.inputSchema.properties.server)).toBe(true);
     expect((await tool(main, all.raw, "diagnose", { slug: "x!", server: "main" })).text).toBe("Invalid app slug.");

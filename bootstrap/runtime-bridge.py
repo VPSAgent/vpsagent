@@ -13429,8 +13429,34 @@ class RuntimeService:
         create_dirs = bool(payload.get("createDirs", False))
 
         parent_dir = os.path.dirname(target_path)
+        created_dirs: list[str] = []
+        inherit_owner: tuple[int, int] | None = None
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            # Inherit the nearest existing ancestor's non-root owner (e.g. an app's data/
+            # or workspace/ owned by 1000:1000) so newly created files stay writable by the app.
+            probe = parent_dir
+            while probe and not os.path.exists(probe):
+                nxt = os.path.dirname(probe)
+                if nxt == probe:
+                    break
+                probe = nxt
+            if probe and os.path.isdir(probe):
+                try:
+                    pst = os.lstat(probe)
+                    if pst.st_uid != 0 or pst.st_gid != 0:
+                        inherit_owner = (pst.st_uid, pst.st_gid)
+                except OSError:
+                    inherit_owner = None
+
         if parent_dir and not os.path.exists(parent_dir):
             if create_dirs:
+                cur = parent_dir
+                while cur and not os.path.exists(cur):
+                    created_dirs.append(cur)
+                    nxt = os.path.dirname(cur)
+                    if nxt == cur:
+                        break
+                    cur = nxt
                 os.makedirs(parent_dir, exist_ok=True)
             else:
                 raise BridgeRequestError(
@@ -13439,10 +13465,23 @@ class RuntimeService:
         # Re-verify resolved path after optional parent creation
         self._assert_allowed_file_path(target_path)
 
+        existed_before = os.path.lexists(target_path)
         mode = "a" if append else "w"
         try:
             with open(target_path, mode, encoding="utf-8") as fh:
                 fh.write(content)
+            if inherit_owner is not None:
+                uid, gid = inherit_owner
+                for d in reversed(created_dirs):
+                    try:
+                        os.chown(d, uid, gid, follow_symlinks=False)
+                    except OSError:
+                        pass
+                if not existed_before:
+                    try:
+                        os.chown(target_path, uid, gid, follow_symlinks=False)
+                    except OSError:
+                        pass
         except OSError as exc:
             raise BridgeRequestError(500, redact_secrets(str(exc))) from exc
 

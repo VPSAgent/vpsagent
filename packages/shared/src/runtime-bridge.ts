@@ -2450,8 +2450,23 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       }
 
       req.on("error", (err: NodeJS.ErrnoException) => {
+        const isSafeRetryRoute =
+          method === "GET" ||
+          routePath === "/v1/apps/statuses" ||
+          routePath === "/v1/apps/logs" ||
+          routePath === "/v1/apps/logs/since" ||
+          routePath === "/v1/apps/inspect" ||
+          routePath === "/v1/apps/addresses/check" ||
+          routePath === "/v1/apps/backup-size" ||
+          routePath === "/v1/apps/password/status" ||
+          routePath === "/v1/host/files/list" ||
+          routePath === "/v1/host/files/read" ||
+          routePath === "/v1/host/services/list" ||
+          routePath === "/v1/host/git/inspect" ||
+          routePath === "/v1/core/update/status";
         if (
           allowStaleSocketRetry &&
+          isSafeRetryRoute &&
           !responseStarted &&
           req?.reusedSocket &&
           (err.code === "ECONNRESET" || err.code === "EPIPE")

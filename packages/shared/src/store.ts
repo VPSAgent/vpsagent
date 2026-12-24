@@ -486,6 +486,25 @@ export class RegistryStore {
     return cached;
   }
 
+  /**
+   * Forces synchronous = FULL around critical security mutations (pass revocation,
+   * session version bumps, approval decisions/claims) so a sudden host power cut
+   * cannot roll back security changes, while high-frequency telemetry/deploy writes
+   * stay on fast WAL NORMAL sync. Must be called outside any active transaction.
+   */
+  private withDurableSync<T>(fn: () => T): T {
+    this.db.exec("PRAGMA synchronous = FULL;");
+    try {
+      return fn();
+    } finally {
+      try {
+        this.db.exec("PRAGMA synchronous = NORMAL;");
+      } catch {
+        // Ignore if db is closing.
+      }
+    }
+  }
+
   private migrate(): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS apps (
@@ -2606,16 +2625,18 @@ export class RegistryStore {
     }
     const now = new Date().toISOString();
     const safeNote = note ? redactSecrets(note).slice(0, 500) : null;
-    this.stmt(
-      `UPDATE approval_requests
-         SET status = ?, decided_by = ?, decision_note = ?, decided_at = ?
-         WHERE id = ? AND status = 'pending'`,
-    ).run(decision, decidedBy, safeNote, now, id);
-    if (decision === "rejected") {
+    this.withDurableSync(() => {
       this.stmt(
-        "DELETE FROM approval_execution_payloads WHERE approval_id = ?",
-      ).run(id);
-    }
+        `UPDATE approval_requests
+           SET status = ?, decided_by = ?, decision_note = ?, decided_at = ?
+           WHERE id = ? AND status = 'pending'`,
+      ).run(decision, decidedBy, safeNote, now, id);
+      if (decision === "rejected") {
+        this.stmt(
+          "DELETE FROM approval_execution_payloads WHERE approval_id = ?",
+        ).run(id);
+      }
+    });
     const updated = this.getApprovalRaw(id);
     this.emitApprovalUpdated(updated);
     this.emitDataChanged("approvals");
@@ -2645,11 +2666,13 @@ export class RegistryStore {
       this.completeApprovalExecution(id, "failed", APPROVAL_TOKEN_REVOKED_NOTE);
       throw new ApprovalTokenRevokedError(id);
     }
-    const res = this.stmt(
-      `UPDATE approval_requests
-         SET execution_owner = ?
-         WHERE id = ? AND status = 'approved' AND execution_owner IS NULL`,
-    ).run(owner, id);
+    const res = this.withDurableSync(() =>
+      this.stmt(
+        `UPDATE approval_requests
+           SET execution_owner = ?
+           WHERE id = ? AND status = 'approved' AND execution_owner IS NULL`,
+      ).run(owner, id),
+    );
     if (Number(res.changes) === 0) {
       return null;
     }
@@ -2762,11 +2785,17 @@ export class RegistryStore {
 
     this.auditWriteCount++;
     if (this.auditWriteCount % 500 === 0) {
+      // Bound only low-risk non-owner noise so agent floods can never push out
+      // owner actions or medium/high-risk security events.
       this.stmt(
         `DELETE FROM audit_events
-         WHERE rowid <= (
-           SELECT rowid FROM audit_events ORDER BY rowid DESC LIMIT 1 OFFSET ?
-         )`,
+         WHERE actor != 'user'
+           AND risk_level = 'low'
+           AND rowid <= (
+             SELECT rowid FROM audit_events
+             WHERE actor != 'user' AND risk_level = 'low'
+             ORDER BY rowid DESC LIMIT 1 OFFSET ?
+           )`,
       ).run(25_000);
     }
 
@@ -3055,79 +3084,85 @@ export class RegistryStore {
     const notifications: ApprovalRequest[] = [];
     let revoked = false;
 
-    this.db.exec("BEGIN IMMEDIATE;");
-    try {
-      const res = this.stmt(
-        `UPDATE mcp_tokens SET revoked_at = ? WHERE id = ? AND ${ACTIVE_TOKEN_SQL}`,
-      ).run(now, id, now);
-      if (Number(res.changes) === 0) {
-        this.db.exec("COMMIT;");
-        return false;
-      }
-      revoked = true;
+    this.withDurableSync(() => {
+      this.db.exec("BEGIN IMMEDIATE;");
+      try {
+        const res = this.stmt(
+          `UPDATE mcp_tokens SET revoked_at = ? WHERE id = ? AND ${ACTIVE_TOKEN_SQL}`,
+        ).run(now, id, now);
+        if (Number(res.changes) === 0) {
+          this.db.exec("COMMIT;");
+          return;
+        }
+        revoked = true;
 
-      const pendingRows = this.stmt(
-        "SELECT id, action, target_slug FROM approval_requests WHERE token_id = ? AND status = 'pending'",
-      ).all(id) as Array<{
-        id: string;
-        action: ApprovalActionType;
-        target_slug: string | null;
-      }>;
+        const pendingRows = this.stmt(
+          "SELECT id, action, target_slug FROM approval_requests WHERE token_id = ? AND status = 'pending'",
+        ).all(id) as Array<{
+          id: string;
+          action: ApprovalActionType;
+          target_slug: string | null;
+        }>;
 
-      if (pendingRows.length > 0) {
-        const rejectStmt = this.stmt(
-          `UPDATE approval_requests
-           SET status = 'rejected', decided_by = 'system', decision_note = ?, decided_at = ?
-           WHERE id = ? AND status = 'pending'`,
-        );
-        const dropPayloadStmt = this.stmt(
-          "DELETE FROM approval_execution_payloads WHERE approval_id = ?",
-        );
-        for (const row of pendingRows) {
-          rejectStmt.run(APPROVAL_TOKEN_REVOKED_NOTE, now, row.id);
-          dropPayloadStmt.run(row.id);
-          if (this.approvalListeners.has(row.id)) {
-            const updatedRow = this.stmt(
-              "SELECT * FROM approval_requests WHERE id = ?",
-            ).get(row.id) as ApprovalRow | undefined;
-            if (updatedRow) {
-              notifications.push(this.mapApprovalRow(updatedRow));
+        if (pendingRows.length > 0) {
+          const rejectStmt = this.stmt(
+            `UPDATE approval_requests
+             SET status = 'rejected', decided_by = 'system', decision_note = ?, decided_at = ?
+             WHERE id = ? AND status = 'pending'`,
+          );
+          const dropPayloadStmt = this.stmt(
+            "DELETE FROM approval_execution_payloads WHERE approval_id = ?",
+          );
+          for (const row of pendingRows) {
+            rejectStmt.run(APPROVAL_TOKEN_REVOKED_NOTE, now, row.id);
+            dropPayloadStmt.run(row.id);
+            if (this.approvalListeners.has(row.id)) {
+              const updatedRow = this.stmt(
+                "SELECT * FROM approval_requests WHERE id = ?",
+              ).get(row.id) as ApprovalRow | undefined;
+              if (updatedRow) {
+                notifications.push(this.mapApprovalRow(updatedRow));
+              }
             }
+            this.recordAudit({
+              actor: "system",
+              actorTokenId: id,
+              action: "approval.cancelled_token_revoked",
+              targetSlug: row.target_slug,
+              summary: `Cancelled pending ${row.action} (${row.id}): AI pass was revoked`,
+              riskLevel: "medium",
+            });
           }
+        }
+
+        for (const task of this.tasks.switchOffUnreviewed(
+          id,
+          TASK_PASS_REVOKED_NOTE,
+          Date.parse(now),
+        )) {
           this.recordAudit({
             actor: "system",
             actorTokenId: id,
-            action: "approval.cancelled_token_revoked",
-            targetSlug: row.target_slug,
-            summary: `Cancelled pending ${row.action} (${row.id}): AI pass was revoked`,
+            action: "task.switched_off_pass_revoked",
+            targetSlug: task.slug,
+            summary: `Switched off the task "${task.name}" of "${task.slug}": the AI pass that saved it was revoked, and you had not looked at the task yet`,
             riskLevel: "medium",
           });
         }
-      }
 
-      for (const task of this.tasks.switchOffUnreviewed(
-        id,
-        TASK_PASS_REVOKED_NOTE,
-        Date.parse(now),
-      )) {
-        this.recordAudit({
-          actor: "system",
-          actorTokenId: id,
-          action: "task.switched_off_pass_revoked",
-          targetSlug: task.slug,
-          summary: `Switched off the task "${task.name}" of "${task.slug}": the AI pass that saved it was revoked, and you had not looked at the task yet`,
-          riskLevel: "medium",
-        });
+        this.db.exec("COMMIT;");
+      } catch (err) {
+        try {
+          this.db.exec("ROLLBACK;");
+        } catch {
+          // ignore rollback error
+        }
+        throw err;
       }
+    });
 
-      this.db.exec("COMMIT;");
-    } catch (err) {
-      try {
-        this.db.exec("ROLLBACK;");
-      } catch {
-        // ignore rollback error
-      }
-      throw err;
+    if (!revoked) {
+      return false;
     }
 
     // Notify approval listeners strictly AFTER commit
@@ -3571,23 +3606,23 @@ export class RegistryStore {
 
   bumpSessionVersion(): number {
     let nextVersion = 2;
-    this.db.exec("BEGIN IMMEDIATE;");
-    try {
-      const current = this.getSessionVersion();
-      nextVersion = Math.max(1, current) + 1;
-      const now = new Date().toISOString();
-      this.db
-        .prepare(
+    this.withDurableSync(() => {
+      this.db.exec("BEGIN IMMEDIATE;");
+      try {
+        const current = this.getSessionVersion();
+        nextVersion = Math.max(1, current) + 1;
+        const now = new Date().toISOString();
+        this.stmt(
           `INSERT INTO system_settings (key, value_json, updated_at)
            VALUES ('session_version', ?, ?)
            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-        )
-        .run(JSON.stringify({ version: nextVersion }), now);
-      this.db.exec("COMMIT;");
-    } catch (err) {
-      this.db.exec("ROLLBACK;");
-      throw err;
-    }
+        ).run(JSON.stringify({ version: nextVersion }), now);
+        this.db.exec("COMMIT;");
+      } catch (err) {
+        this.db.exec("ROLLBACK;");
+        throw err;
+      }
+    });
     this.sessionVersionMemo = null;
     return nextVersion;
   }
