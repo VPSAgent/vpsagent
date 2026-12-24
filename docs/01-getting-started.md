@@ -82,6 +82,8 @@ Very small Debian installations can come without `sudo`, `curl` or `git`. Log in
 apt-get update && apt-get install -y sudo curl git
 ```
 
+If `git clone` answers `Permission denied (publickey)`, the server has no GitHub key yet. Use the [one-line install](#option-d--one-line-public-repo-install) instead, which needs none.
+
 ### Installer Flags Reference
 
 | Flag | Description |

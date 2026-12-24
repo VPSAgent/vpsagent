@@ -8633,6 +8633,23 @@ class WrongChipTests(unittest.TestCase):
         # A running app started, so its chip is fine: its log is not read.
         self.assertEqual(ready("running", "exec format error"), ("It stopped.", 0))
 
+    def test_the_log_is_only_read_in_the_time_that_is_left(self) -> None:
+        waited = {"ready": False, "slug": "shop", "status": "error", "reason": "It stopped."}
+        answer = subprocess.CompletedProcess([], 0, stdout="", stderr="exec format error")
+        for limit, now, expected in ((15.0, [0.0, 13.0, 14.0], 2.0), (60.0, [0.0, 1.0, 2.0], 5.0), (15.0, [0.0, 15.0], None)):
+            with self.subTest(limit=limit, now=now), mock.patch.object(
+                self.svc, "_wait_until_ready", return_value=dict(waited)
+            ), mock.patch.object(self.svc, "_run_docker", return_value=answer) as docker, mock.patch.object(
+                rb.time, "monotonic", side_effect=now
+            ):
+                result = self.svc.check_readiness({"slug": "shop", "timeoutSeconds": limit})
+                if expected is None:
+                    docker.assert_not_called()
+                    self.assertEqual(result["reason"], "It stopped.")
+                else:
+                    self.assertEqual(docker.call_args.kwargs["timeout"], expected)
+                    self.assertEqual(result["elapsedMs"], now[-1] * 1000)
+
     def test_a_missing_log_keeps_the_first_reason(self) -> None:
         waited = {"ready": False, "slug": "shop", "status": "error", "reason": "It stopped."}
         with mock.patch.object(self.svc, "_wait_until_ready", return_value=waited), mock.patch.object(
@@ -8642,41 +8659,67 @@ class WrongChipTests(unittest.TestCase):
 
 
 class TempFilesOnDiskTests(unittest.TestCase):
+    DISK = "/dev/vda1 / ext4 rw 0 0\n"
+    MEMORY = "tmpfs /tmp tmpfs rw,nosuid,nodev,size=1000k 0 0\n"
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = folder.name
+        self.own = os.path.join(self.root, rb.TEMP_FOLDER_NAME)
+
     def _chosen(self, mounts: str | None, env: dict[str, str] | None = None) -> str | None:
         """What TMPDIR is after the bridge looked at this list of mounted folders."""
-        with tempfile.TemporaryDirectory() as folder:
-            path = os.path.join(folder, "mounts")
-            if mounts is not None:
-                Path(path).write_text(mounts, encoding="utf-8")
-            before = tempfile.tempdir
-            clean = {k: v for k, v in os.environ.items() if k != "TMPDIR"}
-            try:
-                tempfile.tempdir = None  # Python remembers its first answer.
-                with mock.patch.dict(os.environ, {**clean, **(env or {})}, clear=True):
-                    rb.keep_temp_files_on_disk(path)
-                    if os.environ.get("TMPDIR"):
-                        self.assertEqual(tempfile.gettempdir(), os.environ["TMPDIR"])
-                    return os.environ.get("TMPDIR")
-            finally:
-                tempfile.tempdir = before
+        path = os.path.join(self.root, "mounts")
+        if mounts is not None:
+            Path(path).write_text(mounts, encoding="utf-8")
+        before = tempfile.tempdir
+        clean = {k: v for k, v in os.environ.items() if k != "TMPDIR"}
+        try:
+            tempfile.tempdir = None  # Python remembers its first answer.
+            with mock.patch.dict(os.environ, {**clean, **(env or {})}, clear=True):
+                rb.keep_temp_files_on_disk(self.root, path if mounts is not None else path + "-missing")
+                if os.environ.get("TMPDIR"):
+                    self.assertEqual(tempfile.gettempdir(), os.environ["TMPDIR"])
+                return os.environ.get("TMPDIR")
+        finally:
+            tempfile.tempdir = before
 
     def test_temp_files_leave_a_tmp_that_is_in_memory(self) -> None:
-        disk = "/dev/vda1 / ext4 rw 0 0\n"
-        memory = "tmpfs /tmp tmpfs rw,nosuid,nodev,size=1000k 0 0\n"
-        self.assertEqual(self._chosen(disk + memory), "/var/tmp")
-
-        self.assertIsNone(self._chosen(disk))
-        self.assertIsNone(self._chosen(disk + "/dev/vdb1 /tmp ext4 rw 0 0\n"))
+        self.assertIsNone(self._chosen(self.DISK))
+        self.assertIsNone(self._chosen(self.DISK + "/dev/vdb1 /tmp ext4 rw 0 0\n"))
         # A disk mounted over it later is what programs see.
-        self.assertIsNone(self._chosen(disk + memory + "/dev/vdb1 /tmp ext4 rw 0 0\n"))
-        # Nothing to win when both are in memory, and nothing to know without the list.
-        self.assertIsNone(self._chosen(disk + memory + "tmpfs /var/tmp tmpfs rw 0 0\n"))
+        self.assertIsNone(self._chosen(self.DISK + self.MEMORY + "/dev/vdb1 /tmp ext4 rw 0 0\n"))
         self.assertIsNone(self._chosen(None))
+        self.assertFalse(os.path.exists(self.own))
 
-    def test_the_owners_own_choice_stays(self) -> None:
-        with tempfile.TemporaryDirectory() as own:
-            memory = "tmpfs /tmp tmpfs rw 0 0\n"
-            self.assertEqual(self._chosen(memory, {"TMPDIR": own}), own)
+        self.assertEqual(self._chosen(self.DISK + self.MEMORY), self.own)
+        self.assertEqual(stat.S_IMODE(os.stat(self.own).st_mode), 0o700)
+
+    def test_the_owners_own_choice_and_an_unusable_folder_change_nothing(self) -> None:
+        self.assertEqual(self._chosen(self.MEMORY, {"TMPDIR": self.root}), self.root)
+        elsewhere = os.path.join(self.root, "elsewhere")
+        os.mkdir(elsewhere)
+        os.symlink(elsewhere, self.own)
+        self.assertIsNone(self._chosen(self.MEMORY))
+
+    def test_a_start_removes_what_an_interrupted_job_left_behind(self) -> None:
+        kept = os.path.join(self.root, "kept")
+        os.mkdir(kept)
+        Path(kept, "file").write_text("x", encoding="utf-8")
+        rb.remove_abandoned_temp_files(self.root)  # No folder: nothing to do.
+        os.makedirs(os.path.join(self.own, "vpsagent-shop-1"))
+        Path(self.own, "vpsagent-shop-1", ".env").write_text("SECRET=1", encoding="utf-8")
+        Path(self.own, "vpsagent-backup-1.tar.gz").write_text("x", encoding="utf-8")
+        os.symlink(kept, os.path.join(self.own, "link"))
+        rb.remove_abandoned_temp_files(self.root)
+        self.assertEqual(os.listdir(self.own), [])
+        self.assertEqual(os.listdir(kept), ["file"])
+
+        os.rmdir(self.own)
+        os.symlink(kept, self.own)
+        rb.remove_abandoned_temp_files(self.root)
+        self.assertEqual(os.listdir(kept), ["file"])
 
 
 class RecoveryAndSelfHealingTests(unittest.TestCase):

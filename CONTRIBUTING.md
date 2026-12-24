@@ -52,7 +52,7 @@ A separate workflow, [`ready-made-apps.yml`](.github/workflows/ready-made-apps.y
 
 Another separate workflow, [`fresh-servers.yml`](.github/workflows/fresh-servers.yml), installs VPSAgent on a fresh virtual server of every supported system when a pull request touches the installer or the Runtime Bridge, and every Monday. It launches an app, downloads a backup, installs again and restarts the server. It also installs on GitHub's own ARM machines, without the restart. Releases do not wait for it, so look at it before you publish one. To run it yourself: `scripts/fresh-servers/run.sh debian-13`.
 
-To support another system, add it to `require_supported_os` in `bootstrap/install.sh`, to that workflow and script, and to the README and the first guide. A test checks that these lists agree.
+To support another system, add it to `require_supported_os` in `bootstrap/install.sh`, to that workflow and script, to the README and the first guide, and to `TESTED` in `bootstrap/test_install_sh.py`. That test checks that these lists agree.
 
 ## Branch & Pull Request Workflow
 

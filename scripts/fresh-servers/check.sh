@@ -62,18 +62,24 @@ check_temp_on_disk() {
     fail "TMPDIR is set from outside, so this check proves nothing"
   fi
   # The bridge decides while it starts, so ask it the same way instead of reading its environment.
-  folder="$(python3 -I - "${ROOT}/runtime-bridge.py" <<'PY'
+  folder="$(python3 -I - "${ROOT}/runtime-bridge.py" "${ROOT}" <<'PY'
 import importlib.util, sys, tempfile
 spec = importlib.util.spec_from_file_location("bridge", sys.argv[1])
 bridge = importlib.util.module_from_spec(spec)
 sys.modules["bridge"] = bridge
 spec.loader.exec_module(bridge)
-bridge.keep_temp_files_on_disk()
+bridge.keep_temp_files_on_disk(sys.argv[2])
 print(tempfile.gettempdir())
 PY
 )"
   [[ "$(stat -f -c %T "${folder}")" != "tmpfs" ]] || fail "temporary files go to ${folder}, which is in memory"
   echo "Temporary files go to ${folder} (on the disk)."
+  if [[ "${folder}" == "${ROOT}/"* ]]; then
+    touch "${folder}/left-by-a-crash"
+    systemctl restart vpsagent-runtime
+    wait_for 60 "the Runtime Bridge answering" bridge_healthy
+    [[ ! -e "${folder}/left-by-a-crash" ]] || fail "a file of an interrupted job stays on the disk"
+  fi
 }
 
 # api <method> <path> [json]
