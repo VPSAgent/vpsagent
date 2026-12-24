@@ -150,6 +150,14 @@ Click **Check** next to an existing point to repeat the check without pausing yo
 
 **Checked, works** means the stored copy matched at the time shown. It is not a test of whether the database will import or the app will start. Restore checks the bytes again before it changes anything. Damaged data updates the result to **Check failed**; an app startup failure does not. These checks apply to encrypted recovery points, not the separate `.tar.gz` downloads.
 
+### How Long History Is Kept
+
+Once a day, VPSAgent forgets old history that is already finished. Anything still in progress is never touched.
+
+- Answered AI requests: 90 days, and always at least the newest 2,000 requests
+- Backup runs: the newest 500 finished ones (the backups themselves follow your backup settings)
+- Used or expired server invites and finished capacity reservations: 30 days
+
 ### Forgot Your Dashboard Password?
 
 SSH into your server and run:
@@ -227,7 +235,7 @@ sudo rm -rf "$TMP_BAK_DIR"
 
 ## 5. Control API Endpoints
 
-The routes are in `app.ts`, `fleet-routes.ts` and `relay-routes.ts` under `apps/api/src/`.
+The routes are in the `*-routes.ts` files under `apps/api/src/`, one file per topic. `app.ts` puts them together and holds the security checks that run before every route.
 
 All `/api/*` endpoints require an authenticated dashboard session cookie, except:
 
