@@ -6,7 +6,7 @@
  *   "1"-"9" a mesh square on the right arm; the digit is its brightness (9 = white)
  *   "."    empty
  *
- * Small mark (13×13 grid), used below 24px: the solid left arm with the right arm
+ * Small mark (13×13 grid), used for the favicon: the solid left arm with the right arm
  * reduced to a lattice of single pixels, as drawn on the brand sheet.
  */
 
@@ -73,7 +73,7 @@ export interface MarkShape {
   rects: MarkRect[];
 }
 
-function build(rows: string[]): MarkShape {
+function build(rows: string[], gaps = true): MarkShape {
   const rects: MarkRect[] = [];
   rows.forEach((row, y) => {
     let x = 0;
@@ -89,7 +89,7 @@ function build(rows: string[]): MarkShape {
       }
       if (ch >= "1" && ch <= "9") {
         const level = Number(ch);
-        const size = level >= 9 ? MESH_SIZE_BRIGHT : MESH_SIZE;
+        const size = !gaps ? 1 : level >= 9 ? MESH_SIZE_BRIGHT : MESH_SIZE;
         const inset = (1 - size) / 2;
         rects.push({ x: x + inset, y: y + inset, w: size, h: size, opacity: level / 9 });
       }
@@ -101,6 +101,7 @@ function build(rows: string[]): MarkShape {
 }
 
 let cachedLargeMark: MarkShape | null = null;
+let cachedDenseMark: MarkShape | null = null;
 let cachedSmallMark: MarkShape | null = null;
 
 export function getMark(small: boolean): MarkShape {
@@ -110,6 +111,12 @@ export function getMark(small: boolean): MarkShape {
   }
   if (!cachedLargeMark) cachedLargeMark = build(LARGE);
   return cachedLargeMark;
+}
+
+/** The large mark for small sizes: gaps narrower than a screen pixel only make it dim. */
+export function getDenseMark(): MarkShape {
+  cachedDenseMark ??= build(LARGE, false);
+  return cachedDenseMark;
 }
 
 const n = (v: number) => +v.toFixed(3);

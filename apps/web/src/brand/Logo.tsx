@@ -1,31 +1,37 @@
 import { memo } from "react";
-import { getMark } from "./mark";
+import { getDenseMark, getMark } from "./mark";
 
-/** The pixel "V". Inherits colour from `currentColor`. */
+/** Below this height the gaps in the mesh are narrower than a screen pixel. */
+const MESH_FROM_PX = 40;
+
+/**
+ * The pixel "V". Inherits colour from `currentColor`. Drawn with smooth edges: with crisp
+ * ones, browsers leave out squares smaller than a pixel, and half of the V disappears.
+ */
 export const LogoMark = memo(function LogoMark({
   size = 20,
-  small,
   className,
 }: {
   /** Rendered height in px. */
   size?: number;
-  /** Use the 13×13 lattice version; defaults to it below 24px, where the mesh blurs. */
-  small?: boolean;
   className?: string;
 }) {
-  const mark = getMark(small ?? size < 24);
+  const mark = size < MESH_FROM_PX ? getDenseMark() : getMark(false);
+  const solid = mark.rects.filter((r) => r.opacity === 1 && r.h === 1 && r.w > 1);
+  const mesh = mark.rects.filter((r) => !solid.includes(r));
   const width = (size * mark.width) / mark.height;
   return (
     <svg
       width={width}
       height={size}
       viewBox={`0 0 ${mark.width} ${mark.height}`}
-      shapeRendering="crispEdges"
       fill="currentColor"
       aria-hidden="true"
       className={className}
     >
-      {mark.rects.map((r, i) => (
+      {/* One shape, so no hairlines show between the rows. */}
+      <path d={solid.map((r) => `M${r.x} ${r.y}h${r.w}v1h-${r.w}z`).join("")} />
+      {mesh.map((r, i) => (
         <rect
           key={i}
           x={r.x}

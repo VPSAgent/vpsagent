@@ -20,6 +20,7 @@ import {
 } from "../server/routes";
 import { MAIN_SERVER_NAME, type DashboardServer } from "../server/server-list";
 import { useServers } from "../server/ServersProvider";
+import { forViewers } from "../streamer/mode";
 import { MainLinkBanner, ManagedServerBanner } from "./ManagedServer";
 import { JoinRequestBanner } from "../servers/JoinRequests";
 import { PageFallback } from "./PageFallback";
@@ -109,7 +110,9 @@ export function Dashboard() {
     route.serversView === "join" && mainLink ? "Main server connection" : pageTitle(route);
   const pageServer = onServerPage && several ? server : null;
   useEffect(() => {
-    document.title = `${title}${pageServer ? ` · ${pageServer.name}` : ""} · VPSAgent`;
+    document.title = forViewers(
+      `${title}${pageServer ? ` · ${pageServer.name}` : ""} · VPSAgent`,
+    );
   }, [title, pageServer]);
 
   const currentSummary = summary?.serverId === serverId ? summary : null;

@@ -176,7 +176,7 @@ export function AutoDeploySection({
                 <span className="text-[12px] text-subtle block">
                   Secret (shown once)
                 </span>
-                <code className="font-mono text-fg break-all">
+                <code data-private className="font-mono text-fg break-all">
                   {secret.rawSecret}
                 </code>
               </div>

@@ -1,3 +1,5 @@
+import { currentDisguise } from "../streamer/mode.ts";
+
 /** Default timeout for plain GET polls so a hung request can never wedge a poller. */
 const DEFAULT_GET_TIMEOUT_MS = 15_000;
 /** Answers from other servers travel through the main server first. */
@@ -17,6 +19,16 @@ export function watchSessionEnd(callback: () => void): () => void {
   return () => {
     if (onSessionEnded === callback) onSessionEnded = null;
   };
+}
+
+/** Names that were sent or received get a stand-in before they can be on the screen. */
+function teachStreamerMode(url: string, body: unknown, answer: unknown): void {
+  const disguise = currentDisguise();
+  if (!disguise) return;
+  // The catalogue of ready-made apps is the same for everybody.
+  if (url.endsWith("/_ready-made")) return disguise.trust(answer);
+  if (typeof body === "string") disguise.learn(JSON.parse(body));
+  disguise.learn(answer);
 }
 
 async function performFetch<T>(
@@ -49,6 +61,7 @@ async function performFetch<T>(
       throw new Error(`Server returned unexpected response (${res.status}).`);
     }
   }
+  teachStreamerMode(url, init?.body, data);
   if (!res.ok) {
     const msg =
       typeof data === "object" &&

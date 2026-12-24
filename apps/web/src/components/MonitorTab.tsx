@@ -20,6 +20,7 @@ import {
   resolveCpuPercent,
 } from "../resource-display";
 import { useServerScope } from "../server/ServerScope";
+import { isStreamerMode, madeUpPercent } from "../streamer/mode";
 import { AppIcon } from "./AppIcon";
 import { RefreshCw } from "./Icons";
 import { buttonPrimary, buttonSecondary } from "./PageHeader";
@@ -79,8 +80,10 @@ const DualMiniChart = memo(function DualMiniChart({
     if (len === 0 || nums.length === 0) {
       return { primaryPoints: "", secondaryPoints: "", hasData: false };
     }
-    const maxVal = Math.max(10, ...nums) * 1.15;
-    const toPoints = (arr: Array<number | null>) => {
+    const streaming = isStreamerMode();
+    const maxVal = streaming ? 100 : Math.max(10, ...nums) * 1.15;
+    const toPoints = (real: Array<number | null>, line: number) => {
+      const arr = streaming ? real.map((_, i) => madeUpPercent(i, line)) : real;
       const effective: Array<number | null> =
         arr.length === 1 ? [arr[0] ?? null, arr[0] ?? null] : arr;
       const denom = Math.max(1, effective.length - 1);
@@ -94,8 +97,8 @@ const DualMiniChart = memo(function DualMiniChart({
         .join(" ");
     };
     return {
-      primaryPoints: toPoints(primary),
-      secondaryPoints: toPoints(secondary),
+      primaryPoints: toPoints(primary, 0),
+      secondaryPoints: toPoints(secondary, 2),
       hasData: true,
     };
   }, [primary, secondary]);

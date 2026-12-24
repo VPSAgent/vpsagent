@@ -444,3 +444,25 @@
     transform: none !important;
   }
 }
+
+/*
+ * Streamer mode. What is typed or already filled in shows as dots: fields keep the real value,
+ * because that is what gets saved. The rest is done in src/streamer.
+ */
+html[data-streamer] :is(input:not([type="checkbox"], [type="radio"]), textarea) {
+  -webkit-text-security: disc;
+}
+
+@supports not (-webkit-text-security: disc) {
+  html[data-streamer] :is(input:not([type="checkbox"], [type="radio"]), textarea):not(:placeholder-shown) {
+    color: transparent !important;
+  }
+}
+
+html[data-streamer] a:not([href]) {
+  cursor: pointer;
+}
+
+html[data-streamer] a[aria-disabled="true"] {
+  cursor: not-allowed;
+}

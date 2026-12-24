@@ -21,6 +21,8 @@ import { PageFallback } from "../shell/PageFallback";
 import { Badge } from "./Badge";
 import { formatCountdown } from "./add-server";
 import { MAIN_LINK_STATES, currentLink, isJoinOver, mainLinkKind } from "./main-link";
+import { StreamerBlock } from "../streamer/StreamerSwitch";
+import { isStreamerMode } from "../streamer/mode";
 import { useLinkStatus } from "./useLinkStatus";
 import { useOwnerCheck } from "./useOwnerCheck";
 
@@ -200,7 +202,7 @@ function ConfirmCard({
           <li>Then confirm here.</li>
         </ol>
       )}
-      <p className="surface-well rounded-[10px] px-4 py-6 text-center font-mono text-[26px] font-medium tracking-[0.08em] text-fg break-words sm:text-[32px]">
+      <p data-private className="surface-well rounded-[10px] px-4 py-6 text-center font-mono text-[26px] font-medium tracking-[0.08em] text-fg break-words sm:text-[32px]">
         {link.sasCode ?? "…"}
       </p>
       <p className="text-[13px] text-muted break-words">
@@ -209,6 +211,7 @@ function ConfirmCard({
           <span className="tabular-nums"> · {formatCountdown(link.joinExpiresAt, now)} left</span>
         )}
       </p>
+      <StreamerBlock>Streamer mode hides this code. Turn it off to compare it.</StreamerBlock>
       {cancelling ? (
         <form
           onSubmit={(e) => {
@@ -239,7 +242,7 @@ function ConfirmCard({
         <div className="flex flex-wrap gap-2.5">
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || isStreamerMode()}
             onClick={() =>
               void run("Could not connect yet.", async () => {
                 await api.confirmMemberPairing();

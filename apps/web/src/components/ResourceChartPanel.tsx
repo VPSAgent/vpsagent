@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import type { TelemetryRange } from "../api";
+import { isStreamerMode, madeUpPercent } from "../streamer/mode";
 import {
   clampPercent,
   type ResourceDisplayMode,
@@ -130,6 +131,14 @@ export const ResourceChartPanel = memo(function ResourceChartPanel({
 
   // Ensure at least 2 points so the SVG renders a clean horizontal line on first sample
   const plottedSamples = useMemo<ResourceSample[]>(() => {
+    if (isStreamerMode()) {
+      return Array.from({ length: Math.max(2, samples.length) }, (_, i) => ({
+        timestamp: samples[i]?.timestamp ?? new Date().toISOString(),
+        cpu: madeUpPercent(i, 0),
+        memory: madeUpPercent(i, 2),
+        disk: madeUpPercent(0, 1),
+      }));
+    }
     if (samples.length >= 2) return samples;
     const single: ResourceSample =
       samples[0] ?? {
