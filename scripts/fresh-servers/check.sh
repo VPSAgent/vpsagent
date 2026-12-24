@@ -18,11 +18,15 @@ SAMPLE_REPO="https://github.com/octocat/Spoon-Knife"
 COOKIES="$(mktemp)"
 trap 'rm -f "${COOKIES}"' EXIT
 
+# What uses the two web ports, which VPSAgent needs for itself.
+web_ports() { ss -tanp '( sport = :80 or sport = :443 )' || true; }
+
 step() { printf '\n[check] %s\n' "$1"; }
 fail() {
   printf '\n[check] FAILED: %s\n' "$1" >&2
   systemctl status vpsagent-runtime --no-pager -n 30 >&2 || true
   docker ps -a >&2 || true
+  web_ports >&2
   exit 1
 }
 
@@ -89,8 +93,11 @@ api() {
 }
 
 install_and_use() {
+  step "Look at the web ports before the install"
+  web_ports
+
   step "Install VPSAgent"
-  bash "${INSTALLER}"
+  bash "${INSTALLER}" || fail "the installer stopped"
   check_running
   check_temp_on_disk
 
