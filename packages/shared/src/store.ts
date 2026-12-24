@@ -310,6 +310,14 @@ export class ApprovalTokenRevokedError extends Error {
 }
 
 export const DEFAULT_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+/** Finished history that no screen shows any more. The activity log has its own, stricter rule. */
+const KEEP_DECIDED_APPROVALS = 2_000;
+const KEEP_DECIDED_APPROVALS_DAYS = 90;
+const KEEP_BACKUP_RUNS = 500;
+const KEEP_ENDED_DAYS = 30;
+
 export const APPROVAL_EXPIRED_NOTE =
   "Expired automatically: no decision was made in time. Ask the agent to request it again.";
 export const APPROVAL_TOKEN_REVOKED_NOTE =
@@ -425,6 +433,7 @@ export class RegistryStore {
     { fingerprint: string; dataVersion: number; value: string[] }
   >();
   private auditWriteCount = 0;
+  private lastHistoryPruneAtMs = Number.NEGATIVE_INFINITY;
   private lastExpireStaleApprovalsAtMs = 0;
   private readonly approvalListeners = new Map<
     string,
@@ -3997,6 +4006,25 @@ export class RegistryStore {
 
   pruneTelemetrySamples(olderThanIso: string): number {
     return this.telemetry.prune(olderThanIso);
+  }
+
+  /** Forgets old finished history, at most once a day. Never touches anything still in progress. */
+  pruneOldHistory(nowMs = Date.now()): void {
+    if (nowMs - this.lastHistoryPruneAtMs < DAY_MS) return;
+    this.lastHistoryPruneAtMs = nowMs;
+    const daysAgo = (days: number) => new Date(nowMs - days * DAY_MS).toISOString();
+    runInImmediateTransaction(this.db, () => {
+      this.stmt(
+        `DELETE FROM approval_requests
+         WHERE status IN ('rejected', 'executed', 'failed') AND created_at < ?
+           AND id NOT IN (
+             SELECT id FROM approval_requests ORDER BY created_at DESC, rowid DESC LIMIT ?
+           )`,
+      ).run(daysAgo(KEEP_DECIDED_APPROVALS_DAYS), KEEP_DECIDED_APPROVALS);
+      this.backups.pruneBackupRuns(KEEP_BACKUP_RUNS);
+      this.admission.pruneEndedHolds(daysAgo(KEEP_ENDED_DAYS));
+      this.fleet.pruneEndedInvites(daysAgo(KEEP_ENDED_DAYS));
+    });
   }
 
   // ---------------------------------------------------------------------------

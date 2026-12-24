@@ -5447,6 +5447,22 @@ sys.exit(0)
         self.assertNotIn("vpsagent-app-demo-rb:latest", st_removed["images"])
         self.assertNotIn("vpsagent-app-demo-rb:previous", st_removed["images"])
 
+    def test_packing_a_backup_frees_each_copy_as_soon_as_it_is_in_the_archive(self) -> None:
+        staging = os.path.join(self.tmp_dir, "staging-frees-space")
+        os.makedirs(os.path.join(staging, "data"))
+        contents = {"manifest.json": b"{}", "data/a.bin": b"a" * 5000, "data/b.bin": b"b" * 5000}
+        for name, content in contents.items():
+            with open(os.path.join(staging, name), "wb") as fh:
+                fh.write(content)
+
+        tar_path = self.svc._package_staging_dir_to_tar_gz(staging, "stem")
+        self.addCleanup(os.unlink, tar_path)
+
+        with tarfile.open(tar_path) as archive:
+            packed = {m.name: archive.extractfile(m).read() for m in archive.getmembers()}
+        self.assertEqual(packed, {f"stem/{name}": content for name, content in contents.items()})
+        self.assertEqual([files for _, _, files in os.walk(staging) if files], [])
+
     def test_app_backup_marks_kept_workspace_as_excluded(self) -> None:
         self._write_minimal_app("ws-app")
         ws_dir = os.path.join(self.apps_root, "ws-app", "workspace")

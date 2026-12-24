@@ -179,6 +179,7 @@ export class TelemetryCollector {
           this.writesSincePrune = 0;
           const cutoff = new Date(nowMs - this.retentionMs).toISOString();
           this.store.pruneTelemetrySamples(cutoff);
+          this.store.pruneOldHistory(nowMs);
         }
       } catch {
         // Non-fatal: live requests must never fail if telemetry history write fails.

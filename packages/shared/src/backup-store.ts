@@ -440,6 +440,17 @@ export class BackupStore {
     return row ? this.mapBackupRunRow(row) : null;
   }
 
+  /** Forgets the oldest finished runs. The backups themselves are recovery points and stay. */
+  pruneBackupRuns(keep: number): number {
+    const res = this.stmt(
+      `DELETE FROM backup_runs
+       WHERE status != 'running' AND id NOT IN (
+         SELECT id FROM backup_runs ORDER BY started_at DESC, rowid DESC LIMIT ?
+       )`,
+    ).run(keep);
+    return Number(res.changes ?? 0);
+  }
+
   listBackupRuns(limit = 15): BackupRunRecord[] {
     const safeLimit = Math.max(1, Math.min(50, Math.trunc(limit)));
     const rows = this.stmt(

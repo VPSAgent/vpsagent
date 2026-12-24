@@ -19,6 +19,7 @@
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "^4.5.0",
+    "@vpsagent/shared": "workspace:*",
     "tailwindcss": "^4.1.7",
     "typescript": "^5.9.3",
     "vite": "^6.3.5"

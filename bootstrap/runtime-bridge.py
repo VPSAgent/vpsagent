@@ -501,6 +501,247 @@ def _sanitize_proxy_target_for_display(raw: str) -> str:
     fallback = re.split(r"[?#]", fallback, maxsplit=1)[0]
     return redact_secrets(fallback)
 
+
+def parse_tailscale_serve(
+    raw: str | None, dns_name: str | None, port: int
+) -> dict[str, Any]:
+    """What `tailscale serve status --json` says about port 443, seen from VPSAgent on `port`."""
+    root_targets = (f"http://127.0.0.1:{port}", f"http://localhost:{port}")
+    # Tailscale strips the /mcp mount prefix before forwarding, so an explicit /mcp
+    # mount only reaches VPSAgent's /mcp endpoint when its upstream target keeps /mcp.
+    mcp_targets = tuple(f"{target}/mcp" for target in root_targets)
+    default_details: dict[str, Any] = {
+        "serve_enabled": False,
+        "serve_target": None,
+        "serve_conflict": None,
+        "serve_conflict_details": None,
+        "root_matched": False,
+        "mcp_conflict": None,
+        "mcp_explicit_match": False,
+        "funnel_active": False,
+        "funnel_siblings": [],
+    }
+    if not (raw or "").strip():
+        return default_details
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return default_details
+    if not isinstance(data, dict):
+        return default_details
+    web = data.get("Web")
+    allow_funnel = data.get("AllowFunnel")
+    preferred_key = f"{dns_name}:443" if dns_name else None
+    candidate_keys: list[str] = []
+    if isinstance(web, dict):
+        if preferred_key and preferred_key in web:
+            candidate_keys.append(preferred_key)
+        for key in web:
+            if (
+                isinstance(key, str)
+                and key.endswith(":443")
+                and key not in candidate_keys
+            ):
+                candidate_keys.append(key)
+
+    funnel_active = False
+    if isinstance(allow_funnel, dict):
+        for fk, fv in allow_funnel.items():
+            if bool(fv) is True and isinstance(fk, str) and (
+                fk in candidate_keys or fk.endswith(":443")
+            ):
+                funnel_active = True
+                break
+
+    if not isinstance(web, dict) or not web:
+        default_details["funnel_active"] = funnel_active
+        return default_details
+
+    other_proxy: str | None = None
+    root_matched = False
+    root_proxy: str | None = None
+    mcp_conflict: str | None = None
+    mcp_explicit_match = False
+    any_handler_key: str | None = None
+    funnel_siblings: list[str] = []
+    for key in candidate_keys:
+        entry = web.get(key)
+        if not isinstance(entry, dict):
+            continue
+        handlers = entry.get("Handlers")
+        if not isinstance(handlers, dict):
+            continue
+        if handlers and any_handler_key is None:
+            any_handler_key = key
+        root_handler = handlers.get("/")
+        if isinstance(root_handler, dict):
+            proxy = root_handler.get("Proxy")
+            if isinstance(proxy, str) and proxy.strip():
+                cleaned_proxy = proxy.strip()
+                if cleaned_proxy.rstrip("/").lower() in root_targets:
+                    root_matched = True
+                    root_proxy = cleaned_proxy
+                elif other_proxy is None:
+                    other_proxy = _sanitize_proxy_target_for_display(cleaned_proxy)
+            elif other_proxy is None:
+                other_proxy = f"existing handler on {key}"
+        mcp_handler = handlers.get("/mcp")
+        if isinstance(mcp_handler, dict):
+            mcp_proxy = mcp_handler.get("Proxy")
+            if isinstance(mcp_proxy, str) and mcp_proxy.strip():
+                cleaned_mcp = mcp_proxy.strip()
+                if cleaned_mcp.lower() in mcp_targets:
+                    mcp_explicit_match = True
+                elif mcp_conflict is None:
+                    mcp_conflict = (
+                        f"/mcp -> {_sanitize_proxy_target_for_display(cleaned_mcp)}"
+                    )
+            elif mcp_conflict is None:
+                mcp_conflict = f"/mcp on {key}"
+        for path_key, handler_val in sorted(handlers.items()):
+            if not isinstance(path_key, str) or path_key in ("/", "/mcp"):
+                continue
+            if isinstance(handler_val, dict):
+                sib_proxy = handler_val.get("Proxy")
+                if isinstance(sib_proxy, str) and sib_proxy.strip():
+                    summary = (
+                        f"{path_key} -> "
+                        f"{_sanitize_proxy_target_for_display(sib_proxy)}"
+                    )
+                else:
+                    summary = f"{path_key} on {key}"
+            else:
+                summary = f"{path_key} on {key}"
+            if summary not in funnel_siblings:
+                funnel_siblings.append(summary)
+
+    root_display = (
+        f"/ ({other_proxy})"
+        if other_proxy is not None and other_proxy.startswith("existing handler on ")
+        else (f"/ -> {other_proxy}" if other_proxy is not None else None)
+    )
+    serve_conflict_details: dict[str, Any] | None = None
+    if funnel_active and funnel_siblings:
+        parts = [f"public Funnel sibling routes ({', '.join(funnel_siblings)})"]
+        if root_display is not None:
+            parts.append(f"replaced root route ({root_display})")
+        if mcp_conflict is not None:
+            parts.append(f"removed /mcp route ({mcp_conflict})")
+        funnel_conflict = "; ".join(parts)
+        serve_enabled = False
+        serve_target: str | None = funnel_conflict
+        serve_conflict: str | None = funnel_conflict
+        serve_conflict_details = {
+            "funnelActive": True,
+            "preservedFunnelSiblings": list(funnel_siblings),
+            "replacedRootRoute": root_display,
+            "removedMcpRoute": mcp_conflict,
+        }
+    elif other_proxy is not None and mcp_conflict is not None:
+        both_conflict = f"{root_display}; {mcp_conflict}"
+        serve_enabled = False
+        serve_target = both_conflict
+        serve_conflict = both_conflict
+        serve_conflict_details = {
+            "funnelActive": funnel_active,
+            "preservedFunnelSiblings": [],
+            "replacedRootRoute": root_display,
+            "removedMcpRoute": mcp_conflict,
+        }
+    elif mcp_conflict is not None:
+        serve_enabled = False
+        serve_target = mcp_conflict
+        serve_conflict = mcp_conflict
+        serve_conflict_details = {
+            "funnelActive": funnel_active,
+            "preservedFunnelSiblings": [],
+            "replacedRootRoute": None,
+            "removedMcpRoute": mcp_conflict,
+        }
+    elif root_matched:
+        if funnel_active:
+            serve_enabled = False
+            serve_target = root_proxy
+            serve_conflict = None
+        else:
+            serve_enabled = True
+            serve_target = root_proxy
+            serve_conflict = None
+    elif other_proxy is not None:
+        serve_enabled = False
+        serve_target = other_proxy
+        serve_conflict = other_proxy
+        serve_conflict_details = {
+            "funnelActive": funnel_active,
+            "preservedFunnelSiblings": [],
+            "replacedRootRoute": root_display,
+            "removedMcpRoute": None,
+        }
+    elif any_handler_key is not None:
+        serve_enabled = False
+        serve_target = f"tailscale-serve:{any_handler_key}"
+        serve_conflict = f"existing handler on {any_handler_key}"
+    else:
+        serve_enabled = False
+        serve_target = None
+        serve_conflict = None
+
+    return {
+        "serve_enabled": serve_enabled,
+        "serve_target": serve_target,
+        "serve_conflict": serve_conflict,
+        "serve_conflict_details": serve_conflict_details,
+        "root_matched": root_matched,
+        "mcp_conflict": mcp_conflict,
+        "mcp_explicit_match": mcp_explicit_match,
+        "funnel_active": funnel_active,
+        "funnel_siblings": funnel_siblings,
+    }
+
+
+def print_tailscale_info() -> int:
+    """
+    Answers `--print-tailscale` for install.sh, one value per line: state, IP, DNS name,
+    private address, conflict on port 443, and whether that port is public ("true"/"false").
+    """
+
+    def ask(*args: str) -> str:
+        try:
+            return subprocess.run(
+                ["tailscale", *args, "--json"], capture_output=True, text=True, timeout=15, check=False
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    try:
+        status = json.loads(ask("status"))
+    except json.JSONDecodeError:
+        return 0
+    if not isinstance(status, dict):
+        return 0
+    own = status.get("Self") if isinstance(status.get("Self"), dict) else {}
+    dns_name = str(own.get("DNSName") or "").strip().rstrip(".").lower()
+    addresses = []
+    for item in own.get("TailscaleIPs") or status.get("TailscaleIPs") or []:
+        try:
+            addresses.append(ipaddress.ip_address(str(item).strip()))
+        except ValueError:
+            continue
+    addresses.sort(key=lambda address: address.version)
+    port = urlparse(DEFAULT_TAILSCALE_TARGET_URL).port or 3001
+    serve = parse_tailscale_serve(ask("serve", "status"), dns_name or None, port)
+    for value in (
+        status.get("BackendState"),
+        addresses[0] if addresses else "",
+        dns_name,
+        f"https://{dns_name}" if serve["serve_enabled"] and dns_name else "",
+        serve["serve_conflict"],
+        str(serve["funnel_active"]).lower(),
+    ):
+        print(" ".join(str(value or "").split()))
+    return 0
+
+
 DnsResolver = Callable[[str, int], list[str]]
 TlsChecker = Callable[[str, float], tuple[bool, str, str | None]]
 
@@ -11691,6 +11932,9 @@ class RuntimeService:
                         rel = os.path.relpath(full_path, staging_dir)
                         arcname = f"{prefix_name}/{rel.replace(os.sep, '/')}"
                         tf.add(full_path, arcname=arcname, recursive=False)
+                        # Packed: free the copy now, so the copy and the archive never
+                        # need the full space at the same time.
+                        os.unlink(full_path)
             archive_size = os.path.getsize(tar_path)
             if archive_size > MAX_BACKUP_ARCHIVE_BYTES:
                 raise BridgeRequestError(
@@ -14265,41 +14509,12 @@ class RuntimeService:
             )
         return shutil.which(self.tailscale_bin) is not None
 
-    def _is_matching_serve_target(self, proxy_val: str) -> bool:
-        normalized = proxy_val.strip().rstrip("/").lower()
-        port = self._tailscale_target_port
-        return normalized in (
-            f"http://127.0.0.1:{port}",
-            f"http://localhost:{port}",
-        )
-
-    def _is_matching_mcp_serve_target(self, proxy_val: str) -> bool:
-        # Tailscale strips the /mcp mount prefix before forwarding, so an explicit /mcp
-        # mount only reaches VPSAgent's /mcp endpoint when its upstream target keeps /mcp.
-        normalized = proxy_val.strip().lower()
-        port = self._tailscale_target_port
-        return normalized in (
-            f"http://127.0.0.1:{port}/mcp",
-            f"http://localhost:{port}/mcp",
-        )
-
     def _inspect_tailscale_serve_details(
         self,
         dns_name: str | None,
         *,
         serve_proc: subprocess.CompletedProcess[str] | None = None,
     ) -> dict[str, Any]:
-        default_details: dict[str, Any] = {
-            "serve_enabled": False,
-            "serve_target": None,
-            "serve_conflict": None,
-            "serve_conflict_details": None,
-            "root_matched": False,
-            "mcp_conflict": None,
-            "mcp_explicit_match": False,
-            "funnel_active": False,
-            "funnel_siblings": [],
-        }
         proc = (
             serve_proc
             if serve_proc is not None
@@ -14310,183 +14525,9 @@ class RuntimeService:
                 check=False,
             )
         )
-        raw = (proc.stdout or "").strip()
-        if not raw or proc.returncode != 0:
-            return default_details
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError:
-            return default_details
-        if not isinstance(data, dict):
-            return default_details
-        web = data.get("Web")
-        allow_funnel = data.get("AllowFunnel")
-        preferred_key = f"{dns_name}:443" if dns_name else None
-        candidate_keys: list[str] = []
-        if isinstance(web, dict):
-            if preferred_key and preferred_key in web:
-                candidate_keys.append(preferred_key)
-            for key in web:
-                if (
-                    isinstance(key, str)
-                    and key.endswith(":443")
-                    and key not in candidate_keys
-                ):
-                    candidate_keys.append(key)
-
-        funnel_active = False
-        if isinstance(allow_funnel, dict):
-            for fk, fv in allow_funnel.items():
-                if bool(fv) is True and isinstance(fk, str) and (
-                    fk in candidate_keys or fk.endswith(":443")
-                ):
-                    funnel_active = True
-                    break
-
-        if not isinstance(web, dict) or not web:
-            default_details["funnel_active"] = funnel_active
-            return default_details
-
-        other_proxy: str | None = None
-        root_matched = False
-        root_proxy: str | None = None
-        mcp_conflict: str | None = None
-        mcp_explicit_match = False
-        any_handler_key: str | None = None
-        funnel_siblings: list[str] = []
-        for key in candidate_keys:
-            entry = web.get(key)
-            if not isinstance(entry, dict):
-                continue
-            handlers = entry.get("Handlers")
-            if not isinstance(handlers, dict):
-                continue
-            if handlers and any_handler_key is None:
-                any_handler_key = key
-            root_handler = handlers.get("/")
-            if isinstance(root_handler, dict):
-                proxy = root_handler.get("Proxy")
-                if isinstance(proxy, str) and proxy.strip():
-                    cleaned_proxy = proxy.strip()
-                    if self._is_matching_serve_target(cleaned_proxy):
-                        root_matched = True
-                        root_proxy = cleaned_proxy
-                    elif other_proxy is None:
-                        other_proxy = _sanitize_proxy_target_for_display(cleaned_proxy)
-                elif other_proxy is None:
-                    other_proxy = f"existing handler on {key}"
-            mcp_handler = handlers.get("/mcp")
-            if isinstance(mcp_handler, dict):
-                mcp_proxy = mcp_handler.get("Proxy")
-                if isinstance(mcp_proxy, str) and mcp_proxy.strip():
-                    cleaned_mcp = mcp_proxy.strip()
-                    if self._is_matching_mcp_serve_target(cleaned_mcp):
-                        mcp_explicit_match = True
-                    elif mcp_conflict is None:
-                        mcp_conflict = (
-                            f"/mcp -> {_sanitize_proxy_target_for_display(cleaned_mcp)}"
-                        )
-                elif mcp_conflict is None:
-                    mcp_conflict = f"/mcp on {key}"
-            for path_key, handler_val in sorted(handlers.items()):
-                if not isinstance(path_key, str) or path_key in ("/", "/mcp"):
-                    continue
-                if isinstance(handler_val, dict):
-                    sib_proxy = handler_val.get("Proxy")
-                    if isinstance(sib_proxy, str) and sib_proxy.strip():
-                        summary = (
-                            f"{path_key} -> "
-                            f"{_sanitize_proxy_target_for_display(sib_proxy)}"
-                        )
-                    else:
-                        summary = f"{path_key} on {key}"
-                else:
-                    summary = f"{path_key} on {key}"
-                if summary not in funnel_siblings:
-                    funnel_siblings.append(summary)
-
-        root_display = (
-            f"/ ({other_proxy})"
-            if other_proxy is not None and other_proxy.startswith("existing handler on ")
-            else (f"/ -> {other_proxy}" if other_proxy is not None else None)
+        return parse_tailscale_serve(
+            proc.stdout if proc.returncode == 0 else "", dns_name, self._tailscale_target_port
         )
-        serve_conflict_details: dict[str, Any] | None = None
-        if funnel_active and funnel_siblings:
-            parts = [f"public Funnel sibling routes ({', '.join(funnel_siblings)})"]
-            if root_display is not None:
-                parts.append(f"replaced root route ({root_display})")
-            if mcp_conflict is not None:
-                parts.append(f"removed /mcp route ({mcp_conflict})")
-            funnel_conflict = "; ".join(parts)
-            serve_enabled = False
-            serve_target: str | None = funnel_conflict
-            serve_conflict: str | None = funnel_conflict
-            serve_conflict_details = {
-                "funnelActive": True,
-                "preservedFunnelSiblings": list(funnel_siblings),
-                "replacedRootRoute": root_display,
-                "removedMcpRoute": mcp_conflict,
-            }
-        elif other_proxy is not None and mcp_conflict is not None:
-            both_conflict = f"{root_display}; {mcp_conflict}"
-            serve_enabled = False
-            serve_target = both_conflict
-            serve_conflict = both_conflict
-            serve_conflict_details = {
-                "funnelActive": funnel_active,
-                "preservedFunnelSiblings": [],
-                "replacedRootRoute": root_display,
-                "removedMcpRoute": mcp_conflict,
-            }
-        elif mcp_conflict is not None:
-            serve_enabled = False
-            serve_target = mcp_conflict
-            serve_conflict = mcp_conflict
-            serve_conflict_details = {
-                "funnelActive": funnel_active,
-                "preservedFunnelSiblings": [],
-                "replacedRootRoute": None,
-                "removedMcpRoute": mcp_conflict,
-            }
-        elif root_matched:
-            if funnel_active:
-                serve_enabled = False
-                serve_target = root_proxy
-                serve_conflict = None
-            else:
-                serve_enabled = True
-                serve_target = root_proxy
-                serve_conflict = None
-        elif other_proxy is not None:
-            serve_enabled = False
-            serve_target = other_proxy
-            serve_conflict = other_proxy
-            serve_conflict_details = {
-                "funnelActive": funnel_active,
-                "preservedFunnelSiblings": [],
-                "replacedRootRoute": root_display,
-                "removedMcpRoute": None,
-            }
-        elif any_handler_key is not None:
-            serve_enabled = False
-            serve_target = f"tailscale-serve:{any_handler_key}"
-            serve_conflict = f"existing handler on {any_handler_key}"
-        else:
-            serve_enabled = False
-            serve_target = None
-            serve_conflict = None
-
-        return {
-            "serve_enabled": serve_enabled,
-            "serve_target": serve_target,
-            "serve_conflict": serve_conflict,
-            "serve_conflict_details": serve_conflict_details,
-            "root_matched": root_matched,
-            "mcp_conflict": mcp_conflict,
-            "mcp_explicit_match": mcp_explicit_match,
-            "funnel_active": funnel_active,
-            "funnel_siblings": funnel_siblings,
-        }
 
     def _format_tailscale_conflict_summary(
         self,
@@ -18450,6 +18491,11 @@ def set_host_admin_in_env(env_path: str, enabled: bool) -> dict[str, Any]:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="VPSAgent Host Runtime Bridge")
     parser.add_argument(
+        "--print-tailscale",
+        action="store_true",
+        help="Print this server's Tailscale state for the installer, then exit",
+    )
+    parser.add_argument(
         "--socket",
         default=os.environ.get(
             "VPSAGENT_RUNTIME_SOCKET", "/var/lib/vpsagent/run/runtime.sock"
@@ -18669,6 +18715,8 @@ def remove_abandoned_temp_files(root_dir: str, owners_folder: str = "") -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.print_tailscale:
+        return print_tailscale_info()
     owners_temp_folder = os.environ.get("TMPDIR", "")
     keep_temp_files_on_disk(
         args.vpsagent_root

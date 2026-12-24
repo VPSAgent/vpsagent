@@ -367,6 +367,16 @@ export class FleetStore {
     return rows.map((r) => this.mapInvite(r));
   }
 
+  /** Forgets invites that ended before this time. An invite still handing over its first key stays. */
+  pruneEndedInvites(beforeIso: string): number {
+    const res = this.stmt(
+      `DELETE FROM fleet_invites
+       WHERE status IN ('consumed', 'expired', 'locked')
+         AND genesis_ack_token IS NULL AND expires_at < ?`,
+    ).run(beforeIso);
+    return Number(res.changes ?? 0);
+  }
+
   /** Cancels an invite that has not become a server yet. */
   deleteOpenInvite(id: string): boolean {
     const res = this.stmt(

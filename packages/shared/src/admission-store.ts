@@ -245,6 +245,15 @@ export class AdmissionStore {
     return rows.map((r) => this.mapHold(r));
   }
 
+  /** Forgets reservations that ended before this time. Active and uncertain ones always stay. */
+  pruneEndedHolds(beforeIso: string): number {
+    const res = this.stmt(
+      `DELETE FROM capacity_holds
+       WHERE status IN ('settled', 'released', 'expired') AND updated_at < ?`,
+    ).run(beforeIso);
+    return Number(res.changes ?? 0);
+  }
+
   private aggregatePendingLocked(
     holds: readonly CapacityHoldRecord[],
   ): ActivePendingCapacitySummary {
