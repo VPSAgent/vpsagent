@@ -203,8 +203,11 @@ export class FleetStore {
         detail TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS idx_fleet_state_events_created
-        ON fleet_state_events (id DESC);
+      DROP INDEX IF EXISTS idx_fleet_state_events_created;
+      CREATE INDEX IF NOT EXISTS idx_fleet_invites_member_genesis
+        ON fleet_invites (member_server_id) WHERE genesis_ack_token IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_fleet_invites_status_expires
+        ON fleet_invites (status, expires_at);
 
     `);
     // Additive column migrations for existing databases
@@ -275,8 +278,8 @@ export class FleetStore {
 
     this.stmt(
       `DELETE FROM fleet_state_events
-       WHERE id NOT IN (
-         SELECT id FROM fleet_state_events ORDER BY id DESC LIMIT ?
+       WHERE id <= (
+         SELECT id FROM fleet_state_events ORDER BY id DESC LIMIT 1 OFFSET ?
        )`,
     ).run(FLEET_MAX_AUDIT_EVENTS);
   }

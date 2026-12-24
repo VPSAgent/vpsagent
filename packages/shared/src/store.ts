@@ -104,7 +104,7 @@ function parseExtraDomainsJson(
   raw: string | null | undefined,
   mainDomain: string | null,
 ): ExtraDomain[] {
-  if (!raw) return [];
+  if (!raw || raw === "[]") return [];
   try {
     const parsed = ExtraDomainsSchema.safeParse(JSON.parse(raw));
     return parsed.success ? keepExtraDomains(parsed.data, mainDomain) : [];
@@ -147,6 +147,7 @@ interface AppRow {
   runtime_options_json: string | null;
   created_at: string;
   updated_at: string;
+  password_user?: string | null;
 }
 
 interface GitCredentialRow {
@@ -432,6 +433,7 @@ export class RegistryStore {
     { fingerprint: string; dataVersion: number; value: string[] }
   >();
   private telemetryWriteVersion = 0;
+  private auditWriteCount = 0;
   private lastExpireStaleApprovalsAtMs = 0;
   private readonly approvalListeners = new Map<
     string,
@@ -457,7 +459,8 @@ export class RegistryStore {
       typeof value === "string" ? value.toLowerCase() : "",
     );
     this.db.exec("PRAGMA journal_mode = WAL;");
-    this.db.exec("PRAGMA synchronous = FULL;");
+    this.db.exec("PRAGMA synchronous = NORMAL;");
+    this.db.exec("PRAGMA journal_size_limit = 67108864;");
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec("PRAGMA temp_store = MEMORY;");
@@ -694,8 +697,13 @@ export class RegistryStore {
         psi_io_some10 REAL
       );
 
-      CREATE INDEX IF NOT EXISTS idx_telemetry_collected_at
-        ON telemetry_samples (collected_at DESC);
+      DROP INDEX IF EXISTS idx_telemetry_collected_at;
+
+      CREATE TABLE IF NOT EXISTS app_passwords (
+        slug TEXT PRIMARY KEY,
+        username TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
     this.migrateRecoveryPoints();
     this.ensureColumn("apps", "probe_http", "INTEGER NOT NULL DEFAULT 1");
@@ -738,6 +746,19 @@ export class RegistryStore {
     );
     this.backfillApprovalPayloadChecksums();
     this.migrateDeploymentActionConstraint();
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_mcp_tokens_created
+        ON mcp_tokens (created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_apps_previews
+        ON apps (preview_of_slug, preview_expires_at)
+        WHERE preview_of_slug IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_recovery_points_created
+        ON recovery_points (created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_recovery_points_object_key
+        ON recovery_points (object_key);
+      CREATE INDEX IF NOT EXISTS idx_backup_multipart_dest_created
+        ON backup_multipart_uploads (destination_id, created_at ASC);
+    `);
   }
 
   private static readonly APPROVAL_HMAC_MIGRATION_KEY =
@@ -768,14 +789,21 @@ export class RegistryStore {
       if (batch.length === 0) {
         break;
       }
-      for (const row of batch) {
-        lastMissingId = row.id;
-        try {
-          const serialized = decryptValue(row.payload_enc, this.encryptionKey);
-          update.run(hashExecutionPayload(serialized, this.encryptionKey), row.id);
-        } catch {
-          // Leave NULL so execution refuses to run an undecryptable legacy payload.
+      this.db.exec("BEGIN IMMEDIATE;");
+      try {
+        for (const row of batch) {
+          lastMissingId = row.id;
+          try {
+            const serialized = decryptValue(row.payload_enc, this.encryptionKey);
+            update.run(hashExecutionPayload(serialized, this.encryptionKey), row.id);
+          } catch {
+            // Leave NULL so execution refuses to run an undecryptable legacy payload.
+          }
         }
+        this.db.exec("COMMIT;");
+      } catch (err) {
+        try { this.db.exec("ROLLBACK;"); } catch { /* ignore */ }
+        throw err;
       }
     }
 
@@ -813,23 +841,30 @@ export class RegistryStore {
       if (batch.length === 0) {
         break;
       }
-      for (const row of batch) {
-        lastLegacyId = row.id;
-        try {
-          const serialized = decryptValue(row.payload_enc, this.encryptionKey);
-          const currentMac = hashExecutionPayload(serialized, this.encryptionKey);
-          if (
-            !timingSafeHexMatch(row.execution_payload_sha256, currentMac) &&
-            timingSafeHexMatch(
-              row.execution_payload_sha256,
-              hashLegacyExecutionPayload(serialized),
-            )
-          ) {
-            update.run(currentMac, row.id);
+      this.db.exec("BEGIN IMMEDIATE;");
+      try {
+        for (const row of batch) {
+          lastLegacyId = row.id;
+          try {
+            const serialized = decryptValue(row.payload_enc, this.encryptionKey);
+            const currentMac = hashExecutionPayload(serialized, this.encryptionKey);
+            if (
+              !timingSafeHexMatch(row.execution_payload_sha256, currentMac) &&
+              timingSafeHexMatch(
+                row.execution_payload_sha256,
+                hashLegacyExecutionPayload(serialized),
+              )
+            ) {
+              update.run(currentMac, row.id);
+            }
+          } catch {
+            // Leave row untouched so undecryptable/tampered payloads remain rejected.
           }
-        } catch {
-          // Leave row untouched so undecryptable/tampered payloads remain rejected.
         }
+        this.db.exec("COMMIT;");
+      } catch (err) {
+        try { this.db.exec("ROLLBACK;"); } catch { /* ignore */ }
+        throw err;
       }
     }
 
@@ -1000,6 +1035,8 @@ export class RegistryStore {
             SELECT id, name, scope, COALESCE(allowed_slugs_json, '[]'), token_hash, token_prefix, created_at, last_used_at, revoked_at FROM mcp_tokens;
           DROP TABLE mcp_tokens;
           ALTER TABLE mcp_tokens_new RENAME TO mcp_tokens;
+          CREATE INDEX IF NOT EXISTS idx_mcp_tokens_created
+            ON mcp_tokens (created_at DESC);
           COMMIT;
         `);
       } catch (err) {
@@ -1265,9 +1302,8 @@ export class RegistryStore {
       updatedAt: input.updatedAt ?? now,
     });
 
-    this.db
-      .prepare(
-        `INSERT INTO apps (
+    this.stmt(
+      `INSERT INTO apps (
           slug, name, source_type, image, git_repo_url, git_branch, dockerfile_path,
           domain, extra_domains_json, folder_path, internal_port, probe_http, probe_path,
           status, cpu_limit, memory_limit_mb, companions_json, last_commit_sha, detected_runtime,
@@ -1307,8 +1343,7 @@ export class RegistryStore {
           preview_expires_at = excluded.preview_expires_at,
           runtime_options_json = excluded.runtime_options_json,
           updated_at = excluded.updated_at`,
-      )
-      .run(
+    ).run(
         record.slug,
         record.name,
         record.sourceType,
@@ -1348,15 +1383,21 @@ export class RegistryStore {
   }
 
   getApp(slug: string): AppRecord | null {
-    const row = this.stmt("SELECT * FROM apps WHERE slug = ?").get(slug) as
-      | AppRow
-      | undefined;
+    const row = this.stmt(
+      `SELECT a.*, p.username AS password_user
+       FROM apps a
+       LEFT JOIN app_passwords p ON p.slug = a.slug
+       WHERE a.slug = ?`,
+    ).get(slug) as AppRow | undefined;
     return row ? this.mapAppRow(row) : null;
   }
 
   listApps(): AppRecord[] {
     const rows = this.stmt(
-      "SELECT * FROM apps ORDER BY created_at DESC",
+      `SELECT a.*, p.username AS password_user
+       FROM apps a
+       LEFT JOIN app_passwords p ON p.slug = a.slug
+       ORDER BY a.created_at DESC`,
     ).all() as unknown as AppRow[];
     return rows.map((row) => this.mapAppRow(row));
   }
@@ -1371,6 +1412,36 @@ export class RegistryStore {
     }
     this.emitDataChanged("apps");
     return this.getApp(slug);
+  }
+
+  updateAppStatuses(
+    updates: ReadonlyArray<{ slug: string; status: AppStatus }>,
+  ): boolean {
+    if (updates.length === 0) {
+      return false;
+    }
+    const now = new Date().toISOString();
+    const stmt = this.stmt(
+      "UPDATE apps SET status = ?, updated_at = ? WHERE slug = ?",
+    );
+    let changed = false;
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      for (const item of updates) {
+        const res = stmt.run(item.status, now, item.slug);
+        if (Number(res.changes) > 0) {
+          changed = true;
+        }
+      }
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      try { this.db.exec("ROLLBACK;"); } catch { /* ignore */ }
+      throw err;
+    }
+    if (changed) {
+      this.emitDataChanged("apps");
+    }
+    return changed;
   }
 
   /** Replaces an app's runtime options (used to roll back a failed settings change). */
@@ -1443,14 +1514,12 @@ export class RegistryStore {
       patch.gitCredentialId !== undefined
         ? patch.gitCredentialId
         : existing.gitCredentialId;
-    this.db
-      .prepare(
-        `UPDATE apps
+    this.stmt(
+      `UPDATE apps
          SET last_commit_sha = ?, detected_runtime = ?, env_example_keys_json = ?,
              internal_port = ?, git_credential_id = ?, updated_at = ?
          WHERE slug = ?`,
-      )
-      .run(
+    ).run(
         nextCommitSha,
         nextRuntime,
         JSON.stringify(nextEnvKeys),
@@ -1486,18 +1555,24 @@ export class RegistryStore {
   listPreviewsForApp(parentSlug: string): AppRecord[] {
     const safeParent = validateAppSlug(parentSlug);
     const rows = this.stmt(
-      "SELECT * FROM apps WHERE preview_of_slug = ? ORDER BY created_at DESC",
+      `SELECT a.*, p.username AS password_user
+       FROM apps a
+       LEFT JOIN app_passwords p ON p.slug = a.slug
+       WHERE a.preview_of_slug = ?
+       ORDER BY a.created_at DESC`,
     ).all(safeParent) as unknown as AppRow[];
     return rows.map((row) => this.mapAppRow(row));
   }
 
   listExpiredPreviews(nowIso = new Date().toISOString()): AppRecord[] {
     const rows = this.stmt(
-      `SELECT * FROM apps
-       WHERE preview_of_slug IS NOT NULL
-         AND preview_expires_at IS NOT NULL
-         AND preview_expires_at <= ?
-       ORDER BY preview_expires_at ASC`,
+      `SELECT a.*, p.username AS password_user
+       FROM apps a
+       LEFT JOIN app_passwords p ON p.slug = a.slug
+       WHERE a.preview_of_slug IS NOT NULL
+         AND a.preview_expires_at IS NOT NULL
+         AND a.preview_expires_at <= ?
+       ORDER BY a.preview_expires_at ASC`,
     ).all(nowIso) as unknown as AppRow[];
     return rows.map((row) => this.mapAppRow(row));
   }
@@ -1541,18 +1616,19 @@ export class RegistryStore {
   ): number {
     const safeSource = validateAppSlug(sourceSlug);
     const safeTarget = validateAppSlug(targetSlug);
-    const rows = this.db
-      .prepare(
-        "SELECT key, value_enc, is_secret FROM app_env_vars WHERE app_slug = ? ORDER BY key ASC",
-      )
-      .all(safeSource) as unknown as Array<{
+    const rows = this.stmt(
+      "SELECT key, value_enc, is_secret FROM app_env_vars WHERE app_slug = ? ORDER BY key ASC",
+    ).all(safeSource) as unknown as Array<{
       key: string;
       value_enc: string;
       is_secret: number;
     }>;
+    if (rows.length === 0) {
+      return 0;
+    }
     const now = new Date().toISOString();
     let copied = 0;
-    const upsertStmt = this.db.prepare(
+    const upsertStmt = this.stmt(
       `INSERT INTO app_env_vars (app_slug, key, value_enc, is_secret, updated_at)
        VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(app_slug, key) DO UPDATE SET
@@ -1560,23 +1636,32 @@ export class RegistryStore {
          is_secret = excluded.is_secret,
          updated_at = excluded.updated_at`,
     );
-    for (const row of rows) {
-      if (skipKeys?.has(row.key)) {
-        continue;
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      for (const row of rows) {
+        if (skipKeys?.has(row.key)) {
+          continue;
+        }
+        upsertStmt.run(safeTarget, row.key, row.value_enc, row.is_secret, now);
+        copied++;
       }
-      upsertStmt.run(safeTarget, row.key, row.value_enc, row.is_secret, now);
-      copied++;
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      try { this.db.exec("ROLLBACK;"); } catch { /* ignore */ }
+      throw err;
     }
     return copied;
   }
 
   private mapAppRow(row: AppRow): AppRecord {
-    const companions = row.companions_json
-      ? (JSON.parse(row.companions_json) as CompanionService[])
-      : [];
-    const envExampleKeys = row.env_example_keys_json
-      ? (JSON.parse(row.env_example_keys_json) as string[])
-      : [];
+    const companions =
+      row.companions_json && row.companions_json !== "[]"
+        ? (JSON.parse(row.companions_json) as CompanionService[])
+        : [];
+    const envExampleKeys =
+      row.env_example_keys_json && row.env_example_keys_json !== "[]"
+        ? (JSON.parse(row.env_example_keys_json) as string[])
+        : [];
     return {
       slug: row.slug,
       name: row.name,
@@ -1587,7 +1672,10 @@ export class RegistryStore {
       dockerfilePath: row.dockerfile_path,
       domain: row.domain,
       extraDomains: parseExtraDomainsJson(row.extra_domains_json, row.domain),
-      passwordProtected: this.appPasswords.getUser(row.slug) !== null,
+      passwordProtected:
+        row.password_user !== undefined
+          ? row.password_user !== null
+          : this.appPasswords.getUser(row.slug) !== null,
       folderPath: row.folder_path,
       internalPort: row.internal_port,
       probeHttp: row.probe_http !== 0,
@@ -1704,7 +1792,6 @@ export class RegistryStore {
            LIMIT ?
          )`,
     ).run(slug, slug, keep);
-    this.pruneOrphanedCompletedDeployments();
   }
 
   private pruneOrphanedCompletedDeployments(keep = 50): void {
@@ -1758,16 +1845,14 @@ export class RegistryStore {
           ? (existing.finishedAt ?? now)
           : existing.finishedAt;
 
-    this.db
-      .prepare(
-        `UPDATE deployments
+    this.stmt(
+      `UPDATE deployments
          SET status = ?, commit_sha = ?, detected_runtime = ?,
              used_auto_dockerfile = ?, domain = ?, phase_detail = ?,
              build_logs_json = ?, error_message = ?, updated_at = ?,
              finished_at = ?
          WHERE id = ?`,
-      )
-      .run(
+    ).run(
         nextStatus,
         patch.commitSha !== undefined ? patch.commitSha : existing.commitSha,
         patch.detectedRuntime !== undefined
@@ -2249,43 +2334,39 @@ export class RegistryStore {
       ? hashExecutionPayload(serializedExecPayload, this.encryptionKey)
       : null;
 
-    this.db
-      .prepare(
-        `INSERT INTO approval_requests (
+    this.stmt(
+      `INSERT INTO approval_requests (
           id, action, target_slug, summary, payload_json, requested_by, token_id, token_scope,
           status, risk_level, decided_by, decision_note, result_summary,
           created_at, decided_at, executed_at, execution_owner, execution_payload_sha256
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, ?, NULL, NULL, NULL, ?)`,
-      )
-      .run(
-        id,
-        input.action,
-        input.targetSlug ?? null,
-        safeSummary,
-        JSON.stringify(safePayload),
-        input.requestedBy,
-        input.tokenId ?? null,
-        input.tokenScope,
-        riskLevel,
-        now,
-        executionPayloadSha256,
-      );
+    ).run(
+      id,
+      input.action,
+      input.targetSlug ?? null,
+      safeSummary,
+      JSON.stringify(safePayload),
+      input.requestedBy,
+      input.tokenId ?? null,
+      input.tokenScope,
+      riskLevel,
+      now,
+      executionPayloadSha256,
+    );
 
     if (serializedExecPayload) {
       const encrypted = encryptValue(
         serializedExecPayload,
         this.encryptionKey,
       );
-      this.db
-        .prepare(
-          `INSERT INTO approval_execution_payloads (approval_id, payload_enc, created_at)
+      this.stmt(
+        `INSERT INTO approval_execution_payloads (approval_id, payload_enc, created_at)
            VALUES (?, ?, ?)`,
-        )
-        .run(id, encrypted, now);
+      ).run(id, encrypted, now);
     }
 
     this.emitDataChanged("approvals");
-    return this.getApproval(id)!;
+    return this.getApprovalRaw(id)!;
   }
 
   /** Returns the recorded SHA-256 checksum of a request's sealed execution payload, if any. */
@@ -2398,12 +2479,23 @@ export class RegistryStore {
     const dropPayload = this.stmt(
       "DELETE FROM approval_execution_payloads WHERE approval_id = ?",
     );
-    for (const { id, expires_at } of stale) {
-      const note = expires_at && expires_at <= decidedAt
-        ? APPROVAL_TOKEN_EXPIRED_NOTE
-        : APPROVAL_EXPIRED_NOTE;
-      if (!expire.run(note, decidedAt, id).changes) continue;
-      dropPayload.run(id);
+    const expiredIds: string[] = [];
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      for (const { id, expires_at } of stale) {
+        const note = expires_at && expires_at <= decidedAt
+          ? APPROVAL_TOKEN_EXPIRED_NOTE
+          : APPROVAL_EXPIRED_NOTE;
+        if (!expire.run(note, decidedAt, id).changes) continue;
+        dropPayload.run(id);
+        expiredIds.push(id);
+      }
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      try { this.db.exec("ROLLBACK;"); } catch { /* ignore */ }
+      throw err;
+    }
+    for (const id of expiredIds) {
       if (this.approvalListeners.has(id)) {
         const row = this.stmt(
           "SELECT * FROM approval_requests WHERE id = ?",
@@ -2411,8 +2503,10 @@ export class RegistryStore {
         if (row) this.emitApprovalUpdated(this.mapApprovalRow(row));
       }
     }
-    this.emitDataChanged("approvals");
-    return stale.length;
+    if (expiredIds.length > 0) {
+      this.emitDataChanged("approvals");
+    }
+    return expiredIds.length;
   }
 
   countPendingApprovals(): number {
@@ -2423,12 +2517,16 @@ export class RegistryStore {
     return Number(row.cnt);
   }
 
-  getApproval(id: string): ApprovalRequest | null {
-    this.expireStaleApprovals();
+  private getApprovalRaw(id: string): ApprovalRequest | null {
     const row = this.stmt(`${APPROVAL_SELECT} WHERE a.id = ?`).get(
       id,
     ) as ApprovalRow | undefined;
     return row ? this.mapApprovalRow(row) : null;
+  }
+
+  getApproval(id: string): ApprovalRequest | null {
+    this.expireStaleApprovals();
+    return this.getApprovalRaw(id);
   }
 
   listApprovals(options?: {
@@ -2487,16 +2585,14 @@ export class RegistryStore {
       !this.isMcpTokenActive(existing.tokenId)
     ) {
       const now = new Date().toISOString();
-      this.db
-        .prepare(
-          `UPDATE approval_requests
+      this.stmt(
+        `UPDATE approval_requests
            SET status = 'rejected', decided_by = 'system', decision_note = ?, decided_at = ?
            WHERE id = ? AND status = 'pending'`,
-        )
-        .run(APPROVAL_TOKEN_REVOKED_NOTE, now, id);
-      this.db
-        .prepare("DELETE FROM approval_execution_payloads WHERE approval_id = ?")
-        .run(id);
+      ).run(APPROVAL_TOKEN_REVOKED_NOTE, now, id);
+      this.stmt(
+        "DELETE FROM approval_execution_payloads WHERE approval_id = ?",
+      ).run(id);
       throw new ApprovalTokenRevokedError(id);
     }
     if (decision === "approved" && options?.expectedPayloadSha256) {
@@ -2510,19 +2606,17 @@ export class RegistryStore {
     }
     const now = new Date().toISOString();
     const safeNote = note ? redactSecrets(note).slice(0, 500) : null;
-    this.db
-      .prepare(
-        `UPDATE approval_requests
+    this.stmt(
+      `UPDATE approval_requests
          SET status = ?, decided_by = ?, decision_note = ?, decided_at = ?
          WHERE id = ? AND status = 'pending'`,
-      )
-      .run(decision, decidedBy, safeNote, now, id);
+    ).run(decision, decidedBy, safeNote, now, id);
     if (decision === "rejected") {
       this.stmt(
         "DELETE FROM approval_execution_payloads WHERE approval_id = ?",
       ).run(id);
     }
-    const updated = this.getApproval(id);
+    const updated = this.getApprovalRaw(id);
     this.emitApprovalUpdated(updated);
     this.emitDataChanged("approvals");
     return updated;
@@ -2538,9 +2632,9 @@ export class RegistryStore {
       throw new Error("Read-only approval records cannot be executed.");
     }
     if (existing.tokenId && !this.isMcpTokenActive(existing.tokenId)) {
-      this.db
-        .prepare("DELETE FROM approval_execution_payloads WHERE approval_id = ?")
-        .run(id);
+      this.stmt(
+        "DELETE FROM approval_execution_payloads WHERE approval_id = ?",
+      ).run(id);
       const token = this.stmt(
         "SELECT expires_at FROM mcp_tokens WHERE id = ? AND revoked_at IS NULL",
       ).get(existing.tokenId) as { expires_at: string | null } | undefined;
@@ -2551,17 +2645,15 @@ export class RegistryStore {
       this.completeApprovalExecution(id, "failed", APPROVAL_TOKEN_REVOKED_NOTE);
       throw new ApprovalTokenRevokedError(id);
     }
-    const res = this.db
-      .prepare(
-        `UPDATE approval_requests
+    const res = this.stmt(
+      `UPDATE approval_requests
          SET execution_owner = ?
          WHERE id = ? AND status = 'approved' AND execution_owner IS NULL`,
-      )
-      .run(owner, id);
+    ).run(owner, id);
     if (Number(res.changes) === 0) {
       return null;
     }
-    return this.getApproval(id);
+    return this.getApprovalRaw(id);
   }
 
   completeApprovalExecution(
@@ -2570,24 +2662,20 @@ export class RegistryStore {
     resultSummary: string,
   ): ApprovalRequest | null {
     const now = new Date().toISOString();
-    const existingApproval = this.getApproval(id);
+    const existingApproval = this.getApprovalRaw(id);
     const appSecrets = existingApproval?.targetSlug
       ? this.getAppSecretValuesForScrubbing(existingApproval.targetSlug)
       : [];
-    const safeSummary = redactSecrets(
-      scrubSecretValuesFromText(resultSummary, appSecrets),
-    ).slice(0, 500);
-    const res = this.db
-      .prepare(
-        `UPDATE approval_requests
+    const safeSummary = scrubSecretValuesFromText(resultSummary, appSecrets).slice(0, 500);
+    const res = this.stmt(
+      `UPDATE approval_requests
          SET status = ?, result_summary = ?, executed_at = ?
          WHERE id = ?`,
-      )
-      .run(outcome, safeSummary, now, id);
+    ).run(outcome, safeSummary, now, id);
     if (Number(res.changes) === 0) {
       return null;
     }
-    const updated = this.getApproval(id);
+    const updated = this.getApprovalRaw(id);
     this.emitApprovalUpdated(updated);
     this.emitDataChanged("approvals");
     return updated;
@@ -2643,7 +2731,7 @@ export class RegistryStore {
       ? this.getAppSecretValuesForScrubbing(input.targetSlug)
       : [];
     const safeSummary =
-      redactSecrets(scrubSecretValuesFromText(input.summary, appSecrets)).slice(
+      scrubSecretValuesFromText(input.summary, appSecrets).slice(
         0,
         500 - suffix.length,
       ) + suffix;
@@ -2671,6 +2759,16 @@ export class RegistryStore {
       event.riskLevel,
       event.createdAt,
     );
+
+    this.auditWriteCount++;
+    if (this.auditWriteCount % 500 === 0) {
+      this.stmt(
+        `DELETE FROM audit_events
+         WHERE rowid <= (
+           SELECT rowid FROM audit_events ORDER BY rowid DESC LIMIT 1 OFFSET ?
+         )`,
+      ).run(25_000);
+    }
 
     return event;
   }

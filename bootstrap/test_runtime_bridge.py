@@ -448,6 +448,40 @@ networks:
                 )
             )
 
+    def test_prepare_volume_warm_start_skips_deep_walk_when_already_owned(self) -> None:
+        """Routine starts skip recursive chown when the volume root already matches uid:gid."""
+        from unittest import mock
+
+        app_dir = os.path.join(self.apps_root, "warm-start-app")
+        data_dir = os.path.join(app_dir, "data")
+        os.makedirs(os.path.join(data_dir, "nested"), exist_ok=True)
+        Path(os.path.join(data_dir, "nested", "big.txt")).write_text("hello", encoding="utf-8")
+        st = os.lstat(data_dir)
+        matching_user = f"{st.st_uid}:{st.st_gid}"
+        different_user = f"{st.st_uid + 1}:{st.st_gid + 1}"
+
+        with mock.patch.object(rb.os, "geteuid", return_value=0, create=True), mock.patch.object(
+            rb, "_chown_tree_no_follow"
+        ) as walk_mock:
+            # Already-owned directory with recursive_chown=False skips walking completely.
+            rb._prepare_service_volume_dir(
+                app_dir, "data", matching_user, "warm-start-app", recursive_chown=False
+            )
+            walk_mock.assert_not_called()
+
+            # Different owner still triggers a recursive chown pass.
+            rb._prepare_service_volume_dir(
+                app_dir, "data", different_user, "warm-start-app", recursive_chown=False
+            )
+            walk_mock.assert_called_once()
+
+            # Newly created directory always runs recursive chown even when recursive_chown=False.
+            walk_mock.reset_mock()
+            rb._prepare_service_volume_dir(
+                app_dir, "workspace", matching_user, "warm-start-app", recursive_chown=False
+            )
+            walk_mock.assert_called_once()
+
     def test_compose_validator_accepts_t3_template_blueprint(self) -> None:
         """The compose file VPSAgent writes for the built-in t3-code template passes the bridge."""
         app_dir = os.path.join(self.apps_root, "t3")

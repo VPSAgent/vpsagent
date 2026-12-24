@@ -97,6 +97,7 @@ function getCoalescedSyncAppStatuses(
 // while that call is in flight is still caught by the post-await revocation
 // check below. Only successful non-empty lookups are cached.
 const BRIDGE_APPS_ROOT_TTL_MS = 60_000;
+const BRIDGE_APPS_ROOT_MAX_ENTRIES = 500;
 const bridgeAppsRootMemo = new WeakMap<
   RuntimeBridge,
   Map<string, { at: number; value: string }>
@@ -111,12 +112,28 @@ async function getMemoizedBridgeHostAppsRoot(
     perToken = new Map();
     bridgeAppsRootMemo.set(bridge, perToken);
   }
+  const now = Date.now();
   const memo = perToken.get(tokenKey);
-  if (memo && Date.now() - memo.at < BRIDGE_APPS_ROOT_TTL_MS) {
+  if (memo && now - memo.at < BRIDGE_APPS_ROOT_TTL_MS) {
     return memo.value;
+  }
+  if (memo) {
+    perToken.delete(tokenKey);
   }
   const value = await getBridgeHostAppsRoot(bridge);
   if (value) {
+    if (perToken.size >= BRIDGE_APPS_ROOT_MAX_ENTRIES) {
+      for (const [k, entry] of perToken) {
+        if (now - entry.at >= BRIDGE_APPS_ROOT_TTL_MS) {
+          perToken.delete(k);
+        }
+      }
+      while (perToken.size >= BRIDGE_APPS_ROOT_MAX_ENTRIES) {
+        const oldest = perToken.keys().next().value;
+        if (oldest === undefined) break;
+        perToken.delete(oldest);
+      }
+    }
     perToken.set(tokenKey, { at: Date.now(), value });
   }
   return value;
@@ -196,9 +213,15 @@ export function createMcpContext(deps: McpToolDeps) {
     }
   }
 
-  async function listVisibleApps(token: McpTokenRecord) {
+  async function listVisibleApps(
+    token: McpTokenRecord,
+    options?: { confirmPasswords?: boolean },
+  ) {
     const allApps = await getCoalescedSyncAppStatuses(store, bridge);
     const visible = allApps.filter((a) => isSlugAllowedForToken(token, a.slug));
+    if (options?.confirmPasswords === false) {
+      return visible;
+    }
     return Promise.all(visible.map(async (app) => (await confirmLiveAppPassword(app)).app));
   }
 
@@ -242,7 +265,7 @@ export function createMcpContext(deps: McpToolDeps) {
   async function buildHostHealthSummary(token: McpTokenRecord) {
     const [stats, apps] = await Promise.all([
       bridge.getHostStats(),
-      listVisibleApps(token),
+      listVisibleApps(token, { confirmPasswords: false }),
     ]);
     telemetryCollector.recordFromStats(stats);
     const insights = analyzePerformanceInsights({
@@ -265,6 +288,7 @@ export function createMcpContext(deps: McpToolDeps) {
     telemetryCollector.recordFromStats({
       metrics: perf.metrics,
       disk: perf.disk,
+      ...(perf.filesystems ? { filesystems: perf.filesystems } : {}),
     });
     const isAppLocked = token.allowedSlugs.length > 0;
     const registeredSlugs = isAppLocked

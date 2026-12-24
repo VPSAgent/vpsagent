@@ -410,6 +410,10 @@ export class S3CompatibleClient {
   private readonly lookupFn?: HostLookupFn | undefined;
   private readonly allowPrivateNetworkForTest: boolean;
   readonly timeoutMs: number;
+  private readonly resolvedHostCache = new Map<
+    string,
+    { expiresAt: number; resolved: Awaited<ReturnType<typeof resolveAndValidateHttpTarget>> }
+  >();
 
   constructor(options?: S3TransportOptions) {
     this.lookupFn = options?.lookupFn;
@@ -446,18 +450,37 @@ export class S3CompatibleClient {
     }
 
     // A late DNS result must never start a request after the caller has left.
-    let lookupTimer: NodeJS.Timeout | undefined;
+    // Cache validated production DNS resolutions briefly (30s) so multi-GB
+    // multipart uploads don't repeat hundreds of sequential DNS lookups.
     const remaining = deadline - performance.now();
     if (remaining <= 0) throw new Error("Backup storage request timed out.");
-    const resolved = await Promise.race([
-      resolveAndValidateHttpTarget(parsed.href, {
-        allowPrivateNetwork: this.allowPrivateNetworkForTest,
-        ...(this.lookupFn ? { lookupFn: this.lookupFn } : {}),
-      }),
-      new Promise<never>((_, reject) => {
-        lookupTimer = setTimeout(() => reject(new Error("Backup storage hostname lookup timed out.")), Math.ceil(remaining));
-      }),
-    ]).finally(() => clearTimeout(lookupTimer));
+    const cacheKey = !this.lookupFn ? parsed.origin : null;
+    const nowMs = Date.now();
+    const cachedHost = cacheKey ? this.resolvedHostCache.get(cacheKey) : undefined;
+    let resolved: Awaited<ReturnType<typeof resolveAndValidateHttpTarget>>;
+    if (cachedHost && cachedHost.expiresAt > nowMs) {
+      resolved = cachedHost.resolved;
+    } else {
+      let lookupTimer: NodeJS.Timeout | undefined;
+      resolved = await Promise.race([
+        resolveAndValidateHttpTarget(parsed.href, {
+          allowPrivateNetwork: this.allowPrivateNetworkForTest,
+          ...(this.lookupFn ? { lookupFn: this.lookupFn } : {}),
+        }),
+        new Promise<never>((_, reject) => {
+          lookupTimer = setTimeout(() => reject(new Error("Backup storage hostname lookup timed out.")), Math.ceil(remaining));
+        }),
+      ]).finally(() => clearTimeout(lookupTimer));
+      if (cacheKey) {
+        if (this.resolvedHostCache.size >= 32) {
+          this.resolvedHostCache.clear();
+        }
+        this.resolvedHostCache.set(cacheKey, {
+          expiresAt: Date.now() + 30_000,
+          resolved,
+        });
+      }
+    }
     if (params.signal?.aborted) throw new Error("Cancelled.");
     if (performance.now() >= deadline) throw new Error("Backup storage request timed out.");
     const canonicalUri = `${basePath}${encodeObjectPath(params.config.bucket, params.objectKey)}`;

@@ -427,10 +427,40 @@ export class BigBackupRunner {
       buildVpb3Aad(slug, id),
       this.chunkSizeBytes,
     );
+    const MAX_CONCURRENT_PARTS = 3;
     const parts: CompletedPart[] = [];
+    const inFlightParts = new Set<Promise<void>>();
+    let partError: unknown = null;
     let partNumber = 0;
     let partChunks: Buffer[] = [];
     let partBytes = 0;
+
+    const admission = this.opts.admissionController;
+    let holdId: string | null = null;
+    if (admission?.isEnforced()) {
+      const acquired = await admission.acquireAdmission({
+        slug,
+        action: "backup",
+        additionalCpuMcpu: 0,
+        additionalMemoryMb: 0,
+        diskRequirements: [],
+        requiresHeavyWork: true,
+      });
+      holdId = acquired.hold?.id ?? null;
+    }
+    const holdRefreshTimer =
+      holdId && admission
+        ? setInterval(() => {
+            try {
+              if (!admission.refreshUnstartedHold(holdId!)) {
+                managed.controller.abort();
+              }
+            } catch {
+              managed.controller.abort();
+            }
+          }, 20_000)
+        : null;
+    holdRefreshTimer?.unref?.();
 
     const ensureMultipartStarted = async (): Promise<string> => {
       if (uploadId) return uploadId;
@@ -451,6 +481,11 @@ export class BigBackupRunner {
 
     const flushPart = async (force: boolean): Promise<void> => {
       while (partBytes >= this.partSizeBytes || (force && partBytes > 0)) {
+        if (partError !== null) throw partError;
+        if (inFlightParts.size >= MAX_CONCURRENT_PARTS) {
+          await Promise.race(inFlightParts);
+          if (partError !== null) throw partError;
+        }
         const take = force && partBytes < this.partSizeBytes ? partBytes : this.partSizeBytes;
         const combined =
           partChunks.length === 1 ? partChunks[0]! : Buffer.concat(partChunks, partBytes);
@@ -461,17 +496,31 @@ export class BigBackupRunner {
 
         const currentUploadId = await ensureMultipartStarted();
         partNumber += 1;
-        const completedPart = await uploadMultipartPart(
+        const thisPartNumber = partNumber;
+        const task: Promise<void> = uploadMultipartPart(
           s3,
           target,
           objectKey,
           currentUploadId,
-          partNumber,
+          thisPartNumber,
           body,
           { signal, retry: this.opts.retryOptions },
-        );
-        parts.push(completedPart);
+        )
+          .then((completedPart) => {
+            parts.push(completedPart);
+          })
+          .catch((err: unknown) => {
+            if (partError === null) partError = err;
+          })
+          .finally(() => {
+            inFlightParts.delete(task);
+          });
+        inFlightParts.add(task);
       }
+      if (force && inFlightParts.size > 0) {
+        await Promise.all(inFlightParts);
+      }
+      if (partError !== null) throw partError;
     };
 
     try {
@@ -531,6 +580,7 @@ export class BigBackupRunner {
         throw new Error("Backup upload produced no data.");
       }
 
+      parts.sort((a, b) => a.partNumber - b.partNumber);
       await completeMultipartUpload(s3, target, objectKey, uploadId, parts, {
         signal,
         retry: this.opts.retryOptions,
@@ -574,7 +624,20 @@ export class BigBackupRunner {
       if (!latestApp || latestApp.createdAt !== originalAppCreatedAt) {
         throw new Error(`App "${slug}" was deleted or replaced while the backup was running.`);
       }
+      if (holdRefreshTimer) clearInterval(holdRefreshTimer);
+      admission?.settleAfterSuccess(holdId, `Settled backup hold for "${slug}".`);
     } catch (err) {
+      if (holdRefreshTimer) clearInterval(holdRefreshTimer);
+      if (inFlightParts.size > 0) {
+        await Promise.allSettled(inFlightParts);
+      }
+      await admission
+        ?.releaseAfterFailure(holdId, {
+          slug,
+          existedBefore: true,
+          detail: `Released backup hold for "${slug}" after failure.`,
+        })
+        .catch(() => {});
       const wasCancelled = isAbortLike(err, signal);
       let cleanupFailed = false;
       if (!completed && uploadId) {

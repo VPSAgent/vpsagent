@@ -107,6 +107,8 @@ export class AdmissionStore {
 
       CREATE INDEX IF NOT EXISTS idx_capacity_holds_status
         ON capacity_holds (status, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_capacity_holds_created
+        ON capacity_holds (created_at DESC);
     `);
 
     const cols = this.db

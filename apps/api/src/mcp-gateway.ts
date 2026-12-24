@@ -256,7 +256,15 @@ export function createMcpPostHandler(deps: McpGatewayDeps) {
     }
 
     if (method === "tools/list") {
-      return c.json(jsonRpcResult(id, { tools: servers.listTools(token) }));
+      const covered = servers.covered(token);
+      const hostAdminEnabled =
+        (coversMain(token) && (await isHostAdminEnabled(bridge))) ||
+        covered.some((s) => s.member?.relayHostAdminEnabled);
+      return c.json(
+        jsonRpcResult(id, {
+          tools: servers.listTools(token, { hostAdminEnabled }),
+        }),
+      );
     }
 
     if (method === "resources/list") {

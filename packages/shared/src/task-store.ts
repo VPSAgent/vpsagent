@@ -95,6 +95,12 @@ export class TaskStore {
       );
       CREATE INDEX IF NOT EXISTS idx_app_task_runs_task
         ON app_task_runs (task_id, id);
+      CREATE INDEX IF NOT EXISTS idx_app_tasks_enabled_next
+        ON app_tasks (enabled, next_run_at, id) WHERE enabled = 1;
+      CREATE INDEX IF NOT EXISTS idx_app_tasks_unreviewed
+        ON app_tasks (saved_by_token_id) WHERE reviewed = 0 AND enabled = 1;
+      CREATE INDEX IF NOT EXISTS idx_app_task_runs_running
+        ON app_task_runs (status) WHERE status = 'running';
     `);
   }
 

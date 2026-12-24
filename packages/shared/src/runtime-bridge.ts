@@ -1012,11 +1012,19 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       maxSockets: 16,
       keepAliveMsecs: 15_000,
     } as const;
+    const IDLE_SOCKET_TTL_MS = 20_000;
+    const destroyIdleSocket = function (this: { destroy: () => void }) {
+      this.destroy();
+    };
     this.httpAgent = new http.Agent(agentOptions);
     this.httpsAgent = new https.Agent(agentOptions);
     for (const agent of [this.httpAgent, this.httpsAgent]) {
       agent.on("free", (socket) => {
         socket.unref();
+        // Close idle keep-alive sockets before the host Python daemon's 30s timeout
+        // so pooled requests don't race against server-side EOF.
+        socket.off("timeout", destroyIdleSocket);
+        socket.setTimeout(IDLE_SOCKET_TTL_MS, destroyIdleSocket);
       });
     }
   }
@@ -2230,6 +2238,8 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
           onResponse,
         );
         req.on("socket", (socket) => {
+          socket.removeAllListeners("timeout");
+          socket.setTimeout(0);
           socket.ref();
         });
       } else if (this.parsedBaseUrl) {
@@ -2249,6 +2259,8 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
           onResponse,
         );
         req.on("socket", (socket) => {
+          socket.removeAllListeners("timeout");
+          socket.setTimeout(0);
           socket.ref();
         });
       } else {
@@ -2277,6 +2289,7 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
     routePath: string,
     body: Record<string, unknown> | undefined,
     timeoutMs: number,
+    allowStaleSocketRetry = true,
   ): Promise<unknown> {
     const payload = body !== undefined ? JSON.stringify(body) : undefined;
     const headers: Record<string, string> = {
@@ -2292,6 +2305,7 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
 
     return new Promise((resolve, reject) => {
       let settled = false;
+      let responseStarted = false;
       let req: http.ClientRequest | undefined;
       const timer = setTimeout(() => {
         req?.destroy();
@@ -2319,6 +2333,7 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       };
 
       const onResponse = (res: http.IncomingMessage) => {
+        responseStarted = true;
         const chunks: Buffer[] = [];
         let totalBytes = 0;
 
@@ -2402,6 +2417,8 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
           onResponse,
         );
         req.on("socket", (socket) => {
+          socket.removeAllListeners("timeout");
+          socket.setTimeout(0);
           socket.ref();
         });
       } else if (this.parsedBaseUrl) {
@@ -2421,6 +2438,8 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
           onResponse,
         );
         req.on("socket", (socket) => {
+          socket.removeAllListeners("timeout");
+          socket.setTimeout(0);
           socket.ref();
         });
       } else {
@@ -2430,7 +2449,22 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
         return;
       }
 
-      req.on("error", (err) => {
+      req.on("error", (err: NodeJS.ErrnoException) => {
+        if (
+          allowStaleSocketRetry &&
+          !responseStarted &&
+          req?.reusedSocket &&
+          (err.code === "ECONNRESET" || err.code === "EPIPE")
+        ) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          void this.requestJson(method, routePath, body, timeoutMs, false).then(
+            resolve,
+            reject,
+          );
+          return;
+        }
         fail(
           new RuntimeBridgeError(
             503,
@@ -2806,6 +2840,8 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
           onResponse,
         );
         req.on("socket", (socket) => {
+          socket.removeAllListeners("timeout");
+          socket.setTimeout(0);
           socket.ref();
         });
       } else if (this.parsedBaseUrl) {
@@ -2825,6 +2861,8 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
           onResponse,
         );
         req.on("socket", (socket) => {
+          socket.removeAllListeners("timeout");
+          socket.setTimeout(0);
           socket.ref();
         });
       } else {
@@ -2905,15 +2943,18 @@ export async function syncAppStatuses(
         ? provider
         : (ids: string[]) => provider.getStatuses(ids);
     const liveStatuses = await fetchStatuses(targetSlugs);
-    let changed = false;
+    const updates: Array<{ slug: string; status: AppStatus }> = [];
     for (const app of existingApps) {
       if (!isSyncEligible(app)) continue;
       const live = liveStatuses[app.slug];
       if (live && live !== app.status) {
-        store.updateAppStatus(app.slug, live);
-        changed = true;
+        updates.push({ slug: app.slug, status: live });
       }
     }
+    if (updates.length === 0) {
+      return existingApps;
+    }
+    const changed = store.updateAppStatuses(updates);
     return changed ? store.listApps() : existingApps;
   } catch {
     return existingApps;

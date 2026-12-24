@@ -3540,7 +3540,12 @@ def parse_t3_pair_output(output: str) -> dict[str, str] | None:
 
 
 def _chown_tree_no_follow(
-    root: str, uid: int, gid: int, exclude_paths: frozenset[str] = frozenset()
+    root: str,
+    uid: int,
+    gid: int,
+    exclude_paths: frozenset[str] = frozenset(),
+    *,
+    skip_matching: bool = False,
 ) -> None:
     """
     Recursively chowns `root` without ever following a symlink. On Linux this walks with
@@ -3548,27 +3553,50 @@ def _chown_tree_no_follow(
     symlink mid-walk cannot redirect the ownership change outside the app's storage.
     Directories listed in `exclude_paths` (other services' storage, e.g. a Postgres
     companion's data/postgres) are skipped entirely; their own service prepares them.
+    `root` itself is updated last so its ownership only matches once the whole walk finishes.
     """
+    norm_root = os.path.normpath(root)
     norm_excludes = {os.path.normpath(p) for p in exclude_paths}
+
+    def needs_chown(st: os.stat_result) -> bool:
+        return not skip_matching or st.st_uid != uid or st.st_gid != gid
+
     if hasattr(os, "fwalk"):
-        for dirpath, dirnames, filenames, dirfd in os.fwalk(root, follow_symlinks=False):
-            if os.path.normpath(dirpath) in norm_excludes:
-                dirnames[:] = []
-                continue
-            dirnames[:] = [
-                d for d in dirnames
-                if os.path.normpath(os.path.join(dirpath, d)) not in norm_excludes
-            ]
-            os.chown(dirfd, uid, gid)
-            for name in filenames:
-                try:
-                    os.chown(name, uid, gid, dir_fd=dirfd, follow_symlinks=False)
-                except FileNotFoundError:
+        root_dirfd: int | None = None
+        try:
+            for dirpath, dirnames, filenames, dirfd in os.fwalk(root, follow_symlinks=False):
+                norm_dir = os.path.normpath(dirpath)
+                if norm_dir in norm_excludes:
+                    dirnames[:] = []
                     continue
+                dirnames[:] = [
+                    d for d in dirnames
+                    if os.path.normpath(os.path.join(dirpath, d)) not in norm_excludes
+                ]
+                if norm_dir == norm_root:
+                    # Keep an O_PATH-free dup of root's fd so we chown root last as an atomic marker.
+                    root_dirfd = os.dup(dirfd)
+                elif needs_chown(os.fstat(dirfd)):
+                    os.chown(dirfd, uid, gid)
+                for name in filenames:
+                    try:
+                        if skip_matching:
+                            st = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+                            if st.st_uid == uid and st.st_gid == gid:
+                                continue
+                        os.chown(name, uid, gid, dir_fd=dirfd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+            if root_dirfd is not None and needs_chown(os.fstat(root_dirfd)):
+                os.chown(root_dirfd, uid, gid)
+        finally:
+            if root_dirfd is not None:
+                os.close(root_dirfd)
         return
     # Fallback (non-Linux dev hosts): path-based walk that still never follows links.
     for root_dir, dirs, files in os.walk(root):
-        if os.path.normpath(root_dir) in norm_excludes:
+        norm_dir = os.path.normpath(root_dir)
+        if norm_dir in norm_excludes:
             dirs[:] = []
             continue
         dirs[:] = [
@@ -3578,11 +3606,15 @@ def _chown_tree_no_follow(
         ]
         if os.path.islink(root_dir):
             continue
-        os.chown(root_dir, uid, gid, follow_symlinks=False)
+        if norm_dir != norm_root and needs_chown(os.lstat(root_dir)):
+            os.chown(root_dir, uid, gid, follow_symlinks=False)
         for f in files:
             p = os.path.join(root_dir, f)
             if not os.path.islink(p):
-                os.chown(p, uid, gid, follow_symlinks=False)
+                if not skip_matching or needs_chown(os.lstat(p)):
+                    os.chown(p, uid, gid, follow_symlinks=False)
+    if not os.path.islink(root) and needs_chown(os.lstat(root)):
+        os.chown(root, uid, gid, follow_symlinks=False)
 
 
 def _prepare_service_volume_dir(
@@ -3591,12 +3623,18 @@ def _prepare_service_volume_dir(
     user_spec: str | None,
     slug: str,
     exclude_rel_paths: frozenset[str] = frozenset(),
+    *,
+    recursive_chown: bool = True,
 ) -> str:
     """
     Validates a relative volume mount source has no symlinks and prepares private
     host storage ownership for non-root services (e.g. Postgres 70:70, Redis 999:999).
+    When `recursive_chown` is False (routine app starts), skips the recursive walk if
+    the directory already existed with the target uid:gid so startup stays O(1) even
+    on multi-gigabyte workspaces.
     """
     abs_src = _validate_no_symlink_volume_source(app_dir, rel_path, slug)
+    was_created = not os.path.exists(abs_src)
     parts = [p for p in rel_path.replace("\\", "/").split("/") if p and p != "."]
     if parts:
         # Ensure top-level ./data or ./workspace is traversable by non-root companion UIDs
@@ -3621,12 +3659,26 @@ def _prepare_service_volume_dir(
             except OSError:
                 pass
             if hasattr(os, "geteuid") and os.geteuid() == 0:
-                real_app_dir = os.path.realpath(app_dir)
-                exclude_abs = frozenset(
-                    os.path.join(real_app_dir, *[q for q in ex.split("/") if q and q != "."])
-                    for ex in exclude_rel_paths
-                )
-                _chown_tree_no_follow(abs_src, uid, gid, exclude_abs)
+                needs_walk = recursive_chown or was_created
+                if not needs_walk:
+                    try:
+                        st = os.lstat(abs_src)
+                        needs_walk = st.st_uid != uid or st.st_gid != gid
+                    except OSError:
+                        needs_walk = True
+                if needs_walk:
+                    real_app_dir = os.path.realpath(app_dir)
+                    exclude_abs = frozenset(
+                        os.path.join(real_app_dir, *[q for q in ex.split("/") if q and q != "."])
+                        for ex in exclude_rel_paths
+                    )
+                    _chown_tree_no_follow(
+                        abs_src,
+                        uid,
+                        gid,
+                        exclude_abs,
+                        skip_matching=not recursive_chown,
+                    )
     return abs_src
 
 
@@ -3649,6 +3701,7 @@ def validate_and_render_compose(
     env_file_override: str | None,
     *,
     prepare_volumes: bool = False,
+    recursive_chown: bool = True,
 ) -> dict[str, Any]:
     """
     Structurally validates every section of an app's docker-compose.yml against
@@ -3977,7 +4030,12 @@ def validate_and_render_compose(
                         if other != own_rel and other.startswith(own_rel + "/")
                     )
                     abs_src = _prepare_service_volume_dir(
-                        app_dir, rel_src[2:], out_svc.get("user"), slug, nested_other
+                        app_dir,
+                        rel_src[2:],
+                        out_svc.get("user"),
+                        slug,
+                        nested_other,
+                        recursive_chown=recursive_chown,
                     )
                 else:
                     abs_src = _validate_no_symlink_volume_source(
@@ -6026,9 +6084,13 @@ class BackupWalker:
     def walk(self, parent: int, path: str, depth: int = 1) -> None:
         if depth > BW_MAX_DEPTH:
             raise BackupWorkerError(413, f"The app has folders nested more than {BW_MAX_DEPTH} deep.")
+        self.beat()
+        tick = 0
         with os.scandir(parent) as listing:
             for entry in listing:
-                self.beat()
+                tick += 1
+                if (tick & 63) == 0:
+                    self.beat()
                 name, inner = entry.name, f"{path}/{entry.name}"
                 if inner in self.skip:
                     continue
@@ -8455,7 +8517,12 @@ class RuntimeService:
 
     @contextmanager
     def _validated_compose_context(
-        self, app_dir: str, slug: str, *, prepare_volumes: bool = False
+        self,
+        app_dir: str,
+        slug: str,
+        *,
+        prepare_volumes: bool = False,
+        recursive_chown: bool = True,
     ) -> Iterator[tuple[str, str]]:
         """
         Reads `.env` and `docker-compose.yml` with O_NOFOLLOW, structurally
@@ -8488,6 +8555,7 @@ class RuntimeService:
                 env_map,
                 None,
                 prepare_volumes=prepare_volumes,
+                recursive_chown=recursive_chown,
             )
             tmp_compose_path = os.path.join(tmp_dir, "docker-compose.json")
             with open(tmp_compose_path, "w", encoding="utf-8") as fh:
@@ -8917,7 +8985,10 @@ class RuntimeService:
         with self._lock_for(slug):
             app_dir = resolve_scoped_app_dir(self.apps_root, slug)
             with self._validated_compose_context(
-                app_dir, slug, prepare_volumes=(action == "start")
+                app_dir,
+                slug,
+                prepare_volumes=(action == "start"),
+                recursive_chown=False,
             ) as (
                 compose_path,
                 project_dir,
@@ -11118,7 +11189,7 @@ class RuntimeService:
         os.close(fd)
         os.chmod(tar_path, 0o600)
         try:
-            with tarfile.open(tar_path, "w:gz") as tf:
+            with tarfile.open(tar_path, "w:gz", compresslevel=1) as tf:
                 for root, dirs, files in os.walk(staging_dir, followlinks=False):
                     dirs.sort()
                     for fname in sorted(files):
@@ -11185,7 +11256,9 @@ class RuntimeService:
                 json.dump(manifest, output)
             descriptor, path = tempfile.mkstemp(prefix="vpsagent-recovery-")
             try:
-                with os.fdopen(descriptor, "wb") as output, tarfile.open(fileobj=output, mode="w:gz") as archive:
+                with os.fdopen(descriptor, "wb") as output, tarfile.open(
+                    fileobj=output, mode="w:gz", compresslevel=1
+                ) as archive:
                     archive.add(manifest_path, arcname="manifest.json")
                     postgres = "postgres" in manifest["services"]
                     if postgres:
