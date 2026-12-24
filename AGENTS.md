@@ -9,7 +9,7 @@
 - **Zero Docker Socket Exposure:** Core containers must never mount `/var/run/docker.sock`. All host Docker/Caddy operations flow strictly through the allowlisted Unix-socket Runtime Bridge.
 - **Secrets:** Never read, print, hardcode, or commit `.env`, `.env.*`, SSH keys, TLS private keys, or bearer tokens (`vpsmcp_*`). Redact secrets in all logs, audit events, and MCP responses.
 - **Git Hygiene:** Work on `<type>/<short-kebab-description>` feature branches (`feat/`, `fix/`, `refactor/`, `chore/`, `docs/`). Never commit directly to `main` after initial bootstrap.
-- **Verification:** Always run build, typecheck, and tests after the final edit before reporting done.
+- **Verification:** Always run the full check (build, which includes type checks, and tests) after the final edit before reporting done.
 
 ## Communication Style
 - The user is **not a developer** — always explain things in plain, everyday English.
@@ -18,6 +18,6 @@
 - Make sensible engineering defaults yourself instead of asking low-level technical questions.
 
 ## Running Checks
-- **Full check:** `pnpm verify` (build, typecheck, tests). If `pnpm` is not on your PATH, run the two steps through Corepack: `corepack pnpm -r --if-present build`, then the same with `test`. The build already checks types, so do not also run `typecheck`.
+- **Full check:** `pnpm verify` (build with type checks, then tests). If `pnpm` is not on your PATH, run the two steps through Corepack: `corepack pnpm -r --if-present build`, then the same with `test`. The build already checks types, so do not also run `typecheck`.
 - **Runtime Bridge and installer tests** are separate and not part of `pnpm verify`: `python3 -m unittest discover -s bootstrap -p "test_*.py"`.
 - **Tests need Linux** (Unix sockets, file permissions, symlinks, `python3`). On Windows, expect failures in `packages/shared`, `apps/api` and `bootstrap`; report them plainly instead of claiming a pass.
