@@ -572,6 +572,38 @@ describe("built-in t3-code template", () => {
     }
   });
 
+  it("waits up to 60 seconds for ordinary apps to become healthy by default", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-ready-"));
+    const store = new RegistryStore(":memory:", {
+      encryptionSecret: "t3-template-test-secret-32-bytes",
+    });
+    const { bridge, readinessTimeouts } = createFakeBridge();
+    const executor = new AppExecutor({
+      store,
+      bridge,
+      appsRoot: tmp,
+      lookupFn: async () => [{ address: "93.184.216.34", family: 4 }],
+    });
+    try {
+      await executor.deployApp(
+        {
+          slug: "shop",
+          name: "Shop",
+          sourceType: "git",
+          gitRepoUrl: "https://github.com/example/shop.git",
+          internalPort: 3000,
+          noDomain: true,
+        },
+        "agent",
+      );
+      await executor.rebuildApp("shop", "agent");
+      expect(readinessTimeouts).toEqual([60, 60]);
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("gives ordinary GitHub apps the same 10-minute build window on deploy and rebuild", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-window-"));
     const store = new RegistryStore(":memory:", {
