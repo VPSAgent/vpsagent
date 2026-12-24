@@ -520,4 +520,68 @@ describe("an AI with the shelf", () => {
     expect(known.isError, known.text).toBe(false);
     expect(london.store.getApp("status")?.runtimeOptions.template).toBe("uptime-kuma");
   });
+
+  it("requires owner approval before an AI publishes a private first-visitor-admin app", async () => {
+    const pass = await createPass(node, { scope: "safe-auto-deploy" });
+    const created = await tool(node, pass.raw, "deploy_app", {
+      template: "uptime-kuma",
+      slug: "status",
+    });
+    expect(created.isError, created.text).toBe(false);
+    expect(node.store.getApp("status")?.domain).toBeNull();
+
+    // Even with Safe Auto-Deploy, connecting a public domain for the first time requires owner approval.
+    const publish = await tool(node, pass.raw, "set_app_domain", {
+      slug: "status",
+      domain: "status.example.com",
+    });
+    expect(publish.isError, publish.text).toBe(false);
+    expect(publish.data.status).toBe("pending_approval");
+    expect(node.store.getApp("status")?.domain).toBeNull();
+
+    // Once the owner approves, publishing succeeds.
+    const approved = await node.call(
+      "POST",
+      `/api/approvals/${publish.data.approvalId}/approve`,
+      {},
+    );
+    expect(approved.status, JSON.stringify(approved.body)).toBe(200);
+    expect(node.store.getApp("status")?.domain).toBe("status.example.com");
+  });
+
+  it("keeps template secret designation even across repeated ordinary redeploys", async () => {
+    await installed("vaultwarden", "safe");
+    const secretBefore = env("safe").ADMIN_TOKEN;
+    // First ordinary redeploy drops the template label.
+    await node.executor.deployApp(
+      {
+        slug: "safe",
+        name: "Vaultwarden",
+        sourceType: "image",
+        image: imageOf(VAULTWARDEN_TEMPLATE),
+        internalPort: 8080,
+        domain: "safe.example.com",
+        envVars: {},
+      },
+      "user",
+    );
+    expect(node.store.getApp("safe")?.runtimeOptions.template).toBeNull();
+    // Second ordinary redeploy attempting to unset isSecret still keeps ADMIN_TOKEN secret.
+    await node.executor.deployApp(
+      {
+        slug: "safe",
+        name: "Vaultwarden",
+        sourceType: "image",
+        image: imageOf(VAULTWARDEN_TEMPLATE),
+        internalPort: 8080,
+        domain: "safe.example.com",
+        envVars: {},
+        envSecretFlags: { ADMIN_TOKEN: false },
+      },
+      "user",
+    );
+    const stored = node.store.listAppEnvVars("safe").find((v) => v.key === "ADMIN_TOKEN");
+    expect(stored?.isSecret).toBe(true);
+    expect(env("safe").ADMIN_TOKEN).toBe(secretBefore);
+  });
 });

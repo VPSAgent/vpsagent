@@ -27,6 +27,8 @@ export const RecoveryPointDetailsSchema = z.object({
   changedNames: z.array(z.string().max(300)).max(20).default([]),
   /** Secret files such as `.env`, which a backup never contains. */
   leftOut: count.default(0),
+  /** SQLite databases that kept changing while copied and could not be snapshotted cleanly. */
+  unsettledDatabases: z.array(z.string().max(300)).max(20).default([]),
 });
 export type RecoveryPointDetails = z.infer<typeof RecoveryPointDetailsSchema>;
 
@@ -64,10 +66,13 @@ const FinishedBackupSchema = z.object({
   bytes: count,
   archiveBytes: count,
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
-  folders: z.array(z.enum(["data", "workspace"])).max(2).optional(),
+  folders: z.array(z.enum(["data", "workspace"])).max(2),
+  databaseBytes: count.optional(),
   leftOut: count,
   changed: count,
   changedNames: z.array(z.string()).max(1000).default([]),
+  unsettledDatabases: z.array(z.string().max(300)).max(20).default([]),
+  unsettledDatabaseCount: count.default(0),
 });
 export type FinishedBackup = z.infer<typeof FinishedBackupSchema>;
 

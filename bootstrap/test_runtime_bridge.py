@@ -8487,6 +8487,35 @@ class AppPasswordAndAddressCheckTests(unittest.TestCase):
         self.assertEqual(healed["passwordProtected"], True)
         self.assertIn("basic_auth", self._text())
 
+    def test_status_fails_closed_after_crash_before_caddy_reload_and_reconcile_reloads(self) -> None:
+        self.svc.route_caddy(self.route)
+        self.svc.app_password({
+            "slug": "blog",
+            "action": "set",
+            "user": "visitor",
+            "password": "a-very-good-password",
+        })
+        # Simulate fresh bridge restart where route file has basic_auth on disk
+        # but Caddy has not yet reloaded it.
+        self.svc._caddy_passwords_synced = False
+        with mock.patch.object(
+            self.svc,
+            "_validate_and_reload_caddy",
+            side_effect=rb.BridgeRequestError(502, "Caddy down"),
+        ):
+            status = self.svc.app_password({"slug": "blog", "action": "status"})
+            self.assertEqual(status["passwordProtected"], False)
+        # Once Caddy is reachable again, startup reconciliation reloads it and confirms protection.
+        with mock.patch.object(
+            self.svc,
+            "_validate_and_reload_caddy",
+            wraps=self.svc._validate_and_reload_caddy,
+        ) as reload_spy:
+            self.svc.reconcile_app_passwords()
+            self.assertEqual(reload_spy.call_count, 1)
+        healed = self.svc.app_password({"slug": "blog", "action": "status"})
+        self.assertEqual(healed["passwordProtected"], True)
+
 
 class RecoveryAndSelfHealingTests(unittest.TestCase):
     def setUp(self) -> None:

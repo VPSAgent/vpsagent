@@ -178,7 +178,7 @@ export class BigBackupRunner {
     }
     try {
       const health = await this.opts.bridge.health();
-      const supported = typeof health.bigBackups === "number" && health.bigBackups >= 1;
+      const supported = typeof health.bigBackups === "number" && health.bigBackups >= 2;
       this.capabilityCache = { checkedAt: now, supported };
       return supported ? "supported" : "legacy";
     } catch {
@@ -349,6 +349,7 @@ export class BigBackupRunner {
 
     const done = this.executeBigBackup(managed, slug, trigger, includeWorkspace)
       .then((created) => {
+        const hasUnsettledDb = (created.details?.unsettledDatabases?.length ?? 0) > 0;
         const changedNote =
           created.details && created.details.changed > 0
             ? ` ${created.details.changed} file(s) kept changing while being read.`
@@ -356,7 +357,9 @@ export class BigBackupRunner {
         this.finishManagedJob(
           managed,
           "succeeded",
-          `Saved and checked recovery point.${changedNote}`,
+          hasUnsettledDb
+            ? `Saved recovery point, but a SQLite database kept changing while it was copied, so older recovery points were kept.${changedNote}`
+            : `Saved and checked recovery point.${changedNote}`,
           created.id,
         );
         return created;
@@ -626,7 +629,11 @@ export class BigBackupRunner {
     }
 
     managed.job.canCancel = false;
-    const archivedFolders = finishedResult.folders ?? (includeWorkspace ? ["data", "workspace"] : ["data"]);
+    const archivedFolders = finishedResult.folders;
+    const recordedDatabaseBytes = finishedResult.databaseBytes ?? databaseBytes;
+    const hasUnsettledDatabase =
+      finishedResult.unsettledDatabaseCount > 0 ||
+      finishedResult.unsettledDatabases.length > 0;
     const created = store.createRecoveryPoint({
       id,
       slug,
@@ -635,16 +642,17 @@ export class BigBackupRunner {
       plaintextSha256: finishedResult.sha256,
       includesPostgres: hasPostgres,
       trigger,
-      verifiedDestinationId: destinationId,
+      ...(hasUnsettledDatabase ? {} : { verifiedDestinationId: destinationId }),
       details: {
         format: 3,
         unpackedBytes: finishedResult.bytes,
         entries: finishedResult.entries,
-        databaseBytes,
+        databaseBytes: recordedDatabaseBytes,
         folders: archivedFolders,
         changed: finishedResult.changed,
         changedNames: finishedResult.changedNames.slice(0, 20),
         leftOut: finishedResult.leftOut,
+        unsettledDatabases: finishedResult.unsettledDatabases.slice(0, 20),
       },
     });
     if (uploadId) {
@@ -655,13 +663,17 @@ export class BigBackupRunner {
       actor: trigger === "scheduled" ? "system" : "user",
       action: "backup.recovery_point_created",
       targetSlug: slug,
-      summary: `Created and verified encrypted ${trigger} recovery point for "${slug}" (${Math.max(1, Math.round(finishedResult.archiveBytes / 1024))} KB)`,
-      riskLevel: "low",
+      summary: hasUnsettledDatabase
+        ? `Created encrypted ${trigger} recovery point for "${slug}" (${Math.max(1, Math.round(finishedResult.archiveBytes / 1024))} KB), but a SQLite database kept changing while copied — left unverified and kept older recovery points`
+        : `Created and verified encrypted ${trigger} recovery point for "${slug}" (${Math.max(1, Math.round(finishedResult.archiveBytes / 1024))} KB)`,
+      riskLevel: hasUnsettledDatabase ? "medium" : "low",
     });
 
     managed.job.phase = "cleaning";
     const deadline = performance.now() + Math.min(MAX_CLEANUP_MS, s3.timeoutMs);
-    const expired = store.listExpiredRecoveryPoints(created, settings.retentionCount);
+    const expired = hasUnsettledDatabase
+      ? []
+      : store.listExpiredRecoveryPoints(created, settings.retentionCount);
     const prune = async () => {
       while (performance.now() < deadline) {
         const old = expired.shift();
@@ -748,6 +760,8 @@ export class BigBackupRunner {
     const { store, s3 } = this.opts;
     const { target, encryptionKey, destinationId } = this.opts.getConfiguredTarget(rp);
     const signal = managed.controller.signal;
+    const appBefore = store.getApp(slug);
+    const wasArchivedBefore = rp.archived;
     let verified = false;
     try {
       const actual = await s3.getObjectStream(
@@ -789,7 +803,12 @@ export class BigBackupRunner {
       summary: `${verified ? "Verified" : "Could not verify"} recovery point ${rp.id} for "${slug}".`,
       riskLevel: verified ? "low" : "medium",
     });
-    return verified && checked.archived
+    const appNow = store.getApp(slug);
+    const sameAppIdentity =
+      appBefore === null
+        ? appNow === null
+        : appNow !== null && appNow.createdAt === appBefore.createdAt;
+    return verified && checked.archived && wasArchivedBefore && sameAppIdentity
       ? store.resumeRecoveryPointRetention(rp.id, destinationId)
       : checked;
   }
@@ -988,6 +1007,10 @@ export class BigBackupRunner {
         if (holdId && admission) {
           await admission.dispatchHoldWithPressureRecheck(holdId, null);
         }
+        if (signal.aborted) {
+          await bridge.bigBackups!.discardRestore(slug, transfer).catch(() => {});
+          throw new BackupCancelledError("Restore was cancelled before any files were changed.");
+        }
         managed.job.phase = "swapping";
         managed.job.canCancel = false;
         this.opts.onIntentionalStop?.(slug);
@@ -1021,6 +1044,9 @@ export class BigBackupRunner {
       });
     } catch (err) {
       if (holdRefreshTimer) clearInterval(holdRefreshTimer);
+      if (prepared && !restoreDispatchedToBridge) {
+        await bridge.bigBackups!.discardRestore(slug, transfer).catch(() => {});
+      }
       const isPostDispatchTimeout =
         restoreDispatchedToBridge &&
         ((err as { statusCode?: number } | null)?.statusCode === 504 ||

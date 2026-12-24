@@ -430,9 +430,14 @@ describe("Big backups end-to-end streaming, multipart retries, crash cleanup, an
               bytes: archive.length * 2,
               archiveBytes: archive.length,
               sha256: archiveSha,
+              folders: opts.workspace
+                ? (["data", "workspace"] as Array<"data" | "workspace">)
+                : (["data"] as Array<"data" | "workspace">),
               leftOut: 1,
               changed: 0,
               changedNames: [],
+              unsettledDatabases: [],
+              unsettledDatabaseCount: 0,
             },
           };
         }
@@ -465,7 +470,7 @@ describe("Big backups end-to-end streaming, multipart retries, crash cleanup, an
         ok: true,
         service: "mock",
         hostAdminEnabled: false,
-        ...(options.bridgeSupportsBig === false ? {} : { bigBackups: 1 }),
+        ...(options.bridgeSupportsBig === false ? {} : { bigBackups: 2 }),
       }),
       getHostStats: async () => ({
         metrics: {
@@ -523,6 +528,8 @@ describe("Big backups end-to-end streaming, multipart retries, crash cleanup, an
     return {
       ...built,
       store,
+      bridge,
+      s3Client,
       s3Server,
       archive,
       archiveSha,
@@ -696,5 +703,69 @@ describe("Big backups end-to-end streaming, multipart retries, crash cleanup, an
     expect(isRelayAllowed("POST", "/api/apps/bigapp/backup-jobs/bjob_123/cancel")).toBe(true);
     // Direct download stays denied on the relay
     expect(isRelayAllowed("POST", "/api/apps/bigapp/backup")).toBe(false);
+  });
+
+  it("does not prune older verified backups when a SQLite database was unsettled", async () => {
+    const env = await setup();
+    const good1 = await env.backupScheduler.backupApp("bigapp", "manual");
+    const good2 = await env.backupScheduler.backupApp("bigapp", "manual");
+    expect(good1.checkResult).toBe("verified");
+    expect(good2.checkResult).toBe("verified");
+    env.store.updateBackupStorageSettings({ retentionCount: 1 });
+
+    // Inject an unsettled SQLite database on the next backup.
+    const origOpen = env.bridge.bigBackups!.openBackup;
+    env.bridge.bigBackups!.openBackup = async (slug, opts) => {
+      const inner = await origOpen(slug, opts);
+      return (async function* () {
+        for await (const frame of inner) {
+          if (frame.kind === "finished") {
+            yield {
+              kind: "finished" as const,
+              result: {
+                ...frame.result,
+                unsettledDatabases: ["data/app.db"],
+                unsettledDatabaseCount: 1,
+              },
+            };
+          } else {
+            yield frame;
+          }
+        }
+      })();
+    };
+
+    const unsettled = await env.backupScheduler.backupApp("bigapp", "manual");
+    expect(unsettled.checkResult).toBeNull();
+    expect(unsettled.details?.unsettledDatabases).toEqual(["data/app.db"]);
+    // Older verified backups were NOT pruned!
+    expect(env.store.getRecoveryPoint(good1.id)).not.toBeNull();
+    expect(env.store.getRecoveryPoint(good2.id)).not.toBeNull();
+  });
+
+  it("does not clear archive protection if an app is deleted while a verify check is running", async () => {
+    const env = await setup();
+    const point = await env.backupScheduler.backupApp("bigapp", "manual");
+    expect(point.archived).toBe(false);
+
+    // Pause S3 download mid-verify so we can simulate concurrent app deletion archiving the point.
+    let releaseGet!: () => void;
+    const gate = new Promise<void>((r) => {
+      releaseGet = r;
+    });
+    const origGet = env.s3Client.getObjectStream.bind(env.s3Client);
+    env.s3Client.getObjectStream = (async (...args: Parameters<typeof origGet>) => {
+      await gate;
+      return origGet(...args);
+    }) as typeof origGet;
+
+    const verify = await env.backupScheduler.startVerifyRecoveryPointJob("bigapp", point.id);
+    // Simulate deletion completing and archiving recovery points while verify is in flight.
+    env.store.deleteApp("bigapp");
+    expect(env.store.getRecoveryPoint(point.id)?.archived).toBe(true);
+    releaseGet();
+    const checked = await verify.done;
+    expect(checked.checkResult).toBe("verified");
+    expect(checked.archived).toBe(true);
   });
 });

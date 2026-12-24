@@ -2231,7 +2231,12 @@ export class RegistryStore {
 
     const id = `apr_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const now = new Date().toISOString();
-    const safeSummary = redactSecrets(input.summary).slice(0, 500);
+    const appSecrets = input.targetSlug
+      ? this.getAppSecretValuesForScrubbing(input.targetSlug)
+      : [];
+    const safeSummary = redactSecrets(
+      scrubSecretValuesFromText(input.summary, appSecrets),
+    ).slice(0, 500);
     const safePayload = redactStructuredValue(input.payload) as Record<
       string,
       unknown
@@ -2565,7 +2570,13 @@ export class RegistryStore {
     resultSummary: string,
   ): ApprovalRequest | null {
     const now = new Date().toISOString();
-    const safeSummary = redactSecrets(resultSummary).slice(0, 500);
+    const existingApproval = this.getApproval(id);
+    const appSecrets = existingApproval?.targetSlug
+      ? this.getAppSecretValuesForScrubbing(existingApproval.targetSlug)
+      : [];
+    const safeSummary = redactSecrets(
+      scrubSecretValuesFromText(resultSummary, appSecrets),
+    ).slice(0, 500);
     const res = this.db
       .prepare(
         `UPDATE approval_requests
@@ -2628,8 +2639,14 @@ export class RegistryStore {
     const createdAt = new Date().toISOString();
     const note = input.actor === "user" ? this.auditNote() : null;
     const suffix = note ? ` (${note})` : "";
+    const appSecrets = input.targetSlug
+      ? this.getAppSecretValuesForScrubbing(input.targetSlug)
+      : [];
     const safeSummary =
-      redactSecrets(input.summary).slice(0, 500 - suffix.length) + suffix;
+      redactSecrets(scrubSecretValuesFromText(input.summary, appSecrets)).slice(
+        0,
+        500 - suffix.length,
+      ) + suffix;
     const event = AuditEventSchema.parse({
       id,
       actor: input.actor,
@@ -4512,6 +4529,13 @@ export class RegistryStore {
   }
 
   listExpiredRecoveryPoints(created: RecoveryPointRecord, retentionCount: number): RecoveryPointRecord[] {
+    if (
+      created.checkResult !== "verified" ||
+      !created.destinationId ||
+      (created.details?.unsettledDatabases?.length ?? 0) > 0
+    ) {
+      return [];
+    }
     // Choose what to keep by creation time only. Among expired points, move
     // failed deletes behind waiting work, even across scheduler restarts.
     const rows = this.stmt(`

@@ -78,6 +78,8 @@ import {
   addTemplateSettings,
   assertAgentLeavesTemplateSecrets,
   assertSafeFirstVisitorLaunch,
+  firstPublicationAdminTemplate,
+  hasConfirmedHostPassword,
   runsTemplateImage,
   syncTemplateAddress,
   templateSecretKeySet,
@@ -1154,6 +1156,7 @@ export class AppExecutor {
       preAcquiredAdmissionHoldId?: string | null;
       deleteAppOnPreDispatchFailure?: boolean;
       buildMemoryLimitMb?: number | null;
+      ownerApproved?: boolean;
     },
   ): Promise<StartDeploymentResult> {
     const input = DeployAppInputSchema.parse(rawInput);
@@ -1211,8 +1214,34 @@ export class AppExecutor {
           ...Object.keys(input.envVars),
           ...Object.keys(input.envSecretFlags ?? {}),
         ]);
+        if (input.envSecretFlags) {
+          const existingSecretKeys = new Set(
+            this.store
+              .listAppEnvVars(slug)
+              .filter((entry) => entry.isSecret)
+              .map((entry) => entry.key),
+          );
+          const downgraded = Object.entries(input.envSecretFlags).find(
+            ([key, isSecret]) => isSecret === false && existingSecretKeys.has(key),
+          );
+          if (downgraded) {
+            throw new RuntimeBridgeError(
+              403,
+              `Only the owner can mark existing secret ${downgraded[0]} of "${slug}" as non-secret.`,
+            );
+          }
+        }
       }
       assertSafeFirstVisitorLaunch(input, existing, safeDomain, actor);
+      if (actor === "agent" && existing && !options?.ownerApproved) {
+        const firstPub = firstPublicationAdminTemplate(existing, input.template, safeDomain);
+        if (firstPub && !(await hasConfirmedHostPassword(this.bridge, slug))) {
+          throw new RuntimeBridgeError(
+            403,
+            `${firstPub.name} lets the first visitor create the administrator account. The server owner must approve publishing it or add an app password gate first.`,
+          );
+        }
+      }
       // Preserve existing companion passwords on re-deploy so DB access never breaks.
       const existingEnv = existing
         ? this.store.getAppEnvMapForRuntime(slug)
@@ -1419,8 +1448,11 @@ export class AppExecutor {
             !isExplicitlyUpdated && existingSecretFlags.has(key)
               ? existingSecretFlags.get(key)
               : undefined;
+          const wasSecret = existingSecretFlags.get(key) === true;
           const isSecret =
-            companionCredKeys.has(key) || templateSecrets.has(key)
+            companionCredKeys.has(key) ||
+            templateSecrets.has(key) ||
+            (wasSecret && (!isExplicitlyUpdated || actor === "agent"))
               ? true
               : explicitFlag !== undefined
                 ? explicitFlag
@@ -1921,6 +1953,7 @@ export class AppExecutor {
       preAcquiredAdmissionHoldId?: string | null;
       deleteAppOnPreDispatchFailure?: boolean;
       buildMemoryLimitMb?: number | null;
+      ownerApproved?: boolean;
     },
   ): Promise<{
     app: AppRecord;
@@ -1942,6 +1975,7 @@ export class AppExecutor {
       ...(options?.deleteAppOnPreDispatchFailure
         ? { deleteAppOnPreDispatchFailure: true }
         : {}),
+      ...(options?.ownerApproved ? { ownerApproved: true } : {}),
       ...(typeof options?.buildMemoryLimitMb === "number"
         ? { buildMemoryLimitMb: options.buildMemoryLimitMb }
         : {}),
@@ -3311,6 +3345,7 @@ export class AppExecutor {
     addresses: { domain: string | null; extraDomains?: readonly ExtraDomain[] | undefined },
     actor: Actor,
     actorTokenId?: string | null,
+    options?: { ownerApproved?: boolean },
   ): Promise<AppRecord> {
     const slug = validateAppSlug(slugRaw);
     const safeDomain = addresses.domain ? validateDomain(addresses.domain) : null;
@@ -3321,6 +3356,15 @@ export class AppExecutor {
       const current = this.store.getApp(slug);
       if (!current) {
         throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
+      }
+      if (actor === "agent" && !options?.ownerApproved) {
+        const firstPub = firstPublicationAdminTemplate(current, null, safeDomain);
+        if (firstPub && !(await hasConfirmedHostPassword(this.bridge, slug))) {
+          throw new RuntimeBridgeError(
+            403,
+            `${firstPub.name} lets the first visitor create the administrator account. The server owner must approve publishing it or add an app password gate first.`,
+          );
+        }
       }
       const { internalPort } = current;
       const extraDomains = newExtras ?? keepExtraDomains(current.extraDomains, safeDomain);
@@ -3423,6 +3467,12 @@ export class AppExecutor {
     }
 
     return this.withSlugLock(slug, async () => {
+      if (this.isBackupActiveForApp?.(slug)) {
+        throw new RuntimeBridgeError(
+          409,
+          `App "${slug}" has a backup, check, or restore running right now. Cancel or wait for it before deleting the app.`,
+        );
+      }
       this.onIntentionalStop?.(slug);
       // An AI must not make an app public by deleting it and creating it again.
       const forgetPassword = removeFiles && actor !== "agent";
@@ -4121,7 +4171,7 @@ export class AppExecutor {
             const started = await this.startDeployApp(
               execPayload as DeployAppInput,
               "agent",
-              { actorTokenId: tokenId, waitMs: 0 },
+              { actorTokenId: tokenId, waitMs: 0, ownerApproved: true },
             );
             deployment = started.deployment;
             data = started;
@@ -4131,6 +4181,7 @@ export class AppExecutor {
               execPayload as DeployAppInput,
               "agent",
               tokenId,
+              { ownerApproved: true },
             );
             deployment = res.deployment;
             data = res.app;
@@ -4203,6 +4254,7 @@ export class AppExecutor {
             { domain, extraDomains },
             "agent",
             tokenId,
+            { ownerApproved: true },
           );
           data = app;
           summary = domain

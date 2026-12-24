@@ -508,12 +508,14 @@ describe("tasks and the app's own changes", () => {
     const asked = await tool(main, pass.raw, "save_app_task", {
       slug: "shop",
       ...TASK,
-      name: "Secret check",
+      name: `Secret check ${plainSecret}`,
       command: `echo ${plainSecret}`,
     });
     expect(asked.isError, asked.text).toBe(false);
     const approvalsText = JSON.stringify(main.store.listApprovals());
     expect(approvalsText).not.toContain(plainSecret);
+    const auditAfter = JSON.stringify(main.store.listAuditEvents({ limit: 30 }));
+    expect(auditAfter).not.toContain(plainSecret);
   });
 });
 

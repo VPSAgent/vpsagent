@@ -3,7 +3,9 @@ import {
   type Actor,
   type AppRecord,
   type AppTemplateDefinition,
+  READY_MADE_APPS,
   type RegistryStore,
+  type RuntimeBridge,
   RuntimeBridgeError,
   getAppTemplate,
   imageRepository,
@@ -55,6 +57,22 @@ type DeployInput = {
 
 const templateOf = (app: AppRecord | null): AppTemplateDefinition | null =>
   app?.runtimeOptions.template ? getAppTemplate(app.runtimeOptions.template) : null;
+
+/** Matches an app's recorded template, or its ready-made image even if the template label was cleared. */
+const templateMatchingApp = (app: AppRecord | null): AppTemplateDefinition | null => {
+  const direct = templateOf(app);
+  if (direct) return direct;
+  if (!app || app.sourceType !== "image" || !app.image) return null;
+  const repo = imageRepository(app.image);
+  if (!repo) return null;
+  return (
+    READY_MADE_APPS.find(
+      (candidate) =>
+        candidate.source.type === "image" &&
+        imageRepository(candidate.source.image) === repo,
+    ) ?? null
+  );
+};
 
 /** The ready-made app this app was created from, or null for T3 Code and ordinary apps. */
 const readyMadeOf = (app: AppRecord | null) => {
@@ -208,7 +226,7 @@ export function templateSecretKeySet(
   templateId?: string | undefined,
 ): Set<string> {
   const keys = new Set<string>();
-  for (const secret of templateOf(existing)?.secrets ?? []) {
+  for (const secret of templateMatchingApp(existing)?.secrets ?? []) {
     keys.add(secret.key);
   }
   if (templateId) {
@@ -221,6 +239,45 @@ export function templateSecretKeySet(
     }
   }
   return keys;
+}
+
+/**
+ * Returns the first-visitor-admin template when an operation would publish a private
+ * first-visitor-admin app to a public domain for the first time.
+ */
+export function firstPublicationAdminTemplate(
+  existing: AppRecord | null,
+  templateId: string | null | undefined,
+  newDomain: string | null,
+): AppTemplateDefinition | null {
+  if (!newDomain) return null;
+  if (existing && existing.domain !== null) return null;
+  let template: AppTemplateDefinition | null = null;
+  if (templateId) {
+    try {
+      template = getAppTemplate(templateId);
+    } catch {
+      template = null;
+    }
+  }
+  if (!template) {
+    template = templateMatchingApp(existing);
+  }
+  return template?.firstVisitorAdmin ? template : null;
+}
+
+/** True only when the Runtime Bridge confirms a live password gate on this app. */
+export async function hasConfirmedHostPassword(
+  bridge: RuntimeBridge,
+  slug: string,
+): Promise<boolean> {
+  if (!bridge.appPassword) return false;
+  try {
+    const status = await bridge.appPassword({ action: "status", slug });
+    return status.passwordProtected === true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -281,7 +338,7 @@ export function assertAgentLeavesTemplateSecrets(
   app: AppRecord | null,
   keys: readonly string[],
 ): void {
-  const secrets = templateOf(app)?.secrets.map((secret) => secret.key) ?? [];
+  const secrets = templateMatchingApp(app)?.secrets.map((secret) => secret.key) ?? [];
   const touched = keys.find((key) => secrets.includes(key.trim()));
   if (app && touched) {
     throw new RuntimeBridgeError(

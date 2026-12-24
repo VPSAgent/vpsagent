@@ -465,7 +465,7 @@ class BackupAndRestoreTests(BigBackupCase):
         self.assertEqual(result["folders"]["data"]["complete"], False)
 
     def test_health_says_that_big_backups_work(self) -> None:
-        self.assertIn('"bigBackups": 1', (HERE / "runtime-bridge.py").read_text())
+        self.assertIn('"bigBackups": 2', (HERE / "runtime-bridge.py").read_text())
 
 
 class ChangingFilesTests(BigBackupCase):
@@ -1176,13 +1176,85 @@ class ReviewRegressionTests(BigBackupCase):
         with mock.patch.object(
             self.svc,
             "check_readiness",
-            return_value={"ready": False, "reason": "HTTP 500 on /health"},
+            side_effect=[
+                {"ready": False, "reason": "HTTP 500 on /health"},
+                {"ready": True},
+            ],
         ) as mock_ready:
             kind, payload = self.apply()
-        self.assertEqual(mock_ready.call_count, 1)
+        self.assertEqual(mock_ready.call_count, 2)
         self.assertEqual(kind, "E")
         self.assertIn("did not become ready", payload["error"])
         self.assertEqual(Path(app_dir, "data", "a.txt").read_text(), "live-v2")
+
+    def test_late_atomically_replaced_secret_survives_restore(self) -> None:
+        app_dir = self.app()
+        Path(app_dir, "data", "a.txt").write_text("v1")
+        secret_file = Path(app_dir, "data", ".env")
+        secret_file.write_text("SECRET=old-val\n")
+        data, result = self.backup("notes")
+        self.assertEqual(self.receive(data, result)["ready"], True)
+        # After receive() but before swap(), the app atomically replaces .env and adds a new nested key.
+        tmp_env = Path(app_dir, "data", ".env.tmp")
+        tmp_env.write_text("SECRET=fresh-val\n")
+        os.replace(tmp_env, secret_file)
+        late_dir = Path(app_dir, "data", "late-dir")
+        late_dir.mkdir()
+        (late_dir / "api.key").write_text("late-key-123")
+        self.assertEqual(self.apply(), ("Z", {"restored": True}))
+        self.assertEqual(secret_file.read_text(), "SECRET=fresh-val\n")
+        self.assertEqual((late_dir / "api.key").read_text(), "late-key-123")
+
+    def test_rollback_fails_when_only_companion_runs_and_main_app_exited(self) -> None:
+        app_dir = self.app(postgres=True)
+        Path(app_dir, "data", "a.txt").write_text("v1")
+        data, result = self.backup("notes")
+        Path(app_dir, "data", "a.txt").write_text("live-v2")
+        self.assertEqual(self.receive(data, result, databaseBytes=100)["ready"], True)
+        # Simulate restore failing readiness AND rollback leaving main app exited while postgres runs.
+        exited_main = json.dumps([
+            {"Service": "app", "Name": "app", "State": "exited", "ExitCode": 0},
+            {"Service": "postgres", "Name": "postgres", "State": "running", "ExitCode": 0},
+        ])
+        orig_run = self.svc._run_docker
+        up_calls = 0
+
+        def fake_docker(args: list[str], *a: Any, **kw: Any) -> Any:
+            nonlocal up_calls
+            if "up" in args:
+                up_calls += 1
+            if "ps" in args and up_calls >= 1:
+                return mock.Mock(returncode=0, stdout=exited_main, stderr="")
+            return orig_run(args, *a, **kw)
+
+        with mock.patch.object(self.svc, "_run_docker", side_effect=fake_docker):
+            kind, payload = self.apply()
+        self.assertEqual(kind, "E")
+        self.assertIn("putting the app back failed too", payload["error"])
+
+    def test_unsettled_sqlite_database_is_reported(self) -> None:
+        app_dir = self.app()
+        db_path = Path(app_dir, "data", "app.db")
+        db_path.write_bytes(b"SQLite format 3\0" + b"0" * 4096)
+        frames = Frames()
+        job = {
+            "slug": "notes", "appDir": app_dir, "folders": ["data"], "services": ["app"], "skip": [],
+            "dump": None, "secretNames": sorted(rb.SECRET_FILE_BASENAMES),
+            "secretPattern": rb.BACKUP_SECRET_BASENAME_RE.pattern, "maxBytes": 10**10, "maxEntries": 10**6,
+        }
+        collector = rb.BackupCollector(job, frames, rb.BackupArchive(frames))
+        # Always report database state as unsettled during copy and retries.
+        counter = 0
+
+        def changing_state(*_args: Any, **_kwargs: Any) -> tuple[Any, ...]:
+            nonlocal counter
+            counter += 1
+            return (False, counter)
+
+        with mock.patch.object(collector, "database_state", side_effect=changing_state), mock.patch.object(rb.time, "sleep"):
+            res = collector.run()
+        self.assertEqual(res["unsettledDatabases"], ["data/app.db"])
+        self.assertEqual(res["unsettledDatabaseCount"], 1)
 
 
 if __name__ == "__main__":
