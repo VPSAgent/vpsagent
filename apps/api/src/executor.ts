@@ -4373,7 +4373,7 @@ export class AppExecutor {
           const res = await this.tasks.runForAgent(payload, approvedBy(claimed), 10_000);
           data = res;
           if (!res.ok) {
-            throw new Error(`The task "${payload.name}" did not succeed. ${res.run.detail ?? ""}`);
+            throw new Error(`The task "${res.name}" did not succeed. ${res.run.detail ?? ""}`);
           }
           summary =
             res.run.status === "succeeded"

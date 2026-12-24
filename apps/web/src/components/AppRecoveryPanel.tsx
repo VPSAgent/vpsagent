@@ -506,6 +506,7 @@ export function AppRecoveryPanel({
             const sizeLabel = formatBytes(rp.sizeBytes);
             const includesWorkspace = rp.details?.folders.includes("workspace") ?? false;
             const changedCount = rp.details?.changed ?? 0;
+            const unsettledDbCount = rp.details?.unsettledDatabases?.length ?? 0;
             const isRestoring =
               restoringId === rp.id ||
               (jobRunning && activeJob?.kind === "restore" && activeJob.pointId === rp.id);
@@ -540,15 +541,34 @@ export function AppRecoveryPanel({
                   <p className="text-[13px] text-muted tabular-nums" aria-live="polite">
                     {sizeLabel} &middot;{" "}
                     {rp.checkedAt && rp.checkResult ? (
-                      <span className={rp.checkResult === "verified" ? "text-ok" : "text-bad"}>
-                        {rp.checkResult === "verified" ? "Checked, works" : "Check failed"}{" "}
+                      <span
+                        className={
+                          rp.checkResult === "verified"
+                            ? unsettledDbCount > 0
+                              ? "text-warn"
+                              : "text-ok"
+                            : "text-bad"
+                        }
+                      >
+                        {rp.checkResult === "verified"
+                          ? unsettledDbCount > 0
+                            ? "Archive intact · database changed during backup"
+                            : "Checked, works"
+                          : "Check failed"}{" "}
                         {formatFullTime(rp.checkedAt)}
                       </span>
+                    ) : unsettledDbCount > 0 ? (
+                      <span className="text-warn">Database changed during backup</span>
                     ) : (
                       "Not checked yet"
                     )}
                   </p>
-                  {changedCount > 0 && (
+                  {unsettledDbCount > 0 && (
+                    <p className="text-[12px] text-warn">
+                      A SQLite database kept changing while it was copied — keep a clean backup too.
+                    </p>
+                  )}
+                  {changedCount > 0 && unsettledDbCount === 0 && (
                     <p className="text-[12px] text-warn">
                       {changedCount} {changedCount === 1 ? "file" : "files"} kept changing while being read.
                     </p>

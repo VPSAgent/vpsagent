@@ -754,6 +754,14 @@ describe("Big backups end-to-end streaming, multipart retries, crash cleanup, an
     // while good2 was NOT pushed out by checkedUnsettled!
     expect(env.store.getRecoveryPoint(good2.id)).not.toBeNull();
     expect(env.store.getRecoveryPoint(good3.id)).not.toBeNull();
+
+    // A previously verified backup whose latest check FAILED must also NOT count toward
+    // the retentionCount = 2 minimum and cause good2 to be deleted.
+    env.store.recordRecoveryPointCheck(good3.id, "failed", good3.destinationId!);
+    const good4 = await env.backupScheduler.backupApp("bigapp", "manual");
+    expect(good4.checkResult).toBe("verified");
+    expect(env.store.getRecoveryPoint(good2.id)).not.toBeNull();
+    expect(env.store.getRecoveryPoint(good4.id)).not.toBeNull();
   });
 
   it("does not clear archive protection if an app is deleted while a verify check is running", async () => {

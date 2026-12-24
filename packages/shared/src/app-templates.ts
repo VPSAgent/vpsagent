@@ -168,9 +168,15 @@ export function imageVersion(image: string | null | undefined): string | null {
   return /^v?(\d+(?:\.\d+){1,3})(?![\d.])/.exec(tag ?? "")?.[1] ?? null;
 }
 
-/** The image reference without its tag and digest. */
+/** The normalized image repository without registry defaults, tag, or digest. */
 export function imageRepository(image: string | null | undefined): string {
-  return (image ?? "").replace(/@sha256:[0-9a-f]+$/, "").replace(/:[\w][\w.-]*$/, "");
+  const bare = (image ?? "")
+    .trim()
+    .replace(/@sha256:[0-9a-f]+$/i, "")
+    .replace(/:[\w][\w.-]*$/, "")
+    .toLowerCase();
+  const withoutHub = bare.replace(/^(?:(?:index\.|registry-1\.)?docker\.io)\//, "");
+  return withoutHub.replace(/^library\/([^/]+)$/, "$1");
 }
 
 /** Below zero when `a` is older than `b`, above zero when it is newer. */

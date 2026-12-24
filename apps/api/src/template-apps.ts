@@ -250,8 +250,8 @@ export function templateSecretKeySet(
 }
 
 /**
- * Returns the first-visitor-admin template when an operation would publish a private
- * (or brand-new) first-visitor-admin app to a public domain for the first time.
+ * Returns the first-visitor-admin template when an operation would publish a first-visitor-admin
+ * app to a public domain without it already having been published as that same app.
  */
 export function firstPublicationAdminTemplate(
   existing: AppRecord | null,
@@ -260,19 +260,25 @@ export function firstPublicationAdminTemplate(
   incomingImage?: string | null,
 ): AppTemplateDefinition | null {
   if (!newDomain) return null;
-  if (existing && existing.domain !== null) return null;
-  let template: AppTemplateDefinition | null = null;
+  const existingTemplate = templateMatchingApp(existing);
+  let incomingTemplate: AppTemplateDefinition | null = null;
   if (templateId) {
     try {
-      template = getAppTemplate(templateId);
+      incomingTemplate = getAppTemplate(templateId);
     } catch {
-      template = null;
+      incomingTemplate = null;
     }
+  } else if (incomingImage) {
+    incomingTemplate = templateMatchingImage(incomingImage);
+  } else {
+    incomingTemplate = existingTemplate;
   }
-  if (!template) {
-    template = templateMatchingApp(existing) ?? templateMatchingImage(incomingImage);
+  if (!incomingTemplate?.firstVisitorAdmin) return null;
+  // Already installed AND already published as this exact first-visitor-admin app.
+  if (existing && existing.domain !== null && existingTemplate?.id === incomingTemplate.id) {
+    return null;
   }
-  return template?.firstVisitorAdmin ? template : null;
+  return incomingTemplate;
 }
 
 /** True only when the Runtime Bridge confirms a live password gate on this app. */
@@ -290,9 +296,9 @@ export async function hasConfirmedHostPassword(
 }
 
 /**
- * Apps whose first visitor becomes administrator must start private on initial launch so
- * nobody can claim the admin account before the owner is sitting in front of the browser.
- * Once installed, updates keep whatever address the owner connected.
+ * Apps whose first visitor becomes administrator must start private on initial launch (or when
+ * replacing a different app) so nobody can claim the admin account before the owner is ready.
+ * Once installed as that app, updates keep whatever address the owner connected.
  */
 export function assertSafeFirstVisitorLaunch(
   input: Pick<DeployInput, "template"> & { image?: string | null | undefined },
@@ -300,7 +306,7 @@ export function assertSafeFirstVisitorLaunch(
   safeDomain: string | null,
   actor: Actor,
 ): void {
-  if (existing || !safeDomain) return;
+  if (!safeDomain) return;
   let template: AppTemplateDefinition | null = null;
   if (input.template) {
     template = getAppTemplate(input.template);
@@ -308,6 +314,7 @@ export function assertSafeFirstVisitorLaunch(
     template = templateMatchingImage(input.image);
   }
   if (!template?.firstVisitorAdmin) return;
+  if (existing && templateMatchingApp(existing)?.id === template.id) return;
   throw new RuntimeBridgeError(
     400,
     `${template.name} lets the first visitor create the administrator account, so it must start private (no web address yet). ${

@@ -799,14 +799,17 @@ export class BigBackupRunner {
       verified ? "verified" : "failed",
       destinationId,
     );
+    const hasUnsettledDb = (checked.details?.unsettledDatabases?.length ?? 0) > 0;
     store.recordAudit({
       actor: "user",
       action: verified ? "backup.recovery_point_verified" : "backup.verification_failed",
       targetSlug: slug,
-      summary: `${verified ? "Verified" : "Could not verify"} recovery point ${rp.id} for "${slug}".`,
-      riskLevel: verified ? "low" : "medium",
+      summary:
+        verified && hasUnsettledDb
+          ? `Verified archive bytes of recovery point ${rp.id} for "${slug}", but a SQLite database kept changing while it was copied.`
+          : `${verified ? "Verified" : "Could not verify"} recovery point ${rp.id} for "${slug}".`,
+      riskLevel: verified && !hasUnsettledDb ? "low" : "medium",
     });
-    const hasUnsettledDb = (checked.details?.unsettledDatabases?.length ?? 0) > 0;
     const appNow = store.getApp(slug);
     const sameAppIdentity =
       appBefore === null

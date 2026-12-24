@@ -10366,8 +10366,8 @@ class RuntimeService:
                 self._replace_file(self._resolve_caddy_route_path(name), text, 0o644)
 
         try:
-            # Clear sync flag before modifying routes so a timed-out reload + failed rollback
-            # never reports an unsynced route as protected.
+            # Clear sync flag before modifying routes so a timed-out reload or interrupted
+            # rollback never reports an unsynced route as protected.
             if new_routes:
                 self._caddy_passwords_synced = False
             # A password is saved before the route uses it and deleted after, so that a crash
@@ -10378,11 +10378,13 @@ class RuntimeService:
             write_routes(new_routes)
             if new_routes:
                 self._validate_and_reload_caddy()
-                self._caddy_passwords_synced = True
             for slug, record in passwords.items():
                 if record is None:
                     self._write_app_password(slug, None)
+            if new_routes:
+                self._caddy_passwords_synced = True
         except Exception as exc:
+            self._caddy_passwords_synced = False
             write_routes(old_routes)
             for slug, text in old_files.items():
                 if text is None:

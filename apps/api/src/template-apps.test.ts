@@ -616,5 +616,49 @@ describe("an AI with the shelf", () => {
     expect(publish.isError, publish.text).toBe(false);
     expect(publish.data.status).toBe("pending_approval");
     expect(node.store.getApp("raw-kuma")?.domain).toBeNull();
+
+    // Equivalent registry/case image names are also caught.
+    const alias = await tool(node, pass.raw, "deploy_app", {
+      slug: "alias-kuma",
+      name: "Alias Kuma",
+      sourceType: "image",
+      image: "docker.io/LOUIslam/Uptime-Kuma:2.5.13",
+      internalPort: 3001,
+      domain: "alias-kuma.example.com",
+    });
+    expect(alias.isError).toBe(true);
+    expect(alias.text).toContain("must start private");
+
+    // Replacing an existing public ordinary app with a first-visitor-admin image is also blocked.
+    await launch({
+      slug: "public-plain",
+      name: "Public Plain",
+      sourceType: "image",
+      image: "nginx:1.29.1",
+      domain: "public-plain.example.com",
+    });
+    const replacePublic = await tool(node, pass.raw, "deploy_app", {
+      slug: "public-plain",
+      name: "Public Plain",
+      sourceType: "image",
+      image: "docker.io/louislam/uptime-kuma:2.5.13",
+      internalPort: 3001,
+      domain: "public-plain.example.com",
+    });
+    expect(replacePublic.isError).toBe(true);
+    expect(replacePublic.text).toContain("must start private");
+
+    // Replacing an existing private template app (vaultwarden) with a first-visitor-admin image + domain is also blocked.
+    await launch({ template: "vaultwarden", slug: "priv-vw", domain: null, noDomain: true });
+    const replacePrivate = await tool(node, pass.raw, "deploy_app", {
+      slug: "priv-vw",
+      name: "Priv VW",
+      sourceType: "image",
+      image: "louislam/uptime-kuma:2.5.13",
+      internalPort: 3001,
+      domain: "priv-vw.example.com",
+    });
+    expect(replacePrivate.isError).toBe(true);
+    expect(replacePrivate.text).toContain("must start private");
   });
 });

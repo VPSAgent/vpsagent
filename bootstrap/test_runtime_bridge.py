@@ -8537,6 +8537,39 @@ class AppPasswordAndAddressCheckTests(unittest.TestCase):
             status = self.svc.app_password({"slug": "blog", "action": "status"})
             self.assertEqual(status["passwordProtected"], False)
 
+    def test_failed_password_unlink_after_caddy_reload_clears_sync_flag(self) -> None:
+        self.svc.route_caddy(self.route)
+        self.svc.app_password({
+            "slug": "blog",
+            "action": "set",
+            "user": "visitor",
+            "password": "a-very-good-password",
+        })
+        self.assertEqual(self.svc._caddy_passwords_synced, True)
+        # Caddy accepts removal, then deleting the password file fails AND rollback reload fails.
+        reload_calls = 0
+        real_reload = self.svc._validate_and_reload_caddy
+
+        def flaky_reload() -> None:
+            nonlocal reload_calls
+            reload_calls += 1
+            if reload_calls == 1:
+                real_reload()
+                return
+            raise rb.BridgeRequestError(502, "rollback reload failed")
+
+        with mock.patch.object(self.svc, "_validate_and_reload_caddy", side_effect=flaky_reload):
+            with mock.patch.object(
+                self.svc,
+                "_write_app_password",
+                side_effect=OSError("permission denied"),
+            ):
+                with self.assertRaises(rb.BridgeRequestError):
+                    self.svc.app_password({"slug": "blog", "action": "remove"})
+            self.assertEqual(self.svc._caddy_passwords_synced, False)
+            status = self.svc.app_password({"slug": "blog", "action": "status"})
+            self.assertEqual(status["passwordProtected"], False)
+
 
 class RecoveryAndSelfHealingTests(unittest.TestCase):
     def setUp(self) -> None:

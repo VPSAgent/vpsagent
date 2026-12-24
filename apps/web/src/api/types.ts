@@ -845,6 +845,7 @@ export interface RecoveryPointDetails {
   changed: number;
   changedNames: string[];
   leftOut: number;
+  unsettledDatabases?: string[];
 }
 
 export interface BigBackupFolderSize {

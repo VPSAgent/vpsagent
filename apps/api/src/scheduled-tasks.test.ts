@@ -518,10 +518,26 @@ describe("tasks and the app's own changes", () => {
     expect(auditAfter).not.toContain(plainSecret);
 
     // Task names containing app secrets are also scrubbed in list_app_tasks responses.
-    await addTask(main, { name: `Nightly ${plainSecret}`, command: `echo ${plainSecret}` });
+    const secretTask = await addTask(main, { name: `Nightly ${plainSecret}`, command: `echo ${plainSecret}` });
     const listed = await tool(main, pass.raw, "list_app_tasks", { slug: "shop" });
     expect(listed.isError, listed.text).toBe(false);
     expect(listed.text).not.toContain(plainSecret);
+
+    // Already-running task error also scrubs app secrets from task name.
+    const startedRun = main.store.tasks.startRun(
+      secretTask.id,
+      "manual",
+      Date.now(),
+      Date.now() + 60_000,
+    );
+    expect(startedRun.id).toBeTruthy();
+    const autoPass = await createPass(main, { scope: "auto-approve" });
+    const runningErr = await tool(main, autoPass.raw, "run_app_task", {
+      slug: "shop",
+      taskId: secretTask.id,
+    });
+    expect(runningErr.isError).toBe(true);
+    expect(runningErr.text).not.toContain(plainSecret);
   });
 });
 

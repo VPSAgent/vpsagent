@@ -4536,11 +4536,13 @@ export class RegistryStore {
     ) {
       return [];
     }
-    // Choose what to keep by creation time among consistent, non-archived points only.
-    // Unsettled SQLite backups never take a retention slot away from good backups.
+    // Choose what to keep by creation time among currently verified, consistent,
+    // non-archived points only. Failed checks and unsettled SQLite backups never
+    // take a retention slot away from good backups.
     const rows = this.stmt(`
       SELECT * FROM recovery_points
       WHERE slug = ? AND destination_id = ? AND archived = 0 AND id != ?
+        AND check_result = 'verified'
       ORDER BY created_at DESC, rowid DESC
     `).all(created.slug, created.destinationId, created.id) as Array<Record<string, unknown>>;
     const consistent = rows

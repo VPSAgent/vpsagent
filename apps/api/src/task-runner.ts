@@ -236,9 +236,13 @@ export class TaskRunner {
   runNow(task: AppTask): { run: AppTaskRun; finished: Promise<AppTaskRun | null> } {
     const now = this.now();
     if (this.store.tasks.isStillGoing(task.id, now)) {
+      const safeName = scrubSecretValuesFromText(
+        task.name,
+        this.store.getAppSecretValuesForScrubbing(task.slug),
+      );
       throw new RuntimeBridgeError(
         409,
-        `The task "${task.name}" is still running, or may be. Wait until it is done.`,
+        `The task "${safeName}" is still running, or may be. Wait until it is done.`,
       );
     }
     if (this.store.getApp(task.slug)?.status === "stopped") {

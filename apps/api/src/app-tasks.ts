@@ -206,7 +206,7 @@ export class AppTasks {
     const slug = this.requireApp(rawSlug);
     if (!taskId) {
       const task = TaskDefinitionSchema.parse(fields);
-      this.orConflict(() => this.store.tasks.assertCanCreate(slug, task.name));
+      this.orConflict(slug, () => this.store.tasks.assertCanCreate(slug, task.name));
       return { slug, taskId: null, revision: null, task, changes: ["new"] };
     }
     const current = this.get(slug, taskId);
@@ -220,7 +220,7 @@ export class AppTasks {
       enabled: change.enabled ?? current.enabled,
     };
     const revision = baseRevision ?? current.revision;
-    this.orConflict(() =>
+    this.orConflict(slug, () =>
       this.store.tasks.assertCanChange(current.id, revision, task.name),
     );
     const changes = changesBetween(current, task);
@@ -240,7 +240,7 @@ export class AppTasks {
     const now = this.now();
     const next = task.enabled ? nextRun(task.schedule, task.timeZone, new Date(now)) : null;
     const saver = { tokenId: by.tokenId, name: by.name, reviewed: by.isApproved };
-    const saved = this.orConflict(() => {
+    const saved = this.orConflict(slug, () => {
       if (!taskId) return this.store.tasks.create(slug, task, saver, next, now);
       const current = this.get(slug, taskId);
       const changes = changesBetween(current, task);
@@ -288,9 +288,13 @@ export class AppTasks {
     const payload = TaskActionPayloadSchema.parse(rawPayload);
     const task = this.get(payload.slug, payload.taskId);
     if (task.revision !== payload.revision) {
+      const safeName = scrubSecretValuesFromText(
+        task.name,
+        this.store.getAppSecretValuesForScrubbing(task.slug),
+      );
       throw new RuntimeBridgeError(
         409,
-        `The task "${task.name}" was changed in the meantime, so nothing was done. Look at it again first.`,
+        `The task "${safeName}" was changed in the meantime, so nothing was done. Look at it again first.`,
       );
     }
     return task;
@@ -405,12 +409,13 @@ export class AppTasks {
     };
   }
 
-  private orConflict<T>(work: () => T): T {
+  private orConflict<T>(slug: string, work: () => T): T {
     try {
       return work();
     } catch (error) {
       if (error instanceof TaskConflictError) {
-        throw new RuntimeBridgeError(409, error.message);
+        const secrets = this.store.getAppSecretValuesForScrubbing(slug);
+        throw new RuntimeBridgeError(409, scrubSecretValuesFromText(error.message, secrets));
       }
       throw error;
     }
