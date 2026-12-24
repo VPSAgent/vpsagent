@@ -57,6 +57,10 @@ export interface PollState<T> {
   data: T | null;
   /** Set while the last attempt failed. The older data stays. */
   error: string | null;
+  /**
+   * Set during the first load, and while somebody asked for a newer answer. Not set while the
+   * timer looks for news, so a page is only drawn again when there is some.
+   */
   loading: boolean;
 }
 
@@ -121,34 +125,34 @@ export class Poller<T> {
   }
 
   /** Loads now. A slower, older answer can no longer replace this one. */
-  readonly refresh = (): Promise<void> => {
+  readonly refresh = (): Promise<void> => this.run(true);
+
+  private run(showLoading: boolean): Promise<void> {
     const attempt = ++this.attempt;
     this.clearTimer();
-    this.set({ loading: true });
-    const run = this.options
-      .load()
-      .then(
-        (data) => {
-          if (attempt !== this.attempt) return;
-          this.failures = 0;
-          this.set({ data: reuseUnchanged(this.state.data, data), error: null });
-        },
-        (err: unknown) => {
-          if (attempt !== this.attempt) return;
-          this.failures += 1;
-          this.set({ error: this.options.describeError(err) });
-        },
-      )
-      .finally(() => {
+    if (showLoading || this.state.data === null) this.set({ loading: true });
+    // Everything an answer changes is shown in one step.
+    const finish = (change: Partial<PollState<T>>) => {
+      this.running = null;
+      this.finishedAt = this.env.now();
+      this.set({ ...change, loading: false });
+      this.schedule();
+    };
+    const run = this.options.load().then(
+      (data) => {
         if (attempt !== this.attempt) return;
-        this.running = null;
-        this.finishedAt = this.env.now();
-        this.set({ loading: false });
-        this.schedule();
-      });
+        this.failures = 0;
+        finish({ data: reuseUnchanged(this.state.data, data), error: null });
+      },
+      (err: unknown) => {
+        if (attempt !== this.attempt) return;
+        this.failures += 1;
+        finish({ error: this.options.describeError(err) });
+      },
+    );
     this.running = run;
     return run;
-  };
+  }
 
   /** Loads unless an answer is on its way or still new. */
   readonly refreshIfOlderThan = (ageMs: number): Promise<void> => {
@@ -174,7 +178,7 @@ export class Poller<T> {
   private continue(): void {
     if (this.running) return;
     if (this.finishedAt === null) {
-      void this.refresh();
+      void this.run(false);
       return;
     }
     this.schedule();
@@ -189,7 +193,7 @@ export class Poller<T> {
     this.timer = this.env.setTimer(() => {
       this.timer = null;
       // Hidden: wait until the tab is shown, then `continue` loads right away.
-      if (!this.env.isHidden()) void this.refresh();
+      if (!this.env.isHidden()) void this.run(false);
     }, wait);
   }
 

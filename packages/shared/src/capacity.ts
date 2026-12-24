@@ -842,6 +842,14 @@ export function evaluateServerCapacity(
   const policy = policyOverrides
     ? CapacityPolicySchema.parse({ ...DEFAULT_CAPACITY_POLICY, ...policyOverrides })
     : DEFAULT_CAPACITY_POLICY;
+  return evaluateServerCapacityValidated(server, workload, policy);
+}
+
+function evaluateServerCapacityValidated(
+  server: z.output<typeof ServerCapacitySnapshotSchema>,
+  workload: ResolvedWorkloadRequirements,
+  policy: CapacityPolicy,
+): ServerPlacementEvaluation {
 
   const reasons: CapacityReasonDetail[] = [];
 
@@ -1399,7 +1407,7 @@ export function rankPlacementCandidates(
       );
     }
     seenIds.add(parsed.serverId);
-    evaluations.push(evaluateServerCapacity(parsed, workload, policy));
+    evaluations.push(evaluateServerCapacityValidated(parsed, workload, policy));
   }
 
   const fits = evaluations

@@ -28,6 +28,7 @@ export function useMessages() {
       </div>
     </div>
   );
+  // oxlint-disable-next-line react-hooks/exhaustive-deps -- `view` only changes with these two
   return useMemo(() => ({ setError, setNotice, view }), [error, notice]);
 }
 

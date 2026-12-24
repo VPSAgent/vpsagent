@@ -106,7 +106,7 @@ export function createReadTools(context: McpContext): McpToolHandler {
       case "get_server_info": {
         const [stats, visibleApps, hostAdminEnabled] = await Promise.all([
           bridge.getHostStats(),
-          listVisibleApps(token),
+          listVisibleApps(token, { confirmPasswords: false }),
           isHostAdminEnabled(bridge),
         ]);
         const setup = store.getSetupState();

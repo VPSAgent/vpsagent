@@ -10,7 +10,15 @@
   "scripts": {
     "build": "pnpm -r --if-present build",
     "typecheck": "pnpm -r --if-present typecheck",
+    "lint": "pnpm --filter @vpsagent/lint lint",
     "test": "pnpm -r --if-present test",
-    "verify": "pnpm build && pnpm typecheck && pnpm test"
+    "verify": "pnpm lint && pnpm build && pnpm typecheck && pnpm test"
+  },
+  "pnpm": {
+    "overrides": {
+      "vitest>vite": "^6.3.5",
+      "vite-node>vite": "^6.3.5",
+      "@vitest/mocker>vite": "^6.3.5"
+    }
   }
 }

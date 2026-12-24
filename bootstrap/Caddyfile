@@ -2,5 +2,15 @@
 # Core dashboard + Remote MCP site block is managed in /etc/caddy/core.d/*.caddy
 # Per-app HTTPS routes are managed automatically in /etc/caddy/apps.d/*.caddy
 
+{
+	servers {
+		timeouts {
+			# Slow or silent connections must not use up a small server.
+			read_header 10s
+			idle 2m
+		}
+	}
+}
+
 import /etc/caddy/core.d/*.caddy
 import /etc/caddy/apps.d/*.caddy

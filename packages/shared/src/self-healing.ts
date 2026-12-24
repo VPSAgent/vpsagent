@@ -1,4 +1,5 @@
-import type { DatabaseSync, StatementSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { type StatementCache, createStatementCache } from "./sqlite-helpers.js";
 
 const MAX_ATTEMPTS = 3;
 const WINDOW_MS = 60 * 60_000;
@@ -11,23 +12,15 @@ const eligibleApp = `SELECT slug FROM apps
   )`;
 
 export class SelfHealingStore {
-  private readonly stmts = new Map<string, StatementSync>();
+  private readonly stmt: StatementCache;
 
-  constructor(private readonly db: DatabaseSync) {
+  constructor(db: DatabaseSync) {
+    this.stmt = createStatementCache(db);
     db.exec(`CREATE TABLE IF NOT EXISTS app_self_healing (
       slug TEXT PRIMARY KEY REFERENCES apps(slug) ON DELETE CASCADE,
       enabled INTEGER NOT NULL DEFAULT 0,
       attempts TEXT NOT NULL DEFAULT '[]'
     )`);
-  }
-
-  private stmt(sql: string): StatementSync {
-    let cached = this.stmts.get(sql);
-    if (!cached) {
-      cached = this.db.prepare(sql);
-      this.stmts.set(sql, cached);
-    }
-    return cached;
   }
 
   setEnabled(slug: string, enabled: boolean) {

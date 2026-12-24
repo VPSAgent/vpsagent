@@ -1,4 +1,10 @@
-import type { DatabaseSync, StatementSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import {
+  type StatementCache,
+  createStatementCache,
+  ensureColumn,
+  runInImmediateTransaction,
+} from "./sqlite-helpers.js";
 
 export type CapacityHoldAction =
   | "deploy"
@@ -70,9 +76,10 @@ export type AcquireHoldAtomicResult<TReject = unknown> =
  * transactions are NEVER held across network, Docker, or build operations.
  */
 export class AdmissionStore {
-  private readonly stmts = new Map<string, StatementSync>();
+  private readonly stmt: StatementCache;
 
   constructor(private readonly db: DatabaseSync) {
+    this.stmt = createStatementCache(db);
     db.exec(`
       CREATE TABLE IF NOT EXISTS capacity_meta (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -107,43 +114,16 @@ export class AdmissionStore {
 
       CREATE INDEX IF NOT EXISTS idx_capacity_holds_status
         ON capacity_holds (status, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_capacity_holds_created
+        ON capacity_holds (created_at DESC);
     `);
 
-    const cols = this.db
-      .prepare("PRAGMA table_info(capacity_holds)")
-      .all() as Array<{ name?: string }>;
-    const colNames = new Set(cols.map((c) => String(c.name ?? "")));
-    if (!colNames.has("committed_cpu_mcpu")) {
-      this.db.exec("ALTER TABLE capacity_holds ADD COLUMN committed_cpu_mcpu INTEGER;");
-    }
-    if (!colNames.has("committed_memory_mb")) {
-      this.db.exec("ALTER TABLE capacity_holds ADD COLUMN committed_memory_mb INTEGER;");
-    }
-  }
-
-  private stmt(sql: string): StatementSync {
-    let cached = this.stmts.get(sql);
-    if (!cached) {
-      cached = this.db.prepare(sql);
-      this.stmts.set(sql, cached);
-    }
-    return cached;
+    ensureColumn(db, "capacity_holds", "committed_cpu_mcpu", "INTEGER");
+    ensureColumn(db, "capacity_holds", "committed_memory_mb", "INTEGER");
   }
 
   runInImmediateTransaction<T>(fn: () => T): T {
-    this.db.exec("BEGIN IMMEDIATE;");
-    try {
-      const result = fn();
-      this.db.exec("COMMIT;");
-      return result;
-    } catch (err) {
-      try {
-        this.db.exec("ROLLBACK;");
-      } catch {
-        // ignore rollback error
-      }
-      throw err;
-    }
+    return runInImmediateTransaction(this.db, fn);
   }
 
   private mapHold(row: Record<string, unknown>): CapacityHoldRecord {
@@ -263,6 +243,15 @@ export class AdmissionStore {
       "SELECT * FROM capacity_holds ORDER BY created_at DESC LIMIT ?",
     ).all(Math.max(1, Math.min(limit, 200))) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapHold(r));
+  }
+
+  /** Forgets reservations that ended before this time. Active and uncertain ones always stay. */
+  pruneEndedHolds(beforeIso: string): number {
+    const res = this.stmt(
+      `DELETE FROM capacity_holds
+       WHERE status IN ('settled', 'released', 'expired') AND updated_at < ?`,
+    ).run(beforeIso);
+    return Number(res.changes ?? 0);
   }
 
   private aggregatePendingLocked(

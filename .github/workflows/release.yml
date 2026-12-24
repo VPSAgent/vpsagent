@@ -14,6 +14,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   resolve:
     name: Work out the release tag and commit
@@ -24,6 +28,7 @@ jobs:
       commit: ${{ steps.resolve.outputs.commit }}
       tag_existed: ${{ steps.resolve.outputs.tag_existed }}
       prerelease: ${{ steps.resolve.outputs.prerelease }}
+      is_highest_stable: ${{ steps.resolve.outputs.is_highest_stable }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -69,11 +74,22 @@ jobs:
           if [[ "${TAG}" == *-* ]]; then
             IS_PRERELEASE="true"
           fi
+          IS_HIGHEST_STABLE="false"
+          if [[ "${IS_PRERELEASE}" == "false" ]]; then
+            HIGHEST="$(
+              { git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; printf '%s\n' "${TAG}"; } \
+                | sort -V | tail -n 1
+            )"
+            if [[ "${HIGHEST}" == "${TAG}" ]]; then
+              IS_HIGHEST_STABLE="true"
+            fi
+          fi
           {
             echo "tag=${TAG}"
             echo "commit=${ARCHIVE_COMMIT}"
             echo "tag_existed=${TAG_EXISTED}"
             echo "prerelease=${IS_PRERELEASE}"
+            echo "is_highest_stable=${IS_HIGHEST_STABLE}"
           } >> "$GITHUB_OUTPUT"
 
   checks:
@@ -83,13 +99,13 @@ jobs:
     with:
       ref: ${{ needs.resolve.outputs.commit }}
 
-  release:
-    name: Package and publish the release
+  pin-tag:
+    name: Pin the tag to the tested commit
     needs:
       - resolve
       - checks
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     permissions:
       contents: write
     steps:
@@ -98,25 +114,6 @@ jobs:
         with:
           ref: ${{ needs.resolve.outputs.commit }}
           persist-credentials: false
-
-      - name: Build release archive and SHA-256 checksums
-        env:
-          TAG: ${{ needs.resolve.outputs.tag }}
-          ARCHIVE_COMMIT: ${{ needs.resolve.outputs.commit }}
-        run: |
-          set -euo pipefail
-          ARCHIVE="vpsagent-${TAG}.tar.gz"
-          mkdir -p dist-release
-          git archive --format=tar.gz --prefix="vpsagent-${TAG}/" -o "dist-release/${ARCHIVE}" "${ARCHIVE_COMMIT}"
-          (
-            cd dist-release
-            sha256sum "${ARCHIVE}" > SHA256SUMS
-            cat SHA256SUMS
-          )
-          {
-            echo "ARCHIVE=dist-release/${ARCHIVE}"
-            echo "CHECKSUMS=dist-release/SHA256SUMS"
-          } >> "$GITHUB_ENV"
 
       # The checks take minutes. GitHub builds its own "Source code" download from the
       # tag, so the tag must point at the tested commit before anything is published.
@@ -134,14 +131,11 @@ jobs:
             local remote tag_object peeled
             remote="$(git ls-remote --tags origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}")"
             tag_object="$(awk -v ref="refs/tags/${TAG}" '$2 == ref { print $1 }' <<<"${remote}")"
-            # Annotated tags list their commit on a separate "^{}" line; lightweight tags
-            # point straight at the commit.
             peeled="$(awk -v ref="refs/tags/${TAG}^{}" '$2 == ref { print $1 }' <<<"${remote}")"
             echo "${peeled:-${tag_object}}"
           }
 
           if [[ "${TAG_EXISTED}" != "true" ]]; then
-            # Creating a ref fails if it already exists, so this never moves a tag.
             if gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
                 -f ref="refs/tags/${TAG}" -f sha="${TESTED_COMMIT}" >/dev/null; then
               echo "Created tag ${TAG} at the tested commit ${TESTED_COMMIT}."
@@ -160,6 +154,230 @@ jobs:
             exit 1
           fi
           echo "Tag ${TAG} points at the tested commit ${TESTED_COMMIT}."
+
+  publish-image-amd64:
+    name: Build, smoke-test & push core image (Intel)
+    needs:
+      - resolve
+      - pin-tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - name: Checkout tested release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          persist-credentials: false
+
+      - name: Build, smoke-test and push by digest
+        id: push
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${REPO_OWNER,,}/vpsagent-core"
+          docker buildx build \
+            --file bootstrap/Dockerfile \
+            --target runtime \
+            --load \
+            --tag vpsagent-smoke:test \
+            .
+          cid="$(docker run -d --rm -p 127.0.0.1:13001:3001 \
+            -e PORT=3001 \
+            -e VPSAGENT_DB_PATH=/tmp/smoke.db \
+            -e VPSAGENT_APPS_ROOT=/tmp/apps \
+            -e VPSAGENT_WEB_DIST=/srv/vpsagent/apps/web/dist \
+            -e VPSAGENT_RUNTIME_SOCKET=/tmp/missing.sock \
+            -e VPSAGENT_RUNTIME_TOKEN=smoke-runtime-token-placeholder \
+            -e VPSAGENT_SESSION_SECRET=smoke-session-secret-placeholder-32b \
+            -e VPSAGENT_ENCRYPTION_SECRET=smoke-encryption-secret-placeholder-32b \
+            vpsagent-smoke:test)"
+          trap 'docker rm -f "${cid}" >/dev/null 2>&1 || true' EXIT
+          ok="false"
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:13001/api/health | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
+              ok="true"
+              break
+            fi
+            sleep 0.5
+          done
+          if [[ "${ok}" != "true" ]]; then
+            docker logs "${cid}" >&2 || true
+            echo "Error: built core container failed /api/health smoke test." >&2
+            exit 1
+          fi
+          docker rm -f "${cid}" >/dev/null 2>&1 || true
+          trap - EXIT
+          printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          docker buildx build \
+            --file bootstrap/Dockerfile \
+            --target runtime \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${{ needs.resolve.outputs.commit }}" \
+            --label "org.opencontainers.image.version=${TAG}" \
+            --output "type=image,name=${IMAGE},push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file /tmp/meta.json \
+            .
+          DIGEST="$(jq -r '."containerimage.digest"' /tmp/meta.json)"
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+  publish-image-arm64:
+    name: Build, smoke-test & push core image (ARM)
+    needs:
+      - resolve
+      - pin-tag
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - name: Checkout tested release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          persist-credentials: false
+
+      - name: Build, smoke-test and push by digest
+        id: push
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${REPO_OWNER,,}/vpsagent-core"
+          docker buildx build \
+            --file bootstrap/Dockerfile \
+            --target runtime \
+            --load \
+            --tag vpsagent-smoke:test \
+            .
+          cid="$(docker run -d --rm -p 127.0.0.1:13001:3001 \
+            -e PORT=3001 \
+            -e VPSAGENT_DB_PATH=/tmp/smoke.db \
+            -e VPSAGENT_APPS_ROOT=/tmp/apps \
+            -e VPSAGENT_WEB_DIST=/srv/vpsagent/apps/web/dist \
+            -e VPSAGENT_RUNTIME_SOCKET=/tmp/missing.sock \
+            -e VPSAGENT_RUNTIME_TOKEN=smoke-runtime-token-placeholder \
+            -e VPSAGENT_SESSION_SECRET=smoke-session-secret-placeholder-32b \
+            -e VPSAGENT_ENCRYPTION_SECRET=smoke-encryption-secret-placeholder-32b \
+            vpsagent-smoke:test)"
+          trap 'docker rm -f "${cid}" >/dev/null 2>&1 || true' EXIT
+          ok="false"
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:13001/api/health | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
+              ok="true"
+              break
+            fi
+            sleep 0.5
+          done
+          if [[ "${ok}" != "true" ]]; then
+            docker logs "${cid}" >&2 || true
+            echo "Error: built core container failed /api/health smoke test." >&2
+            exit 1
+          fi
+          docker rm -f "${cid}" >/dev/null 2>&1 || true
+          trap - EXIT
+          printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          docker buildx build \
+            --file bootstrap/Dockerfile \
+            --target runtime \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${{ needs.resolve.outputs.commit }}" \
+            --label "org.opencontainers.image.version=${TAG}" \
+            --output "type=image,name=${IMAGE},push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file /tmp/meta.json \
+            .
+          DIGEST="$(jq -r '."containerimage.digest"' /tmp/meta.json)"
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+  publish-image-manifest:
+    name: Publish multi-arch core image manifest
+    needs:
+      - resolve
+      - publish-image-amd64
+      - publish-image-arm64
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      packages: write
+    outputs:
+      manifest_digest: ${{ steps.manifest.outputs.manifest_digest }}
+    steps:
+      - name: Create and push multi-arch manifest list
+        id: manifest
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          IS_HIGHEST_STABLE: ${{ needs.resolve.outputs.is_highest_stable }}
+          AMD64_DIGEST: ${{ needs.publish-image-amd64.outputs.digest }}
+          ARM64_DIGEST: ${{ needs.publish-image-arm64.outputs.digest }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${REPO_OWNER,,}/vpsagent-core"
+          printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          TAGS=( -t "${IMAGE}:${TAG}" )
+          if [[ "${IS_HIGHEST_STABLE}" == "true" ]]; then
+            TAGS+=( -t "${IMAGE}:latest" )
+          fi
+          docker buildx imagetools create \
+            "${TAGS[@]}" \
+            "${IMAGE}@${AMD64_DIGEST}" \
+            "${IMAGE}@${ARM64_DIGEST}"
+          MANIFEST_DIGEST="$(docker buildx imagetools inspect "${IMAGE}:${TAG}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          echo "manifest_digest=${MANIFEST_DIGEST}" >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Package and publish the release
+    needs:
+      - resolve
+      - pin-tag
+      - publish-image-manifest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          persist-credentials: false
+
+      - name: Build release archive and SHA-256 checksums
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          ARCHIVE_COMMIT: ${{ needs.resolve.outputs.commit }}
+          IMAGE_DIGEST: ${{ needs.publish-image-manifest.outputs.manifest_digest }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="vpsagent-${TAG}.tar.gz"
+          mkdir -p dist-release
+          git archive --format=tar.gz --prefix="vpsagent-${TAG}/" -o "dist-release/${ARCHIVE}" "${ARCHIVE_COMMIT}"
+          (
+            cd dist-release
+            sha256sum "${ARCHIVE}" > SHA256SUMS
+            HEX_DIGEST="${IMAGE_DIGEST#sha256:}"
+            if [[ "${HEX_DIGEST}" =~ ^[a-f0-9]{64}$ ]]; then
+              printf '%s  vpsagent-core-image\n' "${HEX_DIGEST}" >> SHA256SUMS
+            fi
+            cat SHA256SUMS
+          )
+          {
+            echo "ARCHIVE=dist-release/${ARCHIVE}"
+            echo "CHECKSUMS=dist-release/SHA256SUMS"
+          } >> "$GITHUB_ENV"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2

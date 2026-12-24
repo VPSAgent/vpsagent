@@ -142,6 +142,6 @@ const Row = memo(function Row({ row }: { row: LogRow }) {
   return row.isNote ? (
     <p className="my-2 border-y border-line py-1.5 text-center font-sans text-muted">{row.text}</p>
   ) : (
-    <div data-private className="min-h-[1lh] whitespace-pre-wrap [overflow-wrap:anywhere]">{row.text}</div>
+    <div data-private className="cv-auto cv-line min-h-[1lh] whitespace-pre-wrap [overflow-wrap:anywhere]">{row.text}</div>
   );
 });

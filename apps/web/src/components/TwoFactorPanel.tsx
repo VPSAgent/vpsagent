@@ -54,6 +54,7 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
 
   useEffect(() => {
     void loadStatus();
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- once, when the panel opens
   }, []);
 
   const handleStartSetup = async () => {

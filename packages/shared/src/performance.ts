@@ -142,13 +142,6 @@ export function getTelemetrySinceIso(
   return new Date(nowMs - RANGE_MS[range]).toISOString();
 }
 
-function avgOrNull(values: Array<number | null>, roundFn = round1): number | null {
-  const valid = values.filter((v): v is number => v !== null && Number.isFinite(v));
-  if (valid.length === 0) return null;
-  const total = valid.reduce((acc, v) => acc + v, 0);
-  return roundFn(total / valid.length);
-}
-
 /**
  * Downsamples chronological telemetry samples to at most `maxPoints` buckets
  * while preserving the newest point verbatim so live values always match.
@@ -161,56 +154,154 @@ export function downsampleTelemetrySamples(
   if (samples.length <= cap) return samples;
 
   const bucketCount = cap - 1;
-  const prefix = samples.slice(0, -1);
-  const newest = samples[samples.length - 1]!;
-  const bucketSize = prefix.length / bucketCount;
+  const prefixLen = samples.length - 1;
+  const newest = samples[prefixLen]!;
+  const bucketSize = prefixLen / bucketCount;
   const out: TelemetrySample[] = [];
 
   for (let i = 0; i < bucketCount; i++) {
     const start = Math.floor(i * bucketSize);
     const end =
       i === bucketCount - 1
-        ? prefix.length
+        ? prefixLen
         : Math.max(start + 1, Math.floor((i + 1) * bucketSize));
-    const slice = prefix.slice(start, end);
-    if (slice.length === 0) continue;
-    const anchor = slice[slice.length - 1]!;
+    const count = end - start;
+    if (count <= 0) continue;
+
+    let cpuSum = 0;
+    let cpuUserSum = 0;
+    let cpuUserCount = 0;
+    let cpuSystemSum = 0;
+    let cpuSystemCount = 0;
+    let cpuIowaitSum = 0;
+    let cpuIowaitCount = 0;
+    let cpuStealSum = 0;
+    let cpuStealCount = 0;
+    let load1mSum = 0;
+    let load5mSum = 0;
+    let load5mCount = 0;
+    let load15mSum = 0;
+    let load15mCount = 0;
+    let memUsedSum = 0;
+    let memPctSum = 0;
+    let swapUsedSum = 0;
+    let swapUsedCount = 0;
+    let swapPctSum = 0;
+    let swapPctCount = 0;
+    let diskUsedSum = 0;
+    let diskPctSum = 0;
+    let diskReadSum = 0;
+    let diskReadCount = 0;
+    let diskWriteSum = 0;
+    let diskWriteCount = 0;
+    let netRxSum = 0;
+    let netRxCount = 0;
+    let netTxSum = 0;
+    let netTxCount = 0;
+    let psiCpuSum = 0;
+    let psiCpuCount = 0;
+    let psiMemSum = 0;
+    let psiMemCount = 0;
+    let psiIoSum = 0;
+    let psiIoCount = 0;
+
+    for (let j = start; j < end; j++) {
+      const s = samples[j]!;
+      cpuSum += s.cpuPercent;
+      if (s.cpuUserPercent !== null && Number.isFinite(s.cpuUserPercent)) {
+        cpuUserSum += s.cpuUserPercent;
+        cpuUserCount++;
+      }
+      if (s.cpuSystemPercent !== null && Number.isFinite(s.cpuSystemPercent)) {
+        cpuSystemSum += s.cpuSystemPercent;
+        cpuSystemCount++;
+      }
+      if (s.cpuIowaitPercent !== null && Number.isFinite(s.cpuIowaitPercent)) {
+        cpuIowaitSum += s.cpuIowaitPercent;
+        cpuIowaitCount++;
+      }
+      if (s.cpuStealPercent !== null && Number.isFinite(s.cpuStealPercent)) {
+        cpuStealSum += s.cpuStealPercent;
+        cpuStealCount++;
+      }
+      load1mSum += s.load1m;
+      if (s.load5m !== null && Number.isFinite(s.load5m)) {
+        load5mSum += s.load5m;
+        load5mCount++;
+      }
+      if (s.load15m !== null && Number.isFinite(s.load15m)) {
+        load15mSum += s.load15m;
+        load15mCount++;
+      }
+      memUsedSum += s.memoryUsedMb;
+      memPctSum += s.memoryPercent;
+      if (s.swapUsedMb !== null && Number.isFinite(s.swapUsedMb)) {
+        swapUsedSum += s.swapUsedMb;
+        swapUsedCount++;
+      }
+      if (s.swapPercent !== null && Number.isFinite(s.swapPercent)) {
+        swapPctSum += s.swapPercent;
+        swapPctCount++;
+      }
+      diskUsedSum += s.diskUsedGb;
+      diskPctSum += s.diskPercent;
+      if (s.diskReadKbPerSec !== null && Number.isFinite(s.diskReadKbPerSec)) {
+        diskReadSum += s.diskReadKbPerSec;
+        diskReadCount++;
+      }
+      if (s.diskWriteKbPerSec !== null && Number.isFinite(s.diskWriteKbPerSec)) {
+        diskWriteSum += s.diskWriteKbPerSec;
+        diskWriteCount++;
+      }
+      if (s.netRxKbPerSec !== null && Number.isFinite(s.netRxKbPerSec)) {
+        netRxSum += s.netRxKbPerSec;
+        netRxCount++;
+      }
+      if (s.netTxKbPerSec !== null && Number.isFinite(s.netTxKbPerSec)) {
+        netTxSum += s.netTxKbPerSec;
+        netTxCount++;
+      }
+      if (s.psiCpuSome10 !== null && Number.isFinite(s.psiCpuSome10)) {
+        psiCpuSum += s.psiCpuSome10;
+        psiCpuCount++;
+      }
+      if (s.psiMemorySome10 !== null && Number.isFinite(s.psiMemorySome10)) {
+        psiMemSum += s.psiMemorySome10;
+        psiMemCount++;
+      }
+      if (s.psiIoSome10 !== null && Number.isFinite(s.psiIoSome10)) {
+        psiIoSum += s.psiIoSome10;
+        psiIoCount++;
+      }
+    }
+
+    const anchor = samples[end - 1]!;
     out.push({
       collectedAt: anchor.collectedAt,
-      cpuPercent: clampPct(
-        slice.reduce((sum, s) => sum + s.cpuPercent, 0) / slice.length,
-      ),
-      cpuUserPercent: avgOrNull(slice.map((s) => s.cpuUserPercent)),
-      cpuSystemPercent: avgOrNull(slice.map((s) => s.cpuSystemPercent)),
-      cpuIowaitPercent: avgOrNull(slice.map((s) => s.cpuIowaitPercent)),
-      cpuStealPercent: avgOrNull(slice.map((s) => s.cpuStealPercent)),
-      load1m: round2(slice.reduce((sum, s) => sum + s.load1m, 0) / slice.length),
-      load5m: avgOrNull(slice.map((s) => s.load5m), round2),
-      load15m: avgOrNull(slice.map((s) => s.load15m), round2),
-      memoryUsedMb: round1(
-        slice.reduce((sum, s) => sum + s.memoryUsedMb, 0) / slice.length,
-      ),
+      cpuPercent: clampPct(cpuSum / count),
+      cpuUserPercent: cpuUserCount > 0 ? round1(cpuUserSum / cpuUserCount) : null,
+      cpuSystemPercent: cpuSystemCount > 0 ? round1(cpuSystemSum / cpuSystemCount) : null,
+      cpuIowaitPercent: cpuIowaitCount > 0 ? round1(cpuIowaitSum / cpuIowaitCount) : null,
+      cpuStealPercent: cpuStealCount > 0 ? round1(cpuStealSum / cpuStealCount) : null,
+      load1m: round2(load1mSum / count),
+      load5m: load5mCount > 0 ? round2(load5mSum / load5mCount) : null,
+      load15m: load15mCount > 0 ? round2(load15mSum / load15mCount) : null,
+      memoryUsedMb: round1(memUsedSum / count),
       memoryTotalMb: anchor.memoryTotalMb,
-      memoryPercent: clampPct(
-        slice.reduce((sum, s) => sum + s.memoryPercent, 0) / slice.length,
-      ),
-      swapUsedMb: avgOrNull(slice.map((s) => s.swapUsedMb)),
+      memoryPercent: clampPct(memPctSum / count),
+      swapUsedMb: swapUsedCount > 0 ? round1(swapUsedSum / swapUsedCount) : null,
       swapTotalMb: anchor.swapTotalMb,
-      swapPercent: avgOrNull(slice.map((s) => s.swapPercent)),
-      diskUsedGb: round2(
-        slice.reduce((sum, s) => sum + s.diskUsedGb, 0) / slice.length,
-      ),
+      swapPercent: swapPctCount > 0 ? round1(swapPctSum / swapPctCount) : null,
+      diskUsedGb: round2(diskUsedSum / count),
       diskTotalGb: anchor.diskTotalGb,
-      diskPercent: clampPct(
-        slice.reduce((sum, s) => sum + s.diskPercent, 0) / slice.length,
-      ),
-      diskReadKbPerSec: avgOrNull(slice.map((s) => s.diskReadKbPerSec)),
-      diskWriteKbPerSec: avgOrNull(slice.map((s) => s.diskWriteKbPerSec)),
-      netRxKbPerSec: avgOrNull(slice.map((s) => s.netRxKbPerSec)),
-      netTxKbPerSec: avgOrNull(slice.map((s) => s.netTxKbPerSec)),
-      psiCpuSome10: avgOrNull(slice.map((s) => s.psiCpuSome10), round2),
-      psiMemorySome10: avgOrNull(slice.map((s) => s.psiMemorySome10), round2),
-      psiIoSome10: avgOrNull(slice.map((s) => s.psiIoSome10), round2),
+      diskPercent: clampPct(diskPctSum / count),
+      diskReadKbPerSec: diskReadCount > 0 ? round1(diskReadSum / diskReadCount) : null,
+      diskWriteKbPerSec: diskWriteCount > 0 ? round1(diskWriteSum / diskWriteCount) : null,
+      netRxKbPerSec: netRxCount > 0 ? round1(netRxSum / netRxCount) : null,
+      netTxKbPerSec: netTxCount > 0 ? round1(netTxSum / netTxCount) : null,
+      psiCpuSome10: psiCpuCount > 0 ? round2(psiCpuSum / psiCpuCount) : null,
+      psiMemorySome10: psiMemCount > 0 ? round2(psiMemSum / psiMemCount) : null,
+      psiIoSome10: psiIoCount > 0 ? round2(psiIoSum / psiIoCount) : null,
     });
   }
 
@@ -218,24 +309,23 @@ export function downsampleTelemetrySamples(
   return out;
 }
 
-function summarizeNumbers(
-  values: Array<number | null>,
+function summarizeFiniteNumbers(
+  valid: number[],
   roundFn = round1,
 ): TelemetrySeriesSummary | null {
-  const valid = values
-    .filter((v): v is number => v !== null && Number.isFinite(v))
-    .sort((a, b) => a - b);
-  if (valid.length === 0) return null;
-  const total = valid.reduce((acc, v) => acc + v, 0);
-  const p95Idx = Math.min(
-    valid.length - 1,
-    Math.max(0, Math.ceil(valid.length * 0.95) - 1),
-  );
+  const len = valid.length;
+  if (len === 0) return null;
+  let total = 0;
+  for (let i = 0; i < len; i++) {
+    total += valid[i]!;
+  }
+  valid.sort((a, b) => a - b);
+  const p95Idx = Math.min(len - 1, Math.max(0, Math.ceil(len * 0.95) - 1));
   return {
     min: roundFn(valid[0]!),
-    avg: roundFn(total / valid.length),
+    avg: roundFn(total / len),
     p95: roundFn(valid[p95Idx]!),
-    max: roundFn(valid[valid.length - 1]!),
+    max: roundFn(valid[len - 1]!),
   };
 }
 
@@ -313,16 +403,16 @@ export function summarizeTelemetryHistory(
     sampleCount: samples.length,
     oldestAt: samples[0]!.collectedAt,
     newestAt: samples[samples.length - 1]!.collectedAt,
-    cpuPercent: summarizeNumbers(cpuPercent),
-    cpuStealPercent: summarizeNumbers(cpuStealPercent),
-    cpuIowaitPercent: summarizeNumbers(cpuIowaitPercent),
-    load1m: summarizeNumbers(load1m, round2),
-    memoryPercent: summarizeNumbers(memoryPercent),
-    swapPercent: summarizeNumbers(swapPercent),
-    diskPercent: summarizeNumbers(diskPercent),
-    diskWriteKbPerSec: summarizeNumbers(diskWriteKbPerSec),
-    netRxKbPerSec: summarizeNumbers(netRxKbPerSec),
-    netTxKbPerSec: summarizeNumbers(netTxKbPerSec),
+    cpuPercent: summarizeFiniteNumbers(cpuPercent),
+    cpuStealPercent: summarizeFiniteNumbers(cpuStealPercent),
+    cpuIowaitPercent: summarizeFiniteNumbers(cpuIowaitPercent),
+    load1m: summarizeFiniteNumbers(load1m, round2),
+    memoryPercent: summarizeFiniteNumbers(memoryPercent),
+    swapPercent: summarizeFiniteNumbers(swapPercent),
+    diskPercent: summarizeFiniteNumbers(diskPercent),
+    diskWriteKbPerSec: summarizeFiniteNumbers(diskWriteKbPerSec),
+    netRxKbPerSec: summarizeFiniteNumbers(netRxKbPerSec),
+    netTxKbPerSec: summarizeFiniteNumbers(netTxKbPerSec),
   };
 }
 

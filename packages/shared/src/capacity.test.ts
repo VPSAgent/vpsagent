@@ -14,10 +14,10 @@ import {
 
 function makeHealthyFilesystem(
   overrides: Partial<NonNullable<ServerCapacitySnapshot["filesystems"]>[number]> = {},
-) {
+): NonNullable<ServerCapacitySnapshot["filesystems"]>[number] {
   return {
     deviceId: "dev:2049",
-    coveredRoles: ["docker", "app_data", "tmp", "backup_staging"] as const,
+    coveredRoles: ["docker", "app_data", "tmp", "backup_staging"],
     totalMb: 40_000, // 15% floor = 6,000 MiB
     freeMb: 26_000, // room = 20,000 MiB
     pendingGrowthMb: 0,

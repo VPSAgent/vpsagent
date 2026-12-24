@@ -30,7 +30,7 @@ async function pair(options: { claimed?: boolean } = {}) {
 
 /** What a dashboard gets when it is opened again: only what the server still knows. */
 const reload = async (node: TestNode) => (await node.call("GET", "/api/fleet/status")).body;
-const auditOf = (node: TestNode) => JSON.stringify(node.store.listAuditEvents(100));
+const auditOf = (node: TestNode) => JSON.stringify(node.store.listAuditEvents({ limit: 100 }));
 
 const joinFromDashboard = (member: TestNode, joinCode: string) =>
   member.call("POST", "/api/fleet/member/join", { joinCode, passphrase: member.passphrase });

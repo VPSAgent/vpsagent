@@ -1,7 +1,66 @@
 import type {
+  AggregatedServerState,
+  ApprovalExecutionReview,
+  BigBackupSize,
+  CompanionService,
+  ContainerResourceStat,
+  ExtraDomain,
+  FleetManagementMode,
+  HostProcessStat,
+  McpTokenScope,
+  OnServer,
+  PerformanceInsight,
+  SetupState,
+  SystemMetrics,
+  TailscaleBackendState,
+  TelemetryHistorySummary,
+  TelemetryRange,
+  TelemetrySample,
+} from "@vpsagent/shared";
+import type {
   FleetOperationalState,
   FleetServerArch,
 } from "../fleet-display";
+
+// The dashboard uses the server's own types. A type is only written out below when it differs on
+// purpose, mostly because an older server leaves something out.
+export type {
+  AggregatedServerState,
+  AppEnvEntry,
+  AppEnvRequest,
+  ApprovalExecutionReview,
+  BackupJob,
+  BackupRunRecord,
+  BackupStorageSettings,
+  BigBackupSize,
+  CompanionService,
+  ContainerResourceStat,
+  CpuBreakdown,
+  DeploymentRecord,
+  ExtraDomain,
+  FleetManagementMode,
+  GitCredentialRecord,
+  GithubRepoSummary,
+  HostIoRates,
+  HostPressure,
+  HostProcessStat,
+  McpTokenScope,
+  NotificationChannel,
+  NotificationSettings,
+  OnServer,
+  PerformanceInsight,
+  PressureMetric,
+  RequestedEnvKey,
+  ServerDataState,
+  SetupState,
+  SystemMetrics,
+  TailscaleBackendState,
+  TelemetryHistorySummary,
+  TelemetryRange,
+  TelemetrySample,
+  TelemetrySeriesSummary,
+  UpdateBackupStorageInput,
+} from "@vpsagent/shared";
 
 export interface FleetServerCounts {
   appsTotal: number;
@@ -116,8 +175,6 @@ export interface FleetInviteSafeRecord {
   expiresAt: string;
 }
 
-export type FleetManagementMode = "managed" | "monitor";
-
 export interface FleetMemberLinkSafeRecord {
   hubServerId: string;
   hubOrigin: string;
@@ -202,29 +259,6 @@ export interface CapacityAdmissionStatusResponse {
   }>;
 }
 
-
-export interface SetupState {
-  claimed: boolean;
-  domain: string | null;
-  appsBaseDomain: string | null;
-  acmeEmail: string | null;
-  httpsActive: boolean;
-  tlsStatus: "inactive" | "pending" | "active" | "failed";
-  tlsError: string | null;
-  claimedAt: string | null;
-  tailscaleDomain: string | null;
-  tailscaleServeEnabled: boolean;
-}
-
-export type TailscaleBackendState =
-  | "not_installed"
-  | "stopped"
-  | "needs_login"
-  | "needs_machine_auth"
-  | "starting"
-  | "running"
-  | "unknown";
-
 export interface TailscaleServeConflictDetails {
   funnelActive: boolean;
   preservedFunnelSiblings: string[];
@@ -284,20 +318,6 @@ export interface SessionInfo {
   managedBy?: { origin: string } | null;
 }
 
-/** Which server a row in a combined answer belongs to. */
-export interface OnServer {
-  serverId: string;
-  serverName: string;
-}
-
-export type ServerDataState = "ok" | "stale" | "unavailable";
-
-export interface AggregatedServerState extends OnServer {
-  state: ServerDataState;
-  /** When this server's part was fetched. Null when there is none. */
-  asOf: string | null;
-}
-
 export interface AllAppsResponse {
   apps: Array<AppRecord & OnServer>;
   servers: AggregatedServerState[];
@@ -307,44 +327,6 @@ export interface AllApprovalsResponse {
   approvals: Array<ApprovalRequest & OnServer>;
   servers: AggregatedServerState[];
   pendingApprovals?: number;
-}
-
-export interface CompanionService {
-  type: "postgres" | "redis";
-  version?: string;
-  envKey?: string;
-}
-
-export interface GitCredentialRecord {
-  id: string;
-  provider: "github";
-  label: string;
-  accountLogin: string | null;
-  tokenHint: string;
-  isDefault: boolean;
-  createdAt: string;
-  updatedAt: string;
-  lastUsedAt: string | null;
-}
-
-export interface GithubRepoSummary {
-  fullName: string;
-  name: string;
-  owner: string;
-  private: boolean;
-  defaultBranch: string | null;
-  htmlUrl: string;
-  description: string | null;
-  updatedAt: string | null;
-  credentialId: string;
-  credentialLabel: string;
-}
-
-/** One more web address of an app, next to its main one. */
-export interface ExtraDomain {
-  domain: string;
-  /** True sends visitors on to the main address. False shows the app here too. */
-  redirect: boolean;
 }
 
 /** Who can open an app, and the IP address its web addresses must point to. */
@@ -413,35 +395,6 @@ export interface AppRecord {
   updatedAt: string;
 }
 
-export interface DeploymentRecord {
-  id: string;
-  slug: string;
-  action: "deploy_app" | "rebuild_app" | "rollback_app";
-  status:
-    | "queued"
-    | "cloning"
-    | "building"
-    | "starting"
-    | "verifying"
-    | "succeeded"
-    | "failed";
-  actor: "user" | "agent" | "system";
-  actorTokenId: string | null;
-  sourceType: "image" | "git";
-  gitRepoUrl: string | null;
-  gitBranch: string | null;
-  commitSha: string | null;
-  detectedRuntime: string | null;
-  usedAutoDockerfile: boolean;
-  domain: string | null;
-  phaseDetail: string | null;
-  buildLogs: string[];
-  error: string | null;
-  createdAt: string;
-  updatedAt: string;
-  finishedAt: string | null;
-}
-
 export interface GitInspectResult {
   ok: boolean;
   gitRepoUrl: string;
@@ -462,175 +415,12 @@ export interface GitInspectResult {
   gitCredentialId?: string | null;
 }
 
-export interface AppEnvEntry {
-  key: string;
-  isSecret: boolean;
-  maskedValue: string;
-  updatedAt: string;
-}
-
-export interface RequestedEnvKey {
-  key: string;
-  description?: string;
-  isSecret: boolean;
-  required: boolean;
-}
-
-export interface AppEnvRequest {
-  slug: string;
-  note: string | null;
-  keys: RequestedEnvKey[];
-  rebuildAfterSave: boolean;
-  requestedBy: string;
-  updatedAt: string;
-}
-
-export interface CpuBreakdown {
-  userPercent: number;
-  systemPercent: number;
-  iowaitPercent: number;
-  stealPercent: number;
-  idlePercent: number;
-}
-
-export interface PressureMetric {
-  someAvg10: number;
-  someAvg60: number;
-  someAvg300: number;
-  fullAvg10: number | null;
-  fullAvg60: number | null;
-  fullAvg300: number | null;
-}
-
-export interface HostPressure {
-  cpu: PressureMetric | null;
-  memory: PressureMetric | null;
-  io: PressureMetric | null;
-}
-
-export interface HostIoRates {
-  diskReadKbPerSec: number;
-  diskWriteKbPerSec: number;
-  netRxKbPerSec: number;
-  netTxKbPerSec: number;
-}
-
-export interface SystemMetrics {
-  hostname: string;
-  platform: string;
-  uptimeSeconds: number;
-  cpuCount: number;
-  loadAverage1m: number;
-  loadAverage5m?: number;
-  loadAverage15m?: number;
-  cpuUsagePercent?: number;
-  cpuBreakdown?: CpuBreakdown;
-  memoryTotalMb: number;
-  memoryUsedMb: number;
-  memoryAvailableMb?: number;
-  memoryCachedMb?: number;
-  memoryUsagePercent: number;
-  swapTotalMb?: number;
-  swapUsedMb?: number;
-  swapUsagePercent?: number;
-  io?: HostIoRates;
-  pressure?: HostPressure;
-  collectedAt: string;
-}
-
 export interface DiskMetrics {
   totalGb: number;
   usedGb: number;
   freeGb: number;
   usedPercent: number;
   mount: string;
-}
-
-export interface ContainerResourceStat {
-  id: string;
-  name: string;
-  appSlug: string | null;
-  role: "app" | "companion" | "core" | "other";
-  cpuPercent: number;
-  memoryUsedMb: number;
-  memoryLimitMb: number | null;
-  memoryPercent: number;
-  netRxMb: number;
-  netTxMb: number;
-  blockReadMb: number;
-  blockWriteMb: number;
-  pids: number;
-}
-
-export interface HostProcessStat {
-  pid: number;
-  name: string;
-  cpuPercent: number;
-  memoryPercent: number;
-  memoryMb: number;
-  state: string;
-}
-
-export type TelemetryRange = "15m" | "1h" | "6h" | "24h";
-
-export interface TelemetrySample {
-  collectedAt: string;
-  cpuPercent: number;
-  cpuUserPercent: number | null;
-  cpuSystemPercent: number | null;
-  cpuIowaitPercent: number | null;
-  cpuStealPercent: number | null;
-  load1m: number;
-  load5m: number | null;
-  load15m: number | null;
-  memoryUsedMb: number;
-  memoryTotalMb: number;
-  memoryPercent: number;
-  swapUsedMb: number | null;
-  swapTotalMb: number | null;
-  swapPercent: number | null;
-  diskUsedGb: number;
-  diskTotalGb: number;
-  diskPercent: number;
-  diskReadKbPerSec: number | null;
-  diskWriteKbPerSec: number | null;
-  netRxKbPerSec: number | null;
-  netTxKbPerSec: number | null;
-  psiCpuSome10: number | null;
-  psiMemorySome10: number | null;
-  psiIoSome10: number | null;
-}
-
-export interface TelemetrySeriesSummary {
-  min: number;
-  avg: number;
-  p95: number;
-  max: number;
-}
-
-export interface TelemetryHistorySummary {
-  sampleCount: number;
-  oldestAt: string | null;
-  newestAt: string | null;
-  cpuPercent: TelemetrySeriesSummary | null;
-  cpuStealPercent: TelemetrySeriesSummary | null;
-  cpuIowaitPercent: TelemetrySeriesSummary | null;
-  load1m: TelemetrySeriesSummary | null;
-  memoryPercent: TelemetrySeriesSummary | null;
-  swapPercent: TelemetrySeriesSummary | null;
-  diskPercent: TelemetrySeriesSummary | null;
-  diskWriteKbPerSec: TelemetrySeriesSummary | null;
-  netRxKbPerSec: TelemetrySeriesSummary | null;
-  netTxKbPerSec: TelemetrySeriesSummary | null;
-}
-
-export interface PerformanceInsight {
-  id: string;
-  severity: "ok" | "warn" | "high";
-  category: "cpu" | "memory" | "swap" | "disk" | "io" | "container";
-  title: string;
-  detail: string;
-  appSlug: string | null;
 }
 
 export interface PerformanceResponse {
@@ -656,29 +446,6 @@ export interface OverviewResponse {
   activeMcpTokens: number;
   githubConnected?: boolean;
   setup: SetupState;
-}
-
-export type McpTokenScope =
-  | "read-only"
-  | "approval-required"
-  | "safe-auto-deploy"
-  | "auto-approve"
-  | "host-admin";
-
-export interface ApprovalExecutionReview {
-  kind: "host_command" | "app_command" | "file_write" | "container_command";
-  label: string;
-  text: string;
-  path?: string;
-  cwd?: string | null;
-  service?: string;
-  /** When a scheduled task will run. Missing from servers without scheduled tasks. */
-  schedule?: string;
-  append?: boolean;
-  createDirs?: boolean;
-  bytes?: number;
-  containsPossibleSecrets: boolean;
-  payloadSha256: string;
 }
 
 export interface ApprovalRequest {
@@ -794,48 +561,6 @@ export interface SelfHealingStatus {
   nextAttemptAt: string | null;
 }
 
-export interface BackupStorageSettings {
-  enabled: boolean;
-  endpoint: string;
-  region: string;
-  bucket: string;
-  prefix: string;
-  accessKeyId: string;
-  hasSecretAccessKey: boolean;
-  hasEncryptionKey: boolean;
-  scheduleHourUtc: number;
-  retentionCount: number;
-  lastRunAt: string | null;
-  lastRunStatus: "succeeded" | "partial" | "failed" | null;
-  lastRunSummary: string | null;
-  lastScheduledDateUtc: string | null;
-}
-
-export interface UpdateBackupStorageInput {
-  enabled?: boolean;
-  endpoint?: string;
-  region?: string;
-  bucket?: string;
-  prefix?: string;
-  accessKeyId?: string;
-  secretAccessKey?: string | null;
-  encryptionPassphrase?: string;
-  scheduleHourUtc?: number;
-  retentionCount?: number;
-}
-
-export interface BackupRunRecord {
-  id: string;
-  trigger: "scheduled" | "manual";
-  status: "running" | "succeeded" | "partial" | "failed";
-  startedAt: string;
-  finishedAt: string | null;
-  appsAttempted: number;
-  appsSucceeded: number;
-  appsFailed: number;
-  summary: string | null;
-}
-
 export interface RecoveryPointDetails {
   format: 3;
   unpackedBytes: number;
@@ -854,44 +579,9 @@ export interface BigBackupFolderSize {
   complete: boolean;
 }
 
-export interface BigBackupSize {
-  folders: {
-    data?: BigBackupFolderSize;
-    workspace?: BigBackupFolderSize;
-  };
-  leftOut: number;
-  hasDatabase: boolean;
-  databaseBytes: number | null;
-  freeBytes: number;
-}
-
 export type BigBackupSizeResponse =
   | { supported: true; size: BigBackupSize; maxBytes: number }
   | { supported: false; reason: string; maxBytes: number };
-
-export interface BackupJob {
-  id: string;
-  kind: "backup" | "check" | "restore";
-  slug: string;
-  trigger: "scheduled" | "manual";
-  status: "running" | "succeeded" | "failed" | "cancelled";
-  phase:
-    | "starting"
-    | "database"
-    | "uploading"
-    | "checking"
-    | "cleaning"
-    | "downloading"
-    | "swapping"
-    | "finished";
-  doneBytes: number;
-  totalBytes: number | null;
-  startedAt: string;
-  finishedAt: string | null;
-  pointId: string | null;
-  canCancel: boolean;
-  message: string | null;
-}
 
 export interface RecoveryPointRecord {
   id: string;
@@ -989,27 +679,6 @@ export interface InspectResult {
       lockedApartmentCompliant: boolean;
     };
   }>;
-}
-
-export type NotificationChannel =
-  | "none"
-  | "discord"
-  | "slack"
-  | "telegram"
-  | "webhook";
-
-export interface NotificationSettings {
-  enabled: boolean;
-  channel: NotificationChannel;
-  hasTargetSecret: boolean;
-  targetHint: string | null;
-  telegramChatId: string | null;
-  notifyOnApproval: boolean;
-  notifyOnAppDown: boolean;
-  notifyOnDeployFailure: boolean;
-  notifyOnTaskFailure: boolean;
-  lastSentAt: string | null;
-  lastError: string | null;
 }
 
 export type TaskSchedule =

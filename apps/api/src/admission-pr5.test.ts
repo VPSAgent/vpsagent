@@ -3,7 +3,6 @@ import os from "node:os";
 import path from "node:path";
 import {
   RegistryStore,
-  type RuntimeBridge,
   type RuntimeHostStatsResult,
 } from "@vpsagent/shared";
 import { describe, expect, it, vi } from "vitest";
@@ -11,6 +10,7 @@ import {
   AdmissionController,
   CapacityAdmissionError,
 } from "./admission-controller.js";
+import { createStubBridge } from "./bridge.test-support.js";
 import { createVpsAgentApp } from "./app.js";
 import { buildLocalCapacitySummary } from "./capacity-summary.js";
 import { AppExecutor } from "./executor.js";
@@ -95,47 +95,30 @@ function createMockBridge(options: {
   getStatuses?: (slugs: string[]) => Promise<Record<string, "running" | "stopped" | "error">>;
 }) {
   const startedSlugs: string[] = [];
-  const bridge: RuntimeBridge = {
-    ping: async () => ({
-      ok: true,
-      version: "0.1.0",
-      hostAppsRoot: "/var/lib/vpsagent/apps",
-      hostAdminEnabled: false,
-    }),
+  const bridge = createStubBridge({
     getHostStats: async () => options.getStats(),
     lifecycle: async (slug, action) => {
       if (action === "start") {
         await options.onStart?.(slug);
         startedSlugs.push(slug);
-        return { ok: true, slug, action, status: "running" };
+        return { slug, status: "running" };
       }
-      return { ok: true, slug, action, status: "stopped" };
+      return { slug, status: "stopped" };
     },
-    buildGit: async () => {
-      throw new Error("not used");
-    },
-    getLogs: async () => ({ slug: "", lines: [] }),
-    routeCaddy: async () => ({ ok: true, domain: "", routePath: "" }),
-    removeApp: async () => ({ ok: true, slug: "" }),
     getStatuses: async (slugs) =>
       options.getStatuses
         ? options.getStatuses(slugs)
         : Object.fromEntries(slugs.map((s) => [s, "stopped" as const])),
-    inspectWorkload: async () => {
-      throw new Error("not used");
-    },
     waitForReadiness: async (slug) => ({
       ready: true,
-      attempts: 1,
+      slug,
       status: "running",
-      httpOk: true,
-      httpStatus: 200,
-      reason: `App "${slug}" is ready`,
+      attempts: 1,
+      elapsedMs: 1,
+      httpProbe: null,
+      reason: null,
     }),
-    execInApp: async () => ({ slug: "", exitCode: 0, output: "", durationMs: 1 }),
-    createAppBackup: async () => ({ filename: "a.tar.gz", contentBase64: "", sizeBytes: 0 }),
-    createCoreBackup: async () => ({ filename: "c.tar.gz", contentBase64: "", sizeBytes: 0 }),
-  };
+  });
   return { bridge, startedSlugs };
 }
 
@@ -680,7 +663,7 @@ describe("PR 5: Target-local admission, disk revision retry, heavy-work coordina
             cpuCount: 2,
             cpuUsagePercent: 10,
           }),
-        getStatuses: () => statuses,
+        getStatuses: async () => statuses,
       });
 
       const crashedProc = new AdmissionController({
@@ -845,7 +828,7 @@ describe("PR 5: Target-local admission, disk revision retry, heavy-work coordina
             slug: "reused-app",
             sourceType: "image",
             image: "nginx:alpine",
-            port: 80,
+            internalPort: 80,
             cpuLimit: "0.5",
             memoryLimitMb: 256,
           },
@@ -875,6 +858,7 @@ describe("PR 5: Target-local admission, disk revision retry, heavy-work coordina
         domain: null,
         cpuLimit: "0.5",
         memoryLimitMb: 256,
+        companions: [],
         status: "running",
       });
       store.setAppEnvVars("live-app", [

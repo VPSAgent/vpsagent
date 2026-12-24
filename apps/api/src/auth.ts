@@ -478,6 +478,7 @@ export class SessionManager {
   }
 
   private pruneExpiredLoginFailures(now: number): void {
+    const MAX_LOGIN_FAILURE_KEYS = 2000;
     if (this.loginFailures.size <= 500) {
       return;
     }
@@ -488,6 +489,11 @@ export class SessionManager {
       } else {
         this.loginFailures.set(key, recent);
       }
+    }
+    while (this.loginFailures.size > MAX_LOGIN_FAILURE_KEYS) {
+      const oldestKey = this.loginFailures.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.loginFailures.delete(oldestKey);
     }
   }
 

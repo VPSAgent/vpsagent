@@ -1030,12 +1030,14 @@ describe("RegistryStore (SQLite WAL)", () => {
       image: "nginx:1.27",
       gitRepoUrl: null,
       gitBranch: null,
+      dockerfilePath: "Dockerfile",
       domain: null,
       folderPath: "/tmp/scrub-demo",
       internalPort: 80,
       status: "stopped",
       cpuLimit: "0.5",
       memoryLimitMb: 256,
+      companions: [],
     });
     store.setAppEnvVars("scrub-demo", [
       { key: "API_TOKEN", value: "supersecretvalue1", isSecret: true },
@@ -1065,12 +1067,14 @@ describe("RegistryStore (SQLite WAL)", () => {
       image: "nginx:1.27",
       gitRepoUrl: null,
       gitBranch: null,
+      dockerfilePath: "Dockerfile",
       domain: null,
       folderPath: "/tmp/same-ms-rotate",
       internalPort: 80,
       status: "stopped",
       cpuLimit: "0.5",
       memoryLimitMb: 256,
+      companions: [],
     });
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
@@ -1131,12 +1135,14 @@ describe("RegistryStore (SQLite WAL)", () => {
         image: "nginx:1.27",
         gitRepoUrl: null,
         gitBranch: null,
+        dockerfilePath: "Dockerfile",
         domain: null,
         folderPath: "/tmp/xconn-rotate",
         internalPort: 80,
         status: "stopped",
         cpuLimit: "0.5",
         memoryLimitMb: 256,
+        companions: [],
       });
       vi.useFakeTimers();
       vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
@@ -1507,5 +1513,84 @@ describe("management of a linked server", () => {
     store.fleet.setMemberManagementMode("monitor");
     expect(mode()).toBe("monitor");
     store.close();
+  });
+});
+
+describe("pruneOldHistory", () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const now = Date.parse("2026-12-24T12:00:00.000Z");
+  const daysAgo = (days: number) => new Date(now - days * DAY).toISOString();
+  let store: RegistryStore;
+  let db: DatabaseSync;
+  const ids = (table: string) =>
+    (db.prepare(`SELECT id FROM ${table} ORDER BY id`).all() as Array<{ id: string }>).map((r) => r.id);
+
+  beforeEach(() => {
+    store = new RegistryStore(":memory:");
+    ({ db } = store as unknown as { db: DatabaseSync });
+  });
+  afterEach(() => store.close());
+
+  const addApproval = (id: string, status: string, createdAt: string) =>
+    db
+      .prepare(
+        `INSERT INTO approval_requests (id, action, summary, payload_json, requested_by, token_scope, status, risk_level, created_at)
+         VALUES (?, 'restart_app', 's', '{}', 'agent', 'approval-required', ?, 'low', ?)`,
+      )
+      .run(id, status, createdAt);
+
+  it("forgets only decided approvals that are both old and beyond the newest 2,000", () => {
+    addApproval("a-old-done", "executed", daysAgo(200));
+    addApproval("a-old-pending", "pending", daysAgo(200));
+    addApproval("a-old-approved", "approved", daysAgo(200));
+    store.pruneOldHistory(now);
+    expect(ids("approval_requests")).toHaveLength(3); // few enough to keep them all
+
+    db.exec("BEGIN");
+    for (let i = 0; i < 2_000; i += 1) addApproval(`b-${i}`, "executed", daysAgo(1));
+    db.exec("COMMIT");
+    store.pruneOldHistory(now + DAY / 2); // the same day: nothing happens
+    expect(ids("approval_requests")).toContain("a-old-done");
+    store.pruneOldHistory(now + DAY);
+    const kept = ids("approval_requests");
+    expect(kept).not.toContain("a-old-done");
+    expect(kept).toEqual(expect.arrayContaining(["a-old-pending", "a-old-approved"]));
+    expect(kept).toHaveLength(2_002);
+  });
+
+  it("keeps active reservations, unused invite keys and a running backup", () => {
+    const hold = db.prepare(
+      `INSERT INTO capacity_holds (id, operation_id, action, plan_revision, status, owner_process_id, expires_at, created_at, updated_at)
+       VALUES (?, ?, 'deploy', 'r', ?, 'p', ?, ?, ?)`,
+    );
+    const addHold = (id: string, status: string, at: string) => hold.run(id, id, status, at, at, at);
+    addHold("h-recent", "settled", daysAgo(5));
+    addHold("h-old", "settled", daysAgo(40));
+    addHold("h-running", "dispatched", daysAgo(40));
+    addHold("h-uncertain", "uncertain", daysAgo(40));
+
+    const invite = db.prepare(
+      `INSERT INTO fleet_invites (id, hub_server_id, label, dashboard_origin, invite_salt, invite_hash, hub_nonce, status, genesis_ack_token, created_at, expires_at)
+       VALUES (?, 's', 'l', 'o', 'x', 'x', 'x', ?, ?, ?, ?)`,
+    );
+    const addInvite = (id: string, status: string, key: string | null, at: string) =>
+      invite.run(id, status, key, at, at);
+    addInvite("i-old", "expired", null, daysAgo(40));
+    addInvite("i-old-key", "consumed", "key", daysAgo(40));
+    addInvite("i-recent", "consumed", null, daysAgo(5));
+
+    const run = db.prepare(
+      "INSERT INTO backup_runs (id, trigger, status, started_at) VALUES (?, 'scheduled', ?, ?)",
+    );
+    run.run("r-stuck", "running", daysAgo(900));
+    for (let i = 0; i < 505; i += 1) run.run(`r-${i}`, "succeeded", daysAgo(i + 1));
+
+    store.pruneOldHistory(now);
+    expect(ids("capacity_holds")).toEqual(["h-recent", "h-running", "h-uncertain"]);
+    expect(ids("fleet_invites")).toEqual(["i-old-key", "i-recent"]);
+    const runs = ids("backup_runs");
+    expect(runs).toHaveLength(501);
+    expect(runs).toEqual(expect.arrayContaining(["r-stuck", "r-0", "r-499"]));
+    expect(runs).not.toContain("r-500");
   });
 });

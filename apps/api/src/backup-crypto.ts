@@ -219,13 +219,48 @@ export async function* decryptVpb3Chunks(params: {
   const aadBuf = Buffer.from(params.aad, "utf8");
   const plainHash = crypto.createHash("sha256");
 
-  let buf: Buffer = Buffer.alloc(0);
+  const pending: Buffer[] = [];
+  let pendingBytes = 0;
   let header: Buffer | null = null;
   let chunkSize = 0;
   let baseNonce: Buffer | null = null;
   let chunkIndex = 0n;
   let plaintextBytes = 0;
   let sawFinal = false;
+
+  const ensureHeadBytes = (minBytes: number): Buffer => {
+    const first = pending[0]!;
+    if (first.length >= minBytes) return first;
+    const flat = Buffer.concat(pending, pendingBytes);
+    pending.length = 1;
+    pending[0] = flat;
+    return flat;
+  };
+
+  const takeBytes = (n: number): Buffer => {
+    if (pending.length === 1) {
+      const only = pending[0]!;
+      if (only.length === n) {
+        pending.length = 0;
+        pendingBytes = 0;
+        return only;
+      }
+      const head = only.subarray(0, n);
+      pending[0] = only.subarray(n);
+      pendingBytes -= n;
+      return head;
+    }
+    const flat = Buffer.concat(pending, pendingBytes);
+    if (flat.length === n) {
+      pending.length = 0;
+      pendingBytes = 0;
+      return flat;
+    }
+    pending.length = 1;
+    pending[0] = flat.subarray(n);
+    pendingBytes = flat.length - n;
+    return flat.subarray(0, n);
+  };
 
   for await (const raw of params.source) {
     const piece = Buffer.isBuffer(raw)
@@ -235,28 +270,30 @@ export async function* decryptVpb3Chunks(params: {
     if (sawFinal) {
       throw new BackupIntegrityError("Encrypted backup has unexpected trailing data.");
     }
-    buf = buf.length ? Buffer.concat([buf, piece]) : piece;
+    pending.push(piece);
+    pendingBytes += piece.length;
 
     if (!header) {
-      if (buf.length < VPB3_HEADER_BYTES) continue;
-      if (!buf.subarray(0, 4).equals(VPB3_MAGIC)) {
+      if (pendingBytes < VPB3_HEADER_BYTES) continue;
+      const hdr = takeBytes(VPB3_HEADER_BYTES);
+      if (!hdr.subarray(0, 4).equals(VPB3_MAGIC)) {
         throw new BackupIntegrityError("Encrypted backup format is invalid or corrupted.");
       }
-      chunkSize = buf.readUInt32BE(4);
+      chunkSize = hdr.readUInt32BE(4);
       if (chunkSize < VPB3_MIN_CHUNK_BYTES || chunkSize > VPB3_MAX_CHUNK_BYTES) {
         throw new BackupIntegrityError("Encrypted backup header has an invalid chunk size.");
       }
-      header = Buffer.from(buf.subarray(0, VPB3_HEADER_BYTES));
+      header = Buffer.from(hdr);
       baseNonce = header.subarray(8, 20);
-      buf = buf.subarray(VPB3_HEADER_BYTES);
     }
 
-    while (buf.length >= VPB3_CHUNK_HEADER_BYTES) {
+    while (pendingBytes >= VPB3_CHUNK_HEADER_BYTES) {
       if (sawFinal) {
         throw new BackupIntegrityError("Encrypted backup has unexpected trailing data.");
       }
-      const plaintextLen = buf.readUInt32BE(0);
-      const flags = buf[4]!;
+      const head = ensureHeadBytes(VPB3_CHUNK_HEADER_BYTES);
+      const plaintextLen = head.readUInt32BE(0);
+      const flags = head[4]!;
       if (flags !== FLAG_MORE && flags !== FLAG_FINAL) {
         throw new BackupIntegrityError("Encrypted backup chunk header is corrupted.");
       }
@@ -264,14 +301,14 @@ export async function* decryptVpb3Chunks(params: {
         throw new BackupIntegrityError("Encrypted backup chunk length is invalid.");
       }
       const frameLen = VPB3_CHUNK_HEADER_BYTES + plaintextLen + VPB3_AUTH_TAG_BYTES;
-      if (buf.length < frameLen) break;
+      if (pendingBytes < frameLen) break;
 
-      const ciphertext = buf.subarray(
+      const frame = takeBytes(frameLen);
+      const ciphertext = frame.subarray(
         VPB3_CHUNK_HEADER_BYTES,
         VPB3_CHUNK_HEADER_BYTES + plaintextLen,
       );
-      const tag = buf.subarray(VPB3_CHUNK_HEADER_BYTES + plaintextLen, frameLen);
-      buf = buf.subarray(frameLen);
+      const tag = frame.subarray(VPB3_CHUNK_HEADER_BYTES + plaintextLen, frameLen);
 
       const iv = deriveChunkIv(baseNonce!, chunkIndex);
       const decipher = crypto.createDecipheriv("aes-256-gcm", params.key, iv);
@@ -300,14 +337,14 @@ export async function* decryptVpb3Chunks(params: {
       }
       if (flags === FLAG_FINAL) {
         sawFinal = true;
-        if (buf.length > 0) {
+        if (pendingBytes > 0) {
           throw new BackupIntegrityError("Encrypted backup has unexpected trailing data.");
         }
       }
     }
   }
 
-  if (!header || !sawFinal || buf.length > 0) {
+  if (!header || !sawFinal || pendingBytes > 0) {
     throw new BackupIntegrityError("Encrypted backup is incomplete or truncated.");
   }
 

@@ -1181,9 +1181,10 @@ export function scrubSecretValuesFromText(
   secretValues: readonly string[],
 ): string {
   let out = redactSecrets(text);
-  for (const val of secretValues) {
-    if (val.length >= MIN_SCRUB_SECRET_VALUE_LEN) {
-      out = out.split(val).join("[REDACTED]");
+  for (let i = 0; i < secretValues.length; i++) {
+    const val = secretValues[i]!;
+    if (val.length >= MIN_SCRUB_SECRET_VALUE_LEN && out.includes(val)) {
+      out = out.replaceAll(val, "[REDACTED]");
     }
   }
   return out;
@@ -1200,12 +1201,14 @@ export function scrubTokenFromText(
   let out = redactSecrets(text);
   const clean = token?.trim();
   if (clean) {
-    out = out.split(clean).join("[REDACTED]");
+    if (out.includes(clean)) {
+      out = out.replaceAll(clean, "[REDACTED]");
+    }
     const basicB64 = Buffer.from(`x-access-token:${clean}`, "utf8").toString(
       "base64",
     );
-    if (basicB64) {
-      out = out.split(basicB64).join("[REDACTED]");
+    if (basicB64 && out.includes(basicB64)) {
+      out = out.replaceAll(basicB64, "[REDACTED]");
     }
   }
   return out;

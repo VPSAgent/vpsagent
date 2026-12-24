@@ -6,7 +6,6 @@ import {
   FleetKeyFileStore,
   type FleetMemberReportPayload,
   RegistryStore,
-  type RuntimeBridge,
   type RuntimeHostStatsResult,
   generateFleetKeypair,
   generateRandomNonce,
@@ -17,6 +16,7 @@ import {
   FLEET_PROTOCOL_VERSION,
 } from "@vpsagent/shared";
 import { describe, expect, it, vi } from "vitest";
+import { createStubBridge } from "./bridge.test-support.js";
 import { createVpsAgentApp } from "./app.js";
 import { type FleetHttpTransport, FleetService } from "./fleet-service.js";
 import { TelemetryCollector } from "./telemetry.js";
@@ -131,41 +131,7 @@ function createCountingBridge(stats: RuntimeHostStatsResult) {
     throw new Error("should not be called");
   });
   const getStatuses = vi.fn(async () => ({}));
-  const bridge: RuntimeBridge = {
-    ping: async () => ({
-      ok: true,
-      version: "0.1.0",
-      hostAppsRoot: "/var/lib/vpsagent/apps",
-      hostAdminEnabled: false,
-    }),
-    getHostStats,
-    getHostPerformance,
-    lifecycle: async () => {
-      throw new Error("not used");
-    },
-    buildGit: async () => {
-      throw new Error("not used");
-    },
-    getLogs: async () => ({ slug: "", lines: [] }),
-    routeCaddy: async () => ({ ok: true, domain: "", routePath: "" }),
-    removeApp: async () => ({ ok: true, slug: "" }),
-    getStatuses,
-    inspectWorkload: async () => {
-      throw new Error("not used");
-    },
-    checkReadiness: async () => {
-      throw new Error("not used");
-    },
-    execInApp: async () => {
-      throw new Error("not used");
-    },
-    createAppBackup: async () => {
-      throw new Error("not used");
-    },
-    createCoreBackup: async () => {
-      throw new Error("not used");
-    },
-  };
+  const bridge = createStubBridge({ getHostStats, getHostPerformance, getStatuses });
   return { bridge, getHostStats, getHostPerformance, getStatuses };
 }
 

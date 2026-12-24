@@ -15,6 +15,9 @@ assert SPEC and SPEC.loader
 rb = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(rb)
 
+# A Docker on the machine that runs the tests must never answer instead of the fake ones.
+os.environ["VPSAGENT_DOCKER_SOCKET"] = "/nonexistent/vpsagent-tests/docker.sock"
+
 APP = "a" * 64
 DB = "b" * 64
 STARTED = "2026-12-23T10:00:00.5Z"

@@ -1,5 +1,4 @@
-import crypto from "node:crypto";
-import type { DatabaseSync, StatementSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import {
   FLEET_INVITE_MAX_ATTEMPTS,
   FLEET_MAX_AUDIT_EVENTS,
@@ -12,6 +11,12 @@ import {
   type FleetQuarantineReason,
   type FleetStateEventType,
 } from "./fleet.js";
+import {
+  type StatementCache,
+  createStatementCache,
+  ensureColumn,
+  runInImmediateTransaction,
+} from "./sqlite-helpers.js";
 
 export interface FleetInviteRecord {
   id: string;
@@ -132,9 +137,10 @@ export const isConnectedStatus = (status: FleetMemberStatus): boolean =>
  * and `create_core_backup` additionally scrubs these fleet link tables from backup copies.
  */
 export class FleetStore {
-  private readonly stmts = new Map<string, StatementSync>();
+  private readonly stmt: StatementCache;
 
   constructor(private readonly db: DatabaseSync) {
+    this.stmt = createStatementCache(db);
     db.exec(`
       CREATE TABLE IF NOT EXISTS fleet_invites (
         id TEXT PRIMARY KEY,
@@ -203,61 +209,36 @@ export class FleetStore {
         detail TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS idx_fleet_state_events_created
-        ON fleet_state_events (id DESC);
+      DROP INDEX IF EXISTS idx_fleet_state_events_created;
+      CREATE INDEX IF NOT EXISTS idx_fleet_invites_member_genesis
+        ON fleet_invites (member_server_id) WHERE genesis_ack_token IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_fleet_invites_status_expires
+        ON fleet_invites (status, expires_at);
 
     `);
     // Additive column migrations for existing databases
-    this.ensureColumn("fleet_member_link", "pending_exchange_json", "TEXT");
+    ensureColumn(db, "fleet_member_link", "pending_exchange_json", "TEXT");
     // Links made before management existed must never become controllable by an upgrade.
-    this.ensureColumn(
+    ensureColumn(
+      db,
       "fleet_member_link",
       "management_mode",
       "TEXT NOT NULL DEFAULT 'monitor'",
     );
-    this.ensureColumn("fleet_member_link", "managed_pairing", "TEXT");
-    this.ensureColumn("fleet_member_link", "auto_confirm_until", "TEXT");
-    this.ensureColumn("fleet_members", "relay_opened_at", "TEXT");
-    this.ensureColumn("fleet_members", "relay_app_version", "TEXT");
-    this.ensureColumn(
+    ensureColumn(db, "fleet_member_link", "managed_pairing", "TEXT");
+    ensureColumn(db, "fleet_member_link", "auto_confirm_until", "TEXT");
+    ensureColumn(db, "fleet_members", "relay_opened_at", "TEXT");
+    ensureColumn(db, "fleet_members", "relay_app_version", "TEXT");
+    ensureColumn(
+      db,
       "fleet_members",
       "relay_host_admin_enabled",
       "INTEGER NOT NULL DEFAULT 0",
     );
   }
 
-  private ensureColumn(table: string, column: string, definition: string): void {
-    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{
-      name: string;
-    }>;
-    if (!cols.some((c) => c.name === column)) {
-      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
-    }
-  }
-
-  private stmt(sql: string): StatementSync {
-    let cached = this.stmts.get(sql);
-    if (!cached) {
-      cached = this.db.prepare(sql);
-      this.stmts.set(sql, cached);
-    }
-    return cached;
-  }
-
   runInImmediateTransaction<T>(fn: () => T): T {
-    this.db.exec("BEGIN IMMEDIATE;");
-    try {
-      const result = fn();
-      this.db.exec("COMMIT;");
-      return result;
-    } catch (err) {
-      try {
-        this.db.exec("ROLLBACK;");
-      } catch {
-        // ignore rollback error
-      }
-      throw err;
-    }
+    return runInImmediateTransaction(this.db, fn);
   }
 
   // --- Fleet State Transition Events (bounded ring buffer) ---
@@ -275,8 +256,8 @@ export class FleetStore {
 
     this.stmt(
       `DELETE FROM fleet_state_events
-       WHERE id NOT IN (
-         SELECT id FROM fleet_state_events ORDER BY id DESC LIMIT ?
+       WHERE id <= (
+         SELECT id FROM fleet_state_events ORDER BY id DESC LIMIT 1 OFFSET ?
        )`,
     ).run(FLEET_MAX_AUDIT_EVENTS);
   }
@@ -384,6 +365,16 @@ export class FleetStore {
       "SELECT * FROM fleet_invites ORDER BY created_at DESC LIMIT 50",
     ).all() as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapInvite(r));
+  }
+
+  /** Forgets invites that ended before this time. An invite still handing over its first key stays. */
+  pruneEndedInvites(beforeIso: string): number {
+    const res = this.stmt(
+      `DELETE FROM fleet_invites
+       WHERE status IN ('consumed', 'expired', 'locked')
+         AND genesis_ack_token IS NULL AND expires_at < ?`,
+    ).run(beforeIso);
+    return Number(res.changes ?? 0);
   }
 
   /** Cancels an invite that has not become a server yet. */

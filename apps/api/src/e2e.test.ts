@@ -1091,9 +1091,41 @@ describe("VPSAgent v2 End-to-End Flow (HTTPS Caddy reload, Security Boundaries, 
       expect(store.getApp("auto-next")).not.toBeNull();
 
       // 11c. VPS Manager MCP tools: read-only, approval-required, auto-approve (app-only), and explicit host-admin
-      const toolsListRes = await postMcp(readOnly.rawToken, {
+      const roToolsListRes = await postMcp(readOnly.rawToken, {
         jsonrpc: "2.0",
         id: 100,
+        method: "tools/list",
+      });
+      const roToolsListBody = (await roToolsListRes.json()) as {
+        result: {
+          tools: Array<{
+            name: string;
+            inputSchema?: { properties?: { action?: { enum?: string[] } } };
+          }>;
+        };
+      };
+      const roToolNames = roToolsListBody.result.tools.map((t) => t.name);
+      expect(roToolNames).toEqual(
+        expect.arrayContaining([
+          "get_audit_history",
+          "get_setup_status",
+          "list_files",
+          "read_file",
+          "list_services",
+          "manage_service",
+        ]),
+      );
+      expect(
+        roToolsListBody.result.tools.find((t) => t.name === "manage_service")
+          ?.inputSchema?.properties?.action?.enum,
+      ).toEqual(["status"]);
+      expect(roToolNames).not.toContain("start_app");
+      expect(roToolNames).not.toContain("run_host_command");
+      expect(roToolNames).not.toContain("write_file");
+
+      const toolsListRes = await postMcp(autoApprove.rawToken, {
+        jsonrpc: "2.0",
+        id: 1001,
         method: "tools/list",
       });
       const toolsListBody = (await toolsListRes.json()) as {

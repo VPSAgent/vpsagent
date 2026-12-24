@@ -15,6 +15,7 @@ import {
  */
 const READY_MADE_FIELD = "readyMadeApp";
 const TEMPLATE_KNOWN_TO_OLD_VERSIONS = "t3-code";
+const DEFAULT_RUNTIME_OPTIONS_JSON = JSON.stringify(DEFAULT_APP_RUNTIME_OPTIONS);
 
 export function runtimeOptionsToJson(options: AppRuntimeOptions): string {
   const safe = AppRuntimeOptionsSchema.parse(options);
@@ -30,7 +31,9 @@ export function runtimeOptionsToJson(options: AppRuntimeOptions): string {
  * back to safe defaults.
  */
 export function parseRuntimeOptionsJson(raw: string | null | undefined): AppRuntimeOptions {
-  if (!raw) return { ...DEFAULT_APP_RUNTIME_OPTIONS };
+  if (!raw || raw === DEFAULT_RUNTIME_OPTIONS_JSON) {
+    return { ...DEFAULT_APP_RUNTIME_OPTIONS };
+  }
   try {
     const stored: unknown = JSON.parse(raw);
     if (!stored || typeof stored !== "object") return { ...DEFAULT_APP_RUNTIME_OPTIONS };
