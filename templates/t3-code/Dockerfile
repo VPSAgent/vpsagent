@@ -48,7 +48,16 @@ RUN install -d -m 0755 /etc/apt/keyrings \
 # uv / uvx (fast Python package manager) from Astral's official image.
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 
-# pnpm and the T3 Code CLI, installed system-wide (outside the kept home folder).
+# pnpm and the non-root "dev" user (uid/gid 1000, replacing Ubuntu 24.04's default
+# "ubuntu" user) stay above the T3 release check so T3 rebuilds reuse these layers.
+RUN npm install -g pnpm \
+ && npm cache clean --force \
+ && (userdel -r ubuntu 2>/dev/null || true) \
+ && groupadd --gid 1000 dev \
+ && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash dev \
+ && install -d -o 1000 -g 1000 -m 0755 /workspace
+
+# T3 Code CLI, installed system-wide (outside the kept home folder).
 # ADD fetches the channel's current release record from the npm registry on every
 # build. Docker compares its content, so when the channel moves (e.g. a new nightly),
 # this and the install step below miss the build cache and rebuild_app really updates
@@ -56,7 +65,7 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 ADD https://registry.npmjs.org/t3/${T3_VERSION} /tmp/t3-release.json
 RUN T3_RESOLVED="$(node -e 'process.stdout.write(String(require("/tmp/t3-release.json").version || ""))')" \
  && test -n "$T3_RESOLVED" \
- && npm install -g pnpm "t3@${T3_RESOLVED}" \
+ && npm install -g "t3@${T3_RESOLVED}" \
  && npm cache clean --force \
  && printf '%s\n' "$T3_RESOLVED" > /etc/vpsagent-t3-version \
  && chmod 0644 /etc/vpsagent-t3-version \
@@ -67,12 +76,6 @@ RUN T3_RESOLVED="$(node -e 'process.stdout.write(String(require("/tmp/t3-release
 # miss the readiness check. server.sh copies them into the kept home folder when needed.
 RUN T3CODE_HOME=/opt/t3-code t3 --version \
  && chmod -R a+rX /opt/t3-code
-
-# Ubuntu 24.04 ships a default "ubuntu" user on uid 1000; replace it with "dev".
-RUN (userdel -r ubuntu 2>/dev/null || true) \
- && groupadd --gid 1000 dev \
- && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash dev \
- && install -d -o 1000 -g 1000 -m 0755 /workspace
 
 # (plain COPY + chmod so it also builds on hosts without BuildKit)
 COPY templates/t3-code/entrypoint.sh /usr/local/bin/t3-code-entrypoint

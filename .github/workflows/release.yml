@@ -172,3 +172,77 @@ jobs:
           files: |
             ${{ env.ARCHIVE }}
             ${{ env.CHECKSUMS }}
+
+  publish-image-arch:
+    name: Build core image (${{ matrix.chip }})
+    needs:
+      - resolve
+      - release
+    runs-on: ${{ matrix.chip == 'ARM' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - chip: Intel
+            arch: amd64
+          - chip: ARM
+            arch: arm64
+    steps:
+      - name: Checkout tested release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          persist-credentials: false
+
+      - name: Build and push architecture image to GHCR
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${REPO_OWNER,,}/vpsagent-core"
+          printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          docker buildx build \
+            --file bootstrap/Dockerfile \
+            --target runtime \
+            --tag "${IMAGE}:${TAG}-${ARCH}" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${{ needs.resolve.outputs.commit }}" \
+            --label "org.opencontainers.image.version=${TAG}" \
+            --push \
+            .
+
+  publish-image-manifest:
+    name: Publish multi-arch core image manifest
+    needs:
+      - resolve
+      - publish-image-arch
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      packages: write
+    steps:
+      - name: Create and push multi-arch manifest list
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${REPO_OWNER,,}/vpsagent-core"
+          printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          TAGS=( -t "${IMAGE}:${TAG}" )
+          if [[ "${PRERELEASE}" != "true" ]]; then
+            TAGS+=( -t "${IMAGE}:latest" )
+          fi
+          docker buildx imagetools create \
+            "${TAGS[@]}" \
+            "${IMAGE}:${TAG}-amd64" \
+            "${IMAGE}:${TAG}-arm64"

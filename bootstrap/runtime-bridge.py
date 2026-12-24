@@ -16526,12 +16526,61 @@ class RuntimeService:
             return proc.stdout.strip().splitlines()[0].strip() or None
         return None
 
+    @staticmethod
+    def _prebuilt_core_image_ref(
+        release_repo: str | None, tag: str | None
+    ) -> str | None:
+        if os.environ.get("VPSAGENT_SKIP_PREBUILT_IMAGE") == "1":
+            return None
+        if not release_repo or not tag:
+            return None
+        if "/" not in release_repo:
+            return None
+        owner = release_repo.split("/", 1)[0].strip().lower()
+        clean_tag = tag.strip()
+        if not owner or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", owner):
+            return None
+        if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z._-]+)?", clean_tag):
+            return None
+        return f"ghcr.io/{owner}/vpsagent-core:{clean_tag}"
+
+    def _try_pull_prebuilt_core_image(
+        self, image_ref: str, *, log_output: bool = True
+    ) -> bool:
+        try:
+            pull_proc = self._run_docker(
+                ["pull", image_ref], timeout=180, check=False
+            )
+            if pull_proc.returncode != 0:
+                if log_output:
+                    self._append_update_log(
+                        f"Prebuilt image {image_ref} unavailable; building locally instead."
+                    )
+                return False
+            tag_proc = self._run_docker(
+                ["tag", image_ref, "vpsagent/core:local"], timeout=30, check=False
+            )
+            if tag_proc.returncode != 0:
+                return False
+            if log_output:
+                self._append_update_log(
+                    f"Downloaded prebuilt VPSAgent core image ({image_ref})."
+                )
+            return True
+        except (BridgeRequestError, OSError, subprocess.SubprocessError):
+            if log_output:
+                self._append_update_log(
+                    f"Prebuilt image {image_ref} could not be pulled; building locally instead."
+                )
+            return False
+
     def _run_core_compose_up(
         self,
         source_dir: str,
         *,
         log_output: bool = True,
         timeout: int = 600,
+        prebuilt_image: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         compose_dst = os.path.join(self.vpsagent_root, "docker-compose.yml")
         env_file = os.path.join(self.vpsagent_root, ".env")
@@ -16540,13 +16589,17 @@ class RuntimeService:
                 f"Core stack files not found in {self.vpsagent_root} (expected docker-compose.yml and .env)."
             )
         old_image_id = self._inspect_core_image_id() if log_output else None
+        used_prebuilt = bool(
+            prebuilt_image
+            and self._try_pull_prebuilt_core_image(prebuilt_image, log_output=log_output)
+        )
         compose_env = {
             k: v
             for k, v in os.environ.items()
             if k not in ("DOCKER_BUILDKIT", "COMPOSE_DOCKER_CLI_BUILD")
         }
         compose_env["VPSAGENT_REPO_DIR"] = source_dir
-        if self._host_has_buildx():
+        if not used_prebuilt and self._host_has_buildx():
             compose_env["DOCKER_BUILDKIT"] = "1"
             compose_env["COMPOSE_DOCKER_CLI_BUILD"] = "1"
         proc = subprocess.run(
@@ -16561,7 +16614,7 @@ class RuntimeService:
                 env_file,
                 "up",
                 "-d",
-                "--build",
+                "--no-build" if used_prebuilt else "--build",
             ],
             capture_output=True,
             text=True,
@@ -17364,13 +17417,20 @@ class RuntimeService:
             )
             config_snapshots = self._sync_core_configs(final_release_dir)
 
-            # Step 5: Rebuild & restart vpsagent-core container
-            self._append_update_log(
-                "Rebuilding and restarting VPSAgent core container...",
-                phase="building",
-                message="Rebuilding VPSAgent (this usually takes 1-2 minutes)...",
+            # Step 5: Pull prebuilt image (if published) or rebuild & restart vpsagent-core container
+            prebuilt_image = (
+                self._prebuilt_core_image_ref(release_repo, tag)
+                if self.release_api_base is None
+                else None
             )
-            compose_proc = self._run_core_compose_up(final_release_dir)
+            self._append_update_log(
+                "Updating and restarting VPSAgent core container...",
+                phase="building",
+                message="Updating VPSAgent container...",
+            )
+            compose_proc = self._run_core_compose_up(
+                final_release_dir, prebuilt_image=prebuilt_image
+            )
             if compose_proc.returncode != 0:
                 raise RuntimeError(
                     f"Docker rebuild failed (exit {compose_proc.returncode})."

@@ -223,13 +223,17 @@ describe("t3-code template definition", () => {
     expect(dockerfile).toContain("astral-sh/uv");
     // Rebuilds must not reuse a stale T3 install: the channel's release record is fetched
     // with ADD (content-checked by Docker), the exact version installed and recorded.
+    expect(dockerfile).toContain("npm install -g pnpm");
     expect(dockerfile).toContain(
       "ADD https://registry.npmjs.org/t3/${T3_VERSION} /tmp/t3-release.json",
     );
-    expect(dockerfile).toContain('npm install -g pnpm "t3@${T3_RESOLVED}"');
+    expect(dockerfile).toContain('npm install -g "t3@${T3_RESOLVED}"');
     expect(dockerfile).toContain("> /etc/vpsagent-t3-version");
+    expect(dockerfile.indexOf("npm install -g pnpm")).toBeLessThan(
+      dockerfile.indexOf("ADD https://registry.npmjs.org"),
+    );
     expect(dockerfile.indexOf("ADD https://registry.npmjs.org")).toBeLessThan(
-      dockerfile.indexOf('npm install -g pnpm "t3@${T3_RESOLVED}"'),
+      dockerfile.indexOf('npm install -g "t3@${T3_RESOLVED}"'),
     );
     expect(dockerfile).toContain("T3CODE_SERVER_BROWSER_SANDBOX=0");
     expect(dockerfile).toContain("--uid 1000 --gid 1000");

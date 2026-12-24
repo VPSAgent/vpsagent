@@ -810,13 +810,54 @@ core_compose() {
     --env-file "${VPSAGENT_ROOT}/.env" "$@"
 }
 
+resolve_prebuilt_core_image() {
+  if [[ "${VPSAGENT_SKIP_PREBUILT_IMAGE:-0}" == "1" ]]; then
+    return 1
+  fi
+  if [[ -n "${VPSAGENT_CORE_IMAGE:-}" ]]; then
+    printf '%s\n' "${VPSAGENT_CORE_IMAGE}"
+    return 0
+  fi
+  if [[ "${VPSAGENT_REPO_REF:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z._-]+)?$ ]]; then
+    local repo_url="${VPSAGENT_REPO_URL:-https://github.com/VPSAgent/vpsagent.git}"
+    local owner=""
+    if [[ "${repo_url}" =~ github\.com[:/]([A-Za-z0-9_.-]+)/[A-Za-z0-9_.-]+ ]]; then
+      owner="${BASH_REMATCH[1],,}"
+    fi
+    if [[ -n "${owner}" ]]; then
+      printf 'ghcr.io/%s/vpsagent-core:%s\n' "${owner}" "${VPSAGENT_REPO_REF}"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+try_pull_prebuilt_core_image() {
+  local prebuilt_image=""
+  if ! prebuilt_image="$(resolve_prebuilt_core_image)"; then
+    return 1
+  fi
+  log "Downloading prebuilt VPSAgent core image (${prebuilt_image})..."
+  if docker pull "${prebuilt_image}" && docker tag "${prebuilt_image}" "vpsagent/core:local"; then
+    return 0
+  fi
+  log "Prebuilt image unavailable; falling back to local build."
+  return 1
+}
+
 start_core_stack() {
   if ! docker network inspect "${CORE_NETWORK}" >/dev/null 2>&1; then
     docker network create "${CORE_NETWORK}"
   fi
-  log "Building and starting VPSAgent core stack from ${REPO_ROOT} (vpsagent-core + Caddy Auto-TLS)..."
-  core_compose build
-  if ! core_compose up -d; then
+  local up_args=(up -d)
+  if try_pull_prebuilt_core_image; then
+    log "Starting VPSAgent core stack using prebuilt image (vpsagent-core + Caddy Auto-TLS)..."
+    up_args=(up -d --no-build)
+  else
+    log "Building and starting VPSAgent core stack from ${REPO_ROOT} (vpsagent-core + Caddy Auto-TLS)..."
+    core_compose build
+  fi
+  if ! core_compose "${up_args[@]}"; then
     # The apps must stay reachable when only the other container has a problem.
     reconnect_caddy_app_networks
     local problem

@@ -7331,6 +7331,37 @@ sys.exit(0)
             self.assertFalse(any(c[:2] == ["image", "rm"] for c in docker_calls))
             self.assertNotIn("DOCKER_BUILDKIT", sub_run_nobx.call_args.kwargs["env"])
             self.assertNotIn("COMPOSE_DOCKER_CLI_BUILD", sub_run_nobx.call_args.kwargs["env"])
+            # Prebuilt release image: pull + tag skips local build (--no-build)
+            docker_calls.clear()
+            inspect_seq = ["sha256:core-old-111", "sha256:core-prebuilt-333"]
+            with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["docker"], 0, stdout="", stderr="")) as sub_run_pull, \
+                 mock.patch.object(svc, "_run_docker", side_effect=fake_run_docker):
+                proc3 = svc._run_core_compose_up(
+                    self.tmp, prebuilt_image="ghcr.io/vpsagent/vpsagent-core:v2.1.0"
+                )
+            self.assertEqual(proc3.returncode, 0)
+            self.assertIn(["pull", "ghcr.io/vpsagent/vpsagent-core:v2.1.0"], docker_calls)
+            self.assertIn(["tag", "ghcr.io/vpsagent/vpsagent-core:v2.1.0", "vpsagent/core:local"], docker_calls)
+            self.assertIn("--no-build", sub_run_pull.call_args.args[0])
+            self.assertNotIn("--build", sub_run_pull.call_args.args[0])
+
+            # Prebuilt pull failure falls back cleanly to local --build
+            def fail_pull_docker(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                docker_calls.append(args)
+                if args[:1] == ["pull"]:
+                    return subprocess.CompletedProcess(["docker", *args], 1, stdout="", stderr="manifest unknown")
+                return subprocess.CompletedProcess(["docker", *args], 0, stdout="", stderr="")
+
+            docker_calls.clear()
+            with mock.patch.object(svc, "_host_has_buildx", return_value=False), \
+                 mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["docker"], 0, stdout="", stderr="")) as sub_run_fb, \
+                 mock.patch.object(svc, "_run_docker", side_effect=fail_pull_docker):
+                proc4 = svc._run_core_compose_up(
+                    self.tmp, prebuilt_image="ghcr.io/vpsagent/vpsagent-core:v9.9.9"
+                )
+            self.assertEqual(proc4.returncode, 0)
+            self.assertIn("--build", sub_run_fb.call_args.args[0])
+            self.assertNotIn("--no-build", sub_run_fb.call_args.args[0])
         finally:
             svc.close()
 
@@ -7338,7 +7369,8 @@ sys.exit(0)
         dockerfile_text = (bootstrap_dir / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("--max-old-space-size=128", dockerfile_text)
         self.assertIn("/usr/local/lib/node_modules/npm", dockerfile_text)
-        self.assertIn("-name '*.md' -o -name '*.d.ts' -o -name '*.map'", dockerfile_text)
+        self.assertIn("dist/server.mjs", dockerfile_text)
+        self.assertNotIn("node_modules ./node_modules", dockerfile_text)
 
         compose_text = (bootstrap_dir / "docker-compose.core.yml").read_text(encoding="utf-8")
         self.assertIn('mem_limit: "128m"', compose_text)
