@@ -25,7 +25,7 @@ function createMockS3Server() {
     denyRead: false, denyDelete: false, protectedKey: "", deleteDelayMs: 0,
     download: "normal" as "normal" | "silent" | "trickle",
   };
-  const requests: Array<{ method: string; url: string; auth?: string }> = [];
+  const requests: Array<{ method: string; url: string; auth: string | undefined }> = [];
   const server = http.createServer((req, res) => {
     const key = req.url ?? "/";
     requests.push({
@@ -92,7 +92,7 @@ function createMockS3Server() {
     objects: Map<string, Buffer>;
     pending: Map<string, Promise<void>>;
     faults: typeof faults;
-    requests: Array<{ method: string; url: string; auth?: string }>;
+    requests: Array<{ method: string; url: string; auth: string | undefined }>;
     close: () => Promise<void>;
   }>((resolve) => {
     server.listen(0, "127.0.0.1", () => {
@@ -131,7 +131,7 @@ describe("Scheduled backups & one-click restore (Features 2 & 3)", () => {
 
     // Tampered byte
     const tampered = Buffer.from(encrypted);
-    tampered[tampered.length - 1] ^= 0xff;
+    tampered[tampered.length - 1]! ^= 0xff;
     expect(() =>
       decryptBackupBlob(tampered, key, "vpsagent-recovery-v1:blog:rp_1"),
     ).toThrow(/decrypt/i);
@@ -197,7 +197,7 @@ describe("Scheduled backups & one-click restore (Features 2 & 3)", () => {
 
     // Tampering with auth tag deletes partial output file and throws
     const tampered = Buffer.from(encryptedBytes);
-    tampered[tampered.length - 1] ^= 0x01;
+    tampered[tampered.length - 1]! ^= 0x01;
     const badPath = path.join(tmp, "bad.tar.gz");
     await expect(
       decryptStreamToFile({
@@ -550,7 +550,7 @@ describe("Scheduled backups & one-click restore (Features 2 & 3)", () => {
     const original = await backupScheduler.backupApp("notes", "manual");
     store.deleteApp("notes");
     store.upsertApp({ ...app, companions: [] });
-    vi.spyOn(bridge, "restoreRecoveryPoint").mockRejectedValueOnce(new Error("Postgres missing"));
+    vi.spyOn(bridge as Required<RuntimeBridge>, "restoreRecoveryPoint").mockRejectedValueOnce(new Error("Postgres missing"));
     await expect(backupScheduler.restoreRecoveryPoint("notes", original.id)).rejects.toThrow(/Postgres missing/);
     expect(store.getRecoveryPoint(original.id)).toMatchObject({
       archived: true, checkResult: "verified", destinationId: original.destinationId,
@@ -875,7 +875,7 @@ describe("Scheduled backups & one-click restore (Features 2 & 3)", () => {
     const keyPath = `/test-bucket/${newest.objectKey}`;
     const rawStored = s3Server.objects.get(keyPath)!;
     const corrupted = Buffer.from(rawStored);
-    corrupted[corrupted.length - 1] ^= 0xaa;
+    corrupted[corrupted.length - 1]! ^= 0xaa;
     s3Server.objects.set(keyPath, corrupted);
     await expect(
       backupScheduler.restoreRecoveryPoint("notes", newest.id),

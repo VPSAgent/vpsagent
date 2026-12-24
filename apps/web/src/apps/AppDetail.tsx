@@ -200,7 +200,6 @@ export function AppDetail({
       case "deployments":
         return (
           <DeploymentsSection
-            app={app}
             deployments={data.deployments}
             onReload={data.reload}
           />
@@ -425,7 +424,7 @@ export function AppDetail({
       <dl className="grid grid-cols-2 lg:grid-cols-4 gap-px overflow-hidden rounded-lg border border-line bg-line">
         {(
           [
-            ["Short ID", <span className="font-mono">{app.slug}</span>],
+            ["Short ID", <span key="slug" className="font-mono">{app.slug}</span>],
             [
               "Source",
               app.sourceType === "git"

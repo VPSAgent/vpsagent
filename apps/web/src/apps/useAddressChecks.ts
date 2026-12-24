@@ -74,6 +74,7 @@ export function useAddressChecks(app: AppRecord): AddressChecks {
       setChecking(false);
     };
     // `saved` stands for everything about the app that changes the outcome.
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- `saved` includes the address
   }, [api, slug, canCheck, saved, plan]);
 
   return {

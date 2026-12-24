@@ -234,8 +234,8 @@ describe("Private GitHub Repositories (Credentials API, Smart Resolution, Host P
     const TOKEN_A = "github_pat_11ALICE_PRIVATE_TOKEN_1111";
     const TOKEN_B = "ghp_ACMEORG_PRIVATE_TOKEN_2222";
 
-    const inspectCalls: Array<{ url: string; token?: string | null }> = [];
-    const buildCalls: Array<{ url: string; token?: string | null }> = [];
+    const inspectCalls: Array<{ url: string; token: string | null | undefined }> = [];
+    const buildCalls: Array<{ url: string; token: string | null | undefined }> = [];
 
     const privateRepoTokens = new Map<string, string>([
       ["https://github.com/alice/secret-app", TOKEN_A],
@@ -769,8 +769,8 @@ describe("Private GitHub Repositories (Credentials API, Smart Resolution, Host P
     fs.mkdirSync(appsRoot, { recursive: true });
 
     const TOKEN_A = "github_pat_11PAGINATED_LOCK_TOKEN_5555";
-    const inspectCalls: Array<{ url: string; token?: string | null }> = [];
-    const buildCalls: Array<{ url: string; token?: string | null }> = [];
+    const inspectCalls: Array<{ url: string; token: string | null | undefined }> = [];
+    const buildCalls: Array<{ url: string; token: string | null | undefined }> = [];
 
     const bridge = createControlledMockBridge({
       publicRepos: new Set(["https://github.com/vercel/next-demo"]),

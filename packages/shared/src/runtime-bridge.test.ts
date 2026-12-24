@@ -1103,7 +1103,7 @@ it("says so when an outdated Runtime Bridge ignores extra web addresses", async 
   try {
     const client = new HttpRuntimeBridgeClient({
       baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
-      token: "outdated-bridge-token",
+      runtimeToken: "outdated-bridge-token",
     });
     const input = { slug: "blog", domain: "blog.com", internalPort: 80 };
     expect((await client.routeCaddy(input)).routed).toBe(true);
@@ -1132,7 +1132,7 @@ describe("HttpRuntimeBridgeClient.execTask", () => {
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const client = new HttpRuntimeBridgeClient({
       baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
-      token: "task-bridge-token",
+      runtimeToken: "task-bridge-token",
     });
     try {
       await work(client);

@@ -54,7 +54,7 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build, typecheck and test (pnpm verify)
+      - name: Lint, build, typecheck and test (pnpm verify)
         run: pnpm verify
 
       - name: Build single-file API runtime bundle

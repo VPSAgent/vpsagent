@@ -9,7 +9,6 @@ import {
   type FleetMemberReportPayload,
   FleetMemberReportPayloadSchema,
   RegistryStore,
-  type RuntimeBridge,
   canonicalJson,
   resolveAndValidateFleetOrigin,
   sha256Base64Url,
@@ -17,6 +16,7 @@ import {
   validateFleetOrigin,
 } from "@vpsagent/shared";
 import { describe, expect, it, vi } from "vitest";
+import { createStubBridge } from "./bridge.test-support.js";
 import { createVpsAgentApp } from "./app.js";
 import {
   type FleetHttpTransport,
@@ -80,45 +80,6 @@ function makeValidReport(collectedAtMs: number): FleetMemberReportPayload {
   };
 }
 
-function createMinimalBridge(): RuntimeBridge {
-  return {
-    ping: async () => ({
-      ok: true,
-      version: "0.1.0",
-      hostAppsRoot: "/var/lib/vpsagent/apps",
-      hostAdminEnabled: false,
-    }),
-    getHostStats: async () => {
-      throw new Error("not used");
-    },
-    lifecycle: async () => {
-      throw new Error("not used");
-    },
-    buildGit: async () => {
-      throw new Error("not used");
-    },
-    getLogs: async () => ({ slug: "", lines: [] }),
-    routeCaddy: async () => ({ ok: true, domain: "", routePath: "" }),
-    removeApp: async () => ({ ok: true, slug: "" }),
-    getStatuses: async () => ({}),
-    inspectWorkload: async () => {
-      throw new Error("not used");
-    },
-    checkReadiness: async () => {
-      throw new Error("not used");
-    },
-    execInApp: async () => {
-      throw new Error("not used");
-    },
-    createAppBackup: async () => {
-      throw new Error("not used");
-    },
-    createCoreBackup: async () => {
-      throw new Error("not used");
-    },
-  };
-}
-
 async function setupAuthedNode(params: {
   dir: string;
   domain: string;
@@ -148,7 +109,7 @@ async function setupAuthedNode(params: {
   });
   const { app } = createVpsAgentApp({
     store,
-    bridge: createMinimalBridge(),
+    bridge: createStubBridge(),
     appsRoot: path.join(params.dir, "apps"),
     sessionSecret: secret,
     trustProxy: true,
@@ -916,7 +877,7 @@ describe("PR 3: Fleet identity, pairing, signed closed-enum reports, backup scru
       filePath: path.join(memberDataDir, FLEET_LINK_KEY_FILENAME),
       encryptionSecret: secret,
     });
-    const memberBridge = createMinimalBridge();
+    const memberBridge = createStubBridge();
     const memberTelemetry = new TelemetryCollector({
       store: memberStore,
       bridge: memberBridge,
@@ -948,7 +909,6 @@ describe("PR 3: Fleet identity, pairing, signed closed-enum reports, backup scru
           filesystems: [
             {
               deviceId: "dev:2049",
-              mountPoint: "/",
               coveredRoles: ["docker", "app_data", "tmp", "backup_staging"],
               totalMb: 40_000,
               freeMb: 30_000,
@@ -1084,7 +1044,7 @@ describe("PR 3: Fleet identity, pairing, signed closed-enum reports, backup scru
       filePath: path.join(dataDir, FLEET_LINK_KEY_FILENAME),
       encryptionSecret: secret,
     });
-    const bridge = createMinimalBridge();
+    const bridge = createStubBridge();
     const telemetry = new TelemetryCollector({ store, bridge });
     try {
       const nowMs = Date.parse("2026-12-14T19:00:00.000Z");

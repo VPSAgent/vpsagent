@@ -10,7 +10,7 @@ COPY packages/shared/package.json packages/shared/tsconfig.json packages/shared/
 COPY apps/api/package.json apps/api/tsconfig.json apps/api/
 COPY apps/web/package.json apps/web/tsconfig.json apps/web/vite.config.ts apps/web/index.html apps/web/
 
-RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store pnpm install --frozen-lockfile
+RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store pnpm install --frozen-lockfile --filter "./packages/**" --filter "./apps/**"
 
 COPY packages/shared/src packages/shared/src
 COPY apps/api/src apps/api/src

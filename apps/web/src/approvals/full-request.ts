@@ -84,6 +84,7 @@ export function detailText(value: unknown): string {
 // Characters that are invisible or change the reading direction. They can make a command
 // look different from what it does.
 const HIDDEN =
+  // oxlint-disable-next-line no-control-regex -- finding these characters is the point
   /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\u{e0000}-\u{e007f}]/gu;
 
 /** Makes hidden characters visible, for example "⟨U+202E⟩". */

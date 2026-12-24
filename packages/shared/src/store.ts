@@ -86,6 +86,7 @@ import {
   type SetupState,
   SetupStateSchema,
   type TelemetrySample,
+  type TelemetrySampleInput,
   DEFAULT_APP_RUNTIME_OPTIONS,
 } from "./types.js";
 
@@ -3983,7 +3984,7 @@ export class RegistryStore {
   // Persistent Host Telemetry History (telemetry-store.ts)
   // ---------------------------------------------------------------------------
 
-  recordTelemetrySample(sample: TelemetrySample): void {
+  recordTelemetrySample(sample: TelemetrySampleInput): void {
     this.telemetry.record(sample);
   }
 
@@ -4057,7 +4058,7 @@ export class RegistryStore {
     includesPostgres: boolean;
     trigger: BackupRunTrigger;
     verifiedDestinationId?: string;
-    details?: RecoveryPointDetails;
+    details?: RecoveryPointDetails | null;
   }): RecoveryPointRecord {
     return this.backups.createRecoveryPoint(input);
   }

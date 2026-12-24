@@ -1030,12 +1030,14 @@ describe("RegistryStore (SQLite WAL)", () => {
       image: "nginx:1.27",
       gitRepoUrl: null,
       gitBranch: null,
+      dockerfilePath: "Dockerfile",
       domain: null,
       folderPath: "/tmp/scrub-demo",
       internalPort: 80,
       status: "stopped",
       cpuLimit: "0.5",
       memoryLimitMb: 256,
+      companions: [],
     });
     store.setAppEnvVars("scrub-demo", [
       { key: "API_TOKEN", value: "supersecretvalue1", isSecret: true },
@@ -1065,12 +1067,14 @@ describe("RegistryStore (SQLite WAL)", () => {
       image: "nginx:1.27",
       gitRepoUrl: null,
       gitBranch: null,
+      dockerfilePath: "Dockerfile",
       domain: null,
       folderPath: "/tmp/same-ms-rotate",
       internalPort: 80,
       status: "stopped",
       cpuLimit: "0.5",
       memoryLimitMb: 256,
+      companions: [],
     });
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
@@ -1131,12 +1135,14 @@ describe("RegistryStore (SQLite WAL)", () => {
         image: "nginx:1.27",
         gitRepoUrl: null,
         gitBranch: null,
+        dockerfilePath: "Dockerfile",
         domain: null,
         folderPath: "/tmp/xconn-rotate",
         internalPort: 80,
         status: "stopped",
         cpuLimit: "0.5",
         memoryLimitMb: 256,
+        companions: [],
       });
       vi.useFakeTimers();
       vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));

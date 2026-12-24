@@ -503,6 +503,8 @@ export const TelemetrySampleSchema = z.object({
   psiIoSome10: z.number().nonnegative().nullable().default(null),
 });
 export type TelemetrySample = z.infer<typeof TelemetrySampleSchema>;
+/** A sample to save: readings that are left out are saved as unknown. */
+export type TelemetrySampleInput = z.input<typeof TelemetrySampleSchema>;
 
 export const TelemetrySeriesSummarySchema = z.object({
   min: z.number(),

@@ -1,4 +1,4 @@
-import type { AppRecord, DeploymentRecord } from "../../api";
+import type { DeploymentRecord } from "../../api";
 import { CheckCircle2, Loader2 } from "../../components/Icons";
 import { formatFullTime, formatRelativeTime } from "../../format";
 import { DEPLOYMENT_LABELS, deploymentToneClass } from "../deployment-status";
@@ -20,11 +20,9 @@ const ACTION_LABELS: Record<string, string> = {
 };
 
 export function DeploymentsSection({
-  app,
   deployments,
   onReload,
 }: {
-  app: AppRecord;
   deployments: DeploymentRecord[];
   onReload: () => void;
 }) {

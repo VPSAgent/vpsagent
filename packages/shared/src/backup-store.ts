@@ -457,7 +457,7 @@ export class BackupStore {
     includesPostgres: boolean;
     trigger: BackupRunTrigger;
     verifiedDestinationId?: string;
-    details?: RecoveryPointDetails;
+    details?: RecoveryPointDetails | null;
   }): RecoveryPointRecord {
     const id =
       input.id ?? `rp_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;

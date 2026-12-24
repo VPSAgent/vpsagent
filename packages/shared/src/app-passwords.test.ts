@@ -82,6 +82,7 @@ describe("the store", () => {
         status: "running",
         cpuLimit: "0.5",
         memoryLimitMb: 256,
+        companions: [],
       });
 
     expect(save("wiki.example.com").passwordProtected).toBe(false);
@@ -113,7 +114,7 @@ describe("the Runtime Bridge client", () => {
     const { port } = server.address() as AddressInfo;
     const client = new HttpRuntimeBridgeClient({
       baseUrl: `http://127.0.0.1:${port}`,
-      token: "t".repeat(32),
+      runtimeToken: "t".repeat(32),
     });
     return { paths, client };
   }

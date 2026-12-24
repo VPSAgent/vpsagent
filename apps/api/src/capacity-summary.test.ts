@@ -10,6 +10,7 @@ import {
   parseCpuLimitToMcpu,
 } from "@vpsagent/shared";
 import { describe, expect, it, vi } from "vitest";
+import { createStubBridge } from "./bridge.test-support.js";
 import { createVpsAgentApp } from "./app.js";
 import {
   FLEET_PLACEMENT_PAUSED_SETTING,
@@ -139,53 +140,7 @@ function createNoopBridge(stats: RuntimeHostStatsResult): {
     throw new Error("should not be called");
   });
 
-  const bridge: RuntimeBridge = {
-    ping: async () => ({
-      ok: true,
-      version: "0.1.0",
-      hostAppsRoot: "/var/lib/vpsagent/apps",
-      hostAdminEnabled: false,
-    }),
-    getHostStats,
-    getHostPerformance,
-    lifecycle: async () => {
-      throw new Error("not implemented");
-    },
-    buildGit: async () => {
-      throw new Error("not implemented");
-    },
-    getLogs: async () => ({ slug: "", lines: [] }),
-    routeCaddy: async () => ({ ok: true, domain: "", routePath: "" }),
-    removeApp: async () => ({ ok: true, slug: "" }),
-    getStatuses,
-    inspectWorkload,
-    checkReadiness: async () => ({
-      slug: "",
-      ready: true,
-      attempts: 1,
-      status: "running",
-      containerStatus: "running",
-      httpOk: true,
-      httpStatus: 200,
-      detail: "ok",
-    }),
-    execInApp: async () => ({
-      slug: "",
-      exitCode: 0,
-      output: "",
-      durationMs: 1,
-    }),
-    createAppBackup: async () => ({
-      filename: "a.tar.gz",
-      contentBase64: "",
-      sizeBytes: 0,
-    }),
-    createCoreBackup: async () => ({
-      filename: "c.tar.gz",
-      contentBase64: "",
-      sizeBytes: 0,
-    }),
-  };
+  const bridge = createStubBridge({ getHostStats, getHostPerformance, getStatuses, inspectWorkload });
 
   return { bridge, getHostStats, getHostPerformance, getStatuses, inspectWorkload };
 }
@@ -231,7 +186,7 @@ describe("PR 2: local read-only capacity summary", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-cap-pr2-"));
     const store = new RegistryStore(
       path.join(tmp, "registry.db"),
-      "test-encryption-secret-for-pr2-capacity-tests-32b",
+      { encryptionSecret: "test-encryption-secret-for-pr2-capacity-tests-32b" },
     );
 
     try {
@@ -372,7 +327,7 @@ describe("PR 2: local read-only capacity summary", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-cap-pr2-disk-"));
     const store = new RegistryStore(
       path.join(tmp, "registry.db"),
-      "test-encryption-secret-for-pr2-capacity-tests-32b",
+      { encryptionSecret: "test-encryption-secret-for-pr2-capacity-tests-32b" },
     );
 
     try {
@@ -459,8 +414,8 @@ describe("PR 2: local read-only capacity summary", () => {
         telemetryCollector: collectorLegacy,
         nowMs: baseMs + 65_000,
       });
-      expect(legacySummary.snapshot.filesystems[0]?.freeMb).toBe(10 * 1024);
-      expect(legacySummary.snapshot.filesystems[0]?.coveredRoles).toEqual(["app_data"]);
+      expect(legacySummary.snapshot.filesystems?.[0]?.freeMb).toBe(10 * 1024);
+      expect(legacySummary.snapshot.filesystems?.[0]?.coveredRoles).toEqual(["app_data"]);
       expect(legacySummary.baselineFit.verdict).toBe("needs_local_review");
       expect(legacySummary.baselineFit.reasons.map((r) => r.code)).toContain(
         "mount_coverage_incomplete",
@@ -475,7 +430,7 @@ describe("PR 2: local read-only capacity summary", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-cap-pr2-state-"));
     const store = new RegistryStore(
       path.join(tmp, "registry.db"),
-      "test-encryption-secret-for-pr2-capacity-tests-32b",
+      { encryptionSecret: "test-encryption-secret-for-pr2-capacity-tests-32b" },
     );
 
     try {
@@ -610,7 +565,7 @@ describe("PR 2: local read-only capacity summary", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-cap-pr2-api-"));
     const store = new RegistryStore(
       path.join(tmp, "registry.db"),
-      "test-encryption-secret-for-pr2-capacity-tests-32b",
+      { encryptionSecret: "test-encryption-secret-for-pr2-capacity-tests-32b" },
     );
 
     try {

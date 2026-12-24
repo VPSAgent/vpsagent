@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { type StatementCache, createStatementCache } from "./sqlite-helpers.js";
-import { type TelemetrySample, TelemetrySampleSchema } from "./types.js";
+import { type TelemetrySample, type TelemetrySampleInput, TelemetrySampleSchema } from "./types.js";
 
 /** History of host measurements (CPU, memory, disk, network). Used through `RegistryStore`. */
 export class TelemetryStore {
@@ -16,7 +16,7 @@ export class TelemetryStore {
     return this.writeVersion;
   }
 
-  record(sample: TelemetrySample): void {
+  record(sample: TelemetrySampleInput): void {
     const parsed = TelemetrySampleSchema.parse(sample);
     this.stmt(
       `INSERT OR REPLACE INTO telemetry_samples (

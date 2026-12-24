@@ -198,6 +198,7 @@ export function useJoinRequests(): {
   }, [invites, ended]);
   const requests = useMemo(
     () => joinRequests(invites, servers, Date.now()),
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- `ended` asks for a fresh look at the time
     [invites, servers, ended],
   );
   const show = useCallback(

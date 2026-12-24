@@ -488,6 +488,7 @@ describe("Fix 2: read-only & app-locked scope boundaries", () => {
         status: "running",
         cpuLimit: "0.5",
         memoryLimitMb: 256,
+        companions: [],
       });
       h.store.upsertApp({
         slug: "billing",
@@ -503,6 +504,7 @@ describe("Fix 2: read-only & app-locked scope boundaries", () => {
         status: "running",
         cpuLimit: "0.5",
         memoryLimitMb: 256,
+        companions: [],
       });
 
       h.store.createApproval({
@@ -777,6 +779,7 @@ describe("Fix 2: read-only & app-locked scope boundaries", () => {
           status: "running",
           cpuLimit: "0.5",
           memoryLimitMb: 256,
+          companions: [],
         });
         store.createDeployment({
           slug,

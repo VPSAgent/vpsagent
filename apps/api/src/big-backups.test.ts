@@ -276,7 +276,7 @@ describe("VPB3 chunked authenticated encryption", () => {
 
     // 1. Corrupted ciphertext byte
     const corrupted = Buffer.from(full);
-    corrupted[VPB3_HEADER_BYTES + VPB3_CHUNK_HEADER_BYTES + 10] ^= 0x01;
+    corrupted[VPB3_HEADER_BYTES + VPB3_CHUNK_HEADER_BYTES + 10]! ^= 0x01;
     await expect(collectDecrypted(corrupted, key, aad)).rejects.toThrow(BackupIntegrityError);
 
     // 2. Truncated before final chunk
@@ -314,7 +314,7 @@ describe("VPB3 chunked authenticated encryption", () => {
 
     // 10. Tampered header
     const badHeader = Buffer.from(full);
-    badHeader[10] ^= 0x80;
+    badHeader[10]! ^= 0x80;
     await expect(collectDecrypted(badHeader, key, aad)).rejects.toThrow(BackupIntegrityError);
     expect(VPB3_AUTH_TAG_BYTES).toBe(16);
   });
@@ -365,7 +365,7 @@ describe("Big backups end-to-end streaming, multipart retries, crash cleanup, an
     });
     cleanups.push(() => store.close());
 
-    store.updateSetupState({ setupCompleted: true, domain: null });
+    store.updateSetupState({ claimed: true, domain: null });
     store.updateBackupStorageSettings({
       enabled: true,
       endpoint: s3Server.endpoint,
