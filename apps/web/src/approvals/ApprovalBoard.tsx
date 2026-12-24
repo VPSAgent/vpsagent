@@ -8,6 +8,8 @@ import { buttonPrimary, buttonSecondary } from "../components/PageHeader";
 import { ServerTag } from "../components/ServerTag";
 import { formatFullTime, formatRelativeTime, formatTimeLeft } from "../format";
 import { describeSize, detailText } from "./full-request";
+import { StreamerBlock } from "../streamer/StreamerSwitch";
+import { isStreamerMode } from "../streamer/mode";
 import { RequestDetails } from "./RequestDetails";
 import type { Decisions } from "./useDecisions";
 
@@ -229,6 +231,11 @@ function PendingRequest({ item, decisions }: { item: ApprovalItem; decisions: De
         <Notice tone={problem.kind === "refused" ? "bad" : "warn"}>{problem.text}</Notice>
       )}
       {blocker && !unsure && <Notice tone="plain">{blocker}</Notice>}
+      {!unsure && (
+        <StreamerBlock>
+          Streamer mode hides what this request does. Turn it off to read and approve it.
+        </StreamerBlock>
+      )}
 
       <div className="flex flex-wrap items-center gap-2.5">
         {unsure ? (
@@ -244,7 +251,7 @@ function PendingRequest({ item, decisions }: { item: ApprovalItem; decisions: De
           <>
             <button
               type="button"
-              disabled={busy !== undefined || blocker !== null || unread}
+              disabled={busy !== undefined || blocker !== null || unread || isStreamerMode()}
               aria-describedby={unread ? unreadId : undefined}
               onClick={() => void decisions.decide(item, true)}
               className={`${buttonPrimary} max-sm:flex-1`}

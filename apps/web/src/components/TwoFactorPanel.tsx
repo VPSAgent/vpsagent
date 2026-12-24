@@ -237,7 +237,7 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
                 </p>
               </div>
               <div className="flex items-center justify-between gap-2 rounded-lg border border-line bg-surface px-3 py-2 text-[13px]">
-                <code className="font-mono text-fg break-all">
+                <code data-private className="font-mono text-fg break-all">
                   {setupData.formattedSecret}
                 </code>
                 <button
@@ -333,6 +333,7 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
             {freshRecoveryCodes.map((code) => (
               <code
                 key={code}
+                data-private
                 className="rounded-md border border-line bg-canvas px-2.5 py-1.5 text-center font-mono text-[13px] text-fg"
               >
                 {code}

@@ -14,6 +14,7 @@ import type { DashboardServer } from "../server/server-list";
 import { MAIN_LINK_STATES, mainLinkKind } from "../servers/main-link";
 import type { Tone } from "../servers/server-facts";
 import { hasWebAddress } from "../servers/web-address";
+import { StreamerSwitch } from "../streamer/StreamerSwitch";
 import { pageInfo } from "./pages";
 import { ServerSwitcher } from "./ServerSwitcher";
 
@@ -290,7 +291,8 @@ function SidebarFoot(props: NavigationProps) {
         </div>
       )}
 
-      <div className="border-t border-line pt-3">
+      <div className="grid gap-1 border-t border-line pt-3">
+        <StreamerSwitch />
         <a href="#access" onClick={onNavigate} className={`${footLink} hover:bg-surface-2`}>
           <span
             className={`mx-1 h-[7px] w-[7px] shrink-0 rounded-full ${

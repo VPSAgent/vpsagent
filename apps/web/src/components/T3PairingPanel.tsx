@@ -100,7 +100,7 @@ export function T3PairingPanel({ app, onError, onClearError }: T3PairingPanelPro
             </p>
             {result.pairingUrl && (
               <div className="flex flex-wrap items-center gap-2">
-                <code className="min-w-0 flex-1 break-all rounded bg-surface px-2 py-1.5 text-[13px] font-mono">
+                <code data-private className="min-w-0 flex-1 break-all rounded bg-surface px-2 py-1.5 text-[13px] font-mono">
                   {result.pairingUrl}
                 </code>
                 <button
@@ -114,7 +114,7 @@ export function T3PairingPanel({ app, onError, onClearError }: T3PairingPanelPro
             )}
             {result.token && (
               <div className="flex flex-wrap items-center gap-2">
-                <code className="min-w-0 flex-1 break-all rounded bg-surface px-2 py-1.5 text-[13px] font-mono">
+                <code data-private className="min-w-0 flex-1 break-all rounded bg-surface px-2 py-1.5 text-[13px] font-mono">
                   {result.token}
                 </code>
                 <button

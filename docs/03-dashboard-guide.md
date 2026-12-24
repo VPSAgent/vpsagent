@@ -304,6 +304,17 @@ If one server sends more than 30 alerts in 10 minutes, the rest are held back an
 
 ---
 
+### Streamer Mode
+
+For showing your dashboard in a stream, video or screenshot. Turn it on at the bottom of the menu. This browser remembers it, and other open tabs of the dashboard switch along.
+
+- Names of servers, apps, projects and keys, and web, email and IP addresses, are replaced with made-up ones. They stay the same until you turn the mode on again.
+- Numbers, logs, commands, codes and unknown words become dots. Charts and bars show made-up lines.
+- Text fields show dots, but keep and save the real value. **Copy** buttons copy the real text.
+- Links to your own addresses do not open, and you cannot approve AI requests or confirm the code of a new server: you could not read what you agree to.
+
+States such as "Running" stay readable. **The address bar of your browser is not covered**: it shows the address of your dashboard and the short names of apps. Use full screen (F11), or share only the page. The names of downloaded files and pages outside the dashboard are not covered either.
+
 ## 9. Opening a Managed Server Directly
 
 You normally never need this. It is for when the main server is broken, or when you want to change the connection itself. Through an SSH tunnel you first see a link to your main dashboard, with **Emergency access** below it. If the server has its own web address, you can also sign in there as before. A bar at the top reminds you that you are signed in directly on a managed server. See [Emergency access](01-getting-started.md#emergency-access).

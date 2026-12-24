@@ -16,6 +16,8 @@ import { useMainApi, useServers } from "../server/ServersProvider";
 import { PageFallback } from "../shell/PageFallback";
 import { addServerStep, formatCountdown, type AddServerStep } from "./add-server";
 import { JoinRequestList } from "./JoinRequests";
+import { StreamerBlock } from "../streamer/StreamerSwitch";
+import { isStreamerMode } from "../streamer/mode";
 import { useLinkStatus } from "./useLinkStatus";
 import { useOwnerCheck } from "./useOwnerCheck";
 import { hasWebAddress } from "./web-address";
@@ -517,7 +519,7 @@ function CompareStep({
         Look at the other server: in the window where you ran the command, or in its dashboard.
         This makes sure you connect your own server and nobody else’s.
       </StepTitle>
-      <p className="surface-well rounded-[10px] px-4 py-6 text-center font-mono text-[26px] font-medium tracking-[0.08em] text-fg break-words sm:text-[32px]">
+      <p data-private className="surface-well rounded-[10px] px-4 py-6 text-center font-mono text-[26px] font-medium tracking-[0.08em] text-fg break-words sm:text-[32px]">
         {invite.sasCode ?? "…"}
       </p>
       {invite.replacesServer && (
@@ -529,10 +531,11 @@ function CompareStep({
         </Notice>
       )}
       <Notice tone="bad">{error}</Notice>
+      <StreamerBlock>Streamer mode hides this code. Turn it off to compare it.</StreamerBlock>
       <div className="flex flex-wrap items-center gap-2.5">
         <button
           type="button"
-          disabled={busy || !invite.sasCode}
+          disabled={busy || !invite.sasCode || isStreamerMode()}
           onClick={() => void confirm()}
           className={buttonPrimary}
         >
