@@ -253,6 +253,7 @@ RUN --mount=type=cache,id=bundle-d104c8508936,target=/usr/local/bundle/cache,sha
 COPY . .
 RUN cp /tmp/Gemfile /tmp/Gemfile.lock .
 RUN --mount=type=cache,id=npm,target=/root/.npm if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+RUN mkdir -p app/assets/builds
 RUN bundle exec bootsnap precompile --gemfile app/ lib/
 RUN SECRET_KEY_BASE=only-for-this-build-step bundle exec rails assets:precompile
 RUN rm -rf node_modules && mkdir -p storage tmp log && mv storage storage.first && ln -s /app/data/storage storage
@@ -578,6 +579,7 @@ RUN sed -i -E '/^[[:space:]]*ruby[[:space:](]/d' Gemfile && { BUNDLE_FROZEN=true
 COPY . .
 RUN cp /tmp/Gemfile /tmp/Gemfile.lock .
 RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+RUN mkdir -p app/assets/builds
 RUN bundle exec bootsnap precompile --gemfile app/ lib/
 RUN SECRET_KEY_BASE=only-for-this-build-step bundle exec rails assets:precompile
 RUN rm -rf node_modules && mkdir -p storage tmp log && mv storage storage.first && ln -s /app/data/storage storage

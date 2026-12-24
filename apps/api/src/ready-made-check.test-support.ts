@@ -204,9 +204,14 @@ const FAKE_APPS: Record<string, () => FakeApp> = {
     if (url.pathname === "/alive") return json("now");
     if (url.pathname === "/api/config") {
       return json({
-        settings: { disableUserRegistration: env.SIGNUPS_ALLOWED === "false" },
+        settings: { disableUserRegistration: false },
         environment: { vault: env.DOMAIN },
       });
+    }
+    if (url.pathname === "/identity/accounts/register/send-verification-email" && method === "POST") {
+      const email = JSON.parse(body).email;
+      const allowed = env.SIGNUPS_ALLOWED !== "false" || email === data.email;
+      return allowed ? json("verify-token", 200) : json({ message: "Registration not allowed" }, 400);
     }
     if (url.pathname === "/admin" && method === "POST") {
       const ok = new URLSearchParams(body).get("token") === env.ADMIN_TOKEN;
@@ -251,7 +256,7 @@ const FAKE_APPS: Record<string, () => FakeApp> = {
     }
     if (url.pathname === "/api/login/token") {
       return JSON.parse(body).password === data.password
-        ? json({ authToken: "t" }, 201)
+        ? json({ token: "t" }, 200)
         : json({}, 401);
     }
     return json({ status: "ok" });

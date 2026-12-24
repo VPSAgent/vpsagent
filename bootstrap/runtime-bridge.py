@@ -2212,6 +2212,8 @@ def _read_ruby(project: _Project) -> dict[str, Any]:
         settings = "RAILS_ENV=production RAILS_LOG_TO_STDOUT=1 RAILS_SERVE_STATIC_FILES=1"
         if gems & {"jsbundling-rails", "cssbundling-rails", "vite_rails", "shakapacker", "webpacker"} and project.package:
             tools, steps, _ = _asset_steps(project)
+        if gems & {"jsbundling-rails", "cssbundling-rails"}:
+            steps.append("RUN mkdir -p app/assets/builds")
         if "bootsnap" in gems:
             steps.append("RUN bundle exec bootsnap precompile --gemfile app/ lib/")
         if gems & {"sprockets-rails", "propshaft", "vite_rails", "shakapacker", "webpacker"}:

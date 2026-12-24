@@ -116,8 +116,12 @@ export const PROOFS = {
       );
     },
     async check(request, owner) {
-      const config = await getJson(request, "/api/config", "Vaultwarden's settings");
-      if (config?.settings?.disableUserRegistration !== true) {
+      // With SMTP off and invitations on, Vaultwarden keeps the registration form visible
+      // for invited users, so verify directly that an uninvited stranger cannot sign up.
+      const stranger = await postJson(request, "/identity/accounts/register/send-verification-email", {
+        email: "stranger@example.com",
+      });
+      if (stranger.status !== 400) {
         throw new Error("Vaultwarden lets strangers sign up.");
       }
       const admin = await vaultwardenAdmin(request, owner);
@@ -195,7 +199,7 @@ export const PROOFS = {
       expectKept(state?.isInitialized === true, "The Trilium notebook");
       const answer = await postJson(request, "/api/login/token", { password });
       const login = parseJson(expectStatus(answer, "Trilium's sign-in", [200, 201]), "Trilium");
-      expectKept(Boolean(login?.authToken), "The Trilium password");
+      expectKept(Boolean(login?.token), "The Trilium password");
     },
   },
 };
