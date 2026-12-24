@@ -741,6 +741,19 @@ describe("Big backups end-to-end streaming, multipart retries, crash cleanup, an
     // Older verified backups were NOT pruned!
     expect(env.store.getRecoveryPoint(good1.id)).not.toBeNull();
     expect(env.store.getRecoveryPoint(good2.id)).not.toBeNull();
+
+    // Even if the user checks the unsettled backup (which verifies bytes match),
+    // it must NOT consume a retention slot and prune a good backup under retentionCount = 2.
+    env.store.updateBackupStorageSettings({ retentionCount: 2 });
+    const checkedUnsettled = await env.backupScheduler.verifyRecoveryPoint("bigapp", unsettled.id);
+    expect(checkedUnsettled.checkResult).toBe("verified");
+    env.bridge.bigBackups!.openBackup = origOpen;
+    const good3 = await env.backupScheduler.backupApp("bigapp", "manual");
+    expect(good3.checkResult).toBe("verified");
+    // good2 and good3 are the 2 kept consistent backups; good1 (older than 2 good) is pruned,
+    // while good2 was NOT pushed out by checkedUnsettled!
+    expect(env.store.getRecoveryPoint(good2.id)).not.toBeNull();
+    expect(env.store.getRecoveryPoint(good3.id)).not.toBeNull();
   });
 
   it("does not clear archive protection if an app is deleted while a verify check is running", async () => {

@@ -326,6 +326,13 @@ export class AppTasks {
   /** Starts a task and waits a moment for a quick one to finish. */
   async runForAgent(payload: TaskActionPayload, by: TaskRequester, waitMs: number) {
     const { run, finished } = this.runNow(payload, by);
+    const secrets = this.store.getAppSecretValuesForScrubbing(payload.slug);
+    const safeName = scrubSecretValuesFromText(payload.name, secrets);
+    const scrubRun = (r: AppTaskRun): AppTaskRun => ({
+      ...r,
+      ...(r.detail ? { detail: scrubSecretValuesFromText(r.detail, secrets) } : {}),
+      ...(r.output ? { output: scrubSecretValuesFromText(r.output, secrets) } : {}),
+    });
     let timer: NodeJS.Timeout | undefined;
     const late = new Promise<"late">((resolve) => {
       timer = setTimeout(() => resolve("late"), waitMs);
@@ -334,23 +341,28 @@ export class AppTasks {
     if (result === "late" || result === null) {
       return {
         ok: true,
-        name: payload.name,
-        run,
+        name: safeName,
+        run: scrubRun(run),
         message:
           "The task was started and is still running. Look at its result with list_app_tasks and this taskId.",
       };
     }
-    return { ok: result.status === "succeeded", name: payload.name, run: result };
+    return { ok: result.status === "succeeded", name: safeName, run: scrubRun(result) };
   }
 
   // -------------------------------------------------------------------------
   // For AI tools
   // -------------------------------------------------------------------------
 
-  /** Commands can hold passwords, so an AI only sees them redacted. */
+  /** Commands and names can hold passwords, so an AI only sees them redacted. */
   listForAgent(rawSlug: string, taskId: string | null) {
     const slug = this.requireApp(rawSlug);
     const secrets = this.store.getAppSecretValuesForScrubbing(slug);
+    const scrubRun = (r: AppTaskRun): AppTaskRun => ({
+      ...r,
+      ...(r.detail ? { detail: scrubSecretValuesFromText(r.detail, secrets) } : {}),
+      ...(r.output ? { output: scrubSecretValuesFromText(r.output, secrets) } : {}),
+    });
     const tasks = taskId ? [this.view(this.get(slug, taskId))] : this.list(slug);
     return {
       slug,
@@ -359,7 +371,7 @@ export class AppTasks {
         const shown = taskId ? command : command.slice(0, MAX_AGENT_COMMAND_CHARS);
         return {
           taskId: task.id,
-          name: task.name,
+          name: scrubSecretValuesFromText(task.name, secrets),
           command: shown,
           ...(shown !== task.command
             ? { note: "The command is shown shortened or with secrets removed. Do not save it back as it is." }
@@ -374,10 +386,17 @@ export class AppTasks {
           nextRunText: task.nextRunText,
           waitingReason: task.waitingReason,
           savedBy: task.savedBy.name,
-          lastRun: task.lastRun,
+          lastRun: task.lastRun
+            ? {
+                ...task.lastRun,
+                ...(task.lastRun.detail
+                  ? { detail: scrubSecretValuesFromText(task.lastRun.detail, secrets) }
+                  : {}),
+              }
+            : null,
         };
       }),
-      ...(taskId ? { runs: this.store.tasks.runs(taskId) } : {}),
+      ...(taskId ? { runs: this.store.tasks.runs(taskId).map(scrubRun) } : {}),
       limits: {
         tasksPerApp: TASK_LIMITS.perApp,
         shortestInterval: "1 minute",

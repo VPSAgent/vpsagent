@@ -1233,8 +1233,13 @@ export class AppExecutor {
         }
       }
       assertSafeFirstVisitorLaunch(input, existing, safeDomain, actor);
-      if (actor === "agent" && existing && !options?.ownerApproved) {
-        const firstPub = firstPublicationAdminTemplate(existing, input.template, safeDomain);
+      if (actor === "agent" && !options?.ownerApproved) {
+        const firstPub = firstPublicationAdminTemplate(
+          existing,
+          input.template,
+          safeDomain,
+          input.sourceType === "image" ? input.image : null,
+        );
         if (firstPub && !(await hasConfirmedHostPassword(this.bridge, slug))) {
           throw new RuntimeBridgeError(
             403,

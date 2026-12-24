@@ -497,17 +497,19 @@ export function createMcpContext(deps: McpToolDeps) {
           ? input.payload.domain.trim()
           : input.action === "deploy_app" &&
               input.payload.noDomain !== true &&
-              existingForPub &&
-              existingForPub.domain === null &&
+              (!existingForPub || existingForPub.domain === null) &&
               store.getSetupState().appsBaseDomain
             ? `${input.targetSlug}.${store.getSetupState().appsBaseDomain}`
             : null;
       const requestedTemplate =
         typeof input.payload.template === "string" ? input.payload.template : null;
+      const requestedImage =
+        typeof input.payload.image === "string" ? input.payload.image : null;
       const firstPub = firstPublicationAdminTemplate(
         existingForPub,
         requestedTemplate,
         requestedDomain,
+        requestedImage,
       );
       if (firstPub && !(await hasConfirmedHostPassword(bridge, input.targetSlug))) {
         firstPubAdminTemplateName = firstPub.name;

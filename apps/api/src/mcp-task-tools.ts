@@ -1,4 +1,4 @@
-import { TaskIdSchema, validateAppSlug } from "@vpsagent/shared";
+import { TaskIdSchema, scrubSecretValuesFromText, validateAppSlug } from "@vpsagent/shared";
 import { z } from "zod";
 import { type TaskRequester, describeSave } from "./app-tasks.js";
 import { type McpContext, type McpToolHandler, toolArguments } from "./mcp-context.js";
@@ -47,9 +47,10 @@ export function createTaskTools(context: McpContext): McpToolHandler {
           riskLevel: "medium",
           run: async () => {
             const task = executor.tasks.save(payload, requester);
+            const secrets = context.store.getAppSecretValuesForScrubbing(slug);
             return {
               taskId: task.id,
-              name: task.name,
+              name: scrubSecretValuesFromText(task.name, secrets),
               enabled: task.enabled,
               scheduleText: task.scheduleText,
               nextRunAt: task.nextRunAt,
@@ -76,7 +77,8 @@ export function createTaskTools(context: McpContext): McpToolHandler {
             riskLevel: "medium",
             run: async () => {
               executor.tasks.delete(payload, requester);
-              return { deleted: true, name: payload.name };
+              const secrets = context.store.getAppSecretValuesForScrubbing(slug);
+              return { deleted: true, name: scrubSecretValuesFromText(payload.name, secrets) };
             },
           });
         }

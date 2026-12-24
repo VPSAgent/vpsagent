@@ -1256,6 +1256,44 @@ class ReviewRegressionTests(BigBackupCase):
         self.assertEqual(res["unsettledDatabases"], ["data/app.db"])
         self.assertEqual(res["unsettledDatabaseCount"], 1)
 
+    def test_deleted_secret_before_swap_is_not_resurrected(self) -> None:
+        app_dir = self.app()
+        Path(app_dir, "data", "a.txt").write_text("v1")
+        revoked = Path(app_dir, "data", "revoked.key")
+        revoked.write_text("old-revoked-secret")
+        data, result = self.backup("notes")
+        self.assertEqual(self.receive(data, result)["ready"], True)
+        # Owner revokes/deletes the key before the swap runs.
+        revoked.unlink()
+        self.assertEqual(self.apply(), ("Z", {"restored": True}))
+        self.assertFalse(revoked.exists())
+
+    def test_main_app_running_requires_app_service_present(self) -> None:
+        app_dir = self.app(postgres=True)
+        only_postgres = json.dumps([
+            {"Service": "postgres", "Name": "postgres", "State": "running", "ExitCode": 0},
+        ])
+        with mock.patch.object(
+            self.svc,
+            "_run_docker",
+            return_value=mock.Mock(returncode=0, stdout=only_postgres, stderr=""),
+        ):
+            with self.svc._validated_compose_context(app_dir, "notes") as (compose, project):
+                self.assertFalse(self.svc._main_app_running("notes", project, compose))
+
+    def test_pre_swap_rejection_cleans_up_staging(self) -> None:
+        app_dir = self.app(postgres=True)
+        Path(app_dir, "data", "a.txt").write_text("v1")
+        data, result = self.backup("notes")
+        self.assertEqual(self.receive(data, result, databaseBytes=0)["ready"], True)
+        # Force the pre-swap Postgres disk check to fail with 507.
+        tiny_disk = mock.Mock(f_bavail=1, f_frsize=4096, f_blocks=100, f_files=0, f_favail=0)
+        with mock.patch.object(rb.os, "statvfs", return_value=tiny_disk):
+            kind, payload = self.apply()
+        self.assertEqual((kind, payload["status"]), ("E", 507))
+        # Wait briefly for background cleanup thread to finish removing staging.
+        self.assert_no_leftovers(app_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

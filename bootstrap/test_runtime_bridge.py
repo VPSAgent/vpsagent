@@ -8516,6 +8516,27 @@ class AppPasswordAndAddressCheckTests(unittest.TestCase):
         healed = self.svc.app_password({"slug": "blog", "action": "status"})
         self.assertEqual(healed["passwordProtected"], True)
 
+    def test_failed_remove_and_failed_rollback_reload_does_not_report_protected(self) -> None:
+        self.svc.route_caddy(self.route)
+        self.svc.app_password({
+            "slug": "blog",
+            "action": "set",
+            "user": "visitor",
+            "password": "a-very-good-password",
+        })
+        self.assertEqual(self.svc._caddy_passwords_synced, True)
+        # Simulate remove reload timing out AND rollback reload also failing.
+        with mock.patch.object(
+            self.svc,
+            "_validate_and_reload_caddy",
+            side_effect=rb.BridgeRequestError(502, "Caddy reload timed out"),
+        ):
+            with self.assertRaises(rb.BridgeRequestError):
+                self.svc.app_password({"slug": "blog", "action": "remove"})
+            self.assertEqual(self.svc._caddy_passwords_synced, False)
+            status = self.svc.app_password({"slug": "blog", "action": "status"})
+            self.assertEqual(status["passwordProtected"], False)
+
 
 class RecoveryAndSelfHealingTests(unittest.TestCase):
     def setUp(self) -> None:

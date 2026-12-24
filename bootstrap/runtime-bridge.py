@@ -6860,11 +6860,11 @@ class BackupUnpacker(BackupWalker):
             raise BackupWorkerError(400, "Recovery checksum mismatch.")
         for name in self.job["folders"]:
             self.folder((name,))
-        kept = self.keep_left_out()
-        # On the disk for certain before the live data is moved aside.
+        # Excluded secrets are linked from the stopped app right before the swap in BigBackups._swap,
+        # so late additions/replacements are kept and deleted secrets are never resurrected.
         if subprocess.run(["sync", "-f", self.job["staging"]], check=False).returncode:
             os.sync()
-        return {"entries": self.entries, "bytes": self.bytes, "kept": kept}
+        return {"entries": self.entries, "bytes": self.bytes, "kept": 0}
 
 
 def backup_worker_main(arguments: list[str]) -> int:
@@ -7475,18 +7475,23 @@ class BigBackups:
             pass
 
     def discard(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Throws a prepared restore away. One that is being applied is left alone."""
+        """Throws a prepared or pre-swap failed restore away. One that is swapping is left alone."""
         slug, transfer = validate_slug(payload.get("slug")), self._transfer(payload.get("transfer"))
         with self._guard:
-            is_ready = self._outcomes.get(transfer, {}).get("state") == "ready"
-            if is_ready:
+            outcome_state = self._outcomes.get(transfer, {}).get("state")
+            can_discard = outcome_state in ("ready", "failed")
+            if outcome_state == "ready":
                 self._outcomes[transfer] = {"state": "failed", "error": "The prepared restore was thrown away. The app was not changed."}
         timer = self._waiting.pop(transfer, None)
         if timer is not None:
             timer.cancel()
-        if is_ready:
+        if can_discard:
             _app_dir, staging = self._staging(slug, transfer)
-            self._remove_in_background(staging)
+            state = self._load(staging)
+            previous = os.path.join(staging, "previous")
+            has_previous = os.path.isdir(previous) and bool(os.listdir(previous))
+            if not has_previous and (state is None or state.get("phase") != "swapping"):
+                self._remove_in_background(staging)
         return {"ok": True}
 
     def _remember(self, transfer: str, state: str, error: str | None) -> None:
@@ -7576,6 +7581,11 @@ class BigBackups:
             send(BW_FRAME.pack(b"Z", 17) + b'{"restored":true}')
         else:
             self._remember(transfer, "failed", failure)
+            state = self._load(staging)
+            previous = os.path.join(staging, "previous")
+            has_previous = os.path.isdir(previous) and bool(os.listdir(previous))
+            if not has_previous and (state is None or state.get("phase") == "ready"):
+                self._remove_in_background(staging)
             self._send_failure(send, status, failure)
 
     def _preserve_excluded_secrets(
@@ -8723,11 +8733,13 @@ class RuntimeService:
         containers = parse_compose_ps_output(proc.stdout)
         if derive_app_status(containers) != "running":
             return False
-        app_containers = [
-            c for c in containers
-            if str(c.get("Service", "")).strip().lower() == "app"
-        ]
-        if app_containers:
+        if any(c.get("Service") is not None for c in containers):
+            app_containers = [
+                c for c in containers
+                if str(c.get("Service", "")).strip().lower() == "app"
+            ]
+            if not app_containers:
+                return False
             return any(
                 str(c.get("State", "")).strip().lower() == "running"
                 and str(c.get("Health", "")).strip().lower() != "unhealthy"
@@ -10354,6 +10366,10 @@ class RuntimeService:
                 self._replace_file(self._resolve_caddy_route_path(name), text, 0o644)
 
         try:
+            # Clear sync flag before modifying routes so a timed-out reload + failed rollback
+            # never reports an unsynced route as protected.
+            if new_routes:
+                self._caddy_passwords_synced = False
             # A password is saved before the route uses it and deleted after, so that a crash
             # in between can only leave an app closed.
             for slug, record in passwords.items():
@@ -10379,8 +10395,9 @@ class RuntimeService:
                 try:
                     # After a time limit Caddy may already use the new files.
                     self._validate_and_reload_caddy()
+                    self._caddy_passwords_synced = True
                 except BridgeRequestError:
-                    pass
+                    self._caddy_passwords_synced = False
             raise BridgeRequestError(
                 422, f"Caddy did not accept the change, so nothing was changed: {exc}"
             ) from exc

@@ -516,6 +516,12 @@ describe("tasks and the app's own changes", () => {
     expect(approvalsText).not.toContain(plainSecret);
     const auditAfter = JSON.stringify(main.store.listAuditEvents({ limit: 30 }));
     expect(auditAfter).not.toContain(plainSecret);
+
+    // Task names containing app secrets are also scrubbed in list_app_tasks responses.
+    await addTask(main, { name: `Nightly ${plainSecret}`, command: `echo ${plainSecret}` });
+    const listed = await tool(main, pass.raw, "list_app_tasks", { slug: "shop" });
+    expect(listed.isError, listed.text).toBe(false);
+    expect(listed.text).not.toContain(plainSecret);
   });
 });
 

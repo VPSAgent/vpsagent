@@ -3,6 +3,7 @@ import {
   type AppTaskRun,
   type RegistryStore,
   describeScheduleInZone,
+  scrubSecretValuesFromText,
 } from "@vpsagent/shared";
 import type { NotificationService } from "./notifications.js";
 
@@ -37,13 +38,16 @@ export class TaskAlerts {
 
     this.sending.add(task.id);
     try {
+      const secrets = this.store.getAppSecretValuesForScrubbing(task.slug);
+      const safeName = scrubSecretValuesFromText(task.name, secrets);
+      const safeDetail = scrubSecretValuesFromText(run.detail ?? "", secrets);
       const result = await this.notifier.sendMessage({
         kind: isFailure ? "task_failed" : "task_recovered",
         title: isFailure
-          ? `VPSAgent: Task "${task.name}" failed`
-          : `VPSAgent: Task "${task.name}" works again`,
+          ? `VPSAgent: Task "${safeName}" failed`
+          : `VPSAgent: Task "${safeName}" works again`,
         body: isFailure
-          ? `A scheduled task of the app "${task.slug}" failed. ${run.detail ?? ""}\nSchedule: ${describeScheduleInZone(task.schedule, task.timeZone)}.\nYou will hear about this task again when it works, not for every failed run.`
+          ? `A scheduled task of the app "${task.slug}" failed. ${safeDetail}\nSchedule: ${describeScheduleInZone(task.schedule, task.timeZone)}.\nYou will hear about this task again when it works, not for every failed run.`
           : `The scheduled task of the app "${task.slug}" finished without a problem again.`,
         slug: task.slug,
         linkPath: `/#/apps/${encodeURIComponent(task.slug)}/tasks`,

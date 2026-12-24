@@ -58,12 +58,12 @@ type DeployInput = {
 const templateOf = (app: AppRecord | null): AppTemplateDefinition | null =>
   app?.runtimeOptions.template ? getAppTemplate(app.runtimeOptions.template) : null;
 
-/** Matches an app's recorded template, or its ready-made image even if the template label was cleared. */
-const templateMatchingApp = (app: AppRecord | null): AppTemplateDefinition | null => {
-  const direct = templateOf(app);
-  if (direct) return direct;
-  if (!app || app.sourceType !== "image" || !app.image) return null;
-  const repo = imageRepository(app.image);
+/** Matches a ready-made template by Docker image repository. */
+export const templateMatchingImage = (
+  image: string | null | undefined,
+): AppTemplateDefinition | null => {
+  if (!image) return null;
+  const repo = imageRepository(image);
   if (!repo) return null;
   return (
     READY_MADE_APPS.find(
@@ -72,6 +72,14 @@ const templateMatchingApp = (app: AppRecord | null): AppTemplateDefinition | nul
         imageRepository(candidate.source.image) === repo,
     ) ?? null
   );
+};
+
+/** Matches an app's recorded template, or its ready-made image even if the template label was cleared. */
+const templateMatchingApp = (app: AppRecord | null): AppTemplateDefinition | null => {
+  const direct = templateOf(app);
+  if (direct) return direct;
+  if (!app || app.sourceType !== "image" || !app.image) return null;
+  return templateMatchingImage(app.image);
 };
 
 /** The ready-made app this app was created from, or null for T3 Code and ordinary apps. */
@@ -243,12 +251,13 @@ export function templateSecretKeySet(
 
 /**
  * Returns the first-visitor-admin template when an operation would publish a private
- * first-visitor-admin app to a public domain for the first time.
+ * (or brand-new) first-visitor-admin app to a public domain for the first time.
  */
 export function firstPublicationAdminTemplate(
   existing: AppRecord | null,
   templateId: string | null | undefined,
   newDomain: string | null,
+  incomingImage?: string | null,
 ): AppTemplateDefinition | null {
   if (!newDomain) return null;
   if (existing && existing.domain !== null) return null;
@@ -261,7 +270,7 @@ export function firstPublicationAdminTemplate(
     }
   }
   if (!template) {
-    template = templateMatchingApp(existing);
+    template = templateMatchingApp(existing) ?? templateMatchingImage(incomingImage);
   }
   return template?.firstVisitorAdmin ? template : null;
 }
@@ -286,14 +295,19 @@ export async function hasConfirmedHostPassword(
  * Once installed, updates keep whatever address the owner connected.
  */
 export function assertSafeFirstVisitorLaunch(
-  input: Pick<DeployInput, "template">,
+  input: Pick<DeployInput, "template"> & { image?: string | null | undefined },
   existing: AppRecord | null,
   safeDomain: string | null,
   actor: Actor,
 ): void {
-  if (existing || !input.template || !safeDomain) return;
-  const template = getAppTemplate(input.template);
-  if (!template.firstVisitorAdmin) return;
+  if (existing || !safeDomain) return;
+  let template: AppTemplateDefinition | null = null;
+  if (input.template) {
+    template = getAppTemplate(input.template);
+  } else if (input.image) {
+    template = templateMatchingImage(input.image);
+  }
+  if (!template?.firstVisitorAdmin) return;
   throw new RuntimeBridgeError(
     400,
     `${template.name} lets the first visitor create the administrator account, so it must start private (no web address yet). ${

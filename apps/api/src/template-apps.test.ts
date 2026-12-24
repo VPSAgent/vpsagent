@@ -584,4 +584,37 @@ describe("an AI with the shelf", () => {
     expect(stored?.isSecret).toBe(true);
     expect(env("safe").ADMIN_TOKEN).toBe(secretBefore);
   });
+
+  it("blocks an AI from publishing a first-visitor-admin image via ordinary image deploy", async () => {
+    const pass = await createPass(node, { scope: "safe-auto-deploy" });
+    const res = await tool(node, pass.raw, "deploy_app", {
+      slug: "raw-kuma",
+      name: "Raw Kuma",
+      sourceType: "image",
+      image: imageOf(READY_MADE_APPS.find((t) => t.id === "uptime-kuma")!),
+      internalPort: 3001,
+      domain: "raw-kuma.example.com",
+    });
+    expect(res.isError).toBe(true);
+    expect(res.text).toContain("must start private");
+    expect(node.store.getApp("raw-kuma")).toBeNull();
+
+    // Launching privately works, and subsequent set_app_domain still requires owner approval.
+    const priv = await tool(node, pass.raw, "deploy_app", {
+      slug: "raw-kuma",
+      name: "Raw Kuma",
+      sourceType: "image",
+      image: imageOf(READY_MADE_APPS.find((t) => t.id === "uptime-kuma")!),
+      internalPort: 3001,
+      noDomain: true,
+    });
+    expect(priv.isError, priv.text).toBe(false);
+    const publish = await tool(node, pass.raw, "set_app_domain", {
+      slug: "raw-kuma",
+      domain: "raw-kuma.example.com",
+    });
+    expect(publish.isError, publish.text).toBe(false);
+    expect(publish.data.status).toBe("pending_approval");
+    expect(node.store.getApp("raw-kuma")?.domain).toBeNull();
+  });
 });

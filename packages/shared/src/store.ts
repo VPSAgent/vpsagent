@@ -4536,17 +4536,27 @@ export class RegistryStore {
     ) {
       return [];
     }
-    // Choose what to keep by creation time only. Among expired points, move
-    // failed deletes behind waiting work, even across scheduler restarts.
+    // Choose what to keep by creation time among consistent, non-archived points only.
+    // Unsettled SQLite backups never take a retention slot away from good backups.
     const rows = this.stmt(`
-      SELECT * FROM (
-        SELECT * FROM recovery_points
-        WHERE slug = ? AND destination_id = ? AND archived = 0 AND id != ?
-        ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?
-      )
-      ORDER BY COALESCE(cleanup_attempted_at, created_at), id LIMIT 100
-    `).all(created.slug, created.destinationId, created.id, Math.max(0, retentionCount - 1));
-    return rows.map((row) => this.mapRecoveryPointRow(row));
+      SELECT * FROM recovery_points
+      WHERE slug = ? AND destination_id = ? AND archived = 0 AND id != ?
+      ORDER BY created_at DESC, rowid DESC
+    `).all(created.slug, created.destinationId, created.id) as Array<Record<string, unknown>>;
+    const consistent = rows
+      .map((row) => ({
+        record: this.mapRecoveryPointRow(row),
+        cleanupAt:
+          typeof row.cleanup_attempted_at === "string"
+            ? row.cleanup_attempted_at
+            : String(row.created_at),
+      }))
+      .filter((entry) => (entry.record.details?.unsettledDatabases?.length ?? 0) === 0);
+    const expired = consistent.slice(Math.max(0, retentionCount - 1));
+    expired.sort((a, b) =>
+      a.cleanupAt.localeCompare(b.cleanupAt) || a.record.id.localeCompare(b.record.id),
+    );
+    return expired.slice(0, 100).map((entry) => entry.record);
   }
 
   deferRecoveryPointCleanup(id: string): void {

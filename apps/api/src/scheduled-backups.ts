@@ -665,10 +665,14 @@ export class BackupScheduler {
         return true;
       });
 
+      const warnedSlugs: string[] = [];
       for (const app of eligible) {
         attempted += 1;
         try {
-          await this.backupApp(app.slug, trigger);
+          const rp = await this.backupApp(app.slug, trigger);
+          if ((rp.details?.unsettledDatabases?.length ?? 0) > 0) {
+            warnedSlugs.push(`${app.slug} (SQLite database kept changing)`);
+          }
           succeeded += 1;
         } catch (err) {
           failed += 1;
@@ -686,7 +690,7 @@ export class BackupScheduler {
       }
 
       const status: "succeeded" | "partial" | "failed" =
-        attempted === 0 || failed === 0
+        attempted === 0 || (failed === 0 && warnedSlugs.length === 0)
           ? "succeeded"
           : succeeded > 0
             ? "partial"
@@ -695,9 +699,15 @@ export class BackupScheduler {
       const summary =
         attempted === 0
           ? "No apps needed a backup."
-          : failed === 0
+          : failed === 0 && warnedSlugs.length === 0
             ? `Backed up all ${succeeded} ${succeeded === 1 ? "app" : "apps"} to encrypted external storage.`
-            : `Backed up ${succeeded} of ${attempted} apps. Failed: ${failedSlugs.join("; ")}`;
+            : [
+                `Backed up ${succeeded} of ${attempted} apps.`,
+                warnedSlugs.length > 0 ? `Database warning: ${warnedSlugs.join("; ")}.` : "",
+                failedSlugs.length > 0 ? `Failed: ${failedSlugs.join("; ")}` : "",
+              ]
+                .filter(Boolean)
+                .join(" ");
 
       const finished = this.store.finishBackupRun(run.id, {
         status,
@@ -837,14 +847,17 @@ export class BackupScheduler {
       const checked = this.store.recordRecoveryPointCheck(
         rp.id, verified ? "verified" : "failed", destinationId,
       );
+      const hasUnsettledDb = (checked.details?.unsettledDatabases?.length ?? 0) > 0;
       this.store.recordAudit({
         actor: "user",
         action: verified ? "backup.recovery_point_verified" : "backup.verification_failed",
         targetSlug: slug,
-        summary: `${verified ? "Verified" : "Could not verify"} recovery point ${rp.id} for "${slug}".`,
-        riskLevel: verified ? "low" : "medium",
+        summary: verified && hasUnsettledDb
+          ? `Verified archive bytes of recovery point ${rp.id} for "${slug}", but a SQLite database kept changing while it was copied.`
+          : `${verified ? "Verified" : "Could not verify"} recovery point ${rp.id} for "${slug}".`,
+        riskLevel: verified && !hasUnsettledDb ? "low" : "medium",
       });
-      return verified && checked.archived
+      return verified && !hasUnsettledDb && checked.archived
         ? this.store.resumeRecoveryPointRetention(rp.id, destinationId)
         : checked;
     });

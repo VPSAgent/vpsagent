@@ -729,11 +729,14 @@ export class BigBackupRunner {
     const done = this.executeVerify(managed, slug, rp)
       .then((checked) => {
         const ok = checked.checkResult === "verified";
+        const hasUnsettledDb = (checked.details?.unsettledDatabases?.length ?? 0) > 0;
         this.finishManagedJob(
           managed,
           ok ? "succeeded" : "failed",
           ok
-            ? "This backup works. Nothing was restored."
+            ? hasUnsettledDb
+              ? "The backup file is intact, but a SQLite database kept changing while it was copied — keep a clean backup too. Nothing was restored."
+              : "This backup works. Nothing was restored."
             : "This backup could not be checked. Test the storage connection and make sure the backup password is the original one.",
           checked.id,
         );
@@ -803,12 +806,13 @@ export class BigBackupRunner {
       summary: `${verified ? "Verified" : "Could not verify"} recovery point ${rp.id} for "${slug}".`,
       riskLevel: verified ? "low" : "medium",
     });
+    const hasUnsettledDb = (checked.details?.unsettledDatabases?.length ?? 0) > 0;
     const appNow = store.getApp(slug);
     const sameAppIdentity =
       appBefore === null
         ? appNow === null
         : appNow !== null && appNow.createdAt === appBefore.createdAt;
-    return verified && checked.archived && wasArchivedBefore && sameAppIdentity
+    return verified && !hasUnsettledDb && checked.archived && wasArchivedBefore && sameAppIdentity
       ? store.resumeRecoveryPointRetention(rp.id, destinationId)
       : checked;
   }
