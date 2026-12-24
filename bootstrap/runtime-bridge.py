@@ -10461,11 +10461,13 @@ class RuntimeService:
                     continue
                 try:
                     record = self._read_app_password(slug)
-                except BridgeRequestError:
+                    route_auth = self._route_has_basic_auth(slug)
+                except BridgeRequestError as exc:
+                    # One damaged app must never keep the whole bridge from starting.
+                    sys.stderr.write(f"[vpsagent-runtime] Password check of {slug} skipped: {exc}\n")
                     continue
                 if record is None:
                     continue
-                route_auth = self._route_has_basic_auth(slug)
                 if route_auth is False:
                     to_fix[slug] = record
                 elif route_auth is True:

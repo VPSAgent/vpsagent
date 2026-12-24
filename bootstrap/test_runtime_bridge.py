@@ -8516,6 +8516,17 @@ class AppPasswordAndAddressCheckTests(unittest.TestCase):
         healed = self.svc.app_password({"slug": "blog", "action": "status"})
         self.assertEqual(healed["passwordProtected"], True)
 
+    def test_a_damaged_route_of_one_app_does_not_stop_the_bridge_from_starting(self) -> None:
+        self.svc.route_caddy(self.route)
+        self.svc._write_app_password("blog", {"user": "visitor", "hash": self.HASH})
+        # "aaa" is looked at first and must not keep "blog" from being closed again.
+        self.svc._write_app_password("aaa", {"user": "visitor", "hash": self.HASH})
+        os.symlink("/etc/hostname", os.path.join(self.svc.caddy_apps_dir, "aaa.caddy"))
+        self.svc.reconcile_app_passwords()
+        self.assertIn("basic_auth", self._text())
+        with mock.patch.object(self.svc, "caddy_apps_dir", "/does/not/exist"):
+            self.svc.reconcile_app_passwords()
+
     def test_failed_remove_and_failed_rollback_reload_does_not_report_protected(self) -> None:
         self.svc.route_caddy(self.route)
         self.svc.app_password({
