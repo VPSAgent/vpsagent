@@ -8712,7 +8712,11 @@ class TempFilesOnDiskTests(unittest.TestCase):
         Path(self.own, "vpsagent-shop-1", ".env").write_text("SECRET=1", encoding="utf-8")
         Path(self.own, "vpsagent-backup-1.tar.gz").write_text("x", encoding="utf-8")
         os.symlink(kept, os.path.join(self.own, "link"))
-        rb.remove_abandoned_temp_files(self.root)
+        rb.remove_abandoned_temp_files(self.root, self.own)  # The owner chose it: hands off.
+        self.assertEqual(len(os.listdir(self.own)), 3)
+        with mock.patch.object(rb.os, "scandir", side_effect=PermissionError("no")):
+            rb.remove_abandoned_temp_files(self.root)  # Must not stop the bridge from starting.
+        rb.remove_abandoned_temp_files(self.root, "/somewhere/else")
         self.assertEqual(os.listdir(self.own), [])
         self.assertEqual(os.listdir(kept), ["file"])
 

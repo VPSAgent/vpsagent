@@ -17811,15 +17811,23 @@ def keep_temp_files_on_disk(root_dir: str, mounts_path: str = "/proc/self/mounts
     tempfile.tempdir = None
 
 
-def remove_abandoned_temp_files(root_dir: str) -> None:
+def remove_abandoned_temp_files(root_dir: str, owners_folder: str = "") -> None:
     """
     Copies of settings and backups can stay behind when the server stops in the middle of a job.
     Only call this while the bridge starts: its jobs never outlive it, so nothing is in use then.
+    A folder that the owner chose (their own TMPDIR) can hold other things and is never emptied.
     """
     folder = os.path.join(root_dir, TEMP_FOLDER_NAME)
     if os.path.islink(folder) or not os.path.isdir(folder):
         return
-    for entry in os.scandir(folder):
+    if owners_folder and os.path.realpath(owners_folder) == os.path.realpath(folder):
+        return
+    try:
+        entries = list(os.scandir(folder))
+    except OSError as exc:
+        sys.stderr.write(f"[vpsagent-runtime] Could not look for old temporary files: {exc}\n")
+        return
+    for entry in entries:
         try:
             if entry.is_dir(follow_symlinks=False):
                 shutil.rmtree(entry.path)
@@ -17831,6 +17839,7 @@ def remove_abandoned_temp_files(root_dir: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    owners_temp_folder = os.environ.get("TMPDIR", "")
     keep_temp_files_on_disk(
         args.vpsagent_root
         or os.environ.get("VPSAGENT_ROOT", "").strip()
@@ -18043,7 +18052,7 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
 
-    remove_abandoned_temp_files(service.vpsagent_root)
+    remove_abandoned_temp_files(service.vpsagent_root, owners_temp_folder)
     service.reconcile_app_passwords()
     service.big_backups.recover()
     service.start_health_monitor()

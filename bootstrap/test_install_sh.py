@@ -93,7 +93,7 @@ class TestInstallScriptUpgrade(unittest.TestCase):
 if [[ "$1" == "network" && "$2" == "inspect" ]]; then
   exit 0
 fi
-printf 'VPSAGENT_REPO_DIR=%s\\nARGS=%s\\n' "${{VPSAGENT_REPO_DIR:-}}" "$*" > "{docker_log}"
+printf 'VPSAGENT_REPO_DIR=%s\\nARGS=%s\\n' "${{VPSAGENT_REPO_DIR:-}}" "$*" >> "{docker_log}"
 exit 0
 """,
             encoding="utf-8",
@@ -207,10 +207,11 @@ start_core_stack
         self.assertEqual(cli_payload["repoDir"], str(home_checkout))
         self.assertEqual(cli_payload["currentVersion"], "2.0.0-alpha.1")
 
-        # 4. docker compose up -d --build must explicitly receive the new checkout path
+        # 4. docker compose build and up must explicitly receive the new checkout path
         docker_call = docker_log.read_text(encoding="utf-8")
         self.assertIn(f"VPSAGENT_REPO_DIR={home_checkout}\n", docker_call)
-        self.assertIn("up -d --build", docker_call)
+        self.assertEqual(docker_call.count(f"VPSAGENT_REPO_DIR={home_checkout}\n"), 2)
+        self.assertLess(docker_call.index("/.env build\n"), docker_call.index("/.env up -d\n"))
 
     def test_apt_prereq_deduplication_and_buildkit_env(self) -> None:
         bin_dir = Path(self.tmp) / "bin-dedup"
@@ -1345,8 +1346,10 @@ source "{INSTALL_SH}"
 class TestInstallScriptBusyPort(unittest.TestCase):
     BUSY = "failed to bind host port 0.0.0.0:443/tcp: address already in use"
 
-    def _start(self, failures: int, problem: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
-        """Starts VPSAgent while Docker refuses the first `failures` times because of `problem`."""
+    def _start(
+        self, failures: int, problem: str, *, failed: str = "vpsagent-caddy", build_fails: bool = False
+    ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        """Starts VPSAgent while Docker refuses to start `failed` the first `failures` times."""
         with tempfile.TemporaryDirectory() as folder:
             tmp = Path(folder)
             (tmp / "calls").touch()
@@ -1359,9 +1362,11 @@ docker() {{
   local all="$*"
   case "$1" in
     compose)
-      echo "up ${{all##* up }}" >> "{tmp}/calls"
+      echo "${{all##*/.env }}" >> "{tmp}/calls"
+      if [[ "$all" == *" build" ]]; then {'false' if build_fails else 'true'}; return; fi
       (( $(grep -c ^up "{tmp}/calls") > {failures} )) ;;
-    inspect) echo "{problem}" ;;
+    inspect) if [[ "$all" == *" {failed}" ]]; then echo "{problem}"; fi ;;
+    rm) echo "$all" >> "{tmp}/calls" ;;
   esac
 }}
 ss() {{ echo "LISTEN nginx"; }}
@@ -1373,23 +1378,31 @@ start_core_stack
             return res, (tmp / "calls").read_text(encoding="utf-8").splitlines()
 
     def test_a_port_that_is_busy_for_a_moment_does_not_stop_the_install(self) -> None:
-        res, calls = self._start(1, self.BUSY)
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(calls, ["up -d --build", "sleep 5", "up -d --build --force-recreate", "reconnect"])
+        # Only the container that failed is replaced: the other one can be serving apps.
+        for failed in ("vpsagent-caddy", "vpsagent-core"):
+            with self.subTest(failed=failed):
+                res, calls = self._start(1, self.BUSY, failed=failed)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(calls, ["build", "up -d", f"rm -f {failed}", "sleep 5", "up -d", "reconnect"])
 
-    def test_a_port_that_stays_busy_names_the_program(self) -> None:
-        res, calls = self._start(99, self.BUSY)
+    def test_a_port_that_stays_busy_names_the_program_and_keeps_the_apps_connected(self) -> None:
+        res, calls = self._start(99, self.BUSY, failed="vpsagent-core")
         self.assertEqual(res.returncode, 1)
-        self.assertEqual(sum(call.startswith("up") for call in calls), 4)
-        self.assertNotIn("reconnect", calls)
+        self.assertEqual(calls.count("up -d"), 4)
+        self.assertNotIn("rm -f vpsagent-caddy", calls)
+        self.assertEqual(calls[-1], "reconnect")
         self.assertIn("LISTEN nginx", res.stderr)
         self.assertIn("another program on this server uses a port", res.stderr)
 
     def test_other_problems_stop_the_install_at_once(self) -> None:
         res, calls = self._start(99, "no space left on device")
         self.assertEqual(res.returncode, 1)
-        self.assertEqual(calls, ["up -d --build"])
+        self.assertEqual(calls, ["build", "up -d", "reconnect"])
         self.assertIn("could not start", res.stderr)
+        # An old message about a port says nothing about a failed build.
+        res, calls = self._start(99, self.BUSY, build_fails=True)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(calls, ["build"])
 
 
 class TestInstallScriptAptCleanupAndResourceLimits(unittest.TestCase):
@@ -1498,7 +1511,7 @@ start_core_stack
         self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
 
         calls = docker_log.read_text(encoding="utf-8").splitlines()
-        compose_idx = next(i for i, c in enumerate(calls) if c.startswith("compose ") and c.endswith("up -d --build"))
+        compose_idx = next(i for i, c in enumerate(calls) if c.startswith("compose ") and c.endswith("/.env up -d"))
         connect_calls = [c for c in calls if c.startswith("network connect")]
         self.assertEqual(
             connect_calls,
