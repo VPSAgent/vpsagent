@@ -2,8 +2,7 @@
 <!-- Briefly describe what changed and why. -->
 
 ## Verification
-- [ ] `pnpm build` passes
-- [ ] `pnpm typecheck` passes
+- [ ] `pnpm build` passes (it also checks types)
 - [ ] `pnpm test` passes
 
 ## Security & Scope Checklist

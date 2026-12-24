@@ -26,9 +26,10 @@ pnpm verify
 ```
 
 This runs:
-- `pnpm build`
-- `pnpm typecheck`
+- `pnpm build`, which also checks the types of every package
 - `pnpm test`
+
+`pnpm typecheck` checks only the types, for while you work. A new package needs a `build` script that checks its types too.
 
 The Runtime Bridge and installer tests are separate:
 
@@ -42,7 +43,7 @@ The test suite assumes Linux (Unix sockets, file permissions, symlinks and a `py
 
 GitHub runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on Ubuntu for every pull request and every push to `main`:
 
-- `pnpm install --frozen-lockfile`, then `pnpm verify` (build, typecheck and the JavaScript tests)
+- `pnpm install --frozen-lockfile`, then `pnpm verify` (build with type checks, and the JavaScript tests)
 - the Python Runtime Bridge and installer tests
 - [ShellCheck](https://www.shellcheck.net) on `bootstrap/install.sh`, `templates/t3-code/*.sh` and `scripts/fresh-servers/*.sh`
 

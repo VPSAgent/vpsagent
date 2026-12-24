@@ -54,6 +54,7 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      # The build checks the types of every package.
       - name: Build, typecheck and test (pnpm verify)
         run: pnpm verify
 
