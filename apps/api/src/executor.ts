@@ -370,6 +370,10 @@ export interface AppExecutorOptions {
   bridge: RuntimeBridge;
   appsRoot: string;
   lookupFn?: HostLookupFn | undefined;
+  /**
+   * Longest wait for a started app to become healthy (default 60s, the most the Runtime
+   * Bridge accepts). An app that is ready sooner is never held back.
+   */
   readinessTimeoutSeconds?: number | undefined;
   readinessPollIntervalMs?: number | undefined;
   /** Image build window for apps, including the Git download (default 600s, the most the Runtime Bridge accepts). */
@@ -468,7 +472,10 @@ export class AppExecutor {
     this.bridge = options.bridge;
     this.appsRoot = options.appsRoot;
     this.lookupFn = options.lookupFn;
-    this.readinessTimeoutSeconds = options.readinessTimeoutSeconds ?? 15;
+    this.readinessTimeoutSeconds = options.readinessTimeoutSeconds ??
+      // Docker repeats a missed health check only every 30s by default, so 15s
+      // marked apps as failed that turned healthy moments later.
+      60;
     this.readinessPollIntervalMs = options.readinessPollIntervalMs ?? 500;
     this.buildTimeoutSeconds = options.buildTimeoutSeconds ?? 600;
     this.templateBuildTimeoutSeconds = Math.max(
