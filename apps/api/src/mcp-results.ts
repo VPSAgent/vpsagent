@@ -2,7 +2,23 @@ import {
   type ApprovalActionType,
   redactSecrets,
   redactStructuredValue,
+  scrubSecretValuesFromText,
 } from "@vpsagent/shared";
+import { buildTaskApprovalPreview } from "./task-approvals.js";
+
+function scrubStructuredSecrets(value: unknown, secrets: readonly string[]): unknown {
+  if (secrets.length === 0) return value;
+  if (typeof value === "string") return scrubSecretValuesFromText(value, secrets);
+  if (Array.isArray(value)) return value.map((item) => scrubStructuredSecrets(item, secrets));
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = scrubStructuredSecrets(v, secrets);
+    }
+    return out;
+  }
+  return value;
+}
 
 const MAX_MCP_LOG_REPLY_BYTES = 48 * 1024;
 
@@ -50,6 +66,15 @@ export function toolErr(message: string): McpToolResult {
  * values marked secret (regardless of key name) or deploy env values never leak.
  */
 export function buildSafeApprovalPreview(
+  action: ApprovalActionType,
+  rawPayload: Record<string, unknown>,
+  appSecretValues: readonly string[] = [],
+): Record<string, unknown> {
+  const preview = buildRawApprovalPreview(action, rawPayload);
+  return scrubStructuredSecrets(preview, appSecretValues) as Record<string, unknown>;
+}
+
+function buildRawApprovalPreview(
   action: ApprovalActionType,
   rawPayload: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -113,6 +138,18 @@ export function buildSafeApprovalPreview(
       });
     }
     return redactStructuredValue(copy) as Record<string, unknown>;
+  }
+
+  if (action === "save_task") {
+    return buildTaskApprovalPreview(rawPayload);
+  }
+
+  if (action === "delete_task" || action === "run_task") {
+    return redactStructuredValue({
+      slug: rawPayload.slug,
+      task: rawPayload.name,
+      command: rawPayload.command,
+    }) as Record<string, unknown>;
   }
 
   if (action === "write_file") {

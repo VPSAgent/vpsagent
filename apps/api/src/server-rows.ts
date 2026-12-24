@@ -5,6 +5,7 @@ import {
   ApprovalExecutionReviewSchema,
   ApprovalStatusSchema,
   CompanionServiceTypeSchema,
+  MAX_EXTRA_DOMAINS,
   McpTokenScopeSchema,
   RiskLevelSchema,
 } from "@vpsagent/shared";
@@ -37,6 +38,13 @@ const AppRow = z.object({
   gitBranch: nullable(255),
   dockerfilePath: text(500).default("Dockerfile"),
   domain: nullable(253),
+  /** Missing when that server's version only knows one address per app. */
+  extraDomains: shortArray(
+    z.object({ domain: text(253), redirect: z.boolean() }),
+    MAX_EXTRA_DOMAINS,
+  ).optional(),
+  /** Missing when that server's version has no passwords for apps. */
+  passwordProtected: z.boolean().optional(),
   folderPath: text(1_000),
   internalPort: z.number(),
   probeHttp: z.boolean().default(true),
@@ -116,6 +124,7 @@ const ApprovalRow = z
       path: text(4_096).optional(),
       cwd: text(4_096).nullable().optional(),
       service: text(64).optional(),
+      schedule: text(400).optional(),
       payloadSha256: text(64),
     }).optional(),
     truncated: z.boolean(),

@@ -110,7 +110,7 @@ export function canScopeMutate(scope: McpTokenScope): boolean {
 /**
  * Returns true when a mutating action must wait for human approval in the dashboard.
  * - `approval-required`: every mutation waits for approval.
- * - `safe-auto-deploy`: app deploy/rebuild/restart/env/domain run right away; `delete_app` and host-admin actions require approval.
+ * - `safe-auto-deploy`: app deploy/rebuild/restart/env/domain run right away; `delete_app`, `save_task` (a command that keeps running with nobody watching) and host-admin actions require approval.
  * - `auto-approve`: all isolated app actions run right away; host-admin actions STILL require approval unless the pass has explicit `host-admin` scope.
  * - `host-admin`: explicit full server admin; runs both app and host actions without waiting.
  */
@@ -128,6 +128,7 @@ export function requiresApprovalForScope(
     return (
       action === "delete_app" ||
       action === "delete_preview" ||
+      action === "save_task" ||
       isHostAdminAction(action)
     );
   }

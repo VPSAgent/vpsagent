@@ -56,6 +56,7 @@ const toForm = (s: NotificationSettings) => ({
   notifyOnApproval: s.notifyOnApproval,
   notifyOnAppDown: s.notifyOnAppDown,
   notifyOnDeployFailure: s.notifyOnDeployFailure,
+  notifyOnTaskFailure: s.notifyOnTaskFailure,
 });
 
 function AlertsForm({
@@ -100,6 +101,7 @@ function AlertsForm({
         notifyOnApproval: form.notifyOnApproval,
         notifyOnAppDown: form.notifyOnAppDown,
         notifyOnDeployFailure: form.notifyOnDeployFailure,
+        notifyOnTaskFailure: form.notifyOnTaskFailure,
         ...(channel === "telegram"
           ? {
               ...(token ? { telegramBotToken: token } : {}),
@@ -235,6 +237,11 @@ function AlertsForm({
             label="A new version of an app fails"
             checked={form.notifyOnDeployFailure}
             onChange={(notifyOnDeployFailure) => change({ notifyOnDeployFailure })}
+          />
+          <Choice
+            label="A scheduled task starts to fail, or works again"
+            checked={form.notifyOnTaskFailure}
+            onChange={(notifyOnTaskFailure) => change({ notifyOnTaskFailure })}
           />
         </fieldset>
       )}

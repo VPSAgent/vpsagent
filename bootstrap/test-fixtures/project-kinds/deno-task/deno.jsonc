@@ -1,0 +1,5 @@
+{
+  // The port in main.ts is not the one VPSAgent passes. Deno.serve() is told where to listen.
+  "tasks": { "start": "deno run --allow-net --allow-read main.ts" },
+  "imports": { "@std/path": "jsr:@std/path@^1.0.0" },
+}

@@ -1,6 +1,13 @@
 import {
+  AppTemplateIdSchema,
+  MAX_EXTRA_DOMAINS,
+  READY_MADE_APP_LIST,
   T3_CODE_CONNECT_REQUEST_COMMAND,
 } from "@vpsagent/shared";
+import { TASK_TOOLS, TASK_TOOL_ANNOTATIONS } from "./mcp-task-definitions.js";
+import { AUTO_BUILD_KINDS } from "./project-kinds.js";
+
+const TEMPLATE_IDS = AppTemplateIdSchema.options;
 
 export interface McpToolAnnotations {
   title: string;
@@ -18,6 +25,7 @@ export interface McpToolDefinition {
 }
 
 const TOOL_ANNOTATIONS: Record<string, McpToolAnnotations> = {
+  ...TASK_TOOL_ANNOTATIONS,
   diagnose: {
     title: "Diagnose Server or App",
     readOnlyHint: true,
@@ -416,7 +424,7 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "inspect_git_repo",
     description:
-      "Inspect a public or private HTTPS GitHub repository before deploying. Automatically uses saved GitHub access tokens when needed (or an optional gitCredentialId). Detects Dockerfile or auto-build runtime (Next.js, Vite, Node.js, Python, static HTML), suggested port, slug/name, database hints, preview domain, and .env.example key names (never values).",
+      `Inspect a public or private HTTPS GitHub repository before deploying. Automatically uses saved GitHub access tokens when needed (or an optional gitCredentialId). Detects Dockerfile or auto-build runtime (${AUTO_BUILD_KINDS}), suggested port, slug/name, database hints, preview domain, and .env.example key names (never values). When it cannot tell how to start the project, detectedRuntime is "unknown" and buildPlanSummary says what to add to the repo.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -494,6 +502,11 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
           default: 100,
           description: "Number of recent log lines to return",
         },
+        since: {
+          type: "string",
+          description:
+            'Only return lines written after an earlier call: pass "start" first, then the `cursor` of the last answer. `skipped` means lines are missing in between. An answer without `cursor` comes from an older server and has the newest lines again.',
+        },
       },
       required: ["slug"],
     },
@@ -501,13 +514,19 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "inspect_app",
     description:
-      "Inspect an app's live container health, Locked Apartment security compliance, masked env variable names, missing .env.example keys, and direct dashboard secrets link.",
+      "Inspect an app's live container health, Locked Apartment security compliance, masked env variable names, missing .env.example keys, and direct dashboard secrets link. app.passwordProtected means visitors need a password on every address; only the owner can change that, in the dashboard.",
     inputSchema: {
       type: "object",
       properties: {
         slug: { type: "string" },
         probeHttp: { type: "boolean", default: false },
         probePath: { type: "string", default: "/" },
+        checkAddresses: {
+          type: "boolean",
+          default: false,
+          description:
+            "true also visits every saved web address (up to 20 s) and returns addressCheck: working, not_pointing, tls_failed, unprotected or unknown, with a reason. No addressCheck in the answer means that server's version cannot do this yet.",
+        },
       },
       required: ["slug"],
     },
@@ -528,15 +547,20 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "deploy_app",
     description:
-      `Deploy a prebuilt Docker image or a public/private HTTPS GitHub repo (with a Dockerfile OR auto-detected Next.js/Vite/Node/Python/static site) into a Locked Apartment. Long builds continue in the background and return a deploymentId to poll via get_deployment. Built-in preset: pass template "t3-code" with just a slug to spin up a full T3 Code server (Ubuntu, Node 24, pnpm, Python + uv, gh, build tools, headless Chrome libraries; private by default; 2 CPUs / 4 GB). After it is running, follow the returned afterDeploySteps: turn on T3 Connect with exec_in_app "${T3_CODE_CONNECT_REQUEST_COMMAND}", send the owner pairingDashboardUrl for pairing links (never mint them via exec_in_app), and use request_app_env for keys like GH_TOKEN.`,
+      `Deploy a prebuilt Docker image or a public/private HTTPS GitHub repo (with a Dockerfile OR auto-detected: ${AUTO_BUILD_KINDS}) into a Locked Apartment. Long builds continue in the background and return a deploymentId to poll via get_deployment. Built-in preset: pass template "t3-code" with just a slug to spin up a full T3 Code server (Ubuntu, Node 24, pnpm, Python + uv, gh, build tools, headless Chrome libraries; private by default; 2 CPUs / 4 GB). After it is running, follow the returned afterDeploySteps: turn on T3 Connect with exec_in_app "${T3_CODE_CONNECT_REQUEST_COMMAND}", send the owner pairingDashboardUrl for pairing links (never mint them via exec_in_app), and use request_app_env for keys like GH_TOKEN. Ready-made apps: ${READY_MADE_APP_LIST}. Pass one of these as template with a slug (for vaultwarden and miniflux you may also pass a domain when there is no apps base domain; uptime-kuma, actual-budget and trilium must start private without a domain because their first visitor becomes administrator — the owner connects a web address when ready). Image, port, user, database and safe settings are filled in and passwords are made up on the server, where only the owner can see them. Pass the returned afterDeploySteps and firstStepsUrl on to the owner right away. Calling deploy_app again with the same template and slug updates the app to the version this server offers and keeps its data.`,
     inputSchema: {
       type: "object",
       properties: {
         template: {
           type: "string",
-          enum: ["t3-code"],
+          enum: TEMPLATE_IDS,
           description:
-            "Built-in preset. 't3-code' fills in everything (sourceType, repo, Dockerfile, port, user, kept home folder) so only slug is required. You may still set name, gitBranch, cpuLimit, memoryLimitMb, pidsLimit, shmSizeMb, domain/noDomain and envVars.",
+            "Built-in preset. It fills in everything (source, port, user, kept folder, database) so only slug is required. You may still set name, cpuLimit, memoryLimitMb, pidsLimit, shmSizeMb, domain/noDomain, envVars and, for 't3-code', gitBranch.",
+        },
+        allowMajorUpdate: {
+          type: "boolean",
+          description:
+            "Only when updating a ready-made app: the owner agreed to a big version step. Never set it without asking them first.",
         },
         slug: { type: "string" },
         name: { type: "string" },
@@ -752,12 +776,31 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: "set_app_domain",
-    description: "Connect a public HTTPS domain to an app, or pass null to unroute it.",
+    description:
+      "Connect public HTTPS domains to an app: one main domain and optional extra ones (e.g. www). Pass domain null to unroute them all.",
     inputSchema: {
       type: "object",
       properties: {
         slug: { type: "string" },
-        domain: { type: ["string", "null"] },
+        domain: { type: ["string", "null"], description: "Main domain." },
+        extraDomains: {
+          type: "array",
+          maxItems: MAX_EXTRA_DOMAINS,
+          description:
+            "Replaces the full list of extra domains. Omit to keep the current ones, pass [] to remove them. Each needs its own DNS record.",
+          items: {
+            type: "object",
+            properties: {
+              domain: { type: "string" },
+              redirect: {
+                type: "boolean",
+                default: false,
+                description: "true forwards visitors to the main domain, false serves the app here too.",
+              },
+            },
+            required: ["domain"],
+          },
+        },
       },
       required: ["slug", "domain"],
     },
@@ -1178,7 +1221,7 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
   },
 ];
 
-export const MCP_TOOLS: McpToolDefinition[] = RAW_MCP_TOOLS.map((tool) => ({
+export const MCP_TOOLS: McpToolDefinition[] = [...RAW_MCP_TOOLS, ...TASK_TOOLS].map((tool) => ({
   ...tool,
   ...(TOOL_ANNOTATIONS[tool.name]
     ? { annotations: TOOL_ANNOTATIONS[tool.name] }
@@ -1214,7 +1257,7 @@ const FIND_ROOM_TOOL: McpToolDefinition = {
   inputSchema: {
     type: "object",
     properties: {
-      template: { type: "string", enum: ["t3-code"] },
+      template: { type: "string", enum: TEMPLATE_IDS },
       sourceType: { type: "string", enum: ["image", "git"] },
       cpuLimit: { type: "string", description: "Default '0.5'." },
       memoryLimitMb: { type: "integer", minimum: 64, maximum: 131072, description: "Default 512." },

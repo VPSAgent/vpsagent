@@ -113,20 +113,28 @@ For safety, host-level administration (`run_host_command`, `write_file`, `delete
 
 ### One-Click Dashboard Backups
 
-- **App Backup:** Open an app's **Settings** section and click **Download backup** to get a `.tar.gz` containing its `docker-compose.yml`, `probe.json`, `/app/data` files, and a clean `postgres.sql` dump (when Postgres is running).
+- **App Backup:** Open an app's **Settings** section and click **Download backup** to get a `.tar.gz` containing its `docker-compose.yml`, `probe.json`, `/app/data` files, and a clean `postgres.sql` dump (when Postgres is running). Direct app downloads are capped at **100 MB**; for bigger apps, use **Verified recovery points** below (up to **50 GB** per app).
 - **Server Backup:** Open **Settings → Backups** and click **Download backup** to export a consistent SQLite `registry.db` snapshot, Caddy route files, app blueprints, and optionally all app data + Postgres dumps.
 
 **With several servers,** both downloads only work for the main server for now. For apps on managed servers, use the recovery points below. You can set them up, check them and restore them from the main dashboard. To download a file anyway, sign in on that server directly through [emergency access](01-getting-started.md#emergency-access).
 
-> **Security Note:** Downloadable backups intentionally **exclude** `/var/lib/vpsagent/.env` and per-app `.env` files so encryption keys and secrets never travel in archive downloads. If you plan to migrate to a brand-new server, store an offline copy of `/var/lib/vpsagent/.env` separately.
+> **Security Note:** Downloadable backups intentionally **exclude** `/var/lib/vpsagent/.env` and per-app `.env` files so encryption keys and secrets never travel in archive downloads. [Passwords for visitors](03-dashboard-guide.md#a-password-for-visitors) and the web server files of those apps are left out too: after a restore on a new server, set each password again under **Address**. Until then these apps are not published. If you plan to migrate to a brand-new server, store an offline copy of `/var/lib/vpsagent/.env` separately.
 
 ### Verified recovery points
 
 In **Settings > Backups**, connect an S3-compatible bucket. Use **Test connection** to check that VPSAgent can write, read and delete a small test file. Choose the daily hour (UTC) and how many recovery points to keep per app. You can also save a point from the app's **Settings** tab.
 
-For each new recovery point, VPSAgent downloads the encrypted upload once, decrypts it in memory and compares its size and SHA-256 checksum with the original. This requires read access and may incur download charges. Only a successful check counts as a new backup and allows older points to be removed. If verification fails, VPSAgent tries to remove just the new upload and keeps the previous points.
+**Big apps (up to 50 GB per app):** With a current Runtime Bridge, recovery points stream directly from the host through compression and chunked authenticated encryption (`VPB3`) into S3 multipart uploads (8 MiB parts, up to 10,000 parts) without staging the whole archive in memory or on temporary disk. Before starting a backup, the app's **Settings** tab shows an estimated size (app files, `/workspace`, and database) alongside free disk space, lets you choose whether `/workspace` is included (remembered for both manual and daily backups), shows live progress, and lets you **Cancel** while uploading, checking, or downloading. Only one big backup or restore runs at a time, at lower CPU and disk priority on the host so other apps stay responsive.
 
-Downloads have a two-minute limit, including hostname lookup, even if data is still arriving. If the upload confirmation is lost, VPSAgent attempts to remove only the new file. If storage could not be reached before sending the upload, no cleanup is scheduled. Open **Activity** and select **Backups** to find backup cleanup failures.
+**While a big backup runs:** Your app stays running and is not locked for hours. Postgres is copied consistently with `pg_dump` while active; if regular files keep changing while being read, VPSAgent retries reading them briefly and notes how many files kept changing on the saved recovery point. If the app's folder is deleted or replaced mid-backup, the backup is aborted so a half-deleted app never becomes a recovery point.
+
+**Safe restores for big apps:** Before downloading anything, the Runtime Bridge checks that the server has enough free disk space and inodes to unpack the restored copy **next to** the live data (leaving a safety reserve on the disk). If there is not enough space, restore stops immediately without touching the app. Otherwise, the verified archive is unpacked next to the live folders and swapped in only at the very end (cancellation is disabled during the short swap). If the swap or database import fails, VPSAgent automatically puts the original files back.
+
+**Older Runtime Bridges & older recovery points:** If a server runs an older Runtime Bridge, small apps (up to 100 MB) keep working with the previous single-file format (`VPB2`), while size estimates, `/workspace` backups, and restoring `VPB3` points explain that the Runtime Bridge needs an update. Existing `VPB2` recovery points remain verifiable and restorable after upgrading.
+
+For each new recovery point, VPSAgent downloads the encrypted upload once, decrypts it in memory and compares its size and SHA-256 checksum with the original. This requires read access and may incur download charges. Only a successful check counts as a new backup and allows older points to be removed. If verification fails, VPSAgent tries to remove just the new upload and keeps the previous points. Unfinished multipart uploads (including after a crash or restart mid-upload) are tracked in SQLite and aborted automatically.
+
+Downloads for legacy `VPB2` points have a two-minute limit, including hostname lookup, even if data is still arriving; streaming `VPB3` downloads use a two-minute idle limit so multi-hour transfers succeed while stalled connections still fail cleanly. If the upload confirmation is lost, VPSAgent attempts to remove only the new file. If storage could not be reached before sending the upload, no cleanup is scheduled. Open **Activity** and select **Backups** to find backup cleanup failures.
 
 After a verified backup, cleanup has ten seconds in total. VPSAgent can remove two expired backups at a time while also retrying one unverified upload for that app and one leftover connection test file in the same storage location. A slow response can use the full remaining time without blocking the other requests. Failed deletes stay on record and move behind other waiting backups. A successful connection test also retries one leftover test file.
 
@@ -243,19 +251,32 @@ All `/api/*` endpoints require an authenticated dashboard session cookie, except
 | | `POST /api/setup/apps-base-domain` | Set default base domain for auto app subdomains |
 | **Overview & Apps** | `GET /api/overview` | Live CPU, RAM, disk, uptime, and app list |
 | | `GET /api/apps` / `POST /api/apps` | List apps or deploy a new app |
+| | `GET /api/apps/_ready-made` | List the ready-made apps this server offers |
+| | `GET /api/apps/:slug/first-steps` / `POST /api/apps/:slug/first-password` | A ready-made app's first steps and version / its first password (owner only, noted in the activity log) |
 | | `GET` / `PATCH` / `DELETE /api/apps/:slug` | Get details, update settings, or delete an app |
 | | `POST /api/apps/:slug/{start,stop,restart,rebuild,rollback}` | App lifecycle controls & one-click rollback |
 | | `POST` / `DELETE /api/apps/:slug/webhook` | Enable/rotate or disable GitHub push auto-deploy webhook |
 | | `POST /api/webhooks/github/:slug` | Public HMAC-SHA256 verified GitHub push webhook receiver |
 | | `POST /api/webhooks/servers/:serverId/github/:slug` | The same for an app on a managed server. The main server passes it on; the managed server checks the signature |
 | | `POST /api/apps/:slug/backup` | Download single-app `.tar.gz` backup (excludes `.env` secrets) |
-| | `GET` / `POST /api/apps/:slug/recovery-points` | List recovery points and last checks, or save and verify a new point |
-| | `POST /api/apps/:slug/recovery-points/:id/verify` | Owner-only check. A completed check returns `{ verified, recoveryPoint }`; check `verified`, not just HTTP status |
-| | `POST /api/apps/:slug/recovery-points/:id/restore` | Recheck and restore the selected point |
+| | `GET /api/apps/:slug/backup-size` | Estimate backup size (`/data`, `/workspace`, database) and free disk space |
+| | `GET` / `POST /api/apps/:slug/recovery-points` | List recovery points, active job, and `/workspace` preference, or save and verify a new point (`async: true` returns `202 { job }`) |
+| | `PUT /api/apps/:slug/recovery-points/settings` | Save whether `/workspace` is included in manual and daily backups for this app |
+| | `POST /api/apps/:slug/recovery-points/:id/verify` | Owner-only check (`async: true` returns `202 { job }`; sync returns `{ verified, recoveryPoint }`) |
+| | `POST /api/apps/:slug/recovery-points/:id/restore` | Recheck and restore the selected point (`async: true` returns `202 { job }` for `VPB3`) |
+| | `GET /api/apps/:slug/backup-jobs/:jobId`, `POST .../cancel` | Poll live progress or cancel a running backup, check, or restore (before swap) |
 | | `DELETE /api/apps/:slug/recovery-points/:id` | Remove the stored point and its local record |
-| | `GET /api/apps/:slug/logs` | Read redacted container logs |
+| | `GET /api/apps/:slug/logs` | Read redacted container logs. With `since=start`, and then `since=<cursor>` from the last answer, it returns only new lines, plus `cursor`, `skipped` (lines are missing), `restartAt` (how many of the lines are from before a restart) and `state`. An answer without `cursor` comes from an older server. At most 3 of these requests at once and 120 a minute per server; above that `429` |
+| | `GET` / `POST /api/apps/:slug/tasks` | List the scheduled tasks of an app, or add one |
+| | `POST /api/apps/:slug/tasks/check` | Say in plain words when a schedule runs next. Saves nothing |
+| | `PATCH` / `DELETE /api/apps/:slug/tasks/:id` | Change a task (send the `revision` you saw; 409 if it changed since) or delete it |
+| | `POST /api/apps/:slug/tasks/:id/run` | Run a task now. Answers at once; follow it in the history |
+| | `GET /api/apps/:slug/tasks/:id/runs` | History of a task, newest first |
 | | `GET /api/apps/:slug/inspect` | Inspect container health & Locked Apartment status |
-| | `PUT /api/apps/:slug/domain` | Connect or remove custom domain |
+| | `PUT /api/apps/:slug/domain` | Connect or remove the main domain and extra domains (`extraDomains`; leave it out to keep them) |
+| | `POST /api/apps/:slug/address-check` | Visit every saved domain of the app and say whether it works (up to 20 seconds). The request cannot name a domain |
+| | `GET /api/apps/:slug/access` | Read the server's public IP, whether visitors need a password, and their user name. Never returns the password or its hash |
+| | `PUT` / `DELETE /api/apps/:slug/password` | Set (`user`, `password`) or remove the password for visitors of the app and its previews |
 | | `GET` / `PUT` / `DELETE /api/apps/:slug/env` | Manage encrypted environment variables |
 | **Deployments** | `GET /api/deployments` / `GET /api/deployments/:id` | List or poll build deployments. The list cuts very long build logs; a single deployment has the full log |
 | **GitHub** | `POST /api/git/inspect` | Inspect a public/private GitHub repo |
@@ -316,3 +337,61 @@ These run on a managed server, in its own dashboard:
 - **409 `watch_only`:** management is not turned on for that server.
 
 **Removed since 0.1.0:** everything under `/api/fleet/grants`, `/api/fleet/proposals` and `/api/fleet/member/proposals`, plus `POST /api/fleet/member/proposal-policy`, `POST /api/fleet/hub/enable`, `POST /api/fleet/invites` (now `join-codes`) and `POST /api/fleet/member/pair` (now `member/join`). Three old message routes under `/api/fleet/ingress/` still answer, only so that servers on 0.1.0 keep reporting.
+
+---
+
+## 6. Scheduled Tasks
+
+How to add a task is in the [dashboard guide](03-dashboard-guide.md#scheduled-tasks). Who may do what is in the [security guide](02-architecture-and-security.md#scheduled-tasks). This part says how tasks behave.
+
+### Limits
+
+| What | Limit |
+| :--- | :--- |
+| Tasks per app | 10 |
+| Shortest interval | 1 minute |
+| How long a command may take | 5 minutes, up to 30 if you choose so |
+| Scheduled commands running at once | 2 per server, so a small server is not overloaded. One more can run through **Run now** |
+| History per task | The newest 20 runs. The last 3 failures stay, even if they are older |
+| Saved output per run | The last 4,000 characters |
+
+A single command (`exec_in_app`) still ends after 180 seconds at most. Tasks may take longer because they do not hold up anything: you can rebuild, restart or back up the app while a task runs.
+
+### When a Task Does Not Run as Planned
+
+| Situation | What happens |
+| :--- | :--- |
+| The app is stopped | The run is skipped. No alert. |
+| The app is being built, restarted or backed up | The task waits and starts when that is done, up to 15 minutes late. After that it is skipped. |
+| The app is rebuilt, restarted or stopped during a run | The run ends as **Interrupted**. No failure, no alert, no second try before its next time. |
+| The app goes down by itself during a run, for example out of memory | The run **failed**, with an alert. |
+| The run before it is still going | The new run is skipped. Runs never pile up. |
+| Many tasks are due at once | Two run, the others wait their turn, up to 15 minutes. |
+| VPSAgent or the server was off | Missed runs are not made up for. One run that is less than 15 minutes late still starts. |
+| VPSAgent restarts during a run | The run is marked **Interrupted**, because nobody saw how it ended. The next one waits until the old one must be over. |
+| The app is deleted | Its tasks and history are deleted too. |
+
+The next time is written down before a command starts. So after a crash a run can be missing, but it never happens twice.
+
+### Clock Changes and Short Months
+
+- **When the clock goes forward,** a time can be missing. A task at 02:30 then runs at 03:30.
+- **When the clock goes back,** a time happens twice. The task runs the first time only.
+- Tasks that run every few minutes or hours around the clock simply keep their pace.
+- **Once a month on the 29th, 30th or 31st:** in a shorter month the task runs on its last day. A cron expression with day 31 skips shorter months, as cron always does.
+
+### Alerts
+
+You get one alert when a task starts to fail and one when it works again, not one per run. If a task keeps switching between the two, you hear about it at most once an hour. The switch is in **Settings → Alerts**.
+
+### Backups and Moving a Server
+
+- The **server backup** and the manual shell backup contain all tasks and their history, because they are in `registry.db`. Commands are encrypted with `VPSAGENT_ENCRYPTION_SECRET`, so without that key they cannot be read.
+- **App backups** and **recovery points** do not contain tasks. Restoring one leaves the app's current tasks as they are.
+- If you restore a server backup on a second server while the first is still running, both run the same tasks. Turn them off on one of the two.
+
+### Several Servers and Updates
+
+Every server runs its own tasks, also while the main server is away. Alerts go through the main server.
+
+Tasks need the Runtime Bridge of the same version. The one-click update installs it. If a task says that the Runtime Bridge needs a one-time update, install the update again under **Settings → Updates**, or run the installer. If a managed server is too old for tasks, its app page says so.

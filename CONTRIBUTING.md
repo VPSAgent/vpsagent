@@ -48,6 +48,8 @@ GitHub runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on Ubuntu for
 
 The **All checks passed** job only succeeds when every check above passes. The release workflow runs the same checks on the exact commit being released and publishes nothing if any of them fail.
 
+A separate workflow, [`ready-made-apps.yml`](.github/workflows/ready-made-apps.yml), starts every ready-made app from the shelf in real containers when a pull request touches the templates or the Compose code. It checks that each app stays locked down, answers, and keeps its data and secrets. Releases do not wait for it. To run it yourself on a Linux computer with Docker: `pnpm build && sudo env "PATH=$PATH" node scripts/ready-made-apps/check.mjs [app ...]`.
+
 ## Branch & Pull Request Workflow
 
 1. Create a feature branch from `main` using `<type>/<short-kebab-description>` (e.g., `feat/backup-retention`, `fix/caddy-reload`).

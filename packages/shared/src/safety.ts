@@ -2,6 +2,7 @@ import dns from "node:dns";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import { type ExtraDomain, MAX_EXTRA_DOMAINS } from "./types.js";
 
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,46}[a-z0-9]$/;
 const DOMAIN_PATTERN =
@@ -34,6 +35,7 @@ const RESERVED_SLUGS = new Set([
   "admin",
 ]);
 
+const BCRYPT_HASH_PATTERN = /\$2[abxy]\$\d{2}\$[./A-Za-z0-9]{53}/g;
 const ENV_OR_YAML_SECRET_PATTERN =
   /\b([A-Za-z0-9_]*(?:key|token|secret|password|passwd|pass|passphrase|credential|auth)[A-Za-z0-9_]*)\s*([:=])\s*(?!\[REDACTED\]@)("[^"]*"|'[^']*'|[^\s,;]+)/gi;
 const JSON_SECRET_PATTERN =
@@ -175,6 +177,37 @@ export function validateDomain(domain: string): string {
     throw new Error(`Invalid domain name "${domain}".`);
   }
   return normalized;
+}
+
+/** Validates the extra web addresses of an app together with its main one. */
+export function validateExtraDomains(
+  mainDomain: string | null,
+  extraDomains: readonly ExtraDomain[],
+): ExtraDomain[] {
+  if (extraDomains.length === 0) return [];
+  if (!mainDomain) {
+    throw new Error("A main web address is required before adding extra ones.");
+  }
+  if (extraDomains.length > MAX_EXTRA_DOMAINS) {
+    throw new Error(`An app cannot have more than ${MAX_EXTRA_DOMAINS} extra web addresses.`);
+  }
+  const seen = new Set([validateDomain(mainDomain)]);
+  return extraDomains.map(({ domain, redirect }) => {
+    const safeDomain = validateDomain(domain);
+    if (seen.has(safeDomain)) {
+      throw new Error(`Duplicate web address "${safeDomain}".`);
+    }
+    seen.add(safeDomain);
+    return { domain: safeDomain, redirect };
+  });
+}
+
+/** The extra addresses that stay when only the main one changes. */
+export function keepExtraDomains(
+  extraDomains: readonly ExtraDomain[],
+  nextMainDomain: string | null,
+): ExtraDomain[] {
+  return nextMainDomain ? extraDomains.filter((extra) => extra.domain !== nextMainDomain) : [];
 }
 
 /**
@@ -1062,6 +1095,9 @@ export function redactSecrets(input: string): string {
   }
   if (out.includes("eyJ") && out.includes(".")) {
     out = out.replace(JWT_PATTERN, "[REDACTED]");
+  }
+  if (out.includes("$2")) {
+    out = out.replace(BCRYPT_HASH_PATTERN, "[REDACTED]");
   }
   if (
     out.includes("-") ||

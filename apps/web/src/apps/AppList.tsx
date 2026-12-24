@@ -9,6 +9,7 @@ import { buttonSecondary } from "../components/PageHeader";
 import { formatRelativeTime } from "../format";
 import { formatRoute } from "../server/routes";
 import { useServerScope } from "../server/ServerScope";
+import { appAddresses } from "./addresses";
 
 export interface AppFilter {
   query: string;
@@ -34,7 +35,7 @@ export function AppList({
       }
       if (!needle) return true;
       const hay =
-        `${app.name} ${app.slug} ${app.domain ?? ""} ${app.detectedRuntime ?? ""}`.toLowerCase();
+        `${app.name} ${app.slug} ${appAddresses(app).join(" ")} ${app.detectedRuntime ?? ""}`.toLowerCase();
       return hay.includes(needle);
     });
   }, [apps, filter]);

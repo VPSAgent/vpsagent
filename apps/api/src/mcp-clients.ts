@@ -1,20 +1,24 @@
 import crypto from "node:crypto";
 import {
   type McpTokenRecord,
+  READY_MADE_APP_LIST,
   T3_CODE_CONNECT_REQUEST_COMMAND,
   T3_CODE_CONNECT_STATUS_COMMAND,
 } from "@vpsagent/shared";
+
+import { AUTO_BUILD_KINDS } from "./project-kinds.js";
 
 export const MCP_SERVER_INSTRUCTIONS = [
   "VPSAgent runs every app inside an isolated Locked Apartment container (no root capabilities, no Docker socket, isolated network, automatic HTTPS via Caddy).",
   "Recommended workflow for deploying a public or private GitHub repo:",
   "1. Call get_server_info to check available server resources, default apps base domain (if configured), whether private GitHub access is connected, and your pass permissions / allowed apps.",
   "2. If deploying a private GitHub repo, call list_github_repos first to find the exact repo URL, default branch, and gitCredentialId. If githubConnected is false, share githubSettingsUrl so the owner can paste a read-only GitHub token directly into the encrypted dashboard.",
-  "3. Call inspect_git_repo first to preview the repo's detected runtime (Dockerfile, Next.js, Vite, Node.js, Python, or static HTML), suggested port, database companion hints, and .env.example key names.",
+  `3. Call inspect_git_repo first to preview the repo's detected runtime (Dockerfile, or automatically built: ${AUTO_BUILD_KINDS}), suggested port, database companion hints, and .env.example key names. If detectedRuntime is "unknown", buildPlanSummary says what the repo is missing. If the notes name a secret the app needs (such as APP_KEY or SECRET_KEY_BASE), have the owner enter it before the first build.`,
   "4. Call deploy_app (sourceType: 'git'). If no Dockerfile exists, VPSAgent auto-generates a safe non-root build recipe and detects the internal port automatically. If an appsBaseDomain is configured and you omit domain, VPSAgent assigns https://<slug>.<appsBaseDomain> automatically (pass noDomain: true or domain: null for a private app).",
   "5. Long builds continue safely in the background and return status 'deploying' with a deploymentId so your tool call never times out. Poll get_deployment(deploymentId) until status is 'succeeded' or 'failed' and inspect buildLogs if anything fails.",
   "6. Security rule for secrets: NEVER ask the user to paste secret API keys, database passwords, or GitHub tokens into chat. Call request_app_env to pre-populate a secure Variables checklist in the dashboard and share the returned envSettingsUrl (or share githubSettingsUrl for GitHub tokens). Note: NEXT_PUBLIC_*, VITE_*, PUBLIC_*, NUXT_PUBLIC_*, REACT_APP_*, EXPO_PUBLIC_*, and GATSBY_* variables are baked into frontend builds as Docker --build-args, so rebuild_app is required after changing them.",
   `7. Built-in presets: deploy_app({ template: "t3-code", slug: "t3" }) spins up a full T3 Code server (private by default, 2 CPUs / 4 GB RAM, kept /home/dev and /workspace folders). When it is running, follow afterDeploySteps: turn on T3 Connect with exec_in_app "${T3_CODE_CONNECT_REQUEST_COMMAND}" (the owner approves from a signed-in T3 device), confirm with "${T3_CODE_CONNECT_STATUS_COMMAND}", and for pairing links send the owner pairingDashboardUrl (pairing credentials are never returned over MCP). Use request_app_env for keys such as GH_TOKEN.`,
+  `8. Ready-made apps: ${READY_MADE_APP_LIST}. Prefer these over writing your own recipe: deploy_app({ template: "miniflux", slug: "news" }). When it is running, tell the owner the afterDeploySteps straight away and give them firstStepsUrl; generated passwords are only shown there, never to you.`,
 ].join("\n");
 
 export const MCP_TOKEN_PLACEHOLDER = "vpsmcp_YOUR_TOKEN_HERE";

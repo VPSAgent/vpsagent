@@ -500,6 +500,7 @@ describe("RuntimeBridge Unix-socket client + bootstrap/runtime-bridge.py", () =>
         service: "vpsagent-runtime",
         hostAdminEnabled: false,
         appsRoot: fs.realpathSync(appsRoot),
+        bigBackups: 2,
       });
 
       const stats = await client.getHostStats();
@@ -589,6 +590,17 @@ describe("RuntimeBridge Unix-socket client + bootstrap/runtime-bridge.py", () =>
       expect(joinedLogs).not.toContain("supersecret_token_value");
       expect(joinedLogs).toContain("[REDACTED_PRIVATE_KEY]");
 
+      // Live logs: this Docker has no containers with a real id, so there is nothing to follow
+      expect(await client.getLogsSince("crm-portal", 30)).toEqual({
+        slug: "crm-portal",
+        lines: [],
+        truncated: false,
+        cursor: "1",
+        skipped: false,
+        restartAt: null,
+        state: "stopped",
+      });
+
       // Caddy routing + uniqueness + atomic rollback
       const routed = await client.routeCaddy({
         slug: "crm-portal",
@@ -612,6 +624,33 @@ describe("RuntimeBridge Unix-socket client + bootstrap/runtime-bridge.py", () =>
         (err: unknown) =>
           err instanceof RuntimeBridgeError && err.statusCode === 409,
       );
+
+      // Several addresses: each extra one shows the app or forwards to the main one
+      const extraDomains = [
+        { domain: "www.crm.example.com", redirect: true },
+        { domain: "sales.example.com", redirect: false },
+      ];
+      const several = await client.routeCaddy({
+        slug: "crm-portal",
+        domain: "crm.example.com",
+        extraDomains,
+        internalPort: apiPort,
+      });
+      expect(several.extraDomains).toEqual(extraDomains);
+      const severalRoutes = fs.readFileSync(caddyFile, "utf8");
+      expect(severalRoutes).toContain("redir https://crm.example.com{uri} 308");
+      expect(severalRoutes.split(`reverse_proxy vpsagent-app-crm-portal:${apiPort}`)).toHaveLength(3);
+      for (const clash of [
+        { domain: "sales.example.com" },
+        {
+          domain: "other.example.com",
+          extraDomains: [{ domain: "www.crm.example.com", redirect: false }],
+        },
+      ]) {
+        await expect(
+          client.routeCaddy({ slug: "other-app", internalPort: 8080, ...clash }),
+        ).rejects.toThrow(/already routed to app "crm-portal"/);
+      }
 
       // Git Dockerfile build over Unix socket (using public IP literal so test is offline-safe)
       const built = await client.buildGitImage({
@@ -1052,6 +1091,115 @@ sys.exit(0)
     } finally {
       await new Promise<void>((resolve) => mockServer.close(() => resolve()));
     }
+  });
+});
+
+it("says so when an outdated Runtime Bridge ignores extra web addresses", async () => {
+  const server = http.createServer((_req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ ok: true, slug: "blog", domain: "blog.com", routed: true }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const client = new HttpRuntimeBridgeClient({
+      baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      token: "outdated-bridge-token",
+    });
+    const input = { slug: "blog", domain: "blog.com", internalPort: 80 };
+    expect((await client.routeCaddy(input)).routed).toBe(true);
+    await expect(
+      client.routeCaddy({ ...input, extraDomains: [{ domain: "www.blog.com", redirect: true }] }),
+    ).rejects.toMatchObject({ statusCode: 501, message: expect.stringMatching(/one-time update/) });
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+describe("HttpRuntimeBridgeClient.execTask", () => {
+  const withBridge = async (
+    answer: (url: string, body: unknown) => { status?: number; json: unknown },
+    work: (client: HttpRuntimeBridgeClient) => Promise<void>,
+  ) => {
+    const server = http.createServer((req, res) => {
+      let raw = "";
+      req.on("data", (chunk) => (raw += chunk));
+      req.on("end", () => {
+        const { status = 200, json } = answer(req.url ?? "", JSON.parse(raw));
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(json));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const client = new HttpRuntimeBridgeClient({
+      baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      token: "task-bridge-token",
+    });
+    try {
+      await work(client);
+    } finally {
+      client.close();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  };
+  const input = { slug: "shop", command: "node report.js", timeoutSeconds: 1800 };
+  const result = {
+    ok: false,
+    exitCode: 1,
+    stdout: "sent",
+    stderr: "login with Bearer abcdefghijklmnopqrstuvwxyz0123456789 failed",
+    truncated: false,
+    durationMs: 1200,
+    timedOut: false,
+    containerChanged: true,
+  };
+
+  it("sends the command with its own time limit and redacts what comes back", async () => {
+    const seen: unknown[] = [];
+    await withBridge(
+      (url, body) => {
+        seen.push(url, body);
+        return { json: result };
+      },
+      async (client) => {
+        const answer = await client.execTask(input);
+        expect(answer).toMatchObject({ exitCode: 1, containerChanged: true, timedOut: false });
+        expect(answer.stderr).not.toContain("abcdefghijklmnopqrstuvwxyz");
+      },
+    );
+    expect(seen).toEqual(["/v1/apps/exec-task", input]);
+  });
+
+  it("says so when the Runtime Bridge is from before scheduled tasks", async () => {
+    await withBridge(
+      () => ({ status: 404, json: { error: "Not found." } }),
+      (client) =>
+        expect(client.execTask(input)).rejects.toMatchObject({
+          statusCode: 501,
+          message: expect.stringMatching(/one-time update/),
+        }),
+    );
+  });
+
+  it("keeps other errors, and refuses an answer that says too little", async () => {
+    await withBridge(
+      () => ({ status: 409, json: { error: "The app is not running." } }),
+      (client) => expect(client.execTask(input)).rejects.toMatchObject({ statusCode: 409 }),
+    );
+    const { containerChanged: _missing, ...incomplete } = result;
+    await withBridge(
+      () => ({ json: incomplete }),
+      (client) => expect(client.execTask(input)).rejects.toThrow(),
+    );
+  });
+
+  it("never asks for more than the longest time limit", async () => {
+    await withBridge(
+      () => ({ json: result }),
+      async (client) => {
+        await expect(client.execTask({ ...input, timeoutSeconds: 1801 })).rejects.toThrow();
+        await expect(client.execTask({ ...input, command: "  " })).rejects.toThrow();
+      },
+    );
   });
 });
 

@@ -59,12 +59,39 @@ Click **New app**. With several servers you first choose where it should run. VP
 Then choose what to launch:
 
 1. **A GitHub project (public or private).** Paste a link or pick one of your connected projects.
-   - If the project has a `Dockerfile` (a build recipe), VPSAgent uses it. Otherwise it recognizes **Next.js, Vite, Node.js, Python or plain web pages** and builds a safe image itself.
+   - If the project has a `Dockerfile` (a build recipe), VPSAgent uses it. Otherwise it recognizes **Next.js, Vite, Node.js, Python, Go, Rust, PHP, Ruby, Bun, Deno or plain web pages** and builds a safe image itself.
    - If you set a base domain for apps (for example `apps.yourdomain.com`), a new app gets `https://<name>.apps.yourdomain.com` unless you choose another address or none. Each server has its own base domain.
    - Private projects need GitHub access on the server that builds them. If only the main server has it, the form offers to copy it.
-2. **A Docker image** (a ready-made app), for example `ghcr.io/your-org/app:latest`.
+2. **A Docker image** (a finished app package), for example `ghcr.io/your-org/app:latest`.
+3. **A ready-made app** from a short list of well-known open-source apps. See [Ready-Made Apps](#ready-made-apps).
 
-You can add a private **Postgres** database or **Redis** storage. Neither is reachable from the internet, and VPSAgent creates the passwords.
+With the first two you can add a private **Postgres** database or **Redis** storage. Neither is reachable from the internet, and VPSAgent creates the passwords. A ready-made app brings the database it needs.
+
+#### Ready-Made Apps
+
+Click **New app**, then **Ready-made**. Pick an app, give it a name and a web address, and click **Launch app**.
+
+| App | What it is for | Memory it may use | Database |
+| :--- | :--- | :--- | :--- |
+| **[Uptime Kuma](https://uptime.kuma.pet)** | Watches your websites and apps, and warns you when one goes down. | 512 MB | none |
+| **[Vaultwarden](https://github.com/dani-garcia/vaultwarden)** | Your own password manager. Works with the free Bitwarden apps and browser add-ons. | 256 MB | none |
+| **[Miniflux](https://miniflux.app)** | A calm news reader: follow websites and blogs in one place. | 512 MB | Postgres, included |
+| **[Actual Budget](https://actualbudget.org)** | Keeps track of your money with a simple monthly budget. | 512 MB | none |
+| **[Trilium Notes](https://triliumnotes.org)** | Your personal notebook. | 512 MB | none |
+
+**After the launch, the app opens on its First steps page.** Follow it right away. With Uptime Kuma, Actual Budget and Trilium Notes, the first person who opens the address chooses the password — so VPSAgent starts them private (no web address yet) until you open **Address**, connect a web address (or add a password gate first), and claim the account right away. Vaultwarden and Miniflux come with a password your server made up: click **Show password** to see it. Your AI never gets to see it.
+
+**Every app needs a web address** before you can open it. You can add or change it later under **Address**. Vaultwarden and Miniflux must know their own address, so VPSAgent tells them the new one and restarts them once.
+
+**Updates never come by surprise.** Each VPSAgent version offers one exact, fixed version of each app. When an update of VPSAgent brings a newer one, the app's **First steps** page offers it, and nothing happens until you click **Update**. Your data, settings and passwords stay. For a big step to a new main version you see a warning first. Keep the box **Save a recovery point first** ticked: **Go back a version** returns the old program, but only a recovery point also returns the old data. The version of the included database never changes.
+
+**Good to know:**
+
+- **Rebuild** starts the version you already have again. It is not an update.
+- In Uptime Kuma, monitors of the type "Ping" do not work, because every app is locked down. Use "HTTP(s)" or "TCP Port".
+- Change Vaultwarden's settings under **Variables** in VPSAgent, not on Vaultwarden's own admin page. What you save there wins, also over a new address.
+- After you restore a recovery point of Vaultwarden, everyone has to sign in again. The saved passwords are not affected.
+- A managed server with an older VPSAgent does not have this list. Update that server first.
 
 ### The Page of an App
 
@@ -72,16 +99,103 @@ At the top: **Start / Stop**, **Restart**, **Rebuild**, **Go back a version** (w
 
 | Section | What you can do |
 | :--- | :--- |
+| **First steps** | Only for ready-made apps: what to do after the launch, the first password, and updates. |
 | **Versions** | Follow a build step by step and read earlier build logs. |
 | **Previews** | Try out a branch of a GitHub app at a temporary address. It deletes itself after the time you choose. |
 | **Pairing** | Only for T3 Code apps: create a one-time link to connect a device. |
-| **Logs** | Read recent messages from the app. Passwords and tokens are removed. |
-| **Address** | Connect your own domain with automatic `https://`, or remove it to keep the app private. |
+| **Logs** | Watch what the app writes, [as it happens](#live-logs). Passwords and tokens are removed. |
+| **Tasks** | Run a command inside the app at set times. See [Scheduled tasks](#scheduled-tasks). |
+| **Address** | Connect your own domain with automatic `https://`, or remove it to keep the app private. One app can have [several addresses](#several-addresses-for-one-app). See [whether they work](#is-the-address-working) and ask visitors for [a password](#a-password-for-visitors). |
 | **Variables** | Add or change settings and secrets of the app. Secrets are stored encrypted. |
 | **Health** | See whether the app answers and is safely separated from others. Turn **Restart automatically** on or off. |
-| **Settings** | Change limits, port, branch or image, add a database, turn on updates after every GitHub push, and save, check or restore **recovery points**. |
+| **Settings** | Change limits, port, branch or image, add a database, turn on updates after every GitHub push, and save, check or restore **recovery points** (with size estimate, optional `/workspace` folder, live progress, and cancel). |
 
-An app's download backup is only available on the main server for now. On other servers, use recovery points (see [Backups](06-api-and-operations.md#2-backups-restore--password-recovery)).
+An app's direct `.tar.gz` download works for apps up to 100 MB and is only available on the main server for now. For bigger apps (up to 50 GB) or apps on managed servers, use **Recovery points** right above it (see [Backups](06-api-and-operations.md#2-backups-restore--password-recovery)).
+
+#### Live Logs
+
+Under **Logs**, new messages appear by themselves while the page is open. The line above the list always says what is going on:
+
+- **Live:** you see new messages within a few seconds. In quiet times the page looks less often, down to once every 10 seconds.
+- **Paused:** you clicked **Pause**, or you are reading older messages and the list is full. **Continue** shows what was written since.
+- **App is stopped** or **App is restarting:** new messages appear when the app runs again. A line in the list shows where the app was restarted.
+- **Not connected:** the server cannot be reached. The page tries again by itself, so you do not have to do anything.
+- **Not live:** this server has an older version of VPSAgent. Click **Refresh** to see new messages, or update the server.
+
+Scroll up to read older messages; the list then stays where it is until you click **Jump to newest**. **Find in these messages** shows only the lines with a certain text, and **Copy** copies the lines you see.
+
+The page keeps the newest 1,000 lines. If an app writes too many at once, a line in the list says that some are missing. Nothing is loaded while another browser tab is in front or another section is open.
+
+#### Several Addresses for One App
+
+Under **Address**, an app has one **main web address** and up to 10 more. Click **Add an address** and choose what it does:
+
+- **Shows the app:** visitors see the app at this address too.
+- **Forwards to the main address:** visitors are sent on to the same page at the main address. This is the usual choice for `www.yourdomain.com`.
+
+Every address needs its own DNS record pointing to the server. An address can belong to only one app. If you change an address that forwards, browsers that used it before can take up to an hour to notice.
+
+On a managed server with an older version, the page offers one address until you update that server.
+
+#### Is the Address Working?
+
+The page shows the IP address your DNS record needs, with a **Copy** button. Next to each saved address you see whether visitors get through:
+
+| You see | What it means |
+| :--- | :--- |
+| **Working** | Visitors reach your app, or are forwarded to the main address. |
+| **App does not answer** | The address is fine, but the app has a problem. Look at **Logs**. |
+| **Not pointing here yet** | The DNS record is missing or leads to another server. The page shows where it leads. After a change this can take from a few minutes to a day. |
+| **Secure connection failed** | The name leads here, but `https://` is not ready. Right after saving this is normal for a few minutes. If it stays, open ports 80 and 443 in your firewall. |
+| **Open without a password** | The app should ask for a password, but this address does not. Set the password again. |
+| **Could not check** | The server cannot tell. Open the address yourself to see. |
+
+The page checks when you open it, and a few times during the first two minutes after you save. After that, click **Check again**. The check runs from the server itself, so in rare cases it sees something else than your visitors.
+
+With Cloudflare in front, set its encryption mode to **Full (strict)**.
+
+#### A Password for Visitors
+
+Use this for an app that not everyone should see, such as a draft or a tool for your team. Under **Address**, click **Turn on password**. Choose a user name (`visitor` is filled in) and a password of at least 12 characters, or click **Suggest a password**. Save it right away: it is shown only once. If it gets lost, set a new one.
+
+Visitors then see a small window of their browser that asks for both. After that, the app works as usual until they close the browser. The password counts for every address of the app and for its previews.
+
+**Before you turn it on:**
+
+- Everything that opens the app without a person at a browser stops working: phone apps, payment services, and other websites that send it messages (webhooks).
+- Apps that use the "Authorization" header (a sign-in hidden in each request) for their own sign-in do not work with it either. If you are not sure, turn the password on and try the app.
+- Nothing slows down strangers who try many passwords. Use a long one that you use nowhere else.
+
+An AI can see that the password is on, but it cannot set, change or remove it. After a restore on a new server, set the password again; until then the app is not published. More details: [A Password on an App](02-architecture-and-security.md#a-password-on-an-app).
+
+#### Scheduled Tasks
+
+A task runs a command inside the app by itself, for example to send a report every morning or clean up every night. The app must be running. Under **Tasks**, click **Add a task** and fill in:
+
+- **Name** and **Command**. The command can use the app's **Variables**. Do not write passwords into it.
+- **Repeat:** every day, on certain days of the week, once a month, or every few minutes or hours. **Advanced** accepts a cron expression, a short code for schedules that some tools give you.
+- **Time zone.** It starts with the one of your browser. The task keeps that time zone, also in summer and winter time.
+- **Stop it if it takes longer than:** 5 minutes, unless you choose another limit up to 30 minutes.
+
+Before you save, the page says in plain words when the task will run next.
+
+Each task has a switch to turn it on or off, **Run now**, **Change**, **Delete** and **History**. The history shows when it ran, how long it took and the last part of what the command wrote:
+
+| Result | Meaning |
+| :--- | :--- |
+| **Worked** | The command ended without an error. |
+| **Failed** | It ended with an error, took too long, or the app itself went down. You get an alert if alerts are on. |
+| **Skipped** | It did not start, for example because the app was stopped or the run before it was still going. |
+| **Interrupted** | The app was updated or restarted meanwhile, or VPSAgent was. This is not counted as a failure. It runs again at its next time. |
+
+Good to know:
+
+- **Turning a task off or deleting it** does not stop a run that is already going.
+- **Tasks saved by an AI** show which access key saved them. If you did not approve a task yourself, it is switched off when you turn off that key. Click **I checked it, keep it** to make it yours.
+- **Previews start without tasks**, so a test copy never sends your real reports. You can add tasks to a preview. They are deleted with it.
+- **Deleting an app** deletes its tasks and their history.
+
+How missed runs, clock changes and limits work is in the [operations guide](06-api-and-operations.md#6-scheduled-tasks).
 
 ---
 
@@ -92,6 +206,7 @@ When your AI wants to do something that needs your say, it waits here. There is 
 - which server and app it is for, and which access key asked
 - how risky it is
 - the exact command or file content that will run
+- for a scheduled task, when it will run
 
 Click **Approve** or **Reject**. The name of the server is on the Approve button. Requests you do not answer expire after 24 hours.
 
@@ -140,7 +255,7 @@ For each key you choose:
 - **What it may do:** Read only, Ask first, Deploy freely, Trusted, or Full admin. The form starts with **Deploy freely**, the quickest way to start. **Ask first** is the safest way to start: every change waits for your approval.
 - **Only for certain apps,** if you like. This is possible when the key works on exactly one server.
 
-The key is shown once. Below it you find ready-made instructions for your AI tool and a **Check connection** button. **Turn off** stops a key on every server and cancels its waiting requests.
+The key is shown once. Below it you find ready-made instructions for your AI tool and a **Check connection** button. **Turn off** stops a key on every server, cancels its waiting requests and switches off the scheduled tasks it saved without asking you.
 
 See [Connecting Your AI Agent](04-connecting-ai-agents.md) for details.
 
@@ -183,8 +298,9 @@ You set up alerts once, on the main server. They cover all managed servers and s
 - an app goes down or is back
 - a managed server has been out of reach for about 5 minutes, or is back
 - a new version of an app fails, or a backup fails
+- a scheduled task starts to fail, or works again
 
-If one server sends more than 30 alerts in 10 minutes, the rest are held back and you get one message about it. Click **Send test alert** after setting it up. Watch-only servers do not send their alerts here.
+If one server sends more than 30 alerts in 10 minutes, the rest are held back and you get one message about it. A scheduled task that keeps failing sends one alert, not one for every run. Click **Send test alert** after setting it up. Watch-only servers do not send their alerts here.
 
 ---
 

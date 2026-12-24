@@ -1,7 +1,8 @@
 import { z } from "zod";
 import {
+  ExtraDomainsSchema,
+  type McpTokenRecord,
   canScopeMutate,
-  getAppTemplate,
   isBuildTimePublicEnvKey,
   isProtectedHostService,
   isSlugAllowedForToken,
@@ -9,6 +10,7 @@ import {
   redactStructuredValue,
   scrubAppDeploymentRecord,
   validateAppSlug,
+  validateExtraDomains,
 } from "@vpsagent/shared";
 import {
   CreatePreviewInputSchema,
@@ -25,6 +27,7 @@ import {
   UpdateAppSettingsInputSchema,
   WriteHostFileInputSchema,
 } from "./executor.js";
+import { describeExtraDomains } from "./app-addresses.js";
 import {
   type McpContext,
   type McpToolHandler,
@@ -32,6 +35,18 @@ import {
   toolArguments,
 } from "./mcp-context.js";
 import { type McpToolResult, toolErr, toolOk } from "./mcp-results.js";
+import {
+  assertAgentLeavesTemplateSecrets,
+  assertSafeFirstVisitorLaunch,
+  describeTemplateDeploy,
+  keepInstalledTemplateValues,
+  templateFollowUp,
+} from "./template-apps.js";
+
+function validateExtraDomainsIfGiven(domain: string | null, raw: unknown) {
+  const extraDomains = ExtraDomainsSchema.optional().parse(raw);
+  return extraDomains && validateExtraDomains(domain, extraDomains);
+}
 
 /** Tools that change something. All but `request_app_env` pass the approval gate. */
 export function createChangeTools(context: McpContext): McpToolHandler {
@@ -45,16 +60,35 @@ export function createChangeTools(context: McpContext): McpToolHandler {
     handleMutation,
   } = context;
 
+  /** Checks that run before the pass check in `handleMutation` may not reveal other apps. */
+  const visibleApp = (token: McpTokenRecord, slug: string) =>
+    isSlugAllowedForToken(token, slug) ? store.getApp(slug) : null;
+
   return async ({ token, toolName, rawArgs }) => {
     const args = toolArguments(rawArgs);
     let callResult: McpToolResult;
     switch (toolName) {
       case "deploy_app": {
-        const input = DeployAppInputSchema.parse(args);
+        const input = DeployAppInputSchema.parse(
+          keepInstalledTemplateValues(store, args, (slug) => visibleApp(token, slug)),
+        );
         const slug = validateAppSlug(input.slug);
-        const templateNextSteps = input.template
-          ? getAppTemplate(input.template).nextSteps
-          : undefined;
+        const visibleExisting = visibleApp(token, slug);
+        assertAgentLeavesTemplateSecrets(visibleExisting, [
+          ...Object.keys(input.envVars),
+          ...Object.keys(input.envSecretFlags ?? {}),
+        ]);
+        const plannedDomain = executor.resolveDefaultDomain(slug, input.domain, input.noDomain);
+        assertSafeFirstVisitorLaunch(input, visibleExisting, plannedDomain, "agent");
+        const templateSteps = () =>
+          input.template
+            ? templateFollowUp(
+                links,
+                input.template,
+                slug,
+                executor.resolveDefaultDomain(slug, input.domain, input.noDomain),
+              )
+            : {};
         let allowSavedGitCredentials = true;
         if (token.allowedSlugs.length > 0 && input.sourceType === "git") {
           const existingForSlug = store.getApp(slug);
@@ -82,7 +116,9 @@ export function createChangeTools(context: McpContext): McpToolHandler {
         callResult = await handleMutation(token, {
           action: "deploy_app",
           targetSlug: slug,
-          summary: `Deploy ${input.template ? `${input.template} template` : input.sourceType} app "${input.name}" (${slug})`,
+          summary:
+            describeTemplateDeploy(input, visibleApp(token, slug)) ??
+            `Deploy ${input.template ? `${input.template} template` : input.sourceType} app "${input.name}" (${slug})`,
           payload: input as unknown as Record<string, unknown>,
           riskLevel: "medium",
           run: async () => {
@@ -101,12 +137,7 @@ export function createChangeTools(context: McpContext): McpToolHandler {
                 deploymentsUrl: links.app(slug, "deployments"),
                 nextStep:
                   "Build is continuing in the background so your tool call does not time out. Poll get_deployment with this deploymentId to check live progress and build logs.",
-                ...(templateNextSteps
-                ? {
-                    afterDeploySteps: templateNextSteps,
-                    pairingDashboardUrl: links.app(slug, "pairing"),
-                  }
-                : {}),
+                ...templateSteps(),
               };
             }
             return {
@@ -121,12 +152,7 @@ export function createChangeTools(context: McpContext): McpToolHandler {
                 started.missingEnvKeys.length > 0
                   ? links.app(slug, "env")
                   : null,
-              ...(templateNextSteps
-                ? {
-                    afterDeploySteps: templateNextSteps,
-                    pairingDashboardUrl: links.app(slug, "pairing"),
-                  }
-                : {}),
+              ...templateSteps(),
             };
           },
         });
@@ -223,6 +249,10 @@ export function createChangeTools(context: McpContext): McpToolHandler {
       case "update_app_env": {
         const slug = validateAppSlug(String(args.slug ?? ""));
         const envInput = UpdateAppEnvInputSchema.parse(args);
+        assertAgentLeavesTemplateSecrets(visibleApp(token, slug), [
+          ...envInput.vars.map((v) => v.key),
+          ...envInput.deleteKeys,
+        ]);
         const changedBuildTimeKeys = Array.from(
           new Set(
             [...envInput.vars.map((v) => v.key), ...envInput.deleteKeys].filter(
@@ -352,15 +382,22 @@ export function createChangeTools(context: McpContext): McpToolHandler {
           args.domain === null || args.domain === undefined
             ? null
             : String(args.domain);
+        const extraDomains = validateExtraDomainsIfGiven(domain, args.extraDomains);
+        const extrasNote = !extraDomains
+          ? ""
+          : extraDomains.length > 0
+            ? `, plus ${describeExtraDomains(extraDomains)}`
+            : " as its only web address";
         callResult = await handleMutation(token, {
           action: "set_domain",
           targetSlug: slug,
           summary: domain
-            ? `Connect domain ${domain} to "${slug}"`
+            ? `Connect domain ${domain} to "${slug}"${extrasNote}`
             : `Remove domain from "${slug}"`,
-          payload: { slug, domain },
+          payload: { slug, domain, ...(extraDomains ? { extraDomains } : {}) },
           riskLevel: "medium",
-          run: () => executor.setAppDomain(slug, domain, "agent", token.id),
+          run: () =>
+            executor.setAppDomain(slug, { domain, extraDomains }, "agent", token.id),
         });
         break;
       }

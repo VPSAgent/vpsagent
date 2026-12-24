@@ -16,6 +16,7 @@ import {
   isSlugAllowedForToken,
   redactStructuredValue,
   requiresApprovalForScope,
+  scrubSecretValuesFromText,
   syncAppStatuses,
 } from "@vpsagent/shared";
 import type { DashboardLinks } from "./dashboard-links.js";
@@ -29,6 +30,7 @@ import {
 } from "./mcp-results.js";
 import type { NotificationService } from "./notifications.js";
 import { TelemetryCollector, getCoalescedHostPerformance } from "./telemetry.js";
+import { firstPublicationAdminTemplate, hasConfirmedHostPassword } from "./template-apps.js";
 
 const DEFAULT_MCP_DEPLOY_GRACE_MS = 10_000;
 export const TAILSCALE_RECONCILE_COOLDOWN_MS = 5_000;
@@ -36,6 +38,8 @@ export const TAILSCALE_RECONCILE_COOLDOWN_MS = 5_000;
 export interface McpToolDeps {
   store: RegistryStore;
   bridge: RuntimeBridge;
+  /** This server's own public IP address. */
+  serverIp: string | null;
   executor: AppExecutor;
   links: DashboardLinks;
   appVersion: string | null;
@@ -174,9 +178,28 @@ export function createMcpContext(deps: McpToolDeps) {
   const telemetryCollector =
     deps.telemetryCollector ?? new TelemetryCollector({ store, bridge });
 
+  async function confirmLiveAppPassword(
+    app: AppRecord,
+  ): Promise<{ app: AppRecord; unconfirmed: boolean }> {
+    if (!app.passwordProtected) return { app, unconfirmed: false };
+    if (!bridge.appPassword) {
+      return { app: { ...app, passwordProtected: false }, unconfirmed: true };
+    }
+    try {
+      const status = await bridge.appPassword({ action: "status", slug: app.slug });
+      if (status.passwordProtected === true) {
+        return { app, unconfirmed: false };
+      }
+      return { app: { ...app, passwordProtected: false }, unconfirmed: true };
+    } catch {
+      return { app: { ...app, passwordProtected: false }, unconfirmed: true };
+    }
+  }
+
   async function listVisibleApps(token: McpTokenRecord) {
     const allApps = await getCoalescedSyncAppStatuses(store, bridge);
-    return allApps.filter((a) => isSlugAllowedForToken(token, a.slug));
+    const visible = allApps.filter((a) => isSlugAllowedForToken(token, a.slug));
+    return Promise.all(visible.map(async (app) => (await confirmLiveAppPassword(app)).app));
   }
 
   function listVisibleApprovals(
@@ -482,6 +505,47 @@ export function createMcpContext(deps: McpToolDeps) {
       return toolErr(buildHostAdminDisabledError(input.action));
     }
 
+    let firstPubAdminTemplateName: string | null = null;
+    if (
+      (input.action === "set_domain" ||
+        input.action === "deploy_app" ||
+        input.action === "update_app_settings" ||
+        input.action === "rollback_app") &&
+      input.targetSlug
+    ) {
+      const existingForPub = store.getApp(input.targetSlug);
+      const effectiveDomain =
+        input.action === "set_domain"
+          ? typeof input.payload.domain === "string" && input.payload.domain.trim()
+            ? input.payload.domain.trim()
+            : null
+          : input.action === "deploy_app"
+            ? typeof input.payload.domain === "string" && input.payload.domain.trim()
+              ? input.payload.domain.trim()
+              : existingForPub?.domain ??
+                (input.payload.noDomain !== true && store.getSetupState().appsBaseDomain
+                  ? `${input.targetSlug}.${store.getSetupState().appsBaseDomain}`
+                  : null)
+            : (existingForPub?.domain ?? null);
+      const requestedTemplate =
+        typeof input.payload.template === "string" ? input.payload.template : null;
+      const requestedImage =
+        input.action === "rollback_app"
+          ? (existingForPub?.previousImage ?? null)
+          : typeof input.payload.image === "string"
+            ? input.payload.image
+            : null;
+      const firstPub = firstPublicationAdminTemplate(
+        existingForPub,
+        requestedTemplate,
+        effectiveDomain,
+        requestedImage,
+      );
+      if (firstPub && !(await hasConfirmedHostPassword(bridge, input.targetSlug))) {
+        firstPubAdminTemplateName = firstPub.name;
+      }
+    }
+
     // Re-verify pass status after any async check (such as isHostAdminEnabled)
     // so a pass revoked mid-request cannot queue approvals or run mutations.
     if (!store.isMcpTokenActive(token.id)) {
@@ -491,16 +555,21 @@ export function createMcpContext(deps: McpToolDeps) {
     }
 
     if (
+      firstPubAdminTemplateName !== null ||
       requiresApprovalForScope(token.scope, input.action) ||
       (token.scope === "safe-auto-deploy" &&
         input.action === "promote_preview" &&
         input.payload.deletePreviewAfter === true)
     ) {
-      const safePreview = buildSafeApprovalPreview(input.action, input.payload);
+      const appSecrets = input.targetSlug
+        ? store.getAppSecretValuesForScrubbing(input.targetSlug)
+        : [];
+      const safeSummary = scrubSecretValuesFromText(input.summary, appSecrets);
+      const safePreview = buildSafeApprovalPreview(input.action, input.payload, appSecrets);
       const approval = store.createApproval({
         action: input.action,
         targetSlug: input.targetSlug,
-        summary: input.summary,
+        summary: safeSummary,
         payload: safePreview,
         executionPayload: input.payload,
         requestedBy: token.name,
@@ -513,7 +582,7 @@ export function createMcpContext(deps: McpToolDeps) {
         actorTokenId: token.id,
         action: "approval.requested",
         targetSlug: input.targetSlug,
-        summary: `AI key "${token.name}" requested approval (${approval.id}): ${input.summary}`,
+        summary: `AI key "${token.name}" requested approval (${approval.id}): ${safeSummary}`,
         riskLevel: input.riskLevel,
       });
       deps.notifier?.notifyApprovalPending(approval);
@@ -525,9 +594,11 @@ export function createMcpContext(deps: McpToolDeps) {
         targetSlug: approval.targetSlug,
         dashboardUrl,
         message:
-          input.action === "delete_app" && token.scope === "safe-auto-deploy"
-            ? `Deleting an app always requires human confirmation under Safe Auto-Deploy. Ask the server owner to review and click Approve in the VPSAgent dashboard${dashboardUrl ? ` (${dashboardUrl})` : ""} — you can call wait_for_approval with approvalId "${approval.id}".`
-            : `Action queued for human approval. Ask the server owner to click Approve in the VPSAgent dashboard${dashboardUrl ? ` (${dashboardUrl})` : ""} — you can call wait_for_approval with approvalId "${approval.id}" to wait for their decision.`,
+          firstPubAdminTemplateName !== null
+            ? `${firstPubAdminTemplateName} lets the first visitor create the administrator account, so publishing it for the first time requires owner approval (or an app password gate first). Ask the server owner to review and click Approve in the VPSAgent dashboard${dashboardUrl ? ` (${dashboardUrl})` : ""} — you can call wait_for_approval with approvalId "${approval.id}".`
+            : input.action === "delete_app" && token.scope === "safe-auto-deploy"
+              ? `Deleting an app always requires human confirmation under Safe Auto-Deploy. Ask the server owner to review and click Approve in the VPSAgent dashboard${dashboardUrl ? ` (${dashboardUrl})` : ""} — you can call wait_for_approval with approvalId "${approval.id}".`
+              : `Action queued for human approval. Ask the server owner to click Approve in the VPSAgent dashboard${dashboardUrl ? ` (${dashboardUrl})` : ""} — you can call wait_for_approval with approvalId "${approval.id}" to wait for their decision.`,
       });
     }
 
@@ -564,11 +635,13 @@ export function createMcpContext(deps: McpToolDeps) {
   return {
     store,
     bridge,
+    serverIp: deps.serverIp,
     executor,
     links,
     appVersion: deps.appVersion,
     deployGraceMs,
     telemetryCollector,
+    confirmLiveAppPassword,
     listVisibleApps,
     listVisibleApprovals,
     listVisibleAuditEvents,

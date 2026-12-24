@@ -38,7 +38,7 @@ export function BackupDownloadSection({
           Download a backup
         </h2>
         <p className="text-[13px] text-muted mt-0.5">
-          One file with the app&rsquo;s own files, its setup and its database if that is running. Passwords and keys are left out.
+          One file with the app&rsquo;s own files, its setup and its database if that is running. Passwords and keys are left out. Direct downloads work for apps up to 100 MB; for bigger apps, use Recovery points above.
         </p>
       </div>
       <button

@@ -15,9 +15,17 @@ import {
   backupStorageKeys,
   parseS3Endpoint,
 } from "./backups.js";
+import {
+  type PendingMultipartUpload,
+  type RecoveryPointDetails,
+  RecoveryPointDetailsSchema,
+} from "./big-backups.js";
 import { AdmissionStore } from "./admission-store.js";
 import { FleetStore } from "./fleet-store.js";
+import { AppPasswordStore } from "./app-passwords.js";
+import { parseRuntimeOptionsJson, runtimeOptionsToJson } from "./runtime-options-json.js";
 import { SelfHealingStore } from "./self-healing.js";
+import { TaskStore } from "./task-store.js";
 import {
   type CreateMcpTokenInput,
   type McpTokenRecord,
@@ -37,9 +45,11 @@ import {
   redactSecrets,
   redactStructuredValue,
   scrubSecretValuesFromText,
+  keepExtraDomains,
   validateAppSlug,
   validateDomain,
   validateEnvKey,
+  validateExtraDomains,
   validateGitAccessToken,
 } from "./safety.js";
 import { verifyRecoveryCode, verifyTotpCode } from "./totp.js";
@@ -63,6 +73,8 @@ import {
   type DeploymentRecord,
   DeploymentRecordSchema,
   type DeploymentStatus,
+  type ExtraDomain,
+  ExtraDomainsSchema,
   type GitCredentialRecord,
   type GitProvider,
   type NotificationChannel,
@@ -79,14 +91,25 @@ import {
   DEFAULT_APP_RUNTIME_OPTIONS,
 } from "./types.js";
 
-/** Reads stored runtime options, falling back to safe defaults for legacy or damaged rows. */
-function parseRuntimeOptionsJson(raw: string | null | undefined): AppRuntimeOptions {
-  if (!raw) return { ...DEFAULT_APP_RUNTIME_OPTIONS };
+function parseRecoveryPointDetails(raw: unknown): RecoveryPointDetails | null {
+  if (typeof raw !== "string" || !raw) return null;
   try {
-    const parsed = AppRuntimeOptionsSchema.safeParse(JSON.parse(raw));
-    return parsed.success ? parsed.data : { ...DEFAULT_APP_RUNTIME_OPTIONS };
+    const parsed = RecoveryPointDetailsSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
   } catch {
-    return { ...DEFAULT_APP_RUNTIME_OPTIONS };
+    return null;
+  }
+}
+function parseExtraDomainsJson(
+  raw: string | null | undefined,
+  mainDomain: string | null,
+): ExtraDomain[] {
+  if (!raw) return [];
+  try {
+    const parsed = ExtraDomainsSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? keepExtraDomains(parsed.data, mainDomain) : [];
+  } catch {
+    return [];
   }
 }
 
@@ -99,6 +122,7 @@ interface AppRow {
   git_branch: string | null;
   dockerfile_path: string;
   domain: string | null;
+  extra_domains_json: string | null;
   folder_path: string;
   internal_port: number;
   probe_http: number;
@@ -299,6 +323,8 @@ export const APPROVAL_EXPIRED_NOTE =
   "Expired automatically: no decision was made in time. Ask the agent to request it again.";
 export const APPROVAL_TOKEN_REVOKED_NOTE =
   "Cancelled: AI pass was revoked.";
+export const TASK_PASS_REVOKED_NOTE =
+  "Switched off: the AI pass that saved this task was revoked. Check the command, then switch it on again if you want to keep it.";
 const APPROVAL_TOKEN_EXPIRED_NOTE = "Cancelled: AI pass expired.";
 const APPROVAL_SELECT = `SELECT a.*, t.expires_at AS token_expires_at
   FROM approval_requests a LEFT JOIN mcp_tokens t ON t.id = a.token_id`;
@@ -390,8 +416,10 @@ export type StoreChange = "apps" | "approvals";
  */
 export class RegistryStore {
   readonly selfHealing: SelfHealingStore;
+  readonly appPasswords: AppPasswordStore;
   readonly fleet: FleetStore;
   readonly admission: AdmissionStore;
+  readonly tasks: TaskStore;
   private readonly db: DatabaseSync;
   private readonly encryptionKey: Buffer | null;
   private readonly stmts = new Map<string, StatementSync>();
@@ -437,8 +465,13 @@ export class RegistryStore {
     this.db.exec("PRAGMA mmap_size = 67108864;");
     this.migrate();
     this.selfHealing = new SelfHealingStore(this.db);
+    this.appPasswords = new AppPasswordStore(this.db, () => this.emitDataChanged("apps"));
     this.fleet = new FleetStore(this.db);
     this.admission = new AdmissionStore(this.db);
+    this.tasks = new TaskStore(this.db, {
+      encrypt: (value) => encryptValue(value, this.encryptionKey),
+      decrypt: (stored) => decryptValue(stored, this.encryptionKey),
+    });
   }
 
   private stmt(sql: string): StatementSync {
@@ -461,6 +494,7 @@ export class RegistryStore {
         git_branch TEXT,
         dockerfile_path TEXT NOT NULL DEFAULT 'Dockerfile',
         domain TEXT,
+        extra_domains_json TEXT NOT NULL DEFAULT '[]',
         folder_path TEXT NOT NULL,
         internal_port INTEGER NOT NULL,
         probe_http INTEGER NOT NULL DEFAULT 1,
@@ -684,6 +718,7 @@ export class RegistryStore {
     this.ensureColumn("apps", "preview_branch", "TEXT");
     this.ensureColumn("apps", "preview_expires_at", "TEXT");
     this.ensureColumn("apps", "runtime_options_json", "TEXT");
+    this.ensureColumn("apps", "extra_domains_json", "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn("approval_requests", "token_id", "TEXT");
     this.ensureColumn("audit_events", "actor_token_id", "TEXT");
     this.ensureColumn(
@@ -851,6 +886,17 @@ export class RegistryStore {
         `);
       }
       this.ensureColumn("recovery_points", "cleanup_attempted_at", "TEXT");
+      this.ensureColumn("recovery_points", "details_json", "TEXT");
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS backup_multipart_uploads (
+          upload_id TEXT PRIMARY KEY,
+          destination_id TEXT NOT NULL,
+          object_key TEXT NOT NULL,
+          slug TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+      `);
+      this.ensureColumn("backup_multipart_uploads", "completed_at", "TEXT");
       this.migrateBackupStorageKeys(this.readStoredBackupStorage());
       this.db.exec(`
         CREATE INDEX IF NOT EXISTS idx_recovery_points_slug_created
@@ -1132,7 +1178,10 @@ export class RegistryStore {
       | "previewBranch"
       | "previewExpiresAt"
       | "runtimeOptions"
+      | "extraDomains"
+      | "passwordProtected"
     > & {
+      extraDomains?: ExtraDomain[];
       probeHttp?: boolean;
       probePath?: string;
       lastCommitSha?: string | null;
@@ -1161,6 +1210,10 @@ export class RegistryStore {
       ...input,
       slug: safeSlug,
       domain: safeDomain,
+      extraDomains: input.extraDomains
+        ? validateExtraDomains(safeDomain, input.extraDomains)
+        : keepExtraDomains(existing?.extraDomains ?? [], safeDomain),
+      passwordProtected: this.appPasswords.getUser(safeSlug) !== null,
       probeHttp: input.probeHttp ?? existing?.probeHttp ?? true,
       probePath: input.probePath ?? existing?.probePath ?? "/",
       lastCommitSha:
@@ -1216,13 +1269,13 @@ export class RegistryStore {
       .prepare(
         `INSERT INTO apps (
           slug, name, source_type, image, git_repo_url, git_branch, dockerfile_path,
-          domain, folder_path, internal_port, probe_http, probe_path, status, cpu_limit,
-          memory_limit_mb, companions_json, last_commit_sha, detected_runtime,
+          domain, extra_domains_json, folder_path, internal_port, probe_http, probe_path,
+          status, cpu_limit, memory_limit_mb, companions_json, last_commit_sha, detected_runtime,
           env_example_keys_json, git_credential_id, webhook_enabled,
           webhook_last_triggered_at, previous_commit_sha, previous_image,
           rollback_available, preview_of_slug, preview_branch, preview_expires_at,
           runtime_options_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(slug) DO UPDATE SET
           name = excluded.name,
           source_type = excluded.source_type,
@@ -1231,6 +1284,7 @@ export class RegistryStore {
           git_branch = excluded.git_branch,
           dockerfile_path = excluded.dockerfile_path,
           domain = excluded.domain,
+          extra_domains_json = excluded.extra_domains_json,
           folder_path = excluded.folder_path,
           internal_port = excluded.internal_port,
           probe_http = excluded.probe_http,
@@ -1263,6 +1317,7 @@ export class RegistryStore {
         record.gitBranch,
         record.dockerfilePath,
         record.domain,
+        JSON.stringify(record.extraDomains),
         record.folderPath,
         record.internalPort,
         record.probeHttp ? 1 : 0,
@@ -1283,7 +1338,7 @@ export class RegistryStore {
         record.previewOfSlug,
         record.previewBranch,
         record.previewExpiresAt,
-        JSON.stringify(record.runtimeOptions),
+        runtimeOptionsToJson(record.runtimeOptions),
         record.createdAt,
         record.updatedAt,
       );
@@ -1327,19 +1382,25 @@ export class RegistryStore {
     const now = new Date().toISOString();
     const res = this.stmt(
       "UPDATE apps SET runtime_options_json = ?, updated_at = ? WHERE slug = ?",
-    ).run(JSON.stringify(safe), now, slug);
+    ).run(runtimeOptionsToJson(safe), now, slug);
     if (res.changes === 0) {
       return null;
     }
     return this.getApp(slug);
   }
 
-  updateAppDomain(slug: string, domain: string | null): AppRecord | null {
+  /** Replaces every web address of an app: the main one and the extra ones. */
+  updateAppDomain(
+    slug: string,
+    domain: string | null,
+    extraDomains: readonly ExtraDomain[] = [],
+  ): AppRecord | null {
     const safeDomain = domain ? validateDomain(domain) : null;
+    const safeExtras = validateExtraDomains(safeDomain, extraDomains);
     const now = new Date().toISOString();
     const res = this.stmt(
-      "UPDATE apps SET domain = ?, updated_at = ? WHERE slug = ?",
-    ).run(safeDomain, now, slug);
+      "UPDATE apps SET domain = ?, extra_domains_json = ?, updated_at = ? WHERE slug = ?",
+    ).run(safeDomain, JSON.stringify(safeExtras), now, slug);
     if (res.changes === 0) {
       return null;
     }
@@ -1525,6 +1586,8 @@ export class RegistryStore {
       gitBranch: row.git_branch,
       dockerfilePath: row.dockerfile_path,
       domain: row.domain,
+      extraDomains: parseExtraDomainsJson(row.extra_domains_json, row.domain),
+      passwordProtected: this.appPasswords.getUser(row.slug) !== null,
       folderPath: row.folder_path,
       internalPort: row.internal_port,
       probeHttp: row.probe_http !== 0,
@@ -2168,7 +2231,12 @@ export class RegistryStore {
 
     const id = `apr_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const now = new Date().toISOString();
-    const safeSummary = redactSecrets(input.summary).slice(0, 500);
+    const appSecrets = input.targetSlug
+      ? this.getAppSecretValuesForScrubbing(input.targetSlug)
+      : [];
+    const safeSummary = redactSecrets(
+      scrubSecretValuesFromText(input.summary, appSecrets),
+    ).slice(0, 500);
     const safePayload = redactStructuredValue(input.payload) as Record<
       string,
       unknown
@@ -2502,7 +2570,13 @@ export class RegistryStore {
     resultSummary: string,
   ): ApprovalRequest | null {
     const now = new Date().toISOString();
-    const safeSummary = redactSecrets(resultSummary).slice(0, 500);
+    const existingApproval = this.getApproval(id);
+    const appSecrets = existingApproval?.targetSlug
+      ? this.getAppSecretValuesForScrubbing(existingApproval.targetSlug)
+      : [];
+    const safeSummary = redactSecrets(
+      scrubSecretValuesFromText(resultSummary, appSecrets),
+    ).slice(0, 500);
     const res = this.db
       .prepare(
         `UPDATE approval_requests
@@ -2565,8 +2639,14 @@ export class RegistryStore {
     const createdAt = new Date().toISOString();
     const note = input.actor === "user" ? this.auditNote() : null;
     const suffix = note ? ` (${note})` : "";
+    const appSecrets = input.targetSlug
+      ? this.getAppSecretValuesForScrubbing(input.targetSlug)
+      : [];
     const safeSummary =
-      redactSecrets(input.summary).slice(0, 500 - suffix.length) + suffix;
+      redactSecrets(scrubSecretValuesFromText(input.summary, appSecrets)).slice(
+        0,
+        500 - suffix.length,
+      ) + suffix;
     const event = AuditEventSchema.parse({
       id,
       actor: input.actor,
@@ -2925,6 +3005,21 @@ export class RegistryStore {
             riskLevel: "medium",
           });
         }
+      }
+
+      for (const task of this.tasks.switchOffUnreviewed(
+        id,
+        TASK_PASS_REVOKED_NOTE,
+        Date.parse(now),
+      )) {
+        this.recordAudit({
+          actor: "system",
+          actorTokenId: id,
+          action: "task.switched_off_pass_revoked",
+          targetSlug: task.slug,
+          summary: `Switched off the task "${task.name}" of "${task.slug}": the AI pass that saved it was revoked, and you had not looked at the task yet`,
+          riskLevel: "medium",
+        });
       }
 
       this.db.exec("COMMIT;");
@@ -3700,6 +3795,7 @@ export class RegistryStore {
     notifyOnApproval: boolean;
     notifyOnAppDown: boolean;
     notifyOnDeployFailure: boolean;
+    notifyOnTaskFailure: boolean;
     lastSentAt: string | null;
     lastError: string | null;
   } {
@@ -3716,6 +3812,7 @@ export class RegistryStore {
         notifyOnApproval: true,
         notifyOnAppDown: true,
         notifyOnDeployFailure: true,
+        notifyOnTaskFailure: true,
         lastSentAt: null,
         lastError: null,
       };
@@ -3742,6 +3839,10 @@ export class RegistryStore {
       notifyOnDeployFailure:
         typeof raw.notifyOnDeployFailure === "boolean"
           ? raw.notifyOnDeployFailure
+          : true,
+      notifyOnTaskFailure:
+        typeof raw.notifyOnTaskFailure === "boolean"
+          ? raw.notifyOnTaskFailure
           : true,
       lastSentAt: typeof raw.lastSentAt === "string" ? raw.lastSentAt : null,
       lastError: typeof raw.lastError === "string" ? raw.lastError : null,
@@ -3789,6 +3890,7 @@ export class RegistryStore {
       notifyOnApproval: stored.notifyOnApproval,
       notifyOnAppDown: stored.notifyOnAppDown,
       notifyOnDeployFailure: stored.notifyOnDeployFailure,
+      notifyOnTaskFailure: stored.notifyOnTaskFailure,
       lastSentAt: stored.lastSentAt,
       lastError: stored.lastError,
     });
@@ -3810,6 +3912,7 @@ export class RegistryStore {
       notifyOnApproval: stored.notifyOnApproval,
       notifyOnAppDown: stored.notifyOnAppDown,
       notifyOnDeployFailure: stored.notifyOnDeployFailure,
+      notifyOnTaskFailure: stored.notifyOnTaskFailure,
     };
   }
 
@@ -3822,6 +3925,7 @@ export class RegistryStore {
     notifyOnApproval?: boolean;
     notifyOnAppDown?: boolean;
     notifyOnDeployFailure?: boolean;
+    notifyOnTaskFailure?: boolean;
   }): NotificationSettings {
     const current = this.readStoredNotificationSettings();
     const nextChannel = input.channel ?? current.channel;
@@ -3871,6 +3975,8 @@ export class RegistryStore {
       notifyOnAppDown: input.notifyOnAppDown ?? current.notifyOnAppDown,
       notifyOnDeployFailure:
         input.notifyOnDeployFailure ?? current.notifyOnDeployFailure,
+      notifyOnTaskFailure:
+        input.notifyOnTaskFailure ?? current.notifyOnTaskFailure,
       lastSentAt: current.lastSentAt,
       lastError: null,
     });
@@ -4301,6 +4407,7 @@ export class RegistryStore {
       checkResult: row.check_result,
       destinationId: row.destination_id,
       archived: Number(row.archived) === 1,
+      details: parseRecoveryPointDetails(row.details_json),
     });
   }
 
@@ -4372,14 +4479,15 @@ export class RegistryStore {
     includesPostgres: boolean;
     trigger: BackupRunTrigger;
     verifiedDestinationId?: string;
+    details?: RecoveryPointDetails;
   }): RecoveryPointRecord {
     const id =
       input.id ?? `rp_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const safeSlug = validateAppSlug(input.slug);
     const now = new Date().toISOString();
     this.stmt(
-      `INSERT INTO recovery_points (id, slug, object_key, size_bytes, plaintext_sha256, includes_postgres, trigger, created_at, checked_at, check_result, destination_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO recovery_points (id, slug, object_key, size_bytes, plaintext_sha256, includes_postgres, trigger, created_at, checked_at, check_result, destination_id, details_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       safeSlug,
@@ -4392,6 +4500,7 @@ export class RegistryStore {
       input.verifiedDestinationId ? now : null,
       input.verifiedDestinationId ? "verified" : null,
       input.verifiedDestinationId ?? null,
+      input.details ? JSON.stringify(input.details) : null,
     );
     return this.getRecoveryPoint(id)!;
   }
@@ -4420,17 +4529,36 @@ export class RegistryStore {
   }
 
   listExpiredRecoveryPoints(created: RecoveryPointRecord, retentionCount: number): RecoveryPointRecord[] {
-    // Choose what to keep by creation time only. Among expired points, move
-    // failed deletes behind waiting work, even across scheduler restarts.
+    if (
+      created.checkResult !== "verified" ||
+      !created.destinationId ||
+      (created.details?.unsettledDatabases?.length ?? 0) > 0
+    ) {
+      return [];
+    }
+    // Choose what to keep by creation time among currently verified, consistent,
+    // non-archived points only. Failed checks and unsettled SQLite backups never
+    // take a retention slot away from good backups.
     const rows = this.stmt(`
-      SELECT * FROM (
-        SELECT * FROM recovery_points
-        WHERE slug = ? AND destination_id = ? AND archived = 0 AND id != ?
-        ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?
-      )
-      ORDER BY COALESCE(cleanup_attempted_at, created_at), id LIMIT 100
-    `).all(created.slug, created.destinationId, created.id, Math.max(0, retentionCount - 1));
-    return rows.map((row) => this.mapRecoveryPointRow(row));
+      SELECT * FROM recovery_points
+      WHERE slug = ? AND destination_id = ? AND archived = 0 AND id != ?
+        AND check_result = 'verified'
+      ORDER BY created_at DESC, rowid DESC
+    `).all(created.slug, created.destinationId, created.id) as Array<Record<string, unknown>>;
+    const consistent = rows
+      .map((row) => ({
+        record: this.mapRecoveryPointRow(row),
+        cleanupAt:
+          typeof row.cleanup_attempted_at === "string"
+            ? row.cleanup_attempted_at
+            : String(row.created_at),
+      }))
+      .filter((entry) => (entry.record.details?.unsettledDatabases?.length ?? 0) === 0);
+    const expired = consistent.slice(Math.max(0, retentionCount - 1));
+    expired.sort((a, b) =>
+      a.cleanupAt.localeCompare(b.cleanupAt) || a.record.id.localeCompare(b.record.id),
+    );
+    return expired.slice(0, 100).map((entry) => entry.record);
   }
 
   deferRecoveryPointCleanup(id: string): void {
@@ -4473,5 +4601,68 @@ export class RegistryStore {
   deleteRecoveryPoint(id: string): boolean {
     const res = this.stmt("DELETE FROM recovery_points WHERE id = ?").run(id);
     return Number(res.changes ?? 0) > 0;
+  }
+
+  recordPendingMultipartUpload(input: PendingMultipartUpload): void {
+    this.stmt(
+      `INSERT OR REPLACE INTO backup_multipart_uploads (upload_id, destination_id, object_key, slug, created_at, completed_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(
+      input.uploadId,
+      input.destinationId,
+      input.objectKey,
+      validateAppSlug(input.slug),
+      input.createdAt,
+      input.completedAt ?? null,
+    );
+  }
+
+  markPendingMultipartUploadCompleted(uploadId: string, completedAt = new Date().toISOString()): void {
+    this.stmt(
+      `UPDATE backup_multipart_uploads SET completed_at = ? WHERE upload_id = ?`,
+    ).run(completedAt, uploadId);
+  }
+
+  hasRecoveryPointForObjectKey(objectKey: string): boolean {
+    const row = this.stmt(
+      `SELECT 1 AS ok FROM recovery_points WHERE object_key = ? LIMIT 1`,
+    ).get(objectKey) as { ok?: number } | undefined;
+    return Boolean(row?.ok);
+  }
+
+  deletePendingMultipartUpload(uploadId: string): void {
+    this.stmt("DELETE FROM backup_multipart_uploads WHERE upload_id = ?").run(uploadId);
+  }
+
+  listPendingMultipartUploads(destinationId?: string): PendingMultipartUpload[] {
+    const rows = (
+      destinationId
+        ? this.stmt(
+            `SELECT upload_id, destination_id, object_key, slug, created_at, completed_at
+             FROM backup_multipart_uploads WHERE destination_id = ? ORDER BY created_at ASC LIMIT 100`,
+          ).all(destinationId)
+        : this.stmt(
+            `SELECT upload_id, destination_id, object_key, slug, created_at, completed_at
+             FROM backup_multipart_uploads ORDER BY created_at ASC LIMIT 100`,
+          ).all()
+    ) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      uploadId: String(row.upload_id),
+      destinationId: String(row.destination_id),
+      objectKey: String(row.object_key),
+      slug: String(row.slug),
+      createdAt: String(row.created_at),
+      completedAt: row.completed_at == null ? null : String(row.completed_at),
+    }));
+  }
+
+  getAppBackupIncludeWorkspace(slug: string): boolean {
+    return this.getSetting<boolean>(`backup_workspace_${validateAppSlug(slug)}`) === true;
+  }
+
+  setAppBackupIncludeWorkspace(slug: string, includeWorkspace: boolean): boolean {
+    const safeSlug = validateAppSlug(slug);
+    this.setSetting(`backup_workspace_${safeSlug}`, Boolean(includeWorkspace));
+    return Boolean(includeWorkspace);
   }
 }

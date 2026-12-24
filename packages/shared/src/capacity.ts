@@ -1,9 +1,10 @@
 import { z } from "zod";
-import { getAppTemplate } from "./app-templates.js";
+import { type AppTemplateDefinition, getAppTemplate } from "./app-templates.js";
 import { MAX_APP_SHM_SIZE_MB, MIN_APP_SHM_SIZE_MB } from "./compose.js";
 import {
   AppSourceTypeSchema,
   AppStatusSchema,
+  type AppTemplateId,
   AppTemplateIdSchema,
   type CompanionService,
   CompanionServiceSchema,
@@ -254,7 +255,7 @@ export interface ResolvedDiskRequirement {
 
 export interface ResolvedWorkloadRequirements {
   sourceType: "image" | "git";
-  template: "t3-code" | null;
+  template: AppTemplateId | null;
   appCpuMcpu: number;
   appMemoryMb: number;
   companionCpuMcpu: number;
@@ -524,6 +525,16 @@ function deduplicateCompanionTypes(
   return out;
 }
 
+/** Disk a ready-made app needs: its download, plus room for the data of its first days. */
+export function templateDiskRequirements(
+  template: Pick<AppTemplateDefinition, "imageDiskMb">,
+): ResolvedDiskRequirement[] {
+  return [
+    { role: "docker", peakGrowthMb: template.imageDiskMb ?? 512, peakInodes: 20_000 },
+    { role: "app_data", peakGrowthMb: 256, peakInodes: 500 },
+  ];
+}
+
 /**
  * Resolves a proposed app (including optional template defaults and companion databases)
  * into exact integer resource requirements and validates `shmSizeMb <= memoryLimitMb`.
@@ -566,7 +577,10 @@ export function resolveWorkloadRequirements(
     }
   }
 
-  const companionTypes = deduplicateCompanionTypes(input.companions);
+  const companionTypes = deduplicateCompanionTypes([
+    ...input.companions,
+    ...(templateDef?.companions ?? []),
+  ]);
   let companionCpuMcpu = 0;
   let companionMemoryMb = 0;
   for (const compType of companionTypes) {
@@ -594,19 +608,19 @@ export function resolveWorkloadRequirements(
       }
     }
     diskRequirements = Array.from(mergedByRole.values());
+  } else if (templateDef?.imageDiskMb) {
+    diskRequirements = templateDiskRequirements(templateDef);
   }
 
+  if (templateDef && input.sourceType && input.sourceType !== templateDef.source.type) {
+    throw new Error(
+      templateDef.source.type === "git"
+        ? `Template "${templateDef.id}" deploys from Git and cannot use sourceType "image".`
+        : `Template "${templateDef.id}" uses a ready-made image and cannot use sourceType "git".`,
+    );
+  }
   const resolvedSourceType: "image" | "git" =
-    input.template === "t3-code"
-      ? (() => {
-          if (input.sourceType === "image") {
-            throw new Error(
-              'Template "t3-code" deploys from Git and cannot use sourceType "image".',
-            );
-          }
-          return "git" as const;
-        })()
-      : (input.sourceType ?? "image");
+    templateDef?.source.type ?? input.sourceType ?? "image";
 
   return {
     sourceType: resolvedSourceType,

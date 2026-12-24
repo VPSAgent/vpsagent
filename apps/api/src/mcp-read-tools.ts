@@ -6,7 +6,6 @@ import {
   type RuntimeTailscaleStatus,
   TelemetryRangeSchema,
   canScopeMutate,
-  getAppTemplate,
   isHostAdminEnabled,
   isSlugAllowedForToken,
   redactStructuredValue,
@@ -15,6 +14,8 @@ import {
   scrubAppLogLines,
   validateAppSlug,
 } from "@vpsagent/shared";
+import { checkAddresses } from "./address-check.js";
+import { readAppLogsSince } from "./app-logs.js";
 import { InspectGitInputSchema } from "./executor.js";
 import {
   type McpContext,
@@ -31,6 +32,8 @@ import {
   toolErr,
   toolOk,
 } from "./mcp-results.js";
+import { templateFollowUp } from "./template-apps.js";
+import { LAUNCHABLE_KINDS } from "./project-kinds.js";
 
 // --- get_setup_status tailscale memo ---------------------------------------
 // Caches bridge.getTailscaleStatus() for TAILSCALE_RECONCILE_COOLDOWN_MS keyed
@@ -82,6 +85,7 @@ export function createReadTools(context: McpContext): McpToolHandler {
   const {
     store,
     bridge,
+    serverIp,
     executor,
     links,
     telemetryCollector,
@@ -139,14 +143,7 @@ export function createReadTools(context: McpContext): McpToolHandler {
                   isDefault: c.isDefault,
                 })),
             githubSettingsUrl: links.page("keys/github"),
-            autoDetectedRuntimes: [
-              "dockerfile",
-              "nextjs",
-              "vite-static",
-              "node",
-              "python",
-              "static",
-            ],
+            autoDetectedRuntimes: LAUNCHABLE_KINDS,
             supportedCompanions: ["postgres", "redis"],
             defaultLimits: { cpuLimit: "0.5", memoryLimitMb: 512 },
           },
@@ -458,6 +455,23 @@ export function createReadTools(context: McpContext): McpToolHandler {
           typeof args.tail === "number"
             ? Math.min(Math.max(Math.trunc(args.tail), 1), 500)
             : 100;
+        if (args.since !== undefined) {
+          const { lines, truncated, restartAt, ...news } = await readAppLogsSince(
+            store,
+            bridge,
+            slug,
+            tail,
+            String(args.since),
+          );
+          const kept = budgetWireLogsResponse(wireId, slug, lines, Boolean(truncated), 46 * 1024);
+          callResult = toolOk({
+            ...news,
+            ...kept,
+            skipped: Boolean(news.skipped) || kept.lines.length < lines.length,
+            restarted: typeof restartAt === "number",
+          });
+          break;
+        }
         const detailed = bridge.getLogsDetailed
           ? await bridge.getLogsDetailed(slug, tail)
           : { slug, lines: await bridge.getLogs(slug, tail), truncated: false };
@@ -500,9 +514,24 @@ export function createReadTools(context: McpContext): McpToolHandler {
         const recentDeployments = store
           .listDeployments({ slug, limit: 5 })
           .map((d) => scrubAppDeploymentRecord(d, appSecrets));
+        const addressCheck =
+          app && args.checkAddresses === true
+            ? await checkAddresses(store, bridge, slug, serverIp)
+            : null;
+        const confirmed = app
+          ? await context.confirmLiveAppPassword(app)
+          : { app: null, unconfirmed: false };
         callResult = toolOk({
-          app,
+          app: confirmed.app,
+          ...(confirmed.unconfirmed
+            ? {
+                passwordProtectionUnconfirmed: true,
+                passwordWarning:
+                  "A password is saved for this app, but live host protection could not be confirmed — visitors may currently have access.",
+              }
+            : {}),
           inspect,
+          ...(addressCheck ? { addressCheck } : {}),
           envVars,
           liveUrl: app?.domain ? `https://${app.domain}` : null,
           missingEnvKeys,
@@ -820,8 +849,12 @@ export function createReadTools(context: McpContext): McpToolHandler {
           approvedTemplate && approvedTemplateApp
             ? {
                 ...(safeOutcome as Record<string, unknown>),
-                afterDeploySteps: getAppTemplate(approvedTemplate).nextSteps,
-                pairingDashboardUrl: links.app(approvedTemplateApp.slug, "pairing"),
+                ...templateFollowUp(
+                  links,
+                  approvedTemplate,
+                  approvedTemplateApp.slug,
+                  approvedTemplateApp.domain,
+                ),
                 deploymentsUrl: links.app(approvedTemplateApp.slug, "deployments"),
                 nextStep:
                   "Wait until the latest deployment for this app (list_deployments / get_deployment) has status 'succeeded', then follow afterDeploySteps.",

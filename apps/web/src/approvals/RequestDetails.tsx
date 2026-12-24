@@ -32,10 +32,16 @@ function reviewFacts(review: ApprovalExecutionReview): Array<[key: string, value
     ["path", review.path],
     ["cwd", review.cwd],
     ["service", review.service],
+    ["when", review.schedule],
   ];
   return facts.filter((fact): fact is [string, string] => Boolean(fact[1]));
 }
-const FACT_LABELS: Record<string, string> = { path: "File", cwd: "In folder", service: "Part of the app" };
+const FACT_LABELS: Record<string, string> = {
+  path: "File",
+  cwd: "In folder",
+  service: "Part of the app",
+  when: "When",
+};
 
 /** The exact request, as a readable list instead of raw JSON. */
 export function RequestDetails({ request }: { request: ApprovalRequest }) {
@@ -44,6 +50,7 @@ export function RequestDetails({ request }: { request: ApprovalRequest }) {
   const hidden = new Set(
     review?.kind === "file_write" ? ["content", "contentPreview"] : review ? ["command"] : [],
   );
+  if (review?.schedule) for (const key of ["schedule", "timeLimit"]) hidden.add(key);
   const entries = Object.entries(request.payload ?? {}).filter(
     ([key, value]) => !hidden.has(key) && !facts.some(([k, v]) => k === key && v === value),
   );

@@ -1,18 +1,29 @@
+import {
+  type ReadyMadeLaunch,
+  readFirstPassword,
+  readFirstSteps,
+  readShelf,
+} from "../apps/ready-made.ts";
 import { createSend, downloadBackupArchive, type Send } from "./http.ts";
 import type {
+  AddressCheck,
   AllApprovalsResponse,
   AllAppsResponse,
+  AppAccess,
   AppEnvEntry,
   AppEnvRequest,
   AppRecord,
   ApprovalProof,
   ApprovalRequest,
   AuditEvent,
+  BackupJob,
   BackupRunRecord,
   BackupStorageSettings,
+  BigBackupSizeResponse,
   CapacityAdmissionStatusResponse,
   CompanionService,
   DeploymentRecord,
+  ExtraDomain,
   FleetManagementMode,
   FleetRecommendRequest,
   FleetRecommendResponse,
@@ -38,6 +49,7 @@ import type {
   SessionInfo,
   SetupState,
   SystemUpdateStatus,
+  TaskFields,
   TailscaleStatus,
   TailscaleStatusResponse,
   TelemetryRange,
@@ -100,6 +112,28 @@ const serverCalls = (send: Send, remote: boolean) => ({
       method: "POST",
       body: JSON.stringify({ ttlMinutes }),
     }),
+  listReadyMadeApps: async (signal?: AbortSignal) =>
+    readShelf(await send<unknown>("/api/apps/_ready-made", signal ? { signal } : {})),
+  /** Also updates one: launch it again with the same short name. */
+  launchReadyMadeApp: (body: ReadyMadeLaunch) =>
+    send<{ app: AppRecord | null; deployment?: DeploymentRecord }>("/api/apps?async=true", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  getFirstSteps: async (slug: string, signal?: AbortSignal) =>
+    readFirstSteps(
+      await send<unknown>(
+        `/api/apps/${encodeURIComponent(slug)}/first-steps`,
+        signal ? { signal } : {},
+      ),
+    ),
+  showFirstPassword: async (slug: string) =>
+    readFirstPassword(
+      await send<unknown>(`/api/apps/${encodeURIComponent(slug)}/first-password`, {
+        method: "POST",
+        body: "{}",
+      }),
+    ),
   extendPreview: (slug: string, ttlHours = 24) =>
     send<{ ok: true; app: AppRecord }>(
       `/api/apps/${encodeURIComponent(slug)}/preview/extend`,
@@ -307,6 +341,7 @@ const serverCalls = (send: Send, remote: boolean) => ({
     notifyOnApproval?: boolean;
     notifyOnAppDown?: boolean;
     notifyOnDeployFailure?: boolean;
+    notifyOnTaskFailure?: boolean;
   }) =>
     send<{ settings: NotificationSettings }>("/api/notifications", {
       method: "PUT",
@@ -321,24 +356,43 @@ const serverCalls = (send: Send, remote: boolean) => ({
       method: "POST",
       body: JSON.stringify({}),
     }),
-  getAppLogs: (slug: string, tail = 100, signal?: AbortSignal) =>
-    send<{ slug: string; lines: string[] }>(
-      `/api/apps/${encodeURIComponent(slug)}/logs?tail=${tail}`,
-      signal ? { signal } : undefined,
+  /** What an app wrote since a place in its log. The answer is checked in `readLogAnswer`. */
+  getAppLogs: (slug: string, tail: number, since: string) =>
+    send<unknown>(
+      `/api/apps/${encodeURIComponent(slug)}/logs?tail=${tail}&since=${encodeURIComponent(since)}`,
     ),
   inspectApp: (slug: string, signal?: AbortSignal) =>
     send<{ inspect: InspectResult }>(
       `/api/apps/${encodeURIComponent(slug)}/inspect`,
       signal ? { signal } : undefined,
     ),
-  setAppDomain: (slug: string, domain: string | null) =>
+  /** Extra addresses that are left out stay as they are. */
+  setAppDomain: (slug: string, domain: string | null, extraDomains?: ExtraDomain[]) =>
     send<{ app: AppRecord }>(
       `/api/apps/${encodeURIComponent(slug)}/domain`,
       {
         method: "PUT",
-        body: JSON.stringify({ domain }),
+        body: JSON.stringify({ domain, extraDomains }),
       },
     ),
+  /** The server visits every saved address of the app. This can take 20 seconds. */
+  checkAppAddresses: (slug: string, signal: AbortSignal) =>
+    send<{ addresses: AddressCheck[] }>(
+      `/api/apps/${encodeURIComponent(slug)}/address-check`,
+      { method: "POST", signal },
+    ),
+  getAppAccess: (slug: string, signal: AbortSignal) =>
+    send<AppAccess>(`/api/apps/${encodeURIComponent(slug)}/access`, { signal }),
+  /** Turns the password for visitors on, or replaces it. */
+  setAppPassword: (slug: string, login: { user: string; password: string }) =>
+    send<{ app: AppRecord }>(`/api/apps/${encodeURIComponent(slug)}/password`, {
+      method: "PUT",
+      body: JSON.stringify(login),
+    }),
+  removeAppPassword: (slug: string) =>
+    send<{ app: AppRecord }>(`/api/apps/${encodeURIComponent(slug)}/password`, {
+      method: "DELETE",
+    }),
   getAppEnv: (slug: string, signal?: AbortSignal) =>
     send<{
       envVars: AppEnvEntry[];
@@ -409,6 +463,43 @@ const serverCalls = (send: Send, remote: boolean) => ({
         body: JSON.stringify({ enabled }),
       },
     ),
+  // The answers about tasks are checked by `apps/tasks.ts` before they are shown.
+  listTasks: (slug: string) => send<unknown>(`/api/apps/${encodeURIComponent(slug)}/tasks`),
+  checkTaskSchedule: (
+    slug: string,
+    schedule: Pick<TaskFields, "schedule" | "timeZone">,
+    signal?: AbortSignal,
+  ) =>
+    send<unknown>(`/api/apps/${encodeURIComponent(slug)}/tasks/check`, {
+      method: "POST",
+      body: JSON.stringify(schedule),
+      signal,
+    }),
+  createTask: (slug: string, fields: Omit<TaskFields, "enabled">) =>
+    send<unknown>(`/api/apps/${encodeURIComponent(slug)}/tasks`, {
+      method: "POST",
+      body: JSON.stringify(fields),
+    }),
+  updateTask: (slug: string, taskId: string, fields: Partial<TaskFields> & { revision: number }) =>
+    send<unknown>(
+      `/api/apps/${encodeURIComponent(slug)}/tasks/${encodeURIComponent(taskId)}`,
+      { method: "PATCH", body: JSON.stringify(fields) },
+    ),
+  deleteTask: (slug: string, taskId: string) =>
+    send<unknown>(
+      `/api/apps/${encodeURIComponent(slug)}/tasks/${encodeURIComponent(taskId)}`,
+      { method: "DELETE" },
+    ),
+  runTask: (slug: string, taskId: string) =>
+    send<unknown>(
+      `/api/apps/${encodeURIComponent(slug)}/tasks/${encodeURIComponent(taskId)}/run`,
+      { method: "POST" },
+    ),
+  listTaskRuns: (slug: string, taskId: string, signal?: AbortSignal) =>
+    send<unknown>(
+      `/api/apps/${encodeURIComponent(slug)}/tasks/${encodeURIComponent(taskId)}/runs`,
+      { signal },
+    ),
   getBackupStorageSettings: () =>
     send<{ settings: BackupStorageSettings; runs: BackupRunRecord[] }>(
       "/api/system/backups/settings",
@@ -435,31 +526,78 @@ const serverCalls = (send: Send, remote: boolean) => ({
       method: "POST",
       body: "{}",
     }),
+  getAppBackupSize: (slug: string, signal?: AbortSignal) =>
+    send<BigBackupSizeResponse>(
+      `/api/apps/${encodeURIComponent(slug)}/backup-size`,
+      { signal },
+    ),
   listAppRecoveryPoints: (slug: string, signal?: AbortSignal) =>
     send<{
       recoveryPoints: RecoveryPointRecord[];
       storageConfigured: boolean;
+      includeWorkspace?: boolean;
+      bigBackupsSupported?: boolean;
+      activeJob?: BackupJob | null;
+      recentJob?: BackupJob | null;
     }>(`/api/apps/${encodeURIComponent(slug)}/recovery-points`, { signal }),
-  createAppRecoveryPoint: (slug: string) =>
+  updateAppBackupSettings: (slug: string, includeWorkspace: boolean) =>
+    send<{ includeWorkspace: boolean }>(
+      `/api/apps/${encodeURIComponent(slug)}/recovery-points/settings`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ includeWorkspace }),
+      },
+    ),
+  createAppRecoveryPoint: (
+    slug: string,
+    options?: { includeWorkspace?: boolean; async?: boolean },
+  ) =>
     send<{
-      recoveryPoint: RecoveryPointRecord;
-      recoveryPoints: RecoveryPointRecord[];
+      recoveryPoint?: RecoveryPointRecord;
+      recoveryPoints?: RecoveryPointRecord[];
+      job?: BackupJob;
     }>(`/api/apps/${encodeURIComponent(slug)}/recovery-points`, {
       method: "POST",
-      body: "{}",
+      body: JSON.stringify(options ?? {}),
     }),
-  verifyAppRecoveryPoint: (slug: string, id: string) =>
-    send<{ verified: boolean; recoveryPoint: RecoveryPointRecord }>(
+  verifyAppRecoveryPoint: (
+    slug: string,
+    id: string,
+    options?: { async?: boolean },
+  ) =>
+    send<{
+      verified?: boolean;
+      recoveryPoint?: RecoveryPointRecord;
+      job?: BackupJob;
+    }>(
       `/api/apps/${encodeURIComponent(slug)}/recovery-points/${encodeURIComponent(id)}/verify`,
-      { method: "POST", body: "{}" },
+      { method: "POST", body: JSON.stringify(options ?? {}) },
     ),
-  restoreAppRecoveryPoint: (slug: string, id: string) =>
-    send<{ restored: true; recoveryPoint: RecoveryPointRecord }>(
+  restoreAppRecoveryPoint: (
+    slug: string,
+    id: string,
+    options?: { async?: boolean },
+  ) =>
+    send<{
+      restored?: true;
+      recoveryPoint?: RecoveryPointRecord;
+      job?: BackupJob;
+    }>(
       `/api/apps/${encodeURIComponent(slug)}/recovery-points/${encodeURIComponent(id)}/restore`,
       {
         method: "POST",
-        body: "{}",
+        body: JSON.stringify(options ?? {}),
       },
+    ),
+  getAppBackupJob: (slug: string, jobId: string, signal?: AbortSignal) =>
+    send<{ job: BackupJob }>(
+      `/api/apps/${encodeURIComponent(slug)}/backup-jobs/${encodeURIComponent(jobId)}`,
+      { signal, fresh: true },
+    ),
+  cancelAppBackupJob: (slug: string, jobId: string) =>
+    send<{ job: BackupJob }>(
+      `/api/apps/${encodeURIComponent(slug)}/backup-jobs/${encodeURIComponent(jobId)}/cancel`,
+      { method: "POST", body: "{}" },
     ),
   deleteAppRecoveryPoint: (slug: string, id: string) =>
     send<{ ok: true; recoveryPoints: RecoveryPointRecord[] }>(

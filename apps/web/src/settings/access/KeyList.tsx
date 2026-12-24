@@ -30,7 +30,7 @@ export function KeyList({
     const ok = await confirm({
       title: `Turn off “${token.name}”?`,
       message:
-        "AI tools that use this key stop working at once, and its waiting requests are cancelled. You cannot turn it on again.",
+        "AI tools that use this key stop working at once, and its waiting requests are cancelled. Scheduled tasks it saved without asking you are switched off too. You cannot turn it on again.",
       confirmLabel: "Turn off",
       danger: true,
     });

@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { z } from "zod";
+import { RecoveryPointDetailsSchema } from "./big-backups.js";
 
 /** Only the origin and base path participate in path-style S3 requests. */
 export function parseS3Endpoint(endpoint: string) {
@@ -110,6 +111,8 @@ export const RecoveryPointRecordSchema = z.object({
   checkResult: z.enum(["verified", "failed"]).nullable(),
   archived: z.boolean(),
   destinationId: z.string().nullable(),
+  /** Only for the current format; see `RecoveryPointDetailsSchema`. */
+  details: RecoveryPointDetailsSchema.nullable(),
 });
 export type RecoveryPointRecord = z.infer<typeof RecoveryPointRecordSchema>;
 

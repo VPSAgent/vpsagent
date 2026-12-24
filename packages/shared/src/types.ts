@@ -53,7 +53,14 @@ export const AppStatusSchema = z.enum([
 ]);
 export type AppStatus = z.infer<typeof AppStatusSchema>;
 
-export const AppTemplateIdSchema = z.enum(["t3-code"]);
+export const AppTemplateIdSchema = z.enum([
+  "t3-code",
+  "uptime-kuma",
+  "vaultwarden",
+  "miniflux",
+  "actual-budget",
+  "trilium",
+]);
 export type AppTemplateId = z.infer<typeof AppTemplateIdSchema>;
 
 /**
@@ -86,6 +93,18 @@ export const DEFAULT_APP_RUNTIME_OPTIONS: AppRuntimeOptions = Object.freeze({
   shmSizeMb: null,
 }) as AppRuntimeOptions;
 
+/** Most web addresses one app may have besides its main one. */
+export const MAX_EXTRA_DOMAINS = 10;
+
+/** One more web address of an app, next to its main `domain`. */
+export const ExtraDomainSchema = z.object({
+  domain: z.string().trim().min(1).max(253),
+  /** True sends visitors on to the main address. False shows the app at this address too. */
+  redirect: z.boolean().default(false),
+});
+export type ExtraDomain = z.infer<typeof ExtraDomainSchema>;
+export const ExtraDomainsSchema = z.array(ExtraDomainSchema).max(MAX_EXTRA_DOMAINS);
+
 export const AppRecordSchema = z.object({
   slug: z.string().min(2).max(48),
   name: z.string().min(1).max(100),
@@ -95,6 +114,10 @@ export const AppRecordSchema = z.object({
   gitBranch: z.string().min(1).max(120).nullable(),
   dockerfilePath: z.string().min(1).max(200).default("Dockerfile"),
   domain: z.string().min(1).max(253).nullable(),
+  /** Always empty for an app without a main `domain`. */
+  extraDomains: ExtraDomainsSchema.default([]),
+  /** Visitors must enter a password on every address. Only the owner can change this. */
+  passwordProtected: z.boolean().default(false),
   folderPath: z.string().min(1),
   internalPort: z.number().int().min(1).max(65535),
   probeHttp: z.boolean().default(true),
@@ -129,6 +152,12 @@ export const DetectedRuntimeSchema = z.enum([
   "vite-static",
   "node",
   "python",
+  "go",
+  "rust",
+  "php",
+  "ruby",
+  "bun",
+  "deno",
   "static",
   "unknown",
 ]);
@@ -244,6 +273,9 @@ export const ApprovalActionTypeSchema = z.enum([
   "promote_preview",
   "delete_preview",
   "exec_in_app",
+  "save_task",
+  "delete_task",
+  "run_task",
   "run_host_command",
   "write_file",
   "delete_file",
@@ -265,6 +297,8 @@ export const ApprovalExecutionReviewSchema = z.object({
   path: z.string().optional(),
   cwd: z.string().nullable().optional(),
   service: z.string().optional(),
+  /** For a command that will run again and again: when, in plain words. */
+  schedule: z.string().optional(),
   append: z.boolean().optional(),
   createDirs: z.boolean().optional(),
   bytes: z.number().int().nonnegative().optional(),
@@ -544,6 +578,7 @@ export const NotificationSettingsSchema = z.object({
   notifyOnApproval: z.boolean().default(true),
   notifyOnAppDown: z.boolean().default(true),
   notifyOnDeployFailure: z.boolean().default(true),
+  notifyOnTaskFailure: z.boolean().default(true),
   lastSentAt: z.string().nullable().default(null),
   lastError: z.string().nullable().default(null),
 });
@@ -558,4 +593,5 @@ export interface NotificationRuntimeConfig {
   notifyOnApproval: boolean;
   notifyOnAppDown: boolean;
   notifyOnDeployFailure: boolean;
+  notifyOnTaskFailure: boolean;
 }

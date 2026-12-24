@@ -1,8 +1,8 @@
 # Complete MCP Tools & Resources Reference
 
-VPSAgent exposes **45 MCP tools** and **4 MCP resources** over Streamable HTTP at `POST /mcp`. Every tool respects your Visitor Pass scope (`read-only`, `approval-required`, `safe-auto-deploy`, `auto-approve`, `host-admin`), its optional `allowedSlugs` restriction, and the servers it covers.
+VPSAgent exposes **49 MCP tools** and **4 MCP resources** over Streamable HTTP at `POST /mcp`. Every tool respects your Visitor Pass scope (`read-only`, `approval-required`, `safe-auto-deploy`, `auto-approve`, `host-admin`), its optional `allowedSlugs` restriction, and the servers it covers.
 
-43 tools work on one server. The other two, `list_servers` and `find_room`, appear only for passes that cover something other than the main server alone (see [Working with several servers](#6-working-with-several-servers)).
+47 tools work on one server. The other two, `list_servers` and `find_room`, appear only for passes that cover something other than the main server alone (see [Working with several servers](#6-working-with-several-servers)).
 
 ---
 
@@ -19,9 +19,9 @@ Resources always describe the main server. A pass that does not cover it sees no
 
 ---
 
-## 2. Read-Only Inspection Tools (21 Tools)
+## 2. Read-Only Inspection Tools (22 Tools)
 
-All 21 tools below are available to **every** Visitor Pass scope, including `read-only` (subject to `allowedSlugs` restrictions where noted).
+All 22 tools below are available to **every** Visitor Pass scope, including `read-only` (subject to `allowedSlugs` restrictions where noted).
 
 | Tool | Description | Parameters |
 | :--- | :--- | :--- |
@@ -33,13 +33,14 @@ All 21 tools below are available to **every** Visitor Pass scope, including `rea
 | `get_vps_restart_status` | Whether the latest server restart finished and which apps came back. Never retries a restart. | *(none)* |
 | `get_setup_status` | Configured domain, HTTPS/TLS certificate status, and Tailscale status. | `recheckTls?: boolean` (default `false`) |
 | `list_github_repos` | List public and private GitHub repos accessible via saved GitHub tokens (never exposes raw tokens). | `query?: string`, `credentialId?: string`, `limit?: integer` (`1..100`, default `30`) |
-| `inspect_git_repo` | Inspect a public/private GitHub repo before deploying: detects `Dockerfile` or auto-build runtime (`nextjs`, `vite-static`, `node`, `python`, `static`), suggested port, slug, DB hints, preview domain, and `.env.example` key names. | `gitRepoUrl: string` *(required)*, `gitBranch?: string`, `gitCredentialId?: string`, `dockerfilePath?: string` |
+| `inspect_git_repo` | Inspect a public/private GitHub repo before deploying: detects `Dockerfile` or auto-build runtime (`nextjs`, `vite-static`, `node`, `python`, `go`, `rust`, `php`, `ruby`, `bun`, `deno`, `static`), suggested port, slug, DB hints, preview domain, and `.env.example` key names. When it cannot tell how to start the project, `detectedRuntime` is `"unknown"` and `buildPlanSummary` says what to add. | `gitRepoUrl: string` *(required)*, `gitBranch?: string`, `gitCredentialId?: string`, `dockerfilePath?: string` |
 | `list_apps` | List managed apps (filtered by `allowedSlugs`) with live status, commit SHA, and detected runtime. | *(none)* |
 | `get_deployment` | Check live progress, phase, commit SHA, detected runtime, redacted build logs, live URL, and `envSettingsUrl` for a deployment. | `deploymentId: string` *(required)* |
 | `list_deployments` | List recent deployments and build statuses. | `slug?: string`, `limit?: integer` (`1..50`, default `10`) |
-| `get_app_logs` | Read recent container logs for an app (automatically secret-scrubbed and byte-budgeted). | `slug: string` *(required)*, `tail?: integer` (`1..500`, default `100`) |
-| `inspect_app` | Inspect live container health, Locked Apartment security compliance, masked env variable names, missing `.env.example` keys, and `envSettingsUrl`. | `slug: string` *(required)*, `probeHttp?: boolean` (default `false`), `probePath?: string` (default `"/"`) |
+| `get_app_logs` | Read recent container logs for an app (automatically secret-scrubbed and byte-budgeted). To get only new lines, pass `since: "start"` first and then the `cursor` of the last answer; `skipped` means that lines are missing in between. | `slug: string` *(required)*, `tail?: integer` (`1..500`, default `100`), `since?: string` |
+| `inspect_app` | Inspect live container health, Locked Apartment security compliance, masked env variable names, missing `.env.example` keys, and `envSettingsUrl`. `app.passwordProtected` means visitors need a password; only the owner can change that, in the dashboard. With `checkAddresses`, `addressCheck` says for each saved domain whether visitors get through: `working`, `not_pointing`, `tls_failed`, `unprotected` or `unknown`, with a reason and a message. | `slug: string` *(required)*, `probeHttp?: boolean` (default `false`), `probePath?: string` (default `"/"`), `checkAddresses?: boolean` (default `false`, takes up to 20 seconds) |
 | `list_previews` | List active temporary branch previews with their links and expiry times. | `parentSlug?: string` |
+| `list_app_tasks` | List the [scheduled tasks](#scheduled-tasks-3-tools) of an app with their next run and last result. With `taskId`: one task with its history and the last part of each run's output. | `slug: string` *(required)*, `taskId?: string` |
 | `list_approvals` | List pending and recent approval requests in the dashboard queue. | `status?: "pending" \| "approved" \| "rejected" \| "executed" \| "failed"` |
 | `wait_for_approval` | Wait up to 60s for a queued human approval request to be decided and executed. | `approvalId: string` *(required)*, `timeoutSeconds?: integer` (`1..60`, default `30`) |
 | `get_audit_history` | Search and read recent activity and audit history (app-locked passes only see events for their `allowedSlugs` and cannot query other apps or global events). | `query?: string`, `targetSlug?: string`, `limit?: integer` (`1..200`, default `50`) |
@@ -53,17 +54,17 @@ All 21 tools below are available to **every** Visitor Pass scope, including `rea
 
 ## 3. App Lifecycle & Configuration Tools (12 Tools)
 
-Blocked for `read-only`. Queued for approval under `approval-required`. Run immediately under `safe-auto-deploy` (except `delete_app`), `auto-approve`, and `host-admin`.
+Blocked for `read-only`. Queued for approval under `approval-required`. Run immediately under `safe-auto-deploy` (except `delete_app`), `auto-approve`, and `host-admin`. The three tools for [scheduled tasks](#scheduled-tasks-3-tools) are listed below with their own rules.
 
 | Tool | Description | Parameters |
 | :--- | :--- | :--- |
-| `deploy_app` | Deploy a Docker image or public/private GitHub repo into a Locked Apartment. Long builds continue in the background and return `deploymentId`. With `template: "t3-code"` only `slug` is needed (see [Built-in templates](#built-in-templates)). | `template?: "t3-code"`, `slug: string` *(required)*, `name: string` *(required unless `template`)*, `sourceType: "image" \| "git"` *(required unless `template`)*, `image?: string`, `gitRepoUrl?: string`, `gitBranch?: string`, `gitCredentialId?: string`, `dockerfilePath?: string` (default `"auto"`), `domain?: string \| null`, `noDomain?: boolean`, `internalPort?: integer`, `probeHttp?: boolean` (default `true`), `probePath?: string` (default `"/"`), `cpuLimit?: string` (default `"0.5"`), `memoryLimitMb?: integer` (default `512`), `companions?: Array<{ type: "postgres" \| "redis", version?: string, envKey?: string }>`, `envVars?: Record<string, string>`, `runAsUser?: string` (numeric non-root `"uid"` or `"uid:gid"`), `dataMountTarget?: string` (`"/app/data"` default, `"/data"`, or `"/home/<name>"` with `runAsUser`), `mountWorkspace?: boolean` (keeps `./workspace` at `/workspace`), `pidsLimit?: integer` (`64..4096`, default `512`), `shmSizeMb?: integer` (`16..1024`, default Docker's 64) |
+| `deploy_app` | Deploy a Docker image or public/private GitHub repo (with a `Dockerfile` or auto-detected Next.js, Vite, Node.js, Python, Go, Rust, PHP, Ruby, Bun, Deno, or static HTML) into a Locked Apartment. Long builds continue in the background and return `deploymentId`. With a `template` only `slug` is needed (see [Built-in templates](#built-in-templates)); deploying it again updates the app. | `template?: "t3-code" \| "uptime-kuma" \| "vaultwarden" \| "miniflux" \| "actual-budget" \| "trilium"`, `allowMajorUpdate?: boolean` (only for a big version step of a ready-made app, after asking the owner), `slug: string` *(required)*, `name: string` *(required unless `template`)*, `sourceType: "image" \| "git"` *(required unless `template`)*, `image?: string`, `gitRepoUrl?: string`, `gitBranch?: string`, `gitCredentialId?: string`, `dockerfilePath?: string` (default `"auto"`), `domain?: string \| null`, `noDomain?: boolean`, `internalPort?: integer`, `probeHttp?: boolean` (default `true`), `probePath?: string` (default `"/"`), `cpuLimit?: string` (default `"0.5"`), `memoryLimitMb?: integer` (default `512`), `companions?: Array<{ type: "postgres" \| "redis", version?: string, envKey?: string }>`, `envVars?: Record<string, string>`, `runAsUser?: string` (numeric non-root `"uid"` or `"uid:gid"`), `dataMountTarget?: string` (`"/app/data"` default, `"/data"`, or `"/home/<name>"` with `runAsUser`), `mountWorkspace?: boolean` (keeps `./workspace` at `/workspace`), `pidsLimit?: integer` (`64..4096`, default `512`), `shmSizeMb?: integer` (`16..1024`, default Docker's 64) |
 | `rebuild_app` | Rebuild and restart an existing app (re-cloning Git if applicable). Returns `deploymentId` if build runs in background. | `slug: string` *(required)* |
 | `rollback_app` | Roll back an app to its previous working build/image and verify startup health. | `slug: string` *(required)* |
 | `update_app_settings` | Update an existing app's display name, CPU/RAM limits, internal port, health check path, Git branch, Dockerfile path, image, or Postgres/Redis companions without losing data or secrets. | `slug: string` *(required)*, `name?: string`, `cpuLimit?: string`, `memoryLimitMb?: integer`, `internalPort?: integer`, `probeHttp?: boolean`, `probePath?: string`, `image?: string`, `gitBranch?: string \| null`, `dockerfilePath?: string`, `gitCredentialId?: string \| null`, `companions?: Array<{ type: "postgres" \| "redis", version?: string, envKey?: string }>`, `pidsLimit?: integer \| null`, `shmSizeMb?: integer \| null` (`null` resets to the default) |
 | `update_app_env` | Set or remove encrypted environment variables for an app and re-apply its `.env` file. | `slug: string` *(required)*, `vars?: Array<{ key: string, value: string, isSecret?: boolean }>`, `deleteKeys?: string[]` |
 | `request_app_env` | Prepare a checklist of variable names in the dashboard and return its link, so the owner enters the values without showing them in chat. Changes nothing in the app, so it never waits for approval. | `slug: string` *(required)*, `keys: Array<{ key: string, description?: string, isSecret?: boolean, required?: boolean }>` *(required)*, `note?: string`, `rebuildAfterSave?: boolean` |
-| `set_app_domain` | Connect a public HTTPS domain to an app, or pass `null` to unroute it. | `slug: string` *(required)*, `domain: string \| null` *(required)* |
+| `set_app_domain` | Connect public HTTPS domains to an app: one main domain and up to 10 extra ones that serve the app too, or forward to the main domain with `redirect: true` (e.g. `www`). `extraDomains` replaces the whole list; leave it out to keep the current ones. Pass `domain: null` to unroute them all. | `slug: string` *(required)*, `domain: string \| null` *(required)*, `extraDomains?: Array<{ domain: string, redirect?: boolean }>` (`redirect` default `false`) |
 | `start_app` | Start a stopped app container. | `slug: string` *(required)* |
 | `restart_app` | Restart an app container. | `slug: string` *(required)* |
 | `stop_app` | Stop an app container. | `slug: string` *(required)* |
@@ -72,11 +73,33 @@ Blocked for `read-only`. Queued for approval under `approval-required`. Run imme
 
 ### Built-in templates
 
-A template is a ready-made recipe for `deploy_app`. VPSAgent builds it with the normal Git pipeline from its own public repository (`templates/<name>/Dockerfile`), with the same Locked Apartment rules as any app: no root, no Docker socket, no host ports.
+A template is a finished recipe for `deploy_app`, with the same Locked Apartment rules as any app: no root, no Docker socket, no host ports. T3 Code is built with the normal Git pipeline from VPSAgent's own public repository (`templates/t3-code/Dockerfile`). The others run their maker's own image, pinned to an exact version and its checksum.
 
 | Template | What it runs | Defaults |
 | :--- | :--- | :--- |
 | `t3-code` | A full [T3 Code](https://github.com/pingdotgg/t3code) server: Ubuntu 24.04, Node 24, pnpm, Python + uv, gh, git, ripgrep, jq, tmux, build tools, headless-Chrome libraries and fonts. Runs as non-root `dev` (uid 1000). | Private (no domain), 2 CPUs, 4 GB RAM, `pidsLimit` 2048, `shmSizeMb` 512, kept `/home/dev` and `/workspace` folders, 10-minute build window |
+| `uptime-kuma` | [Uptime Kuma](https://uptime.kuma.pet) 2.5.13 (MIT): watches websites and apps, and warns when one goes down. | Private until the owner connects a web address, 0.5 CPU, 512 MB RAM, port 3001, user 1000 |
+| `vaultwarden` | [Vaultwarden](https://github.com/dani-garcia/vaultwarden) 1.38.0 (AGPL-3.0): a password manager for the Bitwarden apps. Sign-up is off except for people the owner invites. | 0.5 CPU, 256 MB RAM, port 8080, user 1000 |
+| `miniflux` | [Miniflux](https://miniflux.app) 2.3.6 (Apache-2.0): a news reader for RSS and Atom feeds. | 0.5 CPU, 256 MB RAM, port 8080, user 65534, plus Postgres 16 (256 MB) |
+| `actual-budget` | [Actual Budget](https://actualbudget.org) 26.12.0 (MIT): a budgeting app that syncs between devices. | Private until the owner connects a web address, 0.5 CPU, 512 MB RAM, port 5006, user 1001 |
+| `trilium` | [Trilium Notes](https://triliumnotes.org) 0.108.1 (AGPL-3.0): a personal notebook. | Private until the owner connects a web address, 0.5 CPU, 512 MB RAM, port 8080, user 1000 |
+
+#### Ready-made apps
+
+```json
+deploy_app({ "template": "miniflux", "slug": "news", "domain": "news.example.com" })
+```
+
+Without a `domain`, Vaultwarden and Miniflux get the server's default address when a base domain is set. Uptime Kuma, Actual Budget and Trilium always start private (no public address) on first install because their first visitor chooses the owner password — the owner connects a web address under **Address** when ready to open the app immediately. The answer holds `afterDeploySteps` and `firstStepsUrl` (`/#apps/<slug>/start`). Send the owner that link: the first steps are theirs.
+
+- **Passwords stay with the owner.** Secrets such as `ADMIN_TOKEN` or `ADMIN_PASSWORD` are made up on the server at the first install, stored encrypted, and never returned over MCP. The owner sees them on the First steps page. `update_app_env` refuses to change or remove them, and no rebuild, redeploy or update ever replaces them.
+- **Update with the same call.** Deploying the same `template` and `slug` again installs the version this VPSAgent offers and keeps the name, address, limits, settings and data. `rebuild_app` stays on the installed version.
+- **Big steps need a yes.** When the first version number changes, the call is refused until you have asked the owner and pass `allowMajorUpdate: true`. Suggest that the owner saves a recovery point first, on the app's **Settings** page. Going back to an older version than the installed one is always refused. The Postgres version never changes.
+- **The address is filled in.** `DOMAIN` (Vaultwarden) and `BASE_URL` (Miniflux) follow the app's address, also after `set_app_domain`, which then restarts the app once.
+- **Fixed recipe.** Image, port, user, kept folder and database cannot be overridden, neither in this call nor with `update_app_settings`. You may set `name`, `domain`/`noDomain`, `cpuLimit`, `memoryLimitMb` and extra `envVars`, but not the ones the template sets itself.
+- **Older servers.** A managed server that does not know a template refuses with a clear message. Update VPSAgent there first.
+
+#### T3 Code
 
 ```json
 deploy_app({ "template": "t3-code", "slug": "t3" })
@@ -102,7 +125,45 @@ Good to know:
 - **Backups.** The app backup includes the kept home folder (`data/`, which can contain sign-ins: keep the archive private) but **not** `/workspace`. Keep projects in Git or copy them separately.
 - **Browser sandbox.** The template turns off Chrome's own sandbox (`T3CODE_SERVER_BROWSER_SANDBOX=0`) because Locked Apartment containers drop the kernel capabilities it needs. The container itself is the security boundary.
 
-You may still set `name`, `gitBranch`, `cpuLimit`, `memoryLimitMb`, `pidsLimit`, `shmSizeMb`, `domain`/`noDomain` and `envVars`. The repository, Dockerfile, port, user and kept folders are fixed by the template.
+On a T3 app you may still set `name`, `gitBranch`, `cpuLimit`, `memoryLimitMb`, `pidsLimit`, `shmSizeMb`, `domain`/`noDomain` and `envVars`. The repository, Dockerfile, port, user and kept folders are fixed by the template.
+
+### Scheduled tasks (3 tools)
+
+A scheduled task is a command that runs inside one app at set times, like `exec_in_app` but again and again. `list_app_tasks` is in section 2.
+
+| Tool | Description | Parameters |
+| :--- | :--- | :--- |
+| `save_app_task` | Add a task, or change one by passing its `taskId` (fields you leave out stay as they are). | `slug: string` *(required)*, `taskId?: string`, `name?: string` (needed for a new task, max 60 characters), `command?: string` (needed for a new task, max 8000 characters), `schedule?: object` (needed for a new task, see below), `timeZone?: string` (needed for a new task, e.g. `"Europe/Madrid"`), `timeoutSeconds?: integer` (`5..1800`, default `300`), `enabled?: boolean` (default `true`) |
+| `delete_app_task` | Delete a task and its history. | `slug: string` *(required)*, `taskId: string` *(required)* |
+| `run_app_task` | Run a saved task once, now. Returns the result, or says after a few seconds that it is still running. | `slug: string` *(required)*, `taskId: string` *(required)* |
+
+`schedule` is one of:
+
+| Schedule | Example |
+| :--- | :--- |
+| Every few minutes (1, 2, 3, 5, 10, 15, 20 or 30) | `{ "kind": "minutes", "every": 15 }` |
+| Every few hours (1, 2, 3, 4, 6, 8 or 12) | `{ "kind": "hours", "every": 6 }` |
+| Every day | `{ "kind": "daily", "time": "08:00" }` |
+| On certain weekdays | `{ "kind": "weekly", "days": ["mon", "fri"], "time": "08:00" }` |
+| Once a month (a day the month does not have becomes its last day) | `{ "kind": "monthly", "day": 31, "time": "08:00" }` |
+| Cron expression with five parts | `{ "kind": "cron", "expression": "0 8 * * 1-5" }` |
+
+**Permissions.** Nobody watches a task when it runs, so saving one is stricter than `exec_in_app`:
+
+| Pass | `save_app_task` | `run_app_task`, `delete_app_task` |
+| :--- | :---: | :---: |
+| **`read-only`** | Blocked | Blocked |
+| **`approval-required`** | Waits for approval | Waits for approval |
+| **`safe-auto-deploy`** | Waits for approval | Runs immediately |
+| **`auto-approve`**, **`host-admin`** | Runs immediately | Runs immediately |
+
+- Every change needs the same approval as a new task, also a new name or switching it on.
+- The request shows the owner the exact command, the schedule, the next run and the time limit. If the task changes before the owner decides, the request fails and nothing is saved.
+- An app-locked pass only sees and changes tasks of its own apps.
+- Commands and output come back with secrets removed. If a command says it was shortened or had secrets removed, do not save it back.
+- When a pass is revoked, the tasks it saved without the owner's approval are switched off. See [Security](02-architecture-and-security.md#scheduled-tasks).
+
+An app can have 10 tasks. Limits, missed runs and clock changes are explained in the [operations guide](06-api-and-operations.md#6-scheduled-tasks).
 
 ---
 
@@ -152,4 +213,4 @@ A pass that covers only the main server sees none of this: its tool list is unch
 | Tool | Description | Parameters |
 | :--- | :--- | :--- |
 | `list_servers` | The servers this pass can use: name, id, connection (`connected`, `offline`, `watch-only`), free room and number of apps. An app-locked pass sees no server totals. | *(none)* |
-| `find_room` | Rank the covered servers for a new app, with reasons. Advice only: nothing is reserved. Only for passes that cover more than one server and are not locked to apps. | `template?: "t3-code"`, `sourceType?: "image" \| "git"`, `cpuLimit?: string` (default `"0.5"`), `memoryLimitMb?: integer` (default `512`), `companions?: Array<{ type: "postgres" \| "redis" }>`, `requiredArch?: "amd64" \| "arm64"`, `diskGrowthMb?: integer` (without it no server is a confirmed fit) |
+| `find_room` | Rank the covered servers for a new app, with reasons. Advice only: nothing is reserved. Only for passes that cover more than one server and are not locked to apps. | `template?: "t3-code" \| "uptime-kuma" \| "vaultwarden" \| "miniflux" \| "actual-budget" \| "trilium"`, `sourceType?: "image" \| "git"`, `cpuLimit?: string` (default `"0.5"`), `memoryLimitMb?: integer` (default `512`), `companions?: Array<{ type: "postgres" \| "redis" }>`, `requiredArch?: "amd64" \| "arm64"`, `diskGrowthMb?: integer` (without it no server is a confirmed fit) |

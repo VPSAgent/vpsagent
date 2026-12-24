@@ -15,6 +15,8 @@ import { errorMessage } from "../errors";
 import { ActionGate, useServerScope } from "../server/ServerScope";
 import { pickUnusedSlug } from "./app-slugs";
 import { GithubAccessOffer } from "./GithubAccessOffer";
+import { EMPTY_DRAFT } from "./ready-made";
+import { ReadyMadeAppForm } from "./ReadyMadeAppForm";
 
 interface CreateAppFormProps {
   /** While closed the form shows nothing but keeps what was typed. */
@@ -27,7 +29,8 @@ interface CreateAppFormProps {
     refresh: () => Promise<void>;
   };
   onClose: () => void;
-  onLaunched: (deployment: DeploymentRecord | null) => void;
+  /** `readyMade` apps have something to do for the owner once they run. */
+  onLaunched: (deployment: DeploymentRecord | null, readyMade?: boolean) => void;
   setError: (message: string | null) => void;
   setNotice: (message: string | null) => void;
 }
@@ -47,6 +50,8 @@ export function CreateAppForm({
   const [slug, setSlug] = useState("");
   const [name, setName] = useState("");
   const [sourceType, setSourceType] = useState<"git" | "image">("git");
+  const [readyMade, setReadyMade] = useState(false);
+  const [readyMadeDraft, setReadyMadeDraft] = useState(EMPTY_DRAFT);
   const [image, setImage] = useState("nginxinc/nginx-unprivileged:alpine");
   const [gitRepoUrl, setGitRepoUrl] = useState("");
   const [gitBranch, setGitBranch] = useState("");
@@ -281,25 +286,50 @@ export function CreateAppForm({
 
   if (!open) return null;
 
+  const header = (
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <h2 className="section-title">Where does the app come from?</h2>
+      <Tabs
+        label="Where the app comes from"
+        tabs={[
+          ["git", "GitHub"],
+          ["image", "Docker image"],
+          ["ready-made", "Ready-made"],
+        ]}
+        value={readyMade ? "ready-made" : sourceType}
+        onChange={(source) => {
+          setReadyMade(source === "ready-made");
+          if (source !== "ready-made") setSourceType(source);
+        }}
+        panelId="app-source"
+      />
+    </div>
+  );
+  if (readyMade) {
+    return (
+      <ActionGate>
+        <ReadyMadeAppForm
+          header={header}
+          draft={readyMadeDraft}
+          setDraft={setReadyMadeDraft}
+          apps={apps}
+          appsBaseDomain={appsBaseDomain}
+          onClose={onClose}
+          onLaunched={(deployment) => onLaunched(deployment, true)}
+          setError={setError}
+          setNotice={setNotice}
+        />
+      </ActionGate>
+    );
+  }
+
   return (
     <ActionGate>
       <form
         onSubmit={handleCreate}
         className="surface-panel max-w-[860px] space-y-6 p-5 sm:p-6"
       >
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="section-title">Where does the app come from?</h2>
-          <Tabs
-            label="Where the app comes from"
-            tabs={[
-              ["git", "GitHub"],
-              ["image", "Docker image"],
-            ]}
-            value={sourceType}
-            onChange={setSourceType}
-            panelId="app-source"
-          />
-        </div>
+        {header}
 
         {sourceType === "git" ? (
           <div
@@ -539,7 +569,7 @@ export function CreateAppForm({
             aria-label="Where the app comes from"
           >
             <label htmlFor="create-docker-image-a" className="field-label">
-              Docker image (a ready-made app, for example from hub.docker.com)
+              Docker image (for example from hub.docker.com)
             </label>
             <input id="create-docker-image-a"
               type="text"

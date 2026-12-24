@@ -7,10 +7,17 @@ import {
   type RuntimeBridge,
   type RuntimeBuildGitInput,
   T3_CODE_TEMPLATE,
+  templateNextSteps,
   validateT3PairingLink,
 } from "@vpsagent/shared";
 import { AppExecutor, DeployAppInputSchema } from "./executor.js";
 import { MCP_SERVER_INSTRUCTIONS } from "./mcp-clients.js";
+
+const T3_CODE_SOURCE = T3_CODE_TEMPLATE.source as Extract<
+  typeof T3_CODE_TEMPLATE.source,
+  { type: "git" }
+>;
+const T3_CODE_STEPS = templateNextSteps(T3_CODE_TEMPLATE, null);
 
 function createFakeBridge(options?: {
   version?: string;
@@ -137,7 +144,7 @@ describe("built-in t3-code template", () => {
       template: "t3-code",
       name: "T3 Code",
       sourceType: "git",
-      gitRepoUrl: T3_CODE_TEMPLATE.gitRepoUrl,
+      gitRepoUrl: T3_CODE_SOURCE.repoUrl,
       gitBranch: "main",
       dockerfilePath: "templates/t3-code/Dockerfile",
       internalPort: 3773,
@@ -355,7 +362,7 @@ describe("built-in t3-code template", () => {
     );
     expect(MCP_SERVER_INSTRUCTIONS).toContain("pairingDashboardUrl");
     expect(MCP_SERVER_INSTRUCTIONS).not.toContain('exec_in_app with "t3 pair');
-    const steps = T3_CODE_TEMPLATE.nextSteps.join(" ");
+    const steps = T3_CODE_STEPS.join(" ");
     expect(steps).toContain("t3 connect status --base-dir /home/dev/.t3");
     expect(steps).toContain("t3 connect request status --base-dir /home/dev/.t3");
     expect(steps).toContain("never mint them with exec_in_app");

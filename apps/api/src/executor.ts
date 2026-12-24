@@ -10,6 +10,8 @@ import {
   type CompanionService,
   CompanionServiceSchema,
   type DeploymentRecord,
+  type ExtraDomain,
+  ExtraDomainsSchema,
   type GithubRepoSummary,
   type HostLookupFn,
   type RegistryStore,
@@ -34,6 +36,7 @@ import {
   getAppTemplate,
   isBuildTimePublicEnvKey,
   isGithubHttpsRepoUrl,
+  keepExtraDomains,
   normalizeAppRuntimeOptions,
   parseGithubRepoOwnerAndName,
   T3_CODE_VERSION_COMMAND,
@@ -43,10 +46,12 @@ import {
   resolveWorkloadRequirements,
   scrubAppCommandResult,
   scrubTokenFromText,
+  templateDiskRequirements,
   validateAppSlug,
   validateDockerfilePath,
   validateDomain,
   validateEnvKey,
+  validateExtraDomains,
   validateGitBranch,
   validateGitRepoUrl,
   writeApartmentBlueprint,
@@ -55,10 +60,31 @@ import {
   type AdmissionController,
   CapacityAdmissionError,
 } from "./admission-controller.js";
+import { routeApp } from "./app-access.js";
+import { describeExtraDomains } from "./app-addresses.js";
+import { AppChangeLog, type AppChangeKind } from "./app-changes.js";
+import {
+  AppTasks,
+  type SaveTaskPayload,
+  type TaskActionPayload,
+  type TaskRequester,
+} from "./app-tasks.js";
 import { listGithubReposForToken } from "./github.js";
 import type { NotificationService } from "./notifications.js";
+import { previousRuntimeOf, startWaitSeconds } from "./project-kinds.js";
 import { restartUnhealthyApp } from "./self-healing.js";
 import { RestartRecovery } from "./restart-recovery.js";
+import {
+  addTemplateSettings,
+  assertAgentLeavesTemplateSecrets,
+  assertSafeFirstVisitorLaunch,
+  firstPublicationAdminTemplate,
+  hasConfirmedHostPassword,
+  runsTemplateImage,
+  syncTemplateAddress,
+  templateSecretKeySet,
+  templateSettingsConflict,
+} from "./template-apps.js";
 
 const BASE_COMPANION_CREDENTIAL_KEYS = [
   "DATABASE_URL",
@@ -151,8 +177,10 @@ export const PromotePreviewInputSchema = z.object({
 export type PromotePreviewInput = z.input<typeof PromotePreviewInputSchema>;
 
 const DeployAppBaseSchema = z.object({
-  /** Built-in preset (e.g. "t3-code"); fills in a full Git deploy recipe. */
+  /** Built-in preset (e.g. "t3-code"); fills in a full Git or image deploy recipe. */
   template: AppTemplateIdSchema.optional(),
+  /** Ready-made apps only: the owner agreed to a big version step. */
+  allowMajorUpdate: z.boolean().optional(),
   slug: z.string().min(2).max(48),
   name: z.string().trim().min(1).max(100),
   sourceType: AppSourceTypeSchema,
@@ -184,7 +212,7 @@ const DeployAppBaseSchema = z.object({
   shmSizeMb: z.number().int().nullable().optional(),
 });
 
-/** Deploy input; `{ template: "t3-code", slug }` is expanded into a full Git recipe first. */
+/** Deploy input; `{ template, slug }` is expanded into a full Git or image recipe first. */
 export const DeployAppInputSchema = z.preprocess((raw, ctx) => {
   try {
     return applyAppTemplate(raw);
@@ -218,15 +246,16 @@ export function recipeMatchesTemplate(
   template: AppRuntimeOptions["template"],
   recipe: Pick<
     AppRecord,
-    "sourceType" | "gitRepoUrl" | "dockerfilePath" | "internalPort"
+    "sourceType" | "image" | "gitRepoUrl" | "dockerfilePath" | "internalPort"
   >,
 ): boolean {
   if (!template) return false;
   const t = getAppTemplate(template);
+  if (t.source.type === "image") return runsTemplateImage(t, recipe);
   return (
     recipe.sourceType === "git" &&
-    recipe.gitRepoUrl === t.gitRepoUrl &&
-    recipe.dockerfilePath === t.dockerfilePath &&
+    recipe.gitRepoUrl === t.source.repoUrl &&
+    recipe.dockerfilePath === t.source.dockerfilePath &&
     recipe.internalPort === t.internalPort
   );
 }
@@ -435,6 +464,15 @@ function raceWithGrace<T>(
 /** Longest readiness wait the Runtime Bridge accepts; used for built-in templates. */
 const TEMPLATE_READINESS_TIMEOUT_SECONDS = 60;
 
+function approvedBy(approval: { tokenId: string | null; requestedBy: string }): TaskRequester {
+  return {
+    actor: "agent",
+    tokenId: approval.tokenId,
+    name: approval.requestedBy,
+    isApproved: true,
+  };
+}
+
 export class AppBusyError extends RuntimeBridgeError {
   constructor(slug: string) {
     super(
@@ -447,6 +485,8 @@ export class AppBusyError extends RuntimeBridgeError {
 
 export class AppExecutor {
   readonly restartRecovery: RestartRecovery;
+  readonly tasks: AppTasks;
+  private readonly appChanges = new AppChangeLog();
   private readonly store: RegistryStore;
   private readonly bridge: RuntimeBridge;
   private readonly appsRoot: string;
@@ -485,13 +525,26 @@ export class AppExecutor {
     this.githubApiBaseUrl = options.githubApiBaseUrl;
     this.githubFetchFn = options.githubFetchFn;
     this.notifier = options.notifier;
+    this.tasks = new AppTasks({
+      store: options.store,
+      bridge: options.bridge,
+      changes: this.appChanges,
+      isAppBusy: (slug) => this.activeSlugs.has(slug),
+      notifier: options.notifier,
+    });
     this.admissionController = options.admissionController;
     this.onIntentionalStop = options.onIntentionalStop;
     this.onAppStarted = options.onAppStarted;
   }
 
+  private isBackupActiveForApp?: ((slug: string) => boolean) | undefined;
+
   setAdmissionController(controller: AdmissionController | undefined): void {
     this.admissionController = controller;
+  }
+
+  setBackupActiveCheck(check: ((slug: string) => boolean) | undefined): void {
+    this.isBackupActiveForApp = check;
   }
 
   /**
@@ -583,10 +636,13 @@ export class AppExecutor {
    * Template apps start slowly the first time and after an upgrade (T3 Code prepares its
    * runtime and converts its database), so they get the longest wait the bridge allows.
    */
-  private readinessTimeoutFor(options: AppRuntimeOptions | null | undefined): number {
+  private readinessTimeoutFor(
+    options: AppRuntimeOptions | null | undefined,
+    kind?: string | null,
+  ): number {
     return options?.template
       ? Math.max(this.readinessTimeoutSeconds, TEMPLATE_READINESS_TIMEOUT_SECONDS)
-      : this.readinessTimeoutSeconds;
+      : startWaitSeconds(kind, this.readinessTimeoutSeconds);
   }
 
   private isTransientWebhookCapacityError(err: unknown): boolean {
@@ -653,11 +709,12 @@ export class AppExecutor {
     this.pendingWebhookRetryTimers.set(slug, timer);
   }
 
-  private acquireSlugLock(slug: string): () => void {
+  private acquireSlugLock(slug: string, kind: AppChangeKind = "restart"): () => void {
     if (this.activeSlugs.has(slug)) {
       throw new AppBusyError(slug);
     }
     this.activeSlugs.add(slug);
+    this.appChanges.begin(slug, kind);
     let released = false;
     return () => {
       if (!released) {
@@ -729,8 +786,12 @@ export class AppExecutor {
     }
   }
 
-  private async withSlugLock<T>(slug: string, fn: () => Promise<T>): Promise<T> {
-    const release = this.acquireSlugLock(slug);
+  private async withSlugLock<T>(
+    slug: string,
+    fn: () => Promise<T>,
+    kind?: AppChangeKind,
+  ): Promise<T> {
+    const release = this.acquireSlugLock(slug, kind);
     try {
       return await fn();
     } finally {
@@ -1102,6 +1163,7 @@ export class AppExecutor {
       preAcquiredAdmissionHoldId?: string | null;
       deleteAppOnPreDispatchFailure?: boolean;
       buildMemoryLimitMb?: number | null;
+      ownerApproved?: boolean;
     },
   ): Promise<StartDeploymentResult> {
     const input = DeployAppInputSchema.parse(rawInput);
@@ -1154,10 +1216,52 @@ export class AppExecutor {
         });
       }
 
+      if (actor === "agent" && existing) {
+        assertAgentLeavesTemplateSecrets(existing, [
+          ...Object.keys(input.envVars),
+          ...Object.keys(input.envSecretFlags ?? {}),
+        ]);
+        if (input.envSecretFlags) {
+          const existingSecretKeys = new Set(
+            this.store
+              .listAppEnvVars(slug)
+              .filter((entry) => entry.isSecret)
+              .map((entry) => entry.key),
+          );
+          const downgraded = Object.entries(input.envSecretFlags).find(
+            ([key, isSecret]) => isSecret === false && existingSecretKeys.has(key),
+          );
+          if (downgraded) {
+            throw new RuntimeBridgeError(
+              403,
+              `Only the owner can mark existing secret ${downgraded[0]} of "${slug}" as non-secret.`,
+            );
+          }
+        }
+      }
       // Preserve existing companion passwords on re-deploy so DB access never breaks.
       const existingEnv = existing
         ? this.store.getAppEnvMapForRuntime(slug)
         : {};
+      addTemplateSettings(input, existing, existingEnv, safeDomain);
+      const effectiveDomain = safeDomain ?? existing?.domain ?? null;
+      if (!options?.ownerApproved) {
+        assertSafeFirstVisitorLaunch(input, existing, effectiveDomain, actor);
+      }
+      if (actor === "agent" && !options?.ownerApproved) {
+        const firstPub = firstPublicationAdminTemplate(
+          existing,
+          input.template,
+          effectiveDomain,
+          input.sourceType === "image" ? input.image : null,
+        );
+        if (firstPub && !(await hasConfirmedHostPassword(this.bridge, slug))) {
+          throw new RuntimeBridgeError(
+            403,
+            `${firstPub.name} lets the first visitor create the administrator account. The server owner must approve publishing it or add an app password gate first.`,
+          );
+        }
+      }
       const mergedUserEnv: Record<string, string> = {
         ...existingEnv,
         ...input.envVars,
@@ -1192,7 +1296,11 @@ export class AppExecutor {
       if (input.template && existing?.domain && !safeDomain) {
         throw new RuntimeBridgeError(
           409,
-          `App "${slug}" is still public at https://${existing.domain}. The ${input.template} template is private by default: remove the address first (set_app_domain with domain null), or pass domain "${existing.domain}" to keep it public on purpose.`,
+          `App "${slug}" is still public at https://${existing.domain}. ${
+            getAppTemplate(input.template).noDomain
+              ? `The ${input.template} template is private by default`
+              : "Deploying it again does not make it private"
+          }: remove the address first (set_app_domain with domain null), or pass domain "${existing.domain}" to keep it public on purpose.`,
         );
       }
 
@@ -1265,8 +1373,12 @@ export class AppExecutor {
       };
       if (needsCapacityAdmission) {
         const deployDiskRequirements = [
-          { role: "docker" as const, peakGrowthMb: 512, peakInodes: 2_000 },
-          { role: "app_data" as const, peakGrowthMb: 256, peakInodes: 500 },
+          ...(input.template
+            ? templateDiskRequirements(getAppTemplate(input.template))
+            : [
+                { role: "docker" as const, peakGrowthMb: 512, peakInodes: 2_000 },
+                { role: "app_data" as const, peakGrowthMb: 256, peakInodes: 500 },
+              ]),
           ...(input.sourceType === "git"
             ? [{ role: "tmp" as const, peakGrowthMb: 256, peakInodes: 1_500 }]
             : []),
@@ -1339,6 +1451,7 @@ export class AppExecutor {
           }))
         : [];
       const prevEnvKeys = new Set(prevStoredEnv.map((entry) => entry.key));
+      const templateSecrets = templateSecretKeySet(existing, input.template);
       const envToStore = Object.entries(blueprint.envVars).map(
         ([key, value]) => {
           const explicitFlag = input.envSecretFlags?.[key];
@@ -1350,11 +1463,15 @@ export class AppExecutor {
             !isExplicitlyUpdated && existingSecretFlags.has(key)
               ? existingSecretFlags.get(key)
               : undefined;
-          const isSecret = companionCredKeys.has(key)
-            ? true
-            : explicitFlag !== undefined
-              ? explicitFlag
-              : preservedSecret;
+          const wasSecret = existingSecretFlags.get(key) === true;
+          const isSecret =
+            companionCredKeys.has(key) ||
+            templateSecrets.has(key) ||
+            (wasSecret && (!isExplicitlyUpdated || actor === "agent"))
+              ? true
+              : explicitFlag !== undefined
+                ? explicitFlag
+                : preservedSecret;
           return {
             key,
             value,
@@ -1547,6 +1664,7 @@ export class AppExecutor {
                       safeDockerfile === "auto",
                     timeoutSeconds: buildTimeoutSeconds,
                     previousMode,
+                    ...previousRuntimeOf(this.store, existing, validatedGitUrl),
                     ...(admissionHoldId
                       ? {
                           memoryLimitMb: effectiveBuildMemoryMb,
@@ -1658,7 +1776,10 @@ export class AppExecutor {
             internalPort: resolvedPort,
             probeHttp: input.probeHttp,
             probePath: input.probePath,
-            timeoutSeconds: this.readinessTimeoutFor(runtimeOptions),
+            timeoutSeconds: this.readinessTimeoutFor(
+              runtimeOptions,
+              this.store.getApp(slug)?.detectedRuntime,
+            ),
             pollIntervalMs: this.readinessPollIntervalMs,
           });
 
@@ -1671,12 +1792,17 @@ export class AppExecutor {
           }
 
           if (safeDomain) {
-            await this.bridge.routeCaddy({
+            const extraDomains = keepExtraDomains(
+              this.store.getApp(slug)?.extraDomains ?? [],
+              safeDomain,
+            );
+            await routeApp(this.store, this.bridge, {
               slug,
               domain: safeDomain,
+              extraDomains,
               internalPort: resolvedPort,
             });
-            this.store.updateAppDomain(slug, safeDomain);
+            this.store.updateAppDomain(slug, safeDomain, extraDomains);
           }
 
           this.onAppStarted?.(slug);
@@ -1736,7 +1862,8 @@ export class AppExecutor {
 
           if (!existing) {
             try {
-              await this.bridge.removeWorkload(slug, { removeFiles: true });
+              // A password under this name can only be from an app that was deleted before.
+              await this.bridge.removeWorkload(slug, { removeFiles: true, keepPassword: true });
             } catch {
               // Best-effort cleanup on failed initial deploy
             }
@@ -1841,6 +1968,7 @@ export class AppExecutor {
       preAcquiredAdmissionHoldId?: string | null;
       deleteAppOnPreDispatchFailure?: boolean;
       buildMemoryLimitMb?: number | null;
+      ownerApproved?: boolean;
     },
   ): Promise<{
     app: AppRecord;
@@ -1862,6 +1990,7 @@ export class AppExecutor {
       ...(options?.deleteAppOnPreDispatchFailure
         ? { deleteAppOnPreDispatchFailure: true }
         : {}),
+      ...(options?.ownerApproved ? { ownerApproved: true } : {}),
       ...(typeof options?.buildMemoryLimitMb === "number"
         ? { buildMemoryLimitMb: options.buildMemoryLimitMb }
         : {}),
@@ -2046,6 +2175,7 @@ export class AppExecutor {
                       existing.runtimeOptions,
                     ),
                     previousMode,
+                    ...previousRuntimeOf(this.store, existing, safeRepo),
                     ...(admissionHoldId
                       ? {
                           memoryLimitMb: effectiveRebuildMemoryMb,
@@ -2126,7 +2256,10 @@ export class AppExecutor {
             internalPort: existing.internalPort,
             probeHttp: existing.probeHttp,
             probePath: existing.probePath,
-            timeoutSeconds: this.readinessTimeoutFor(existing.runtimeOptions),
+            timeoutSeconds: this.readinessTimeoutFor(
+              existing.runtimeOptions,
+              this.store.getApp(slug)?.detectedRuntime,
+            ),
             pollIntervalMs: this.readinessPollIntervalMs,
           });
           if (!readiness.ready) {
@@ -2366,6 +2499,12 @@ export class AppExecutor {
     if (!existing) {
       throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
     }
+    if (actor === "agent") {
+      assertAgentLeavesTemplateSecrets(existing, [
+        ...input.vars.map((v) => v.key),
+        ...input.deleteKeys,
+      ]);
+    }
 
     return this.withSlugLock(slug, async () => {
       // Compute the candidate merged env map and validate the full 64 KiB .env
@@ -2570,6 +2709,7 @@ export class AppExecutor {
     rawInput: UpdateAppSettingsInput,
     actor: Actor,
     actorTokenId?: string | null,
+    options?: { ownerApproved?: boolean },
   ): Promise<{ app: AppRecord; needsRebuild: boolean; needsStart: boolean }> {
     const slug = validateAppSlug(slugRaw);
     const input = UpdateAppSettingsInputSchema.parse(rawInput);
@@ -2602,20 +2742,9 @@ export class AppExecutor {
         );
       }
 
-      const currentTemplate = current.runtimeOptions.template;
-      if (currentTemplate) {
-        const tmpl = getAppTemplate(currentTemplate);
-        if (
-          (input.internalPort !== undefined &&
-            input.internalPort !== tmpl.internalPort) ||
-          (input.dockerfilePath !== undefined &&
-            input.dockerfilePath !== tmpl.dockerfilePath)
-        ) {
-          throw new RuntimeBridgeError(
-            400,
-            `App "${slug}" was created from the ${currentTemplate} template, so its port and Dockerfile are fixed. Redeploy it as an ordinary app to change them.`,
-          );
-        }
+      const templateConflict = templateSettingsConflict(current, input);
+      if (templateConflict) {
+        throw new RuntimeBridgeError(400, templateConflict);
       }
 
       const nextName = input.name ?? current.name;
@@ -2628,6 +2757,25 @@ export class AppExecutor {
         current.sourceType === "image"
           ? (input.image?.trim() || current.image)
           : current.image;
+      if (current.sourceType === "image" && nextImage && nextImage !== current.image) {
+        if (!options?.ownerApproved) {
+          assertSafeFirstVisitorLaunch({ image: nextImage }, current, current.domain, actor);
+        }
+        if (actor === "agent" && !options?.ownerApproved) {
+          const firstPub = firstPublicationAdminTemplate(
+            current,
+            null,
+            current.domain,
+            nextImage,
+          );
+          if (firstPub && !(await hasConfirmedHostPassword(this.bridge, slug))) {
+            throw new RuntimeBridgeError(
+              403,
+              `${firstPub.name} lets the first visitor create the administrator account. The server owner must approve publishing it or add an app password gate first.`,
+            );
+          }
+        }
+      }
       const nextGitBranch =
         current.sourceType === "git"
           ? input.gitBranch === undefined
@@ -2812,9 +2960,10 @@ export class AppExecutor {
           }
         }
         if (current.domain && nextInternalPort !== current.internalPort) {
-          await this.bridge.routeCaddy({
+          await routeApp(this.store, this.bridge, {
             slug,
             domain: current.domain,
+            extraDomains: current.extraDomains,
             internalPort: nextInternalPort,
           });
         }
@@ -2938,6 +3087,7 @@ export class AppExecutor {
     slugRaw: string,
     actor: Actor,
     actorTokenId?: string | null,
+    options?: { ownerApproved?: boolean },
   ): Promise<{ app: AppRecord; deployment: DeploymentRecord }> {
     const slug = validateAppSlug(slugRaw);
     const existing = this.store.getApp(slug);
@@ -2955,6 +3105,32 @@ export class AppExecutor {
           400,
           `No previous working version is available to roll back "${slug}".`,
         );
+      }
+      if (current.sourceType !== "git") {
+        if (!current.previousImage) {
+          throw new RuntimeBridgeError(
+            400,
+            `No previous Docker image is recorded for "${slug}".`,
+          );
+        }
+        const targetImage = current.previousImage;
+        if (!options?.ownerApproved) {
+          assertSafeFirstVisitorLaunch({ image: targetImage }, current, current.domain, actor);
+        }
+        if (actor === "agent" && !options?.ownerApproved) {
+          const firstPub = firstPublicationAdminTemplate(
+            current,
+            null,
+            current.domain,
+            targetImage,
+          );
+          if (firstPub && !(await hasConfirmedHostPassword(this.bridge, slug))) {
+            throw new RuntimeBridgeError(
+              403,
+              `${firstPub.name} lets the first visitor create the administrator account. The server owner must approve publishing it or add an app password gate first.`,
+            );
+          }
+        }
       }
 
       const deployment = this.store.createDeployment({
@@ -2994,7 +3170,10 @@ export class AppExecutor {
               internalPort: current.internalPort,
               probeHttp: current.probeHttp,
               probePath: current.probePath,
-              timeoutSeconds: this.readinessTimeoutFor(current.runtimeOptions),
+              timeoutSeconds: this.readinessTimeoutFor(
+                current.runtimeOptions,
+                current.detectedRuntime,
+              ),
               pollIntervalMs: this.readinessPollIntervalMs,
             });
             if (!readiness.ready) {
@@ -3028,13 +3207,7 @@ export class AppExecutor {
             rollbackAvailable: rbRes.swapped || Boolean(nextPrevSha),
           });
         } else {
-          if (!current.previousImage) {
-            throw new RuntimeBridgeError(
-              400,
-              `No previous Docker image is recorded for "${slug}".`,
-            );
-          }
-          const targetImage = current.previousImage;
+          const targetImage = current.previousImage!;
           const currentEnv = this.store.getAppEnvMapForRuntime(slug);
           const userEnv = { ...currentEnv };
           delete userEnv.APP_SLUG;
@@ -3098,7 +3271,10 @@ export class AppExecutor {
               internalPort: current.internalPort,
               probeHttp: current.probeHttp,
               probePath: current.probePath,
-              timeoutSeconds: this.readinessTimeoutFor(current.runtimeOptions),
+              timeoutSeconds: this.readinessTimeoutFor(
+                current.runtimeOptions,
+                current.detectedRuntime,
+              ),
               pollIntervalMs: this.readinessPollIntervalMs,
             });
             if (!readiness.ready) {
@@ -3216,38 +3392,72 @@ export class AppExecutor {
     });
   }
 
+  /**
+   * Sets the web addresses of an app. Extra addresses that are left out stay as they are;
+   * without a main address there are none.
+   */
   async setAppDomain(
     slugRaw: string,
-    domain: string | null,
+    addresses: { domain: string | null; extraDomains?: readonly ExtraDomain[] | undefined },
     actor: Actor,
     actorTokenId?: string | null,
+    options?: { ownerApproved?: boolean },
   ): Promise<AppRecord> {
     const slug = validateAppSlug(slugRaw);
-    const safeDomain = domain ? validateDomain(domain) : null;
-    const existing = this.store.getApp(slug);
-    if (!existing) {
-      throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
-    }
+    const safeDomain = addresses.domain ? validateDomain(addresses.domain) : null;
+    const newExtras =
+      addresses.extraDomains && validateExtraDomains(safeDomain, addresses.extraDomains);
 
-    return this.withSlugLock(slug, async () => {
-      await this.bridge.routeCaddy({
-        slug,
-        domain: safeDomain,
-        internalPort: existing.internalPort,
-      });
-      const updated = this.store.updateAppDomain(slug, safeDomain)!;
+    const moved = await this.withSlugLock(slug, async () => {
+      const current = this.store.getApp(slug);
+      if (!current) {
+        throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
+      }
+      if (actor === "agent" && !options?.ownerApproved) {
+        const firstPub = firstPublicationAdminTemplate(current, null, safeDomain);
+        if (firstPub && !(await hasConfirmedHostPassword(this.bridge, slug))) {
+          throw new RuntimeBridgeError(
+            403,
+            `${firstPub.name} lets the first visitor create the administrator account. The server owner must approve publishing it or add an app password gate first.`,
+          );
+        }
+      }
+      const { internalPort } = current;
+      const extraDomains = newExtras ?? keepExtraDomains(current.extraDomains, safeDomain);
+      try {
+        await routeApp(this.store, this.bridge, {
+          slug,
+          domain: safeDomain,
+          extraDomains,
+          internalPort,
+        });
+      } catch (err) {
+        // An outdated Runtime Bridge has already switched the main address by now. For an app
+        // with a password it refused before that, and must not be asked to route without it.
+        const isPublicApp = this.store.appPasswords.getUser(slug) === null;
+        if (isPublicApp && err instanceof RuntimeBridgeError && err.statusCode === 501) {
+          await this.bridge
+            .routeCaddy({ slug, domain: current.domain, internalPort })
+            .catch(() => undefined);
+        }
+        throw err;
+      }
+      const updated = this.store.updateAppDomain(slug, safeDomain, extraDomains)!;
       this.store.recordAudit({
         actor,
         actorTokenId: actorTokenId ?? null,
         action: "set_domain",
         targetSlug: slug,
         summary: safeDomain
-          ? `Connected domain ${safeDomain} to "${slug}"`
+          ? `Connected domain ${safeDomain} to "${slug}"${
+              extraDomains.length > 0 ? `, plus ${describeExtraDomains(extraDomains)}` : ""
+            }`
           : `Removed public domain from "${slug}"`,
         riskLevel: "medium",
       });
       return updated;
     });
+    return syncTemplateAddress(this, this.store, moved, actor, actorTokenId);
   }
 
   async healApp(slug: string): Promise<void> {
@@ -3258,7 +3468,7 @@ export class AppExecutor {
   }
 
   async runExclusiveForApp<T>(slug: string, fn: () => Promise<T>): Promise<T> {
-    return this.withSlugLock(slug, fn);
+    return this.withSlugLock(slug, fn, "backup");
   }
 
   async lifecycleApp(
@@ -3305,10 +3515,29 @@ export class AppExecutor {
       throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
     }
 
+    if (this.isBackupActiveForApp?.(slug)) {
+      throw new RuntimeBridgeError(
+        409,
+        `App "${slug}" has a backup, check, or restore running right now. Cancel or wait for it before deleting the app.`,
+      );
+    }
+
     return this.withSlugLock(slug, async () => {
+      if (this.isBackupActiveForApp?.(slug)) {
+        throw new RuntimeBridgeError(
+          409,
+          `App "${slug}" has a backup, check, or restore running right now. Cancel or wait for it before deleting the app.`,
+        );
+      }
       this.onIntentionalStop?.(slug);
-      await this.bridge.removeWorkload(slug, { removeFiles });
+      // An AI must not make an app public by deleting it and creating it again.
+      const forgetPassword = removeFiles && actor !== "agent";
+      await this.bridge.removeWorkload(slug, {
+        removeFiles,
+        ...(forgetPassword ? {} : { keepPassword: true }),
+      });
       this.store.deleteApp(slug);
+      if (forgetPassword) this.store.appPasswords.setUser(slug, null);
       this.pendingWebhookRebuilds.delete(slug);
       this.clearWebhookRetryState(slug);
       this.store.recordAudit({
@@ -3998,7 +4227,7 @@ export class AppExecutor {
             const started = await this.startDeployApp(
               execPayload as DeployAppInput,
               "agent",
-              { actorTokenId: tokenId, waitMs: 0 },
+              { actorTokenId: tokenId, waitMs: 0, ownerApproved: true },
             );
             deployment = started.deployment;
             data = started;
@@ -4008,6 +4237,7 @@ export class AppExecutor {
               execPayload as DeployAppInput,
               "agent",
               tokenId,
+              { ownerApproved: true },
             );
             deployment = res.deployment;
             data = res.app;
@@ -4055,6 +4285,7 @@ export class AppExecutor {
             settingsPatch as UpdateAppSettingsInput,
             "agent",
             tokenId,
+            { ownerApproved: true },
           );
           data = res;
           summary = `Updated app settings for "${res.app.slug}"${res.needsRebuild ? " (rebuild needed)" : ""}`;
@@ -4062,7 +4293,9 @@ export class AppExecutor {
         }
         case "rollback_app": {
           const slug = String(execPayload.slug ?? claimed.targetSlug ?? "");
-          const res = await this.rollbackApp(slug, "agent", tokenId);
+          const res = await this.rollbackApp(slug, "agent", tokenId, {
+            ownerApproved: true,
+          });
           deployment = res.deployment;
           data = res;
           summary = `Rolled back "${res.app.slug}" (${res.app.status})`;
@@ -4074,7 +4307,14 @@ export class AppExecutor {
             execPayload.domain === null || execPayload.domain === undefined
               ? null
               : String(execPayload.domain);
-          const app = await this.setAppDomain(slug, domain, "agent", tokenId);
+          const extraDomains = ExtraDomainsSchema.optional().parse(execPayload.extraDomains);
+          const app = await this.setAppDomain(
+            slug,
+            { domain, extraDomains },
+            "agent",
+            tokenId,
+            { ownerApproved: true },
+          );
           data = app;
           summary = domain
             ? `Bound domain ${domain} to "${app.slug}"`
@@ -4168,6 +4408,31 @@ export class AppExecutor {
           }
           const outSnippet = redactSecrets(res.stdout.trim()).slice(0, 200);
           summary = `Ran command in "${slug}" (exit 0)${outSnippet ? `: ${outSnippet}` : ""}`;
+          break;
+        }
+        case "save_task": {
+          const task = this.tasks.save(execPayload as SaveTaskPayload, approvedBy(claimed));
+          data = task;
+          summary = `Saved the scheduled task "${task.name}" of "${task.slug}": ${task.scheduleText}`;
+          break;
+        }
+        case "delete_task": {
+          const payload = execPayload as TaskActionPayload;
+          this.tasks.delete(payload, approvedBy(claimed));
+          summary = `Deleted the scheduled task "${payload.name}" of "${payload.slug}"`;
+          break;
+        }
+        case "run_task": {
+          const payload = execPayload as TaskActionPayload;
+          const res = await this.tasks.runForAgent(payload, approvedBy(claimed), 10_000);
+          data = res;
+          if (!res.ok) {
+            throw new Error(`The task "${res.name}" did not succeed. ${res.run.detail ?? ""}`);
+          }
+          summary =
+            res.run.status === "succeeded"
+              ? `Ran the task "${payload.name}" of "${payload.slug}"`
+              : `Started the task "${payload.name}" of "${payload.slug}"; its result will be in the task's history`;
           break;
         }
         case "run_host_command": {

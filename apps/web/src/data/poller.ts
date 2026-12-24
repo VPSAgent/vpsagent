@@ -8,7 +8,7 @@ export interface PollerEnv {
   onVisible: (callback: () => void) => () => void;
 }
 
-const browserEnv: PollerEnv = {
+export const browserEnv: PollerEnv = {
   now: () => Date.now(),
   setTimer: (task, delayMs) => window.setTimeout(task, delayMs),
   clearTimer: (handle) => window.clearTimeout(handle as number),
@@ -25,8 +25,12 @@ const browserEnv: PollerEnv = {
 const MAX_DELAY_MS = 120_000;
 
 /** Waits twice as long after every failure in a row. */
-export function pollDelay(intervalMs: number, failures: number): number {
-  return Math.min(intervalMs * 2 ** Math.min(failures, 10), Math.max(MAX_DELAY_MS, intervalMs));
+export function pollDelay(
+  intervalMs: number,
+  failures: number,
+  maxDelayMs = MAX_DELAY_MS,
+): number {
+  return Math.min(intervalMs * 2 ** Math.min(failures, 10), Math.max(maxDelayMs, intervalMs));
 }
 
 /** Uses the old objects wherever nothing changed, so lists do not redraw. */
@@ -61,6 +65,8 @@ interface PollerOptions<T> {
   /** Null loads once and then only when asked. */
   intervalMs: number | null | ((data: T | null) => number | null);
   describeError: (err: unknown) => string;
+  /** Longest wait after failures. */
+  maxDelayMs?: number;
   env?: PollerEnv;
 }
 
@@ -179,7 +185,7 @@ export class Poller<T> {
     const interval = this.interval();
     if (this.users === 0 || this.running || interval === null) return;
     const age = this.env.now() - (this.finishedAt ?? 0);
-    const wait = Math.max(0, pollDelay(interval, this.failures) - age);
+    const wait = Math.max(0, pollDelay(interval, this.failures, this.options.maxDelayMs) - age);
     this.timer = this.env.setTimer(() => {
       this.timer = null;
       // Hidden: wait until the tab is shown, then `continue` loads right away.

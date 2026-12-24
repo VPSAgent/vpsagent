@@ -56,6 +56,17 @@ class RelayCallError extends Error {
   }
 }
 
+/**
+ * A main server from before scheduled tasks refuses their alerts. It gets them
+ * as an alert about the app, which every version passes on.
+ */
+function olderAlert(refusal: string, alert: RelayAlert): RelayAlert | null {
+  if (refusal !== "invalid_body") return null;
+  if (alert.kind === "task_failed") return { ...alert, kind: "app_down" };
+  if (alert.kind === "task_recovered") return { ...alert, kind: "app_recovered" };
+  return null;
+}
+
 const INVALID_REQUEST = relayJson(400, {
   code: "invalid_request",
   error: "This server could not read the request. Nothing was changed.",
@@ -142,7 +153,11 @@ export class RelayClient {
       } catch (err) {
         const canRetry =
           !(err instanceof RelayCallError) || err.isTemporary || err.code === "session_unknown";
-        if (!canRetry) return false;
+        if (!canRetry) {
+          const older = err instanceof RelayCallError ? olderAlert(err.code, alert) : null;
+          if (!older) return false;
+          return this.sendAlert(older);
+        }
       }
       const delayMs = delays[attempt];
       if (delayMs === undefined) return false;

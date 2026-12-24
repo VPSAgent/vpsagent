@@ -1,4 +1,5 @@
 import type { AggregatedServerState, AppRecord, OnServer } from "../api/types";
+import { appAddresses } from "../apps/addresses.ts";
 
 export type ServerApp = AppRecord & OnServer;
 export type AppStateFilter = "all" | "running" | "stopped" | "problem" | "unreachable";
@@ -63,8 +64,8 @@ export function filterAppRows(rows: readonly AppRow[], filter: AllAppsFilter): A
     if (filter.serverId && row.app.serverId !== filter.serverId) return false;
     if (!matchesState(row, filter.state)) return false;
     if (words.length === 0) return true;
-    const { name, slug, domain, serverName } = row.app;
-    const text = `${name} ${slug} ${domain ?? ""} ${serverName}`.toLowerCase();
+    const { name, slug, serverName } = row.app;
+    const text = `${name} ${slug} ${appAddresses(row.app).join(" ")} ${serverName}`.toLowerCase();
     return words.every((word) => text.includes(word));
   });
 }

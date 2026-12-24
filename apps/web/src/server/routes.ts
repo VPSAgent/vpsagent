@@ -26,10 +26,12 @@ export type PageId =
   | "keys";
 
 export const APP_SECTIONS = [
+  "start",
   "deployments",
   "previews",
   "pairing",
   "logs",
+  "tasks",
   "domain",
   "env",
   "security",

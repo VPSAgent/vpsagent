@@ -23,7 +23,7 @@ export const serverPageHash = (serverId: string, page: string): string =>
 export interface DashboardLinks {
   home(): string | null;
   page(page: string): string;
-  app(slug: string, section: "env" | "pairing" | "deployments"): string;
+  app(slug: string, section: "env" | "pairing" | "deployments" | "start"): string;
   /** Where the owner approves requests, or null when no secure address works yet. */
   approvals(): string | null;
   /** Turns an alert's local path such as `/#/apps/shop/security` into a full address. */

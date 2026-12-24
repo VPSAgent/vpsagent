@@ -317,15 +317,29 @@ function encodeObjectPath(bucket: string, objectKey: string): string {
   return `/${encodeUriPathSegment(bucket)}/${keySegments.join("/")}`;
 }
 
+function compareCodePoints(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function encodeQueryParams(queryParams?: Record<string, string>): string {
+  if (!queryParams) return "";
+  const entries = Object.entries(queryParams)
+    .map(([k, v]) => [encodeUriPathSegment(k), encodeUriPathSegment(v)] as const)
+    .sort((a, b) => (a[0] === b[0] ? compareCodePoints(a[1], b[1]) : compareCodePoints(a[0], b[0])));
+  return entries.map(([k, v]) => `${k}=${v}`).join("&");
+}
+
 export function signAwsV4Request(params: {
-  method: "GET" | "PUT" | "DELETE" | "HEAD";
+  method: "GET" | "PUT" | "POST" | "DELETE" | "HEAD";
   hostHeader: string;
   canonicalUri: string;
+  queryParams?: Record<string, string> | undefined;
   region: string;
   accessKeyId: string;
   secretAccessKey: string;
   payloadSha256: string;
   contentType?: string | undefined;
+  contentMd5?: string | undefined;
   now?: Date | undefined;
 }): Record<string, string> {
   const now = params.now ?? new Date();
@@ -341,17 +355,21 @@ export function signAwsV4Request(params: {
   if (params.contentType) {
     headersToSign["content-type"] = params.contentType;
   }
+  if (params.contentMd5) {
+    headersToSign["content-md5"] = params.contentMd5;
+  }
 
   const sortedKeys = Object.keys(headersToSign).sort();
   const canonicalHeaders = sortedKeys
     .map((k) => `${k}:${headersToSign[k]!.trim()}\n`)
     .join("");
   const signedHeaders = sortedKeys.join(";");
+  const canonicalQuery = encodeQueryParams(params.queryParams);
 
   const canonicalRequest = [
     params.method,
     params.canonicalUri,
-    "",
+    canonicalQuery,
     canonicalHeaders,
     signedHeaders,
     params.payloadSha256,
@@ -382,6 +400,9 @@ export function signAwsV4Request(params: {
   if (params.contentType) {
     outHeaders["Content-Type"] = params.contentType;
   }
+  if (params.contentMd5) {
+    outHeaders["Content-MD5"] = params.contentMd5;
+  }
   return outHeaders;
 }
 
@@ -398,16 +419,23 @@ export class S3CompatibleClient {
     this.timeoutMs = options?.timeoutMs ?? 120_000;
   }
 
-  private async openSignedRequest(params: {
+  async openSignedRequest(params: {
     config: S3TargetConfig;
-    method: "GET" | "PUT" | "DELETE" | "HEAD";
+    method: "GET" | "PUT" | "POST" | "DELETE" | "HEAD";
     objectKey: string;
+    queryParams?: Record<string, string> | undefined;
     payloadSha256: string;
     contentLength?: number | undefined;
     contentType?: string | undefined;
+    contentMd5?: string | undefined;
     deadline?: number | undefined;
+    timeoutMode?: "total" | "idle" | undefined;
+    signal?: AbortSignal | undefined;
     onUploadConnected?: (() => void) | undefined;
   }): Promise<{ req: http.ClientRequest; response: Promise<http.IncomingMessage> }> {
+    if (params.signal?.aborted) {
+      throw new Error("Cancelled.");
+    }
     const deadline = Math.min(params.deadline ?? Infinity, performance.now() + this.timeoutMs);
     const { url: parsed, basePath } = parseS3Endpoint(params.config.endpoint);
     if (
@@ -430,19 +458,24 @@ export class S3CompatibleClient {
         lookupTimer = setTimeout(() => reject(new Error("Backup storage hostname lookup timed out.")), Math.ceil(remaining));
       }),
     ]).finally(() => clearTimeout(lookupTimer));
+    if (params.signal?.aborted) throw new Error("Cancelled.");
     if (performance.now() >= deadline) throw new Error("Backup storage request timed out.");
     const canonicalUri = `${basePath}${encodeObjectPath(params.config.bucket, params.objectKey)}`;
+    const canonicalQuery = encodeQueryParams(params.queryParams);
+    const requestPath = canonicalQuery ? `${canonicalUri}?${canonicalQuery}` : canonicalUri;
     const hostHeader = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
 
     const headers = signAwsV4Request({
       method: params.method,
       hostHeader,
       canonicalUri,
+      queryParams: params.queryParams,
       region: params.config.region || "auto",
       accessKeyId: params.config.accessKeyId,
       secretAccessKey: params.config.secretAccessKey,
       payloadSha256: params.payloadSha256,
       contentType: params.contentType,
+      contentMd5: params.contentMd5,
     });
     if (params.contentLength !== undefined) {
       headers["Content-Length"] = String(params.contentLength);
@@ -478,7 +511,7 @@ export class S3CompatibleClient {
           protocol: parsed.protocol,
           hostname: rawHost,
           port: parsed.port ? Number.parseInt(parsed.port, 10) : defaultPort,
-          path: canonicalUri,
+          path: requestPath,
           method: params.method,
           headers,
           lookup: pinnedLookup as never,
@@ -491,6 +524,15 @@ export class S3CompatibleClient {
       req.setTimeout(this.timeoutMs, () => {
         req.destroy(new Error("Backup storage request timed out."));
       });
+      if (params.signal) {
+        const onAbort = () => req.destroy(new Error("Cancelled."));
+        if (params.signal.aborted) {
+          onAbort();
+        } else {
+          params.signal.addEventListener("abort", onAbort, { once: true });
+          req.once("close", () => params.signal?.removeEventListener("abort", onAbort));
+        }
+      }
       // Storage can receive Content-Length bytes and disconnect before a
       // streamed PUT emits 'finish'. Only rule out writes before connection.
       const connected = params.onUploadConnected;
@@ -500,7 +542,10 @@ export class S3CompatibleClient {
           else socket.once(parsed.protocol === "https:" ? "secureConnect" : "connect", connected);
         });
       }
-      if (params.method === "GET" || params.method === "DELETE") {
+      if (
+        params.timeoutMode !== "idle" &&
+        (params.method === "GET" || params.method === "DELETE")
+      ) {
         const timer = setTimeout(() => {
           req.destroy(new Error("Backup storage request timed out."));
         }, Math.ceil(deadline - performance.now()));
@@ -582,12 +627,15 @@ export class S3CompatibleClient {
     config: S3TargetConfig,
     objectKey: string,
     consume: (stream: http.IncomingMessage) => Promise<T>,
+    options?: { timeoutMode?: "total" | "idle" | undefined; signal?: AbortSignal | undefined },
   ): Promise<T> {
     const { req, response } = await this.openSignedRequest({
       config,
       method: "GET",
       objectKey,
       payloadSha256: sha256Hex(""),
+      timeoutMode: options?.timeoutMode,
+      signal: options?.signal,
     });
     req.end();
     const res = await response;

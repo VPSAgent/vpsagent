@@ -272,6 +272,22 @@ export const CircleStop = createIcon(
   </>,
 );
 
+export const Pause = createIcon(
+  <>
+    <rect x="14" y="4" width="4" height="16" rx="1" />
+    <rect x="6" y="4" width="4" height="16" rx="1" />
+  </>,
+);
+
+export const Play = createIcon(<path d="m6 3 14 9-14 9Z" />);
+
+export const ArrowDown = createIcon(
+  <>
+    <path d="M12 5v14" />
+    <path d="m19 12-7 7-7-7" />
+  </>,
+);
+
 export const Clock3 = createIcon(
   <>
     <circle cx="12" cy="12" r="10" />

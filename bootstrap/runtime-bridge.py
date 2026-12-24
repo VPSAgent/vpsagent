@@ -12,8 +12,9 @@ Exposes a strict, schema-validated allowlist of operations:
   - GET  /v1/host/performance  (host stats + per-container Docker stats + top host processes)
   - POST /v1/apps/lifecycle    (start | stop | restart | status)
   - POST /v1/apps/build-git    (DNS-checked HTTPS Git clone + Dockerfile build with timeout)
-  - POST /v1/apps/logs         (tail bounded & secret-redacted logs)
+  - POST /v1/apps/logs         (tail bounded & secret-redacted logs; `since` asks what is new)
   - POST /v1/apps/route-caddy  (attach network, write scoped .caddy, validate & reload)
+  - POST /v1/apps/route-protected, /v1/apps/password, /v1/apps/check-addresses
   - POST /v1/apps/remove       (compose down, remove route, optional folder cleanup)
   - POST /v1/apps/statuses     (batch live Compose status lookup with overall deadline)
   - POST /v1/apps/inspect      (live container, Locked Apartment security audit, HTTP probe)
@@ -24,13 +25,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import deque
 from concurrent.futures import (
     ALL_COMPLETED,
     ThreadPoolExecutor,
     TimeoutError as FuturesTimeoutError,
     wait as wait_futures,
 )
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 import errno
 import getpass
@@ -47,6 +49,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX
     pwd = None  # type: ignore[assignment]
 import re
+import secrets
 import select
 import shlex
 import shutil
@@ -70,6 +73,10 @@ MAX_BODY_BYTES = 512 * 1024
 MAX_COMMAND_OUTPUT_BYTES = 48 * 1024
 MAX_HOST_CMD_TIMEOUT_S = 180
 DEFAULT_HOST_CMD_TIMEOUT_S = 30
+# Scheduled tasks run without the app lock, so they may last longer than other commands.
+MAX_TASK_TIMEOUT_S = 1800
+MAX_TASK_OUTPUT_BYTES = 16 * 1024
+MAX_TASKS_AT_ONCE = 4
 MAX_READ_FILE_BYTES = 128 * 1024
 MAX_WRITE_FILE_BYTES = 256 * 1024
 MAX_BACKUP_ARCHIVE_BYTES = 100 * 1024 * 1024
@@ -220,6 +227,16 @@ SLUG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,46}[a-z0-9]$")
 DOMAIN_PATTERN = re.compile(
     r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
 )
+MAX_EXTRA_DOMAINS = 10
+# `import` is read as a command inside a Caddy file, wherever a line starts with it.
+APP_PASSWORD_USER_PATTERN = re.compile(r"^(?!import$)[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$")
+# Browsers disagree on how to send other characters, and bcrypt reads 72 at most.
+APP_PASSWORD_PATTERN = re.compile(r"^[\x21-\x7e][\x20-\x7e]{10,70}[\x21-\x7e]$")
+# Every wrong try costs the server this much work, so more would help a flood of them.
+APP_PASSWORD_BCRYPT_COST = 10
+BCRYPT_HASH_RE = re.compile(r"\$2[abxy]\$\d{2}\$[./A-Za-z0-9]{53}")
+ADDRESS_CHECK_PATH = "/.well-known/vpsagent-check/"
+ADDRESS_CHECK_HEADER = "X-VPSAgent-Check"
 EMAIL_PATTERN = re.compile(
     r"^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,63}$"
 )
@@ -545,6 +562,8 @@ def redact_secrets(text: str) -> str:
         )
     if "eyJ" in result and "." in result:
         result = JWT_RE.sub("[REDACTED]", result)
+    if "$2" in result:
+        result = BCRYPT_HASH_RE.sub("[REDACTED]", result)
     if (
         "-" in result
         or "_" in result
@@ -564,6 +583,92 @@ def _scrub_secret_values(text: str, secret_values: list[str] | None = None) -> s
             if val:
                 scrubbed = scrubbed.replace(val, "[REDACTED]")
     return scrubbed
+
+
+# --- Live logs: "what is new since this cursor" ---------------------------------------------
+# A cursor has one entry per container: its id, when it was started, the time of the last line
+# that was read, and how many lines with exactly that time were read. Times are nanoseconds.
+# It comes back from a client, so it is only compared with what Docker says and is never part
+# of a Docker command.
+LOG_CURSOR_RE = re.compile(
+    r"1(?:\.[0-9a-f]{12}-[0-9]{1,19}-[0-9]{1,19}-[0-9]{1,6}){0,6}"
+)
+LOG_TIME_RE = re.compile(
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?(Z|[+-][0-9]{2}:[0-9]{2})(?: |$)"
+)
+MAX_LOG_CONTAINERS = 6
+# A secret over several lines is hidden for at most this many lines. As many older lines are
+# read along with every answer, so its start is always seen.
+LOG_CONTEXT_LINES = 250
+MAX_LOG_READ_BYTES = 4 * 1024 * 1024
+# Docker cuts longer lines into parts of 16 KB and puts a time between them.
+MAX_LOG_RECORD_BYTES = 16 * 1024
+PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
+PEM_BODY_RE = re.compile(
+    r"^\s*(?:[A-Za-z0-9+/=]{16,}|(?:Proc-Type|DEK-Info):.*)\s*$|[A-Za-z0-9+/]{40,}"
+)
+OPEN_QUOTED_SECRET_RE = re.compile(
+    r"(?:key|token|secret|password|passwd|pass|passphrase|credential|auth)[A-Za-z0-9_]{0,64}[\"']?\s*[:=]\s*([\"'])(?:(?!\1).)*$",
+    re.IGNORECASE,
+)
+
+
+def _log_time_ns(text: str) -> int | None:
+    """Nanoseconds of the time Docker puts before a line, or None when there is none."""
+    match = LOG_TIME_RE.match(text)
+    if match is None:
+        return None
+    seconds, fraction, zone = match.groups()
+    try:
+        moment = datetime.fromisoformat(seconds + ("+00:00" if zone == "Z" else zone))
+    except ValueError:
+        return None
+    return max(0, int(moment.timestamp())) * 10**9 + int((fraction or "0").ljust(9, "0"))
+
+
+def _redact_log_lines(lines: list[tuple[str, bool]]) -> list[str | None]:
+    """
+    Redacts lines of one container that belong together, given as (text, was cut off). A private
+    key or quoted secret over several lines is hidden even when its end is not written yet, so
+    it cannot slip through between two answers. None means: part of the secret in a line before.
+    """
+    out: list[str | None] = []
+    hide_until: re.Pattern[str] | None = None
+    hide_left = 0
+    for index, (line, was_cut) in enumerate(lines):
+        if hide_until is not None and hide_left > 0:
+            hide_left -= 1
+            if hide_until.search(line):
+                hide_until = None
+            out.append(None)
+            continue
+        hide_until = None
+        text = PEM_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", line)
+        begin = PEM_BEGIN_RE.search(text)
+        if begin is not None:
+            # An error message can name this header too. Then no key follows it.
+            after = [text[begin.end():], *(item[0] for item in lines[index + 1 : index + 6])]
+            if (
+                len(after) == 1
+                or any(PEM_BODY_RE.search(item) for item in after)
+                or any(PEM_END_RE.search(item[0]) for item in lines[index + 1 : index + 1 + LOG_CONTEXT_LINES])
+            ):
+                text = text[: begin.start()] + "[REDACTED_PRIVATE_KEY]"
+                hide_until = None if was_cut else PEM_END_RE
+        else:
+            has_quote = '"' in text or "'" in text
+            quoted = OPEN_QUOTED_SECRET_RE.search(text) if has_quote else None
+            if quoted is not None:
+                text = text[: quoted.start(1)] + "[REDACTED]"
+                hide_until = None if was_cut else re.compile(quoted.group(1))
+        hide_left = LOG_CONTEXT_LINES if hide_until is PEM_END_RE else 50
+        text = redact_secrets(text)
+        if was_cut:
+            # The end may hold the first half of a secret.
+            text = text[: max(0, len(text) - 4096)]
+        out.append(text)
+    return out
 
 
 def validate_git_token(raw: Any) -> str | None:
@@ -612,6 +717,35 @@ def validate_domain(raw: Any) -> str:
     except ValueError:
         pass
     return normalized
+
+
+def validate_extra_domains(raw: Any, main_domain: str | None) -> list[dict[str, Any]]:
+    """Extra web addresses of an app. `redirect` sends visitors on to the main address."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise BridgeRequestError(400, "Field 'extraDomains' must be a list.")
+    if raw and main_domain is None:
+        raise BridgeRequestError(
+            400, "A main web address is required before adding extra ones."
+        )
+    if len(raw) > MAX_EXTRA_DOMAINS:
+        raise BridgeRequestError(
+            400, f"An app cannot have more than {MAX_EXTRA_DOMAINS} extra web addresses."
+        )
+    seen = {main_domain}
+    extras: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("redirect"), bool):
+            raise BridgeRequestError(
+                400, "Each extra address needs a 'domain' and a true or false 'redirect'."
+            )
+        domain = validate_domain(item.get("domain"))
+        if domain in seen:
+            raise BridgeRequestError(400, f'Duplicate web address "{domain}".')
+        seen.add(domain)
+        extras.append({"domain": domain, "redirect": item["redirect"]})
+    return extras
 
 
 def validate_email(raw: Any) -> str | None:
@@ -947,6 +1081,14 @@ def _build_node_install_lines(
             "COPY package.json yarn.lock* ./",
             f"RUN {mount}yarn install --frozen-lockfile || yarn install",
         ]
+    if pkg_manager == "bun":
+        # No shared cache: Bun does not check cached packages again, so one project could plant files
+        # in another one's. The build needs the development packages, whatever NODE_ENV says.
+        return [
+            f"COPY --from=oven/bun:{_BUN_VERSIONS[0]}-alpine /usr/local/bin/bun /usr/local/bin/bun",
+            "COPY package.json bun.lock* bun.lockb* ./",
+            "RUN NODE_ENV=development bun install --frozen-lockfile || NODE_ENV=development bun install",
+        ]
     mount = "--mount=type=cache,id=npm,target=/root/.npm " if use_buildkit_cache else ""
     return [
         "COPY package.json package-lock.json* ./",
@@ -1068,6 +1210,13 @@ def _inspect_cloned_repo(
         elif _is_regular_file_inside(clone_dir, "yarn.lock"):
             pkg_manager = "yarn"
             run_prefix = "yarn"
+        elif (
+            ("next" in deps or "vite" in deps)
+            and not _is_regular_file_inside(clone_dir, "package-lock.json")
+            and any(_is_regular_file_inside(clone_dir, lock) for lock in ("bun.lock", "bun.lockb"))
+        ):
+            pkg_manager = "bun"
+            run_prefix = "bun run"
         else:
             pkg_manager = "npm"
             run_prefix = "npm run"
@@ -1080,7 +1229,7 @@ def _inspect_cloned_repo(
             build_cmd = f"{run_prefix} build" if "build" in scripts else "npx next build"
             start_cmd = (
                 '["sh", "-c", "npx next start -H 0.0.0.0 -p ${PORT:-3000}"]'
-                if pkg_manager == "npm"
+                if pkg_manager in ("npm", "bun")
                 else f'["sh", "-c", "{pkg_manager} exec next start -H 0.0.0.0 -p ${{PORT:-3000}}"]'
             )
             generated_df = "\n".join(
@@ -1360,7 +1509,7 @@ def _inspect_cloned_repo(
         }
 
     notes.append(
-        "No Dockerfile found and no Node.js (package.json), Python (requirements.txt/pyproject.toml), or static (index.html) project was detected. Add a Dockerfile to this repository to deploy it."
+        "No Dockerfile found and no Node.js (package.json), Python (requirements.txt/pyproject.toml), Go (go.mod), Rust (Cargo.toml), PHP (index.php/composer.json), Ruby (Gemfile), Bun (bun.lock), Deno (deno.json), or static (index.html) project was detected. Add a Dockerfile to this repository to deploy it."
     )
     return {
         "ok": True,
@@ -1378,6 +1527,1035 @@ def _inspect_cloned_repo(
         "buildPlanSummary": "Could not auto-detect project type — a Dockerfile is required.",
         "notes": notes,
         "generatedDockerfile": None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# More kinds of projects without a Dockerfile: Go, Rust, PHP, Ruby, Bun and Deno
+#
+# _PROJECT_KINDS at the end has one row per kind: its file, its reader and its recipe.
+# Everything in a repository is hostile. Only the files picked by _project_files() are read,
+# within size limits, and text from them reaches a recipe only as a plain name (_word).
+# Patterns run over hostile text, so none of them may backtrack over line breaks.
+# ---------------------------------------------------------------------------
+MAX_PROJECT_FILES = 400
+MAX_PROJECT_BYTES = 8 * 1024 * 1024
+MAX_LOCK_FILE_BYTES = 4 * 1024 * 1024
+APP_USER = "1000:1000"  # owns the kept folder /app/data, which the control API creates
+
+_PROJECT_FILES = frozenset(
+    "package.json package-lock.json pnpm-lock.yaml yarn.lock bun.lock bun.lockb .bun-version "
+    "server.js index.js deno.json deno.jsonc deno.lock .dvmrc go.mod go.sum vendor/modules.txt "
+    "Cargo.toml Cargo.lock Trunk.toml Dioxus.toml rust-toolchain rust-toolchain.toml "
+    "composer.json composer.lock artisan bin/console Gemfile Gemfile.lock .ruby-version "
+    "config.ru config/application.rb config/database.yml config/credentials.yml.enc "
+    "app.rb main.rb server.rb Procfile .env.example".split()
+)
+_PROJECT_FILE_RE = re.compile(
+    r"(?:public/|web/|webroot/)?index\.php"
+    r"|(?:src/)?(?:index|main|server|app|mod)\.(?:[jt]sx?|mjs)"
+    r"|(?:[\w-][\w.-]*/){0,5}[\w-][\w.-]*\.(?:go|rs)"
+    r"|(?:[\w-][\w.-]*/){1,4}(?:Cargo\.toml|go\.mod)",
+    re.ASCII,
+)
+_PROJECT_SKIP_RE = re.compile(
+    r"(?:^|/)(?:node_modules|vendor|target|testdata|tests?|benches|examples?|fuzz|third_party)/.*\.(?:go|rs|toml|mod)$"
+    r"|_test\.go$"
+)
+_WORD_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*")
+
+
+class _NotUnderstood(Exception):
+    """A known kind of project that cannot be built as it is. The text says what to add."""
+
+
+def _project_files(names: Any) -> list[str]:
+    """The files that matter here. `inspect_git` and `build_git` must see the same ones."""
+    found = {
+        name
+        for name in names
+        if len(name) <= 200
+        and (
+            name in _PROJECT_FILES
+            or (_PROJECT_FILE_RE.fullmatch(name) and not _PROJECT_SKIP_RE.search(name))
+        )
+    }
+    return sorted(found, key=lambda name: (name.count("/"), name))[:MAX_PROJECT_FILES]
+
+
+def _word(raw: str) -> str:
+    if len(raw) > 128 or ".." in raw or not _WORD_RE.fullmatch(raw):
+        raise _NotUnderstood(
+            "A program or folder name in this project has unusual characters. Use only letters, "
+            "numbers, dots, dashes and underscores, or add a Dockerfile."
+        )
+    return raw
+
+
+class _Project:
+    """One cloned repository, and what its recipe needs from this server."""
+
+    def __init__(self, root: str, repo_url: str, arg_lines: list[str], cached: bool) -> None:
+        names: list[str] = []
+        dirs_seen = 0
+        for folder, dirs, files in os.walk(root):  # never follows links
+            dirs_seen += 1
+            if dirs_seen > 50_000:
+                break
+            rel = os.path.relpath(folder, root)
+            prefix = "" if rel == "." else rel.replace(os.sep, "/") + "/"
+            dirs[:] = [d for d in dirs if d not in (".git", "node_modules")]
+            if prefix.count("/") >= 5:
+                dirs[:] = []
+            names.extend(prefix + name for name in files)
+            if len(names) > 200_000:
+                break
+        self.root, self.arg_lines, self.cached = root, arg_lines, cached
+        self.files = _project_files(names)
+        self.bytes_left = MAX_PROJECT_BYTES
+        self.jobs = 2 if cached else 1  # the classic builder is the one with a memory limit
+        self.repo_id = hashlib.sha256(repo_url.encode("utf-8")).hexdigest()[:12]
+        self.package = self.json("package.json")
+        self.scripts = self.table(self.package, "scripts")
+        self.deps = {**self.table(self.package, "dependencies"), **self.table(self.package, "devDependencies")}
+
+    def has(self, *names: str) -> bool:
+        return any(n in self.files and _is_regular_file_inside(self.root, n) for n in names)
+
+    def text(self, name: str, max_bytes: int = MAX_INSPECT_FILE_BYTES) -> str:
+        if name not in self.files or self.bytes_left <= 0:
+            return ""
+        content = _safe_read_repo_text(self.root, name, min(max_bytes, self.bytes_left)) or ""
+        self.bytes_left -= len(content)
+        return content
+
+    def json(self, name: str, max_bytes: int = MAX_INSPECT_FILE_BYTES) -> dict[str, Any]:
+        text = self.text(name, max_bytes)
+        if name.startswith("deno.json"):  # may have comments and trailing commas
+            quoted = r'("(?:\\.|[^"\\])*"?)'  # an unfinished one ends the search at once
+            text = re.sub(quoted + r"|//[^\n]*|/\*(?:[^*]|\*(?!/))*(?:\*/)?", lambda m: m[1] or " ", text, flags=re.DOTALL)
+            text = re.sub(quoted + r"|,(?=\s{0,200}[}\]])", lambda m: m[1] or "", text, flags=re.DOTALL)
+        try:
+            loaded = json.loads(text)
+        except (ValueError, RecursionError):
+            return {}
+        return loaded if isinstance(loaded, dict) else {}
+
+    @staticmethod
+    def table(parent: dict[str, Any], key: str) -> dict[str, str]:
+        raw = parent.get(key)
+        return {k: v for k, v in raw.items() if isinstance(v, str)} if isinstance(raw, dict) else {}
+
+    def cache(self, name: str, target: str) -> str:
+        """A build cache of this repository only, so no project can plant files in another one's."""
+        if not self.cached:
+            return ""
+        return f"--mount=type=cache,id={name}-{self.repo_id},target={target},sharing=locked "
+
+
+def _version_fits(rule: str, version: str) -> bool:
+    """Compares "8.4" with a rule such as "^8.2 || ~7.4". Parts it cannot read do not count."""
+    have = tuple(int(n) for n in version.split("."))
+    rule = re.sub(r"([<>=~^!])[ \t]+", r"\1", rule[:300])
+    rule = re.sub(r"([\d.*]+)[ \t]+-[ \t]+([\d.*]+)", r">=\1 <=\2", rule)
+
+    def part_fits(part: str) -> bool:
+        m = re.fullmatch(r"(~>|[<>=!]=|[<>=~^])?v?(\d{1,4})(?:\.(\d{1,4}|[*x]))?(\.[\d*x]+)?(?:[.@-].*)?", part)
+        if not m or m[1] == "!=":
+            return True
+        op, minor_given = m[1] or "==", bool(m[3] and m[3].isdigit())
+        want = (int(m[2]), int(m[3]) if minor_given else 0)
+        if op == "<":
+            return have <= want if m[4] and m[4] != ".0" else have < want
+        if op == ">":
+            return have >= want if m[4] else have > want if minor_given else have[0] > want[0]
+        if op == "<=":
+            return have <= want if minor_given else have[0] <= want[0]
+        if op == ">=":
+            return have >= want
+        if op == "^" or (op in ("~", "~>") and not m[4]):
+            return have[0] == want[0] and have >= want
+        return have == want if minor_given else have[0] == want[0]
+
+    return any(
+        all(part_fits(part) for part in re.split(r"[,\s]+", option.strip()) if part)
+        for option in re.split(r"\|\|?", rule)
+    )
+
+
+def _choose_version(what: str, rules: list[str], accepted: tuple[str, ...]) -> str:
+    """The first accepted version that fits every rule. `accepted` starts with the best default."""
+    for version in accepted:
+        if all(_version_fits(rule, version) for rule in rules):
+            return version
+    asked = next((r for r in rules if not any(_version_fits(r, v) for v in accepted)), rules[0]).strip()[:40]
+    if not re.fullmatch(r"[\w .,^~<>=|*!-]+", asked, re.ASCII):
+        asked = "another version"
+    raise _NotUnderstood(
+        f"This project asks for {what} {asked}. Supported versions: {', '.join(sorted(accepted))}. "
+        "Change the version the project asks for, or add a Dockerfile."
+    )
+
+
+def _at_least(asked: str) -> list[str]:
+    """Go and Bun run projects written for an older version of the same major number."""
+    m = re.match(r"v?(\d{1,3})\.(\d{1,4})", asked)
+    return [f"^{m[1]}.{m[2]}"] if m else []
+
+
+def _pick_program(project: _Project, what: str, programs: list[str], own_name: str) -> str:
+    names = {path: path.rsplit("/", 1)[-1] for path in programs}
+    if len(programs) == 1:
+        return programs[0]
+    procfile = re.search(r"^web:[ \t]*(\S{1,200})", project.text("Procfile"), re.MULTILINE)
+    if procfile:
+        named = [p for p in programs if names[p] == procfile[1].rsplit("/", 1)[-1]]
+        if len(named) == 1:
+            return named[0]
+    usual = [p for p in programs if names[p] in (own_name, "server", "api", "web", "app", "http", "backend")]
+    if len(usual) == 1:
+        return usual[0]
+    shown = [n for n in dict.fromkeys(names[p] for p in usual + programs) if len(n) <= 64 and _WORD_RE.fullmatch(n)][:5]
+    raise _NotUnderstood(
+        f"This {what} project has several programs ({', '.join(shown) or 'with unusual names'}). "
+        f'Add a file named "Procfile" with the line "web: {(shown or ["name"])[0]}" to say which one '
+        "answers visitors, or add a Dockerfile."
+    )
+
+
+_NOT_WEB_PORTS = frozenset({3306, 4317, 4318, 5432, 5672, 6379, 9092, 9200, 11211, 27017})
+_READS_PORT_RE = re.compile(r"""["'.]PORT\b""")
+_READS_SETTINGS_RE = re.compile(r"\bgetenv\b|\benv::var|\benv!|\.env\b|\bflag\.|\bviper\b|\bclap\b|\bfigment\b|\bconfig::", re.IGNORECASE)
+_ADDRESS_RE = re.compile(
+    r"""["'](?P<host>0\.0\.0\.0|127\.0\.0\.1|localhost|\[::1?\])?:(?P<port>\d{2,5})["']"""
+    r"""|["'](?P<host2>0\.0\.0\.0|127\.0\.0\.1|localhost)["'][ ]?,[ ]?(?P<port2>\d{2,5})\b"""
+    r"""|\[(?P<host3>127|0),[ ]?0,[ ]?0,[ ]?[01]\][ ]?,[ ]?(?P<port3>\d{2,5})\b"""
+    r"""|\bport[ ]?[:=][ ]?(?P<port4>\d{2,5})\b|\.listen\([ ]?(?P<port5>\d{2,5})\b"""
+)
+
+
+def _find_port(sources: list[str], default: int) -> tuple[int, list[str]]:
+    """The port a program listens on. `sources` starts with the files of the program itself."""
+    text = "\n".join(sources)
+    if _READS_PORT_RE.search(text):
+        return default, []
+    public: list[int] = []
+    private: list[int] = []
+    for m in _ADDRESS_RE.finditer(text):
+        port = int(m["port"] or m["port2"] or m["port3"] or m["port4"] or m["port5"])
+        host = m["host"] or m["host2"] or m["host3"] or ""
+        if port <= 65535 and port not in _NOT_WEB_PORTS:
+            (private if host in ("127.0.0.1", "localhost", "[::1]", "127") else public).append(port)
+    reads_settings = bool(_READS_SETTINGS_RE.search(text))
+    if public:
+        port = public[0]
+    elif private and not reads_settings:
+        raise _NotUnderstood(
+            f"This program listens on 127.0.0.1 (port {private[0]}), so nothing outside of it can reach "
+            "it. Let it listen on 0.0.0.0 and on the port in the variable PORT, then try again."
+        )
+    elif private:
+        return private[0] if private[0] > 1024 else default, [
+            "The program seems to listen on 127.0.0.1 unless a variable says otherwise. Set that variable "
+            "to 0.0.0.0, or visitors cannot reach it."
+        ]
+    else:
+        return default, [
+            f"It is not clear which port the program uses. VPSAgent assumes {default} and also passes it "
+            "in the variable PORT. Set the port yourself if it is another one."
+        ]
+    if port <= 1024 and not reads_settings:
+        raise _NotUnderstood(
+            f"This program listens on port {port}. Apps here need a port above 1024. Let it use the port "
+            "in the variable PORT, then try again."
+        )
+    return port if port > 1024 else default, []
+
+
+def _apt(*packages: str) -> str:
+    if not packages:
+        return ""
+    return (
+        "RUN apt-get update && apt-get install -y --no-install-recommends "
+        f"{' '.join(dict.fromkeys(packages))} && rm -rf /var/lib/apt/lists/*"
+    )
+
+
+def _asset_steps(project: _Project) -> tuple[list[str], list[str], str]:
+    """Node.js next to PHP or Ruby, for projects whose web files are built with it."""
+    manager = next(
+        (
+            name
+            for name, lock in (("npm", "package-lock.json"), ("pnpm", "pnpm-lock.yaml"), ("yarn", "yarn.lock"), ("bun", "bun.lock"), ("bun", "bun.lockb"))
+            if project.has(lock)
+        ),
+        "npm",
+    )
+    tools = [f"COPY --from=node:22-trixie-slim {path} {path}" for path in ("/usr/local/bin/", "/usr/local/lib/node_modules/", "/opt/")]
+    install = _build_node_install_lines(manager, use_buildkit_cache=project.cached)
+    if manager == "bun":
+        tools.append(f"COPY --from=oven/bun:{_BUN_VERSIONS[0]}-slim /usr/local/bin/bun /usr/local/bin/bun")
+    return tools, [line for line in install if line.startswith("RUN ")], f"RUN {manager} run build"
+
+
+# Go: any 1.x compiler builds older projects, and it downloads a newer one itself when asked.
+_GO_VERSIONS = ("1.26", "1.27")
+_GO_NEEDS_C = ("github.com/mattn/go-sqlite3", "github.com/marcboeker/go-duckdb", "github.com/duckdb/duckdb-go", "github.com/chai2010/webp")
+
+
+def _read_go(project: _Project) -> dict[str, Any]:
+    mod = project.text("go.mod")
+    if re.search(r"=>[ \t]*\.\./", mod):
+        raise _NotUnderstood("This Go project uses a module from outside of its repository (../). Put it inside, or add a Dockerfile.")
+    vendored = project.has("vendor/modules.txt")
+    if not vendored and not project.has("go.sum") and re.search(r"^(?:require)?[ \t]*[\w.-]+/\S+[ \t]+v\d", mod, re.MULTILINE):
+        raise _NotUnderstood('The file go.sum is missing. Run "go mod tidy", add go.sum to the repository, and try again.')
+    nested = tuple(n[: -len("go.mod")] for n in project.files if n.endswith("/go.mod"))
+    sources: dict[str, list[str]] = {}
+    programs: list[str] = []
+    for name in project.files:
+        if not name.endswith(".go") or name.startswith(nested or ("\0",)):
+            continue
+        folder = name.rpartition("/")[0]
+        text = project.text(name)
+        sources.setdefault(folder, []).append(text)
+        if (
+            folder not in programs
+            and re.search(r"^package[ \t]+main\b", text, re.MULTILINE)
+            and re.search(r"^func[ \t]+main\(", text, re.MULTILINE)
+            and not re.search(r"^//(?:go:build| \+build)[ \t]+ignore\b", text, re.MULTILINE)
+        ):
+            programs.append(folder)
+    if not programs:
+        raise _NotUnderstood("This Go project has no program to start. VPSAgent looks for main.go in the main folder or in cmd/<name>/.")
+    own_name = re.sub(r"/v\d+$", "", (re.search(r"^module[ \t]+(\S{1,200})", mod, re.MULTILINE) or [""] * 2)[1])
+    folder = "" if "" in programs else _pick_program(project, "Go", programs, own_name.rsplit("/", 1)[-1])
+    port, notes = _find_port(sources[folder] + [t for f, texts in sources.items() if f not in programs for t in texts], 8080)
+    asked = re.search(r"^go[ \t]+(\d+\.\d+)", mod, re.MULTILINE)
+    needs_c = any(name in mod for name in _GO_NEEDS_C)
+    newest = _GO_VERSIONS[-1]
+    version = next((v for v in _GO_VERSIONS if not asked or _version_fits(f">={asked[1]}", v)), newest)
+    if project.package:
+        notes.append("Web files that are built with package.json are not built here. Keep the finished files in the repository, or add a Dockerfile.")
+    mount = project.cache("go-modules", "/go/pkg/mod")
+    failed = "echo 'Some Go modules could not be downloaded. Private modules are not supported.'; exit 1"
+    return {
+        "label": f"Go {version}",
+        "port": port,
+        "notes": [*notes, "Private Go modules cannot be downloaded."],
+        "hints": mod,
+        "VERSION": f"{version}-trixie" if needs_c else f"{version}-alpine",
+        "CGO": "1" if needs_c else "0",
+        "FIRST": "" if vendored or re.search(r"=>[ \t]*\./", mod) else f"COPY go.mod go.sum* ./\nRUN {mount}go mod download || {{ {failed}; }}",
+        "BUILD": f"{mount}{project.cache('go-build', '/root/.cache/go-build')}go build -p {project.jobs}",
+        "PACKAGE": f"./{_word(folder)}" if folder else ".",
+        "FINAL": "debian:trixie-slim" if needs_c else "alpine:3.25",
+        "SYSTEM": _apt("ca-certificates", "tzdata") if needs_c else "RUN apk add --no-cache ca-certificates tzdata",
+    }
+
+
+_GO_RECIPE = """
+FROM golang:@VERSION@ AS builder
+WORKDIR /src
+ENV CGO_ENABLED=@CGO@ GOTOOLCHAIN=auto GOPROXY=https://proxy.golang.org
+@FIRST@
+COPY . .
+RUN @BUILD@ -trimpath -buildvcs=false -ldflags="-s -w" -o /out/app @PACKAGE@ && find . -type f -name '*.go' -delete
+
+FROM @FINAL@
+@SYSTEM@
+WORKDIR /app
+ENV PORT=@PORT@ HOST=0.0.0.0 HOME=/tmp
+COPY --from=builder /out/app /usr/local/bin/app
+COPY --from=builder --chown=@USER@ /src /app
+RUN chown @USER@ /app
+USER @USER@
+EXPOSE @PORT@
+CMD ["/usr/local/bin/app"]
+"""
+
+# Rust: crates that need a system library -> (to build with, to run with).
+_RUST_LIBRARIES = {
+    "openssl-sys": (("pkg-config", "libssl-dev"), ("libssl3t64",)),
+    "pq-sys": (("pkg-config", "libpq-dev"), ("libpq5",)),
+    "mysqlclient-sys": (("pkg-config", "default-libmysqlclient-dev"), ("libmariadb3",)),
+    "libsqlite3-sys": (("pkg-config", "libsqlite3-dev"), ("libsqlite3-0",)),
+    "prost-build": (("protobuf-compiler",), ()),
+}
+
+
+def _toml_tables(text: str) -> list[tuple[str, dict[str, str]]]:
+    """Table names and their one-line text values, which is all that is needed from Cargo.toml."""
+    tables: list[tuple[str, dict[str, str]]] = [("", {})]
+    for line in text.splitlines():
+        header = re.match(r"[ \t]*(\[\[?[\w.\"' -]{1,100}\]\]?)[ \t]*(?:#|$)", line)
+        if header:
+            tables.append((header[1].replace(" ", ""), {}))
+            continue
+        pair = re.match(r"[ \t]*([\w-]{1,64})[ \t]*=[ \t]*[\"']([^\"'\\]{0,200})[\"']", line)
+        if pair:
+            tables[-1][1].setdefault(pair[1], pair[2])
+    return tables
+
+
+def _read_rust(project: _Project) -> dict[str, Any]:
+    root = _toml_tables(project.text("Cargo.toml"))
+    manifests = ["Cargo.toml"]
+    if any(name.startswith("[workspace") for name, _ in root):
+        manifests += [n for n in project.files if n.endswith("/Cargo.toml")]
+    folders: dict[str, str] = {}
+    texts: list[str] = []
+    own_name = ""
+    for manifest in manifests:
+        folder = manifest[: -len("Cargo.toml")]
+        text = project.text(manifest)
+        texts.append(text)
+        tables = _toml_tables(text)
+        package = next((values for name, values in tables if name == "[package]"), {})
+        if "name" not in package:
+            continue
+        own_name = own_name or package["name"]
+        declared = {v["name"]: v.get("path", "") for name, v in tables if name == "[[bin]]" and "name" in v}
+        found = list(declared)
+        if project.has(f"{folder}src/main.rs") and "src/main.rs" not in declared.values():
+            found = [package["name"]]
+        elif "src/main.rs" in declared.values():
+            found = [n for n, path in declared.items() if path == "src/main.rs"]
+        elif not declared:
+            found = [
+                m[1]
+                for n in project.files
+                if n.startswith(f"{folder}src/bin/")
+                and (m := re.fullmatch(r"([^/]+)(?:\.rs|/main\.rs)", n[len(f"{folder}src/bin/") :]))
+            ]
+        for program in [package["default-run"]] if "default-run" in package else found:
+            if "/" in package["name"] or "/" in program:
+                raise _NotUnderstood(
+                    "A name in Cargo.toml has unusual characters. Use only letters, "
+                    "numbers, dots, dashes and underscores, or add a Dockerfile."
+                )
+            folders[f"{package['name']}/{program}"] = folder
+    if not folders:
+        raise _NotUnderstood("This Rust project has no program to start, only a library. Add src/main.rs or a [[bin]] entry in Cargo.toml.")
+    chosen = _pick_program(project, "Rust", list(folders), own_name)
+    package_name, program = chosen.split("/", 1)
+    folder = folders[chosen]
+    if project.has("Trunk.toml", "Dioxus.toml") or re.search(r"^\[(?:workspace|package)\.metadata\.leptos|^\[\[workspace\.metadata\.leptos|^yew[ \t]*=", "\n".join(texts), re.MULTILINE):
+        raise _NotUnderstood("This Rust project builds a web page with an extra tool (Trunk, Leptos or Dioxus), which VPSAgent does not have. Add a Dockerfile.")
+    sources = [project.text(n) for n in project.files if n.endswith(".rs") and n.startswith(f"{folder}src/")]
+    rocket = re.search(r"^rocket[ \t]*=", "\n".join(texts), re.MULTILINE) is not None
+    port, notes = (8000, []) if rocket else _find_port(sources, 8080)
+    lock = project.text("Cargo.lock", MAX_LOCK_FILE_BYTES) or "\n".join(texts)
+    libraries = [pair for name, pair in _RUST_LIBRARIES.items() if re.search(rf'^name = "{name}"|^{name}[ \t]*=', lock, re.MULTILINE)]
+    build = _apt(*(p for to_build, _ in libraries for p in to_build))
+    clean = "" if project.cached else " && rm -rf /cache/target"
+    return {
+        "label": "Rust",
+        "port": port,
+        "notes": [
+            *notes,
+            "Rust projects take long to build. A big one may not finish within 10 minutes, or may need more memory "
+            "than a small server has. Build such a project elsewhere and launch it as a Docker image.",
+        ],
+        "hints": "\n".join(texts),
+        "ignore": ["target"],
+        "JOBS": str(project.jobs),
+        "SYSTEM": build,
+        "BUILD": project.cache("cargo-registry", "/usr/local/cargo/registry") + project.cache("cargo-target", "/cache/target"),
+        "PACKAGE": _word(package_name),
+        "PROGRAM": _word(program),
+        "CLEAN": clean,
+        "FINAL": _apt("ca-certificates", "tzdata", *(p for _, to_run in libraries for p in to_run)),
+        # Rocket listens on 127.0.0.1 and has its own names for these settings.
+        "START": 'ROCKET_ADDRESS=0.0.0.0 ROCKET_PORT="$PORT" exec /usr/local/bin/app' if rocket else '["/usr/local/bin/app"]',
+    }
+
+
+_RUST_RECIPE = """
+FROM rust:1-slim-trixie AS builder
+WORKDIR /src
+ENV CARGO_TARGET_DIR=/cache/target CARGO_BUILD_JOBS=@JOBS@ CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_DEBUG=0
+@SYSTEM@
+COPY . .
+RUN @BUILD@find . -type f -exec touch {} + && cargo build --release -p @PACKAGE@ --bin @PROGRAM@ && mkdir -p /out && cp /cache/target/release/@PROGRAM@ /out/app@CLEAN@ && find . -type f -name '*.rs' -delete
+
+FROM debian:trixie-slim
+@FINAL@
+WORKDIR /app
+ENV PORT=@PORT@ HOST=0.0.0.0 HOME=/tmp
+COPY --from=builder /out/app /usr/local/bin/app
+COPY --from=builder --chown=@USER@ /src /app
+RUN chown @USER@ /app
+USER @USER@
+EXPOSE @PORT@
+CMD @START@
+"""
+
+# PHP: extensions -> (packages to build with, packages to run with, configure options).
+_PHP_VERSIONS = ("8.4", "8.3", "8.5", "8.2", "8.6")
+_PHP_BUILT_IN = frozenset(
+    "core ctype curl date dom fileinfo filter hash iconv json libxml mbstring mysqlnd openssl pcre pdo "
+    "pdo_sqlite phar posix random readline reflection session simplexml sodium spl sqlite3 standard "
+    "tokenizer xml xmlreader xmlwriter zend-opcache opcache zlib".split()
+)
+_PHP_EXTENSIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...], str]] = {
+    **{name: ((), (), "") for name in ("bcmath", "calendar", "exif", "gettext", "mysqli", "pcntl", "pdo_mysql", "sockets", "sysvsem", "sysvshm")},
+    "gd": (
+        ("libpng-dev", "libjpeg62-turbo-dev", "libfreetype-dev", "libwebp-dev"),
+        ("libpng16-16t64", "libjpeg62-turbo", "libfreetype6", "libwebp7"),
+        "--with-freetype --with-jpeg --with-webp",
+    ),
+    "gmp": (("libgmp-dev",), ("libgmp10",), ""),
+    "intl": (("libicu-dev",), ("libicu76",), ""),
+    "pdo_pgsql": (("libpq-dev",), ("libpq5",), ""),
+    "pgsql": (("libpq-dev",), ("libpq5",), ""),
+    "redis": ((), (), ""),  # comes from pecl.php.net, the others from PHP itself
+    "soap": (("libxml2-dev",), ("libxml2",), ""),
+    "xsl": (("libxslt1-dev",), ("libxslt1.1",), ""),
+    "zip": (("libzip-dev",), ("libzip5",), ""),
+}
+_COMPOSER = "composer install --no-dev --no-interaction --no-progress --prefer-dist"
+
+
+def _write_lines(path: str, *lines: str) -> str:
+    return f"printf '%s\\n' {' '.join(shlex.quote(line) for line in lines)} > {path}"
+
+
+def _read_php(project: _Project) -> dict[str, Any]:
+    composer = project.json("composer.json")
+    requires = project.table(composer, "require")
+    laravel = "laravel/framework" in requires and project.has("artisan")
+    symfony = "symfony/framework-bundle" in requires and project.has("bin/console")
+    folder = next((f for f in ("public/", "web/", "webroot/", "") if project.has(f"{f}index.php")), None)
+    if folder is None:
+        raise _NotUnderstood("This PHP project has no start page. VPSAgent looks for index.php in the main folder or in public/.")
+    lock = project.json("composer.lock", MAX_LOCK_FILE_BYTES)
+    packages = lock.get("packages") if isinstance(lock.get("packages"), list) else []
+    needed = [requires, *(project.table(p, "require") for p in packages[:1000] if isinstance(p, dict))]
+    config = composer.get("config") if isinstance(composer.get("config"), dict) else {}
+    pinned = project.table(config, "platform").get("php")
+    rules = [pinned] if pinned else [r["php"] for r in needed if "php" in r]
+    if pinned:
+        rules = [re.sub(r"^(\d+\.\d+).*", r"\1", pinned[:20])]
+    version = _choose_version("PHP", rules, _PHP_VERSIONS)
+
+    wanted = {name[4:].lower() for r in needed for name in r if name.startswith("ext-")} - _PHP_BUILT_IN
+    names = " ".join(requires)
+    if not requires:
+        wanted |= {"mysqli", "pdo_mysql", "pdo_pgsql"}
+    if laravel or re.search(r"doctrine/|illuminate/database|cakephp/|yiisoft/", names):
+        wanted |= {"pdo_mysql", "pdo_pgsql"}
+    if laravel:
+        wanted.add("bcmath")
+    unknown = sorted(wanted - _PHP_EXTENSIONS.keys())
+    if unknown:
+        shown = ", ".join(n for n in unknown if re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", n)) or "with an unusual name"
+        raise _NotUnderstood(f"This project needs PHP extensions that VPSAgent does not have ({shown}). Add a Dockerfile.")
+    from_php = sorted(wanted - {"redis"})
+    configure = "".join(f"docker-php-ext-configure {n} {_PHP_EXTENSIONS[n][2]} && " for n in from_php if _PHP_EXTENSIONS[n][2])
+
+    start = "exec apache2-foreground"
+    settings, steps, notes, needs = "", [], [], []
+    keep = ""
+    if laravel:
+        needs = [("APP_KEY", 'echo "base64:$(openssl rand -base64 32)"')]
+        settings = "APP_ENV=production APP_DEBUG=false LOG_CHANNEL=stderr"
+        steps = [f"RUN {_COMPOSER} --optimize-autoloader"]
+        keep = "RUN mkdir -p storage && mv storage storage.first && ln -s /app/data/storage storage && rm -rf public/storage && ln -s /app/data/storage/app/public public/storage"
+        start = (
+            "mkdir -p /app/data/storage && cp -rn storage.first/. /app/data/storage/ \\\n"
+            '  && if [ -n "$DATABASE_URL" ]; then export DB_CONNECTION="${DB_CONNECTION:-pgsql}" DB_URL="${DB_URL:-$DATABASE_URL}"; fi \\\n'
+            '  && if [ "${DB_CONNECTION:-sqlite}" = sqlite ]; then export DB_CONNECTION=sqlite DB_DATABASE="${DB_DATABASE:-/app/data/database.sqlite}"; touch "$DB_DATABASE"; fi \\\n'
+            "  && php artisan migrate --force --no-interaction && exec apache2-foreground"
+        )
+        notes = ["The storage folder and a SQLite database are kept in /app/data. The database is brought up to date at every start (php artisan migrate)."]
+    elif symfony:
+        needs = [("APP_SECRET", "openssl rand -hex 32")]
+        settings = "APP_ENV=prod APP_DEBUG=0"
+        # .env holds the project's own defaults, and Symfony wants the file. The secret never stays in it.
+        steps = [
+            "RUN touch .env && sed -i -E '/^[[:space:]]*(export[[:space:]]+)?APP_SECRET[[:space:]]*=/d' .env",
+            f"RUN APP_SECRET=only-for-this-build-step {_COMPOSER} --optimize-autoloader",
+        ]
+        if "symfony/asset-mapper" in requires:
+            steps.append("RUN APP_SECRET=only-for-this-build-step php bin/console asset-map:compile")
+        steps.append("RUN mkdir -p var")
+        if "doctrine/doctrine-migrations-bundle" in requires:
+            start = (
+                'if [ -n "$DATABASE_URL" ]; then php bin/console doctrine:migrations:migrate --no-interaction --allow-no-migration || exit 1; fi \\\n'
+                "  && exec apache2-foreground"
+            )
+            notes = ["The database is brought up to date at every start (doctrine:migrations:migrate)."]
+    elif composer:
+        steps = [f"RUN {_COMPOSER} --optimize-autoloader"]
+    tools: list[str] = []
+    if "build" in project.scripts:
+        tools, install, build = _asset_steps(project)
+        steps += [*install, *project.arg_lines, build, "RUN rm -rf node_modules"]
+    if not (laravel or symfony):
+        notes.append("Only files in /app/data are kept when the app is rebuilt, for example uploads.")
+
+    hidden = r"/\.(?!well-known(?:/|$))"
+    if not folder:
+        hidden += r"|^/data(?:/|$)|^/vendor/.*\.php$|/composer\.(?:json|lock)$|(?i:\.(?:sql|sqlite3?|db|log|sh|bak|ini))$"
+    site = _write_lines(
+        "/etc/apache2/sites-available/000-default.conf",
+        "<VirtualHost *:${PORT}>",
+        "  ServerName localhost",
+        f"  DocumentRoot /app/{folder}".rstrip("/"),
+        '  SetEnvIf X-Forwarded-Proto "^https$" HTTPS=on',
+        "  <Directory /app>",
+        "    Options -Indexes +FollowSymLinks",
+        "    AllowOverride All",
+        "    Require all granted",
+        *(["    FallbackResource /index.php"] if folder else []),
+        "  </Directory>",
+        f'  <LocationMatch "{hidden}">',
+        "    Require all denied",
+        "  </LocationMatch>",
+        *(['  <LocationMatch "^/storage/">', "    php_admin_flag engine off", "  </LocationMatch>"] if laravel else []),
+        "</VirtualHost>",
+        "StartServers 2",
+        "MinSpareServers 1",
+        "MaxSpareServers 3",
+        "MaxRequestWorkers 16",
+    )
+    settings_file = _write_lines(
+        "/usr/local/etc/php/conf.d/zz-app.ini",
+        "expose_php=Off", "display_errors=Off", "log_errors=On", "variables_order=EGPCS",
+        "upload_max_filesize=32M", "post_max_size=34M",
+    )
+    local_packages = re.search(r'"type"\s?:\s?"path"', project.text("composer.json"))
+    mount = project.cache("composer", "/root/.composer/cache")
+    name = "Laravel" if laravel else "Symfony" if symfony else ""
+    database = re.search(r"^DB_CONNECTION=[\"']?(?:pgsql|mysql|mariadb)\b", project.text(".env.example", MAX_ENV_EXAMPLE_BYTES), re.MULTILINE)
+    return {
+        "label": f"{name} (PHP {version})" if name else f"PHP {version}",
+        "port": 8080,
+        "notes": notes,
+        "needs": needs,
+        "hints": names + (" postgres" if database or (symfony and "doctrine/" in names) else ""),
+        "only_hints": laravel,  # its example file names Redis and databases even if they are not used
+        "ignore": [*(["vendor"] if composer else []), *(["var", "!.env"] if symfony else []), *(["public/storage"] if laravel else [])],
+        "VERSION": version,
+        "SETTINGS": f"ENV {settings}" if settings else "",
+        "SYSTEM": _apt("git", "unzip", *(p for n in from_php for p in _PHP_EXTENSIONS[n][0])),
+        "EXTENSIONS": f"RUN {configure}docker-php-ext-install -j{project.jobs} {' '.join(from_php)}" if from_php else "",
+        "PECL": "RUN pecl install redis && docker-php-ext-enable redis" if "redis" in wanted else "",
+        "TOOLS": "\n".join((["COPY --from=composer:2 /usr/bin/composer /usr/local/bin/composer"] if composer else []) + tools),
+        "FIRST": f"COPY composer.json composer.lock* ./\nRUN {mount}{_COMPOSER} --no-scripts --no-autoloader" if composer and not local_packages else "",
+        "STEPS": "\n".join([*steps, *([keep] if keep else [])]),
+        "FINAL": _apt(*(p for n in from_php for p in _PHP_EXTENSIONS[n][1])),
+        "SITE": f"RUN a2enmod rewrite headers expires && sed -i 's/^Listen 80$/Listen ${{PORT}}/' /etc/apache2/ports.conf\nRUN {site}\nRUN {settings_file}",
+        "START": start,
+    }
+
+
+_PHP_RECIPE = """
+FROM php:@VERSION@-apache-trixie AS builder
+WORKDIR /app
+ENV COMPOSER_ALLOW_SUPERUSER=1 COMPOSER_HOME=/root/.composer
+@SETTINGS@
+@SYSTEM@
+@EXTENSIONS@
+@PECL@
+@TOOLS@
+@FIRST@
+COPY . .
+@STEPS@
+
+FROM php:@VERSION@-apache-trixie
+@FINAL@
+COPY --from=builder /usr/local/lib/php/extensions/ /usr/local/lib/php/extensions/
+COPY --from=builder /usr/local/etc/php/conf.d/ /usr/local/etc/php/conf.d/
+@SITE@
+WORKDIR /app
+ENV PORT=@PORT@ HOME=/tmp
+@SETTINGS@
+COPY --from=builder --chown=@USER@ /app /app
+RUN chown @USER@ /app
+USER @USER@
+EXPOSE @PORT@
+CMD @START@
+"""
+
+# Ruby: gems that need a system library -> (to build with, to run with).
+_RUBY_VERSIONS = ("3.4", "3.3", "4.0", "3.2")
+_RUBY_LIBRARIES = {
+    "pg": (("libpq-dev",), ("libpq5",)),
+    "mysql2": (("default-libmysqlclient-dev",), ("libmariadb3",)),
+    "ruby-vips": ((), ("libvips",)),
+    "mini_magick": ((), ("imagemagick",)),
+}
+_RUBY_SERVERS = ("puma", "falcon", "unicorn", "thin", "iodine", "webrick")
+
+
+def _read_ruby(project: _Project) -> dict[str, Any]:
+    gemfile = project.text("Gemfile")
+    lock = project.text("Gemfile.lock", MAX_LOCK_FILE_BYTES)
+    gems = set(re.findall(r"^[ \t]*gem[ (][ ]*[\"']([\w.-]{1,80})[\"']", gemfile, re.MULTILINE))
+    gems |= set(re.findall(r"^ {4}([\w.-]{1,80}) \(", lock, re.MULTILINE))
+    if "jruby" in gemfile or "truffleruby" in gemfile:
+        raise _NotUnderstood("This project needs JRuby or TruffleRuby. VPSAgent only has standard Ruby. Add a Dockerfile.")
+    asked = (
+        re.search(r"^[ \t]*ruby[ (][ ]*[\"']([^\"'\n]{1,40})[\"']", gemfile, re.MULTILINE)
+        or re.match(r"[ \t]*(?:ruby-)?(\d[\w.]{0,20})", project.text(".ruby-version", 1024))
+        or re.search(r"^RUBY VERSION\n[ ]{1,8}ruby (\d[\w.]{0,20})", lock, re.MULTILINE)
+    )
+    version = _choose_version("Ruby", [asked[1]] if asked else [], _RUBY_VERSIONS)
+    libraries = [pair for name, pair in _RUBY_LIBRARIES.items() if name in gems]
+    rails = "rails" in gems and project.has("config/application.rb")
+    settings, steps, notes, needs = "RACK_ENV=production APP_ENV=production", [], [], []
+    tools: list[str] = []
+    if rails:
+        needs = [("SECRET_KEY_BASE", "openssl rand -hex 64")]
+        settings = "RAILS_ENV=production RAILS_LOG_TO_STDOUT=1 RAILS_SERVE_STATIC_FILES=1"
+        if gems & {"jsbundling-rails", "cssbundling-rails", "vite_rails", "shakapacker", "webpacker"} and project.package:
+            tools, steps, _ = _asset_steps(project)
+        if gems & {"jsbundling-rails", "cssbundling-rails"}:
+            steps.append("RUN mkdir -p app/assets/builds")
+        if "bootsnap" in gems:
+            steps.append("RUN bundle exec bootsnap precompile --gemfile app/ lib/")
+        if gems & {"sprockets-rails", "propshaft", "vite_rails", "shakapacker", "webpacker"}:
+            steps += [*project.arg_lines, "RUN SECRET_KEY_BASE=only-for-this-build-step bundle exec rails assets:precompile"]
+        steps.append("RUN rm -rf node_modules && mkdir -p storage tmp log && mv storage storage.first && ln -s /app/data/storage storage")
+        prepare = " && bundle exec rails db:prepare" if project.has("config/database.yml") else ""
+        start = (
+            f"rm -f tmp/pids/server.pid && mkdir -p /app/data/storage && cp -rn storage.first/. /app/data/storage/{prepare} \\\n"
+            '  && exec bundle exec rails server -b 0.0.0.0 -p "$PORT"'
+        )
+        notes = ["The storage folder is kept in /app/data. The database is brought up to date at every start (rails db:prepare)."]
+        if "db/production.sqlite3" in project.text("config/database.yml"):
+            notes.append("The database file db/production.sqlite3 is lost at every rebuild. Move it to storage/ or use Postgres.")
+    elif not gems & set(_RUBY_SERVERS):
+        raise _NotUnderstood('This Ruby project has no web server in its Gemfile. Add the line: gem "puma"')
+    elif project.has("config.ru"):
+        start = 'exec bundle exec puma -b "tcp://0.0.0.0:$PORT"' if "puma" in gems else 'exec bundle exec rackup -o 0.0.0.0 -p "$PORT"'
+    else:
+        program = next(
+            (n for n in ("app.rb", "main.rb", "server.rb") if re.search(r"^require [\"']sinatra[\"']", project.text(n), re.MULTILINE)), None
+        )
+        if program is None:
+            raise _NotUnderstood("This Ruby project does not say how it starts. Add a file named config.ru, or add a Dockerfile.")
+        start = f'exec bundle exec ruby {program} -o 0.0.0.0 -p "$PORT"'
+    first = not re.search(r"\bpath:|:path\b|\bgemspec\b|\beval_gemfile\b", gemfile)
+    # The image has the newest release of the version asked for, so an exact "3.4.2" must not stop it.
+    install = (
+        f"RUN {project.cache('bundle', '/usr/local/bundle/cache')}sed -i -E '/^[[:space:]]*ruby[[:space:](]/d' Gemfile"
+        " && { BUNDLE_FROZEN=true bundle install || bundle install; } && cp Gemfile Gemfile.lock /tmp/"
+        + ("" if project.cached else " && rm -rf /usr/local/bundle/cache")
+    )
+    return {
+        "label": f"Rails (Ruby {version})" if rails else f"Ruby {version}",
+        "port": 3000,
+        "notes": notes,
+        "needs": needs,
+        "hints": " ".join(gems),
+        "ignore": ["vendor/bundle", "log/*", "tmp/*"],
+        "VERSION": version,
+        "SETTINGS": settings,
+        "FINAL": _apt("tzdata", *(p for _, to_run in libraries for p in to_run)),
+        "SYSTEM": _apt("build-essential", "git", "libyaml-dev", "pkg-config", *(p for to_build, _ in libraries for p in to_build)),
+        "TOOLS": "\n".join(tools),
+        "INSTALL": f"COPY Gemfile Gemfile.lock* ./\n{install}\nCOPY . .\nRUN cp /tmp/Gemfile /tmp/Gemfile.lock ." if first else f"COPY . .\n{install}",
+        "STEPS": "\n".join(steps),
+        "START": start,
+    }
+
+
+_RUBY_RECIPE = """
+FROM ruby:@VERSION@-slim-trixie AS base
+WORKDIR /app
+ENV @SETTINGS@ BUNDLE_WITHOUT=development:test MALLOC_ARENA_MAX=2 PORT=@PORT@ HOME=/tmp
+@FINAL@
+
+FROM base AS builder
+@SYSTEM@
+@TOOLS@
+@INSTALL@
+@STEPS@
+
+FROM base
+COPY --from=builder /usr/local/bundle/ /usr/local/bundle/
+COPY --from=builder --chown=@USER@ /app /app
+RUN chown @USER@ /app
+USER @USER@
+EXPOSE @PORT@
+CMD @START@
+"""
+
+_BUN_VERSIONS = ("1.5", "1.4", "1.3", "1.2")
+_SCRIPT_FILES = tuple(f"{folder}{name}.{end}" for end in ("ts", "tsx", "js") for folder in ("", "src/") for name in ("index", "server", "main", "app"))
+
+
+def _first_command(script: str) -> str:
+    """The program a package.json script starts, without the variables in front of it."""
+    m = re.match(r"[ ]*(?:cross-env[ ]+)?(?:[A-Za-z_]\w{0,60}=[^\s\"']{0,200}[ ]+){0,10}([\w-]{1,40})\b", script)
+    return m[1] if m else ""
+
+
+def _read_bun(project: _Project) -> dict[str, Any]:
+    manager = project.package.get("packageManager")
+    manager = manager if isinstance(manager, str) else ""
+    version_file = project.text(".bun-version", 1024)
+    start = project.scripts.get("start", "")
+    entry = ""
+    if start:
+        if _first_command(start) not in ("bun", "bunx"):
+            raise _NotUnderstood('This project uses Bun, but its "start" script starts something else. Add a Dockerfile.')
+        named = re.search(r"(?:^|[ /])((?:src/)?(?:index|main|server|app)\.(?:[jt]sx?|mjs))\b", start)
+        entry = named[1] if named and project.has(named[1]) else ""
+        command = '["bun", "run", "start"]'
+    else:
+        named_files = [str(project.package.get(key, "")).removeprefix("./") for key in ("module", "main")]
+        entry = next((n for n in (*named_files, *_SCRIPT_FILES) if n in project.files and project.has(n)), "")
+        if not entry:
+            raise _NotUnderstood('This Bun project does not say how it starts. Add a "start" script to package.json, for example "start": "bun run src/index.ts".')
+        command = f'["bun", "run", "{_word(entry)}"]'
+    engines = project.table(project.package, "engines")
+    asked = manager[4:] if manager.startswith("bun@") else version_file.strip() or re.sub(r"^[^\d]*", "", engines.get("bun", ""))
+    rules = _at_least(asked)
+    version = _choose_version("Bun", rules, _BUN_VERSIONS)
+    named_port = re.search(r"--port[ =](\d{4,5})\b", start)
+    port, notes = (int(named_port[1]), []) if named_port and 1024 < int(named_port[1]) <= 65535 else _find_port([project.text(entry)] if entry else [], 3000)
+    if not entry and not named_port:
+        notes = []  # Bun itself reads PORT, so 3000 is right unless the program says otherwise
+    build = "build" in project.scripts
+    mount = project.cache("bun", "/root/.bun/install/cache")
+    options = "" if build else " --production"
+    install = f"RUN {mount}bun install --frozen-lockfile{options} || bun install{options}"
+    whole = "workspaces" in project.package or "patchedDependencies" in project.package or any(
+        v.startswith(("file:", "link:", "workspace:")) for v in project.deps.values()
+    )
+    return {
+        "label": f"Bun {version}",
+        "port": port,
+        "notes": notes,
+        "hints": " ".join(project.deps),
+        "VERSION": version,
+        "INSTALL": f"COPY . .\n{install}" if whole else f"COPY package.json bun.lock* bun.lockb* bunfig.toml* .npmrc* ./\n{install}\nCOPY . .",
+        "STEPS": "\n".join([*project.arg_lines, "RUN bun run build"]) if build else "",
+        "START": command,
+    }
+
+
+_BUN_RECIPE = """
+FROM oven/bun:@VERSION@-alpine AS builder
+WORKDIR /app
+@INSTALL@
+@STEPS@
+
+FROM oven/bun:@VERSION@-alpine
+WORKDIR /app
+ENV NODE_ENV=production PORT=@PORT@ HOST=0.0.0.0 HOME=/tmp
+COPY --from=builder --chown=@USER@ /app /app
+RUN chown @USER@ /app
+USER @USER@
+EXPOSE @PORT@
+ENTRYPOINT []
+CMD @START@
+"""
+
+_DENO_VERSION = "2.9.10"  # its images have no shorter tag
+
+
+def _read_deno(project: _Project) -> dict[str, Any]:
+    name = "deno.json" if project.has("deno.json") else "deno.jsonc"
+    config = project.json(name)
+    raw_tasks = config.get("tasks") if isinstance(config.get("tasks"), dict) else {}
+    tasks = {k: v.get("command") if isinstance(v, dict) else v for k, v in raw_tasks.items()}
+    tasks = {**project.scripts, **{k: v for k, v in tasks.items() if isinstance(v, str)}}
+    asked = re.match(r"[ \t]*v?(\d{1,3})", project.text(".dvmrc", 1024))
+    if asked and asked[1] != "2":
+        raise _NotUnderstood(f"This project asks for Deno {asked[1]}. VPSAgent has Deno 2. Change .dvmrc, or add a Dockerfile.")
+    start = tasks.get("start", "")
+    if start:
+        named = re.search(r"(?:^|[ /])((?:src/)?(?:index|main|server|app|mod)\.(?:[jt]sx?|mjs))\b", start)
+        entry = named[1] if named and project.has(named[1]) else ""
+        command = "deno task start"
+    else:
+        serves = re.compile(r"\bDeno\.serve\b|\.listen\(|\bserve\(|^export default\b.{0,300}\bfetch\b", re.MULTILINE | re.DOTALL)
+        entry = next((n for n in _SCRIPT_FILES if project.has(n) and serves.search(project.text(n))), "")
+        if not entry:
+            raise _NotUnderstood(f'This Deno project does not say how it starts. Add a "start" task to {name}, for example "start": "deno run -A main.ts".')
+        source = project.text(entry)
+        exports = re.search(r"^export default\b", source, re.MULTILINE) and not re.search(r"\bDeno\.serve\b|\.listen\(", source)
+        start = command = f"deno serve -A --host 0.0.0.0 --port \"$PORT\" {_word(entry)}" if exports else f"deno run -A {_word(entry)}"
+    named_port = re.search(r"--port[ =](\d{4,5})\b", start)
+    port, notes = (int(named_port[1]), []) if named_port and 1024 < int(named_port[1]) <= 65535 else _find_port([project.text(entry)] if entry else [], 8000)
+    # Deno.serve() can be told where to listen, unless the task fixes or limits that itself.
+    if not re.search(r"\bdeno serve\b|--allow-net=|-N=", start):
+        command = f'DENO_SERVE_ADDRESS="tcp:0.0.0.0:$PORT" exec {command}'
+        notes = []
+    else:
+        command, notes = f"exec {command}", [n for n in notes if "not clear" not in n]
+    whole = project.has("package.json") or re.search(r'"(?:importMap|workspace|links|patch)"', project.text(name))
+    install = ["COPY . .", "RUN deno install"] if whole else ["COPY deno.json* deno.lock* ./", "RUN deno install", "COPY . ."]
+    if not project.has("deno.json", "deno.jsonc", "package.json"):
+        install = ["COPY . ."]
+    return {
+        "label": "Deno 2",
+        "port": port,
+        "notes": notes,
+        "hints": project.text(name) + " ".join(project.deps),
+        "VERSION": f"debian-{_DENO_VERSION}",
+        "INSTALL": "\n".join([*install, *([f"RUN deno cache {_word(entry)}"] if entry else [])]),
+        "STEPS": "\n".join([*project.arg_lines, "RUN deno task build"]) if "build" in tasks else "",
+        "START": command,
+    }
+
+
+_DENO_RECIPE = """
+FROM denoland/deno:@VERSION@ AS builder
+WORKDIR /app
+ENV DENO_DIR=/deno-dir DENO_NO_UPDATE_CHECK=1
+@INSTALL@
+@STEPS@
+
+FROM denoland/deno:@VERSION@
+WORKDIR /app
+ENV DENO_DIR=/deno-dir DENO_NO_UPDATE_CHECK=1 PORT=@PORT@ HOST=0.0.0.0 HOME=/tmp
+COPY --from=builder --chown=@USER@ /deno-dir /deno-dir
+COPY --from=builder --chown=@USER@ /app /app
+RUN chown @USER@ /app /deno-dir
+USER @USER@
+EXPOSE @PORT@
+ENTRYPOINT []
+CMD @START@
+"""
+
+# Tried from top to bottom: kind, what gives it away, reader, recipe.
+_PROJECT_KINDS: tuple[tuple[str, Callable[[_Project], bool], Callable[[_Project], dict[str, Any]], str], ...] = (
+    ("go", lambda p: p.has("go.mod"), _read_go, _GO_RECIPE),
+    ("rust", lambda p: p.has("Cargo.toml"), _read_rust, _RUST_RECIPE),
+    ("deno", lambda p: p.has("deno.json", "deno.jsonc") or _first_command(p.scripts.get("start", "")) == "deno", _read_deno, _DENO_RECIPE),
+    (
+        "bun",
+        lambda p: bool(p.package)
+        and (p.has("bun.lock", "bun.lockb") or str(p.package.get("packageManager")).startswith("bun@") or _first_command(p.scripts.get("start", "")) in ("bun", "bunx")),
+        _read_bun,
+        _BUN_RECIPE,
+    ),
+    ("ruby", lambda p: p.has("Gemfile"), _read_ruby, _RUBY_RECIPE),
+    ("php", lambda p: p.has("composer.json", "index.php", "public/index.php"), _read_php, _PHP_RECIPE),
+)
+_FRAMEWORK_VITE_PLUGINS = ("laravel-vite-plugin", "vite-plugin-symfony", "vite-plugin-ruby", "vite-plugin-rails")
+
+
+def _older_recipe_runs(project: _Project, found: dict[str, Any]) -> str:
+    """
+    Whether the recipe of the kinds VPSAgent knew first can start this project: "yes", "no",
+    or "files" when it only shows files (a web page, or the Python file server).
+    """
+    kind, recipe = found["detectedRuntime"], found["generatedDockerfile"] or ""
+    if kind == "unknown":
+        return "no"
+    if kind == "static" or (kind == "python" and '"http.server"' in recipe):
+        return "files"
+    if kind == "vite-static":  # it needs dist/, and these plugins write somewhere else
+        return "no" if any(name in project.deps for name in _FRAMEWORK_VITE_PLUGINS) else "yes"
+    if kind == "node":
+        first = _first_command(project.scripts.get("start", ""))
+        if "start" in project.scripts:
+            missing = first in ("bun", "bunx", "deno", "php", "ruby", "bundle", "go", "cargo")
+            return "no" if missing and first.removesuffix("x") not in project.deps else "yes"
+        return "yes" if project.has("server.js", "index.js") else "no"
+    return "yes"
+
+
+def _inspect_project(
+    clone_dir: str,
+    repo_url: str,
+    resolved_branch: str | None,
+    commit_sha: str | None,
+    dockerfile_rel: str,
+    build_arg_keys: list[str] | None = None,
+    *,
+    use_buildkit_cache: bool = True,
+    previous_kind: Any = None,
+) -> dict[str, Any]:
+    """
+    `_inspect_cloned_repo`, plus the kinds above. What was recognized before them stays as it was,
+    with two exceptions: a project whose old recipe cannot start, and a project that only had its
+    files shown. An app that already runs (`previous_kind`) keeps its kind in the second case too.
+    """
+    found = _inspect_cloned_repo(
+        clone_dir, repo_url, resolved_branch, commit_sha, dockerfile_rel, build_arg_keys, use_buildkit_cache=use_buildkit_cache
+    )
+    older = found["detectedRuntime"]
+    if older in ("dockerfile", "nextjs"):
+        return found
+    arg_lines = [
+        f"ARG {k}"
+        for k in sorted(set(build_arg_keys or []))
+        if ENV_KEY_PATTERN.match(k) and k.startswith(tuple(BUILD_TIME_PUBLIC_ENV_PREFIXES))
+    ]
+    project = _Project(clone_dir, repo_url, arg_lines, use_buildkit_cache)
+    runs = _older_recipe_runs(project, found)
+    requires = project.table(project.json("composer.json"), "require")
+    # These frameworks use package.json only for their web files, so they come before Node.js.
+    framework = (
+        "php"
+        if (project.has("artisan") and "laravel/framework" in requires) or (project.has("bin/console") and "symfony/framework-bundle" in requires)
+        else "ruby"
+        if project.has("config/application.rb") and re.search(r"^[ \t]*gem[ (][ ]*[\"']rails[\"']", project.text("Gemfile"), re.MULTILINE)
+        else None
+    )
+    if runs != "no" and (previous_kind == older or (runs == "yes" and not framework)):
+        return found
+
+    problem: _NotUnderstood | None = None
+    for kind, gives_away, read, recipe in _PROJECT_KINDS:
+        if (framework and kind != framework) or not gives_away(project):
+            continue
+        try:
+            plan = read(project)
+            return {**found, **_describe_project(kind, plan, recipe, found)}
+        except _NotUnderstood as exc:
+            problem = problem or exc
+    if problem is None or runs != "no":
+        return found
+    return {
+        **found,
+        "dockerfilePath": "auto",
+        "detectedRuntime": "unknown",
+        "suggestedPort": 8080,
+        "buildPlanSummary": str(problem),
+        "notes": [],
+        "generatedDockerfile": None,
+        "problem": str(problem),
+    }
+
+
+def _describe_project(kind: str, plan: dict[str, Any], recipe: str, found: dict[str, Any]) -> dict[str, Any]:
+    values = {**plan, "PORT": str(plan["port"]), "USER": APP_USER}
+    filled = re.sub(r"@([A-Z]+)@", lambda m: values[m[1]], recipe.strip("\n"))
+    # A value may be empty. Its line goes away, the blank line between two stages stays.
+    filled = re.sub(r"\n{2,}(?!FROM )", "\n", filled)
+    label, port, needs = plan["label"], plan["port"], plan.get("needs", [])
+    asks = [f"It needs the variable {key}, a secret of its own. You can make one with: {make}" for key, make in needs]
+    known = [item for item in found["envExampleKeys"] if item["key"] not in {key for key, _ in needs}]
+    companions = [] if plan.get("only_hints") else list(found["suggestedCompanions"])
+    for name, pattern in (("postgres", r"postgres|pgsql|\bpgx\b|\blib/pq\b|\bpg\b"), ("redis", r"redis|redigo|\bsidekiq\b")):
+        if name not in companions and re.search(pattern, plan["hints"]):
+            companions.append(name)
+    return {
+        "dockerfilePath": "auto",
+        "detectedRuntime": kind,
+        "suggestedPort": port,
+        "envExampleKeys": [*({"key": key, "isSecret": True} for key, _ in needs), *known],
+        "suggestedCompanions": sorted(companions),
+        "buildPlanSummary": f"Auto-detected {label} — runs on port {port}.",
+        "notes": [
+            f"No Dockerfile found — auto-detected {label} and generated a non-root Locked-Apartment build recipe.",
+            *asks,
+            *plan["notes"],
+        ],
+        "generatedDockerfile": filled + "\n",
+        "build": {
+            "needs": [{"key": key, "make": make, "label": label} for key, make in needs],
+            "ignore": [".git", "node_modules", "**/node_modules", ".env", ".env.*", "**/.env*", *plan.get("ignore", [])],
+        },
     }
 
 
@@ -2931,6 +4109,294 @@ def _extract_domains_from_caddy_text(text: str) -> set[str]:
     return domains
 
 
+def _render_app_route(
+    slug: str,
+    domain: str,
+    extra_domains: list[dict[str, Any]],
+    internal_port: int,
+    password: dict[str, str] | None = None,
+    check_token: str | None = None,
+) -> str:
+    """
+    One Caddy block per address, so `_extract_domains_from_caddy_text` finds them all and a
+    certificate that cannot be issued for one address does not affect the others.
+    """
+    # Lets `check_app_addresses` recognise an answer of this server behind any proxy.
+    # `header` runs before the password and the forwarding, so all of them carry it.
+    check = (
+        f"\t@vpsagent_check path {ADDRESS_CHECK_PATH}*\n"
+        f"\theader @vpsagent_check {ADDRESS_CHECK_HEADER} {check_token or secrets.token_hex(16)}\n"
+    )
+    upstream = f"\treverse_proxy vpsagent-app-{slug}:{internal_port}"
+    if password is None:
+        serve = f"{check}\tencode zstd gzip\n{upstream}\n"
+    else:
+        serve = (
+            f"{check}"
+            "\tencode zstd gzip\n"
+            '\tbasic_auth bcrypt "Private app" {\n'
+            f"\t\t{password['user']} {password['hash']}\n"
+            "\t}\n"
+            f"{upstream} {{\n"
+            # The app must not learn the password, and no proxy in front may keep a copy of
+            # a page and show it to somebody who never entered it.
+            "\t\theader_up -Authorization\n"
+            "\t\theader_down CDN-Cache-Control no-store\n"
+            "\t}\n"
+        )
+    # Browsers remember a permanent redirect. The time limit lets the owner swap addresses
+    # later without sending returning visitors in circles.
+    forward = (
+        f"{check}"
+        '\theader Cache-Control "max-age=3600"\n'
+        f"\tredir https://{domain}{{uri}} 308\n"
+    )
+    blocks = [f"{domain} {{\n{serve}}}\n"]
+    for extra in extra_domains:
+        body = forward if extra["redirect"] else serve
+        blocks.append(f"{extra['domain']} {{\n{body}}}\n")
+    return f"# Managed by VPSAgent Runtime Bridge for app: {slug}\n" + "".join(blocks)
+
+
+def _parse_app_route(slug: str, text: str) -> dict[str, Any] | None:
+    """Reads a file of `_render_app_route`, also an older one. None if it has another shape."""
+    upstream = re.compile(rf"reverse_proxy vpsagent-app-{re.escape(slug)}:(\d{{1,5}})(?: \{{)?")
+    blocks: list[dict[str, Any]] = []
+    port: int | None = None
+    token: str | None = None
+    for line in text.splitlines():
+        if not line or line.startswith(("#", "}")):
+            continue
+        if not line[0].isspace():
+            host = line[:-2] if line.endswith(" {") else ""
+            if not DOMAIN_PATTERN.match(host):
+                return None
+            blocks.append({"domain": host, "redirect": None})
+            continue
+        words = line.split()
+        if not words:
+            continue
+        served = upstream.fullmatch(line.strip())
+        if not blocks:
+            return None
+        if served:
+            blocks[-1]["redirect"] = False
+            port = int(served.group(1))
+        elif words[0] == "redir":
+            blocks[-1]["redirect"] = True
+        elif words[0] == "header" and ADDRESS_CHECK_HEADER in words:
+            token = words[-1]
+    if port is None or blocks[0]["redirect"] or any(b["redirect"] is None for b in blocks):
+        return None
+    return {
+        "domain": blocks[0]["domain"],
+        "extraDomains": blocks[1:],
+        "internalPort": port,
+        "checkToken": token,
+    }
+
+
+def _host_public_ips() -> set[str]:
+    """Public addresses this machine itself has. Empty behind the NAT of some clouds."""
+    found: list[str] = []
+    for family, target in ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1")):
+        try:
+            # Connecting a UDP socket sends nothing. It only picks the outgoing address.
+            with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                sock.connect((target, 9))
+                found.append(sock.getsockname()[0])
+        except OSError:
+            continue
+    try:
+        with open("/proc/net/if_inet6", encoding="ascii") as fh:
+            found.extend(str(ipaddress.IPv6Address(int(line.split()[0], 16))) for line in fh)
+    except (OSError, ValueError, IndexError):
+        pass
+    return {ip for ip in found if ipaddress.ip_address(ip).is_global}
+
+
+def _https_probe(domain: str, ip: str, path: str, *, verify: bool, port: int = 443) -> dict[str, Any]:
+    """
+    One HTTPS request to exactly this IP address, without following redirects. `kind` is
+    "answer", "slow" (secure connection, but no answer), "tls", "closed" or "no_route".
+    """
+    deadline = time.monotonic() + 6.0
+    context = ssl.create_default_context()
+    if not verify:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    try:
+        raw_sock = socket.create_connection((ip, port), timeout=3.0)
+    except OSError as exc:
+        unreachable = (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EADDRNOTAVAIL)
+        return {"kind": "no_route" if exc.errno in unreachable else "closed"}
+    with raw_sock:
+        try:
+            sock = context.wrap_socket(raw_sock, server_hostname=domain)
+        except (OSError, ValueError):
+            return {"kind": "tls"}
+        with sock:
+            data = b""
+            try:
+                sock.sendall(
+                    f"GET {path} HTTP/1.1\r\nHost: {domain}\r\nAccept: */*\r\n"
+                    "User-Agent: VPSAgent-address-check\r\nConnection: close\r\n\r\n".encode("ascii")
+                )
+                while b"\r\n\r\n" not in data and len(data) < 32_768:
+                    sock.settimeout(max(0.05, deadline - time.monotonic()))
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+            except OSError:
+                pass
+    head, found, _ = data.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    status = re.match(r"HTTP/1\.[01] (\d{3})\b", lines[0])
+    if not found or status is None:
+        return {"kind": "slow"}
+    headers = {
+        name.strip().lower(): value.strip()
+        for name, colon, value in (line.partition(":") for line in lines[1:])
+        if colon
+    }
+    return {"kind": "answer", "status": int(status.group(1)), "headers": headers}
+
+
+def _judge_address_probe(
+    reply: dict[str, Any],
+    *,
+    url: str,
+    token: str | None,
+    forward_to: str | None,
+    needs_password: bool,
+    is_own_ip: bool | None,
+) -> tuple[str, str]:
+    """State and reason for one IP address of a domain. `is_own_ip` is None when not known."""
+    kind = reply["kind"]
+    if kind == "answer":
+        status = reply["status"]
+        headers = reply["headers"]
+        location = headers.get("location", "") if 300 <= status < 400 else ""
+        forwards = forward_to is not None and location.startswith(f"https://{forward_to}/")
+        if token is not None and headers.get(ADDRESS_CHECK_HEADER.lower()) == token:
+            if forward_to is not None:
+                return ("working", "forwards") if forwards else ("unknown", "wrong_forward")
+            if needs_password:
+                return ("working", "asks_password") if status == 401 else ("unprotected", "no_password")
+            return ("working", "app_down" if status in (502, 503, 504) else "ok")
+        if location == url:
+            return "tls_failed", "proxy_unencrypted"
+        if forwards:
+            return "working", "forwards_elsewhere"
+        # Cloudflare sets this header on every answer, and uses 52x for "no server behind me".
+        if "cf-ray" in headers:
+            if status in (525, 526):
+                return "tls_failed", "proxy_tls"
+            if 520 <= status <= 530:
+                return "not_pointing", "proxy_no_server"
+            if status in (403, 429, 503):
+                return "unknown", "proxy_blocked"
+        if token is None:
+            return "unknown", "no_marker"
+        return ("unknown", "unexpected_answer") if is_own_ip else ("not_pointing", "other_site")
+    if kind == "slow":
+        return ("working", "app_down") if is_own_ip else ("unknown", "no_answer")
+    if kind == "tls":
+        if is_own_ip is None:
+            return "tls_failed", "not_ready_or_elsewhere"
+        return ("tls_failed", "not_ready") if is_own_ip else ("not_pointing", "other_ip")
+    if is_own_ip:
+        return "unknown", "port_closed"
+    return ("unknown", "no_answer") if is_own_ip is None else ("not_pointing", "other_ip")
+
+
+def _check_address(
+    address: dict[str, Any],
+    *,
+    main_domain: str,
+    token: str | None,
+    needs_password: bool,
+    server_ips: set[str],
+    resolver: DnsResolver,
+    probe: Callable[..., dict[str, Any]],
+) -> dict[str, Any]:
+    """Visits one saved address the way a visitor would and says where it ends up."""
+    domain = address["domain"]
+    forward_to = main_domain if address["redirect"] else None
+
+    def result(state: str, reason: str, points_to: list[str] | None = None) -> dict[str, Any]:
+        return {
+            "domain": domain,
+            "redirect": address["redirect"],
+            "state": state,
+            "reason": reason,
+            "pointsTo": points_to or [],
+        }
+
+    try:
+        found = list(dict.fromkeys(ip.split("%", 1)[0] for ip in resolver(domain, 443)))
+    except socket.gaierror as exc:
+        missing = (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", socket.EAI_NONAME))
+        if exc.errno in missing:
+            return result("not_pointing", "no_record")
+        return result("unknown", "dns_failed")
+    except (OSError, UnicodeError):
+        return result("unknown", "dns_failed")
+    # Two of each kind are enough to notice an old record that was left behind.
+    ips = [ip for ip in found if ":" not in ip][:2] + [ip for ip in found if ":" in ip][:2]
+    if not ips:
+        return result("not_pointing", "no_record")
+    if any(ipaddress.ip_address(ip).is_loopback for ip in ips):
+        # The name of this machine in /etc/hosts. Other computers get another answer.
+        return result("unknown", "own_name")
+    for ip in ips:
+        try:
+            _assert_public_ip_address(ip, domain)
+        except BridgeRequestError:
+            return result("not_pointing", "private_ip", ips)
+
+    path = f"{ADDRESS_CHECK_PATH}{secrets.token_hex(8)}"
+    verdicts: dict[str, tuple[str, str]] = {}
+    unreachable: list[str] = []
+    for ip in ips:
+        reply = probe(domain, ip, path, verify=True)
+        if reply["kind"] == "no_route":
+            unreachable.append(ip)
+            continue
+        verdict = _judge_address_probe(
+            reply,
+            url=f"https://{domain}{path}",
+            token=token,
+            forward_to=forward_to,
+            needs_password=needs_password,
+            is_own_ip=(ip in server_ips) if server_ips else None,
+        )
+        if reply["kind"] == "tls" and ip not in server_ips:
+            # Browsers refuse a bad certificate too, but it can still be this server.
+            again = probe(domain, ip, path, verify=False)
+            if token and again.get("headers", {}).get(ADDRESS_CHECK_HEADER.lower()) == token:
+                verdict = ("tls_failed", "not_ready")
+        verdicts[ip] = verdict
+
+    if not verdicts:
+        return result("unknown", "no_answer", ips)
+    good = [ip for ip, (state, _) in verdicts.items() if state == "working"]
+    # Browsers skip a closed address of this same server and use the one that works.
+    bad = [ip for ip, (_, why) in verdicts.items() if ip not in good and why != "port_closed"]
+    if any(ip in server_ips for ip in good):
+        # Nobody but this server is behind its own IP address, so a second one that cannot
+        # be reached from here (often IPv6) is a leftover that some visitors do get.
+        bad += [ip for ip in unreachable if ip not in server_ips]
+    if good and bad:
+        return result("not_pointing", "mixed", bad)
+    here = [ip for ip in verdicts if ip in server_ips]
+    if here and len(here) < len(verdicts):
+        return result("not_pointing", "mixed", [ip for ip in verdicts if ip not in here])
+    state, reason = verdicts[good[0] if good else next(iter(verdicts))]
+    return result(state, reason, ips)
+
+
 WHOLE_DISK_DEVICE_RE = re.compile(
     r"^(?:sd[a-z]+|vd[a-z]+|xvd[a-z]+|hd[a-z]+|nvme\d+n\d+)$"
 )
@@ -4408,6 +5874,1957 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         raise OSError(f"No reachable IP address for {self.host}")
 
 
+# --- BACKUP WORKER: BEGIN ---
+# Everything up to "BACKUP WORKER: END" also runs as a small program of its own (see
+# BigBackups._spawn): at the lowest priority, with about 16 MB of memory, and without holding
+# up the bridge. So this part may only use what it imports or defines itself.
+#
+# An archive is a gzip-compressed tar with these entries, in this order:
+#   manifest.json        what this is: format, app, services, folders
+#   postgres.dump/000000 the database in pieces of 4 MB (its size is not known beforehand)
+#   data/... workspace/...  files, links, and each folder after its contents
+#   again/PATH           a newer copy of a file that changed while it was read
+#   again-db/PATH        the same for an SQLite database (its old side files must go)
+#   again-gone/PATH      a file that changed and was then deleted by the app
+#   summary.json         how many entries and bytes there were
+import errno
+import gzip
+import hashlib
+import json
+import os
+import re
+import select
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import traceback
+import zlib
+from typing import Any
+
+BIG_BACKUP_FORMAT = "vpsagent-recovery-3"
+BW_CHUNK = 256 * 1024
+BW_SMALL_FILE = 8 * 1024 * 1024
+BW_DUMP_PIECE = 4 * 1024 * 1024
+BW_SYNC_EVERY = 64 * 1024 * 1024
+BW_RESEND_BYTES = 4 * 1024 * 1024 * 1024
+BW_MAX_PENDING = 10_000
+BW_MAX_DEPTH = 200
+BW_LOOKS = 3
+BW_DUMP_SILENCE_S = 1800
+BW_SQLITE_SIDES = ("-wal", "-shm", "-journal")
+BW_READ = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+BW_DIR = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
+BW_INVALID = "Invalid or incompatible recovery point."
+BW_FRAME = struct.Struct(">cI")
+
+
+class BackupWorkerError(Exception):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class BackupFrames:
+    """Messages to the bridge: D data, P progress, S database copied, Z finished, E failed."""
+
+    def __init__(self, descriptor: int) -> None:
+        self.descriptor = descriptor
+        self.beaten = 0.0
+
+    def send(self, kind: bytes, payload: Any) -> None:
+        body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        left = memoryview(BW_FRAME.pack(kind, len(body)) + body)
+        while left:
+            left = left[os.write(self.descriptor, left):]
+
+    def beat(self, progress: Any) -> None:
+        now = time.monotonic()
+        if now - self.beaten >= 2:
+            self.beaten = now
+            self.send(b"P", progress)
+
+
+class BackupArchive:
+    """Tar and gzip in one pass, with a fixed amount of memory."""
+
+    def __init__(self, frames: BackupFrames) -> None:
+        self.frames = frames
+        self.gzip = zlib.compressobj(1, zlib.DEFLATED, 31)
+        self.sha256 = hashlib.sha256()
+        self.size = 0
+        self.waiting = bytearray()
+
+    def write(self, data: Any) -> None:
+        self._out(self.gzip.compress(data))
+
+    def _out(self, data: bytes, *, last: bool = False) -> None:
+        self.waiting += data
+        while len(self.waiting) >= BW_CHUNK or (last and self.waiting):
+            chunk = bytes(self.waiting[:BW_CHUNK])
+            del self.waiting[:BW_CHUNK]
+            self.sha256.update(chunk)
+            self.size += len(chunk)
+            self.frames.send(b"D", chunk)
+
+    def head(self, name: str, size: int = 0, info: os.stat_result | None = None,
+             kind: bytes = tarfile.REGTYPE, link: str = "") -> None:
+        member = tarfile.TarInfo(name)
+        member.type, member.size, member.linkname, member.mode = kind, size, link, 0o600
+        if info is not None:
+            member.mode = stat.S_IMODE(info.st_mode) & 0o777
+            member.uid, member.gid, member.mtime = info.st_uid, info.st_gid, max(0, int(info.st_mtime))
+        self.write(member.tobuf(tarfile.PAX_FORMAT, "utf-8", "surrogateescape"))
+
+    def pad(self, size: int) -> None:
+        if size % 512:
+            self.write(bytes(512 - size % 512))
+
+    def put(self, name: str, data: bytes, info: os.stat_result | None = None) -> None:
+        self.head(name, len(data), info)
+        self.write(data)
+        self.pad(len(data))
+
+    def close(self) -> None:
+        self.write(bytes(1024))
+        self._out(self.gzip.flush(), last=True)
+
+
+class BackupWalker:
+    """Goes through an app's folders without following links. Subclasses decide what to do."""
+
+    def __init__(self, job: dict[str, Any], frames: BackupFrames) -> None:
+        self.job = job
+        self.frames = frames
+        self.secret_names = frozenset(job["secretNames"])
+        self.secret_pattern = re.compile(job["secretPattern"], re.IGNORECASE)
+        self.skip: set[str] = set()
+        self.files = self.entries = self.bytes = self.left_out = self.done = 0
+
+    def is_secret(self, name: str) -> bool:
+        return name in self.secret_names or bool(self.secret_pattern.match(name))
+
+    def count(self, size: int, *, is_file: bool = False) -> None:
+        self.entries += 1
+        self.files += is_file
+        self.bytes += size
+        if self.bytes > self.job["maxBytes"]:
+            raise BackupWorkerError(413, "The app is larger than a backup can be.")
+        if self.entries > self.job["maxEntries"]:
+            raise BackupWorkerError(413, "The app has more files than a backup can hold.")
+
+    def beat(self) -> None:
+        self.frames.beat({"phase": "files", "files": self.files, "bytes": self.done})
+
+    def walk(self, parent: int, path: str, depth: int = 1) -> None:
+        if depth > BW_MAX_DEPTH:
+            raise BackupWorkerError(413, f"The app has folders nested more than {BW_MAX_DEPTH} deep.")
+        with os.scandir(parent) as listing:
+            for entry in listing:
+                self.beat()
+                name, inner = entry.name, f"{path}/{entry.name}"
+                if inner in self.skip:
+                    continue
+                if self.is_secret(name):
+                    self.left_out += 1
+                    continue
+                try:
+                    if entry.is_symlink():
+                        self.on_link(parent, name, inner)
+                    elif entry.is_dir(follow_symlinks=False):
+                        folder = os.open(name, BW_DIR, dir_fd=parent)
+                        try:
+                            self.walk(folder, inner, depth + 1)
+                            self.on_folder(folder, inner)
+                        finally:
+                            os.close(folder)
+                    elif entry.is_file(follow_symlinks=False):
+                        self.on_file(parent, name, inner)
+                except (FileNotFoundError, NotADirectoryError):
+                    continue  # The app deleted or replaced it since the folder was listed.
+                except OSError as error:
+                    if error.errno != errno.ELOOP:
+                        raise
+
+    def on_link(self, parent: int, name: str, path: str) -> None:
+        self.count(0)
+
+    def on_folder(self, folder: int, path: str) -> None:
+        self.count(0)
+
+    def on_file(self, parent: int, name: str, path: str) -> None:
+        self.count(os.stat(name, dir_fd=parent, follow_symlinks=False).st_size, is_file=True)
+
+
+class BackupMeasure(BackupWalker):
+    """Adds up sizes. Stops at the time limit and then says so."""
+
+    class TimeUp(Exception):
+        pass
+
+    def beat(self) -> None:
+        if time.monotonic() > self.deadline:
+            raise self.TimeUp
+
+    def count(self, size: int, *, is_file: bool = False) -> None:
+        self.entries += 1
+        self.files += is_file
+        self.bytes += size
+
+    def run(self) -> dict[str, Any]:
+        self.deadline = time.monotonic() + self.job["seconds"]
+        self.skip = set(self.job["skip"])
+        folders: dict[str, dict[str, Any]] = {}
+        root = os.open(self.job["appDir"], BW_DIR)
+        for name in self.job["folders"]:
+            self.files = self.entries = self.bytes = 0
+            is_complete = True
+            try:
+                folder = os.open(name, BW_DIR, dir_fd=root)
+                try:
+                    self.walk(folder, name)
+                finally:
+                    os.close(folder)
+            except FileNotFoundError:
+                continue
+            except self.TimeUp:
+                is_complete = False
+            folders[name] = {
+                "bytes": self.bytes, "files": self.files, "entries": self.entries,
+                "complete": is_complete,
+            }
+        return {"folders": folders, "leftOut": self.left_out}
+
+
+class BackupCollector(BackupWalker):
+    """Copies the files of a running app into the archive.
+
+    A file can change while it is read. Every file is therefore looked at before and after:
+    small ones are read again at once, larger ones are sent again at the end, when only a few
+    are left and reading takes moments. What still changes after that is reported.
+    """
+
+    def __init__(self, job: dict[str, Any], frames: BackupFrames, archive: BackupArchive) -> None:
+        super().__init__(job, frames)
+        self.archive = archive
+        self.pending: list[str] = []
+        self.pending_lost = 0
+        self.unsettled_databases: set[str] = set()
+        self.prefix = ""
+
+    # -- files -------------------------------------------------------------------------------
+
+    @staticmethod
+    def look(descriptor: int) -> os.stat_result:
+        """A stat that is sure to differ after any later change: clock ticks take a few ms."""
+        info = os.fstat(descriptor)
+        if abs(time.time() - info.st_mtime) < 0.02:
+            time.sleep(0.02)
+            info = os.fstat(descriptor)
+        return info
+
+    @staticmethod
+    def same(a: os.stat_result, b: os.stat_result) -> bool:
+        return (a.st_size, a.st_mtime_ns, a.st_ctime_ns) == (b.st_size, b.st_mtime_ns, b.st_ctime_ns)
+
+    @staticmethod
+    def read_exactly(descriptor: int, size: int) -> bytes:
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        parts: list[bytes] = []
+        while size > 0:
+            part = os.read(descriptor, min(size, 1024 * 1024))
+            if not part:
+                break
+            parts.append(part)
+            size -= len(part)
+        return b"".join(parts)
+
+    def send_file(self, descriptor: int, path: str, info: os.stat_result) -> bool:
+        """Streams `info.st_size` bytes. False if the file became shorter meanwhile."""
+        self.archive.head(self.prefix + path, info.st_size, info)
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        left = info.st_size
+        while left:
+            chunk = os.read(descriptor, min(left, BW_CHUNK))
+            if not chunk:
+                break
+            self.archive.write(chunk)
+            left -= len(chunk)
+            self.done += len(chunk)
+            self.beat()
+        is_whole = left == 0
+        while left:
+            self.archive.write(bytes(min(left, BW_CHUNK)))
+            left -= min(left, BW_CHUNK)
+        self.archive.pad(info.st_size)
+        return is_whole
+
+    def is_database(self, descriptor: int) -> bool:
+        return os.pread(descriptor, 16, 0) == b"SQLite format 3\0"
+
+    def on_file(self, parent: int, name: str, path: str) -> None:
+        for side in BW_SQLITE_SIDES:
+            if name.endswith(side) and self.side_of_database(parent, name[: -len(side)]):
+                return  # Copied together with its database.
+        source = os.open(name, BW_READ, dir_fd=parent)
+        try:
+            info = self.look(source)
+            if not stat.S_ISREG(info.st_mode):
+                return
+            if self.is_database(source):
+                self.add_database(parent, name, path, source)
+                return
+            is_settled = False
+            if info.st_size <= BW_SMALL_FILE:
+                for _attempt in range(3):
+                    data = self.read_exactly(source, info.st_size)
+                    after = self.look(source)
+                    is_settled = self.same(info, after) and len(data) == info.st_size
+                    if is_settled:
+                        break
+                    if after.st_size > BW_SMALL_FILE:
+                        break
+                    info = after
+                self.count(len(data), is_file=True)
+                self.done += len(data)
+                self.archive.put(self.prefix + path, data, info)
+            else:
+                self.count(info.st_size, is_file=True)
+                is_whole = self.send_file(source, path, info)
+                is_settled = is_whole and self.same(info, os.fstat(source))
+            if not is_settled:
+                self.look_again(path)
+        finally:
+            os.close(source)
+
+    def look_again(self, path: str) -> None:
+        if len(self.pending) < BW_MAX_PENDING:
+            self.pending.append(path)
+        else:
+            self.pending_lost += 1
+
+    def on_link(self, parent: int, name: str, path: str) -> None:
+        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        target = os.readlink(name, dir_fd=parent)
+        self.count(0)
+        self.archive.head(self.prefix + path, 0, info, tarfile.SYMTYPE, target)
+
+    def on_folder(self, folder: int, path: str) -> None:
+        self.count(0)
+        self.archive.head(path, 0, os.fstat(folder), tarfile.DIRTYPE)
+
+    # -- SQLite ------------------------------------------------------------------------------
+
+    def side_of_database(self, parent: int, name: str) -> bool:
+        try:
+            database = os.open(name, BW_READ, dir_fd=parent)
+        except OSError:
+            return False
+        try:
+            return self.is_database(database)
+        finally:
+            os.close(database)
+
+    @staticmethod
+    def open_side(parent: int, name: str) -> int | None:
+        try:
+            return os.open(name, BW_READ, dir_fd=parent)
+        except FileNotFoundError:
+            return None
+
+    def database_state(self, parent: int, name: str, database: int, wal: int | None) -> Any:
+        """Equal before and after means: the copy of the database plus its "-wal" is one moment.
+
+        Unchanged database file: nothing was moved into it. Same start of the "-wal" file: it was
+        only added to, and SQLite ignores an unfinished last addition. No active "-journal": no
+        change was half-way.
+        """
+        info = self.look(database)
+        journal = self.open_side(parent, name + "-journal")
+        is_writing = False
+        if journal is not None:
+            is_writing = os.pread(journal, 8, 0) == bytes.fromhex("d9d505f920a163d7")
+            os.close(journal)
+        named = os.stat(name, dir_fd=parent, follow_symlinks=False).st_ino == info.st_ino
+        try:
+            side = os.stat(name + "-wal", dir_fd=parent, follow_symlinks=False).st_ino
+        except FileNotFoundError:
+            side = None
+        return (
+            named and not is_writing and (os.fstat(wal).st_ino if wal is not None else None) == side,
+            info.st_size, info.st_mtime_ns, side,
+            os.pread(wal, 32, 0) if wal is not None else b"",
+        )
+
+    def add_database(self, parent: int, name: str, path: str, database: int) -> None:
+        is_settled = False
+        kept = self.prefix
+        for _attempt in range(8):
+            wal = self.open_side(parent, name + "-wal")
+            try:
+                before = self.database_state(parent, name, database, wal)
+                info = os.fstat(database)
+                wal_size = os.fstat(wal).st_size if wal is not None else 0
+                is_small = info.st_size + wal_size <= BW_SMALL_FILE
+                if is_small:
+                    data = self.read_exactly(database, info.st_size)
+                    wal_info = os.fstat(wal) if wal is not None else None
+                    wal_data = self.read_exactly(wal, wal_info.st_size) if wal is not None else b""
+                    is_settled = before[0] and before == self.database_state(parent, name, database, wal)
+                    if not is_settled and _attempt < 7:
+                        time.sleep(0.1)
+                        continue
+                    self.count(len(data), is_file=True)
+                    self.prefix = "again-db/" if kept else ""
+                    self.archive.put(self.prefix + path, data, info)
+                    self.prefix = kept
+                    if wal_data:
+                        self.count(len(wal_data), is_file=True)
+                        self.archive.put(self.prefix + path + "-wal", wal_data, wal_info)
+                else:
+                    self.count(info.st_size, is_file=True)
+                    self.prefix = "again-db/" if kept else ""
+                    is_settled = self.send_file(database, path, info)
+                    self.prefix = kept
+                    wal_info = os.fstat(wal) if wal is not None else None
+                    if wal_info is not None and wal_info.st_size:
+                        self.count(wal_info.st_size, is_file=True)
+                        is_settled = self.send_file(wal, path + "-wal", wal_info) and is_settled
+                    is_settled = (
+                        is_settled and before[0]
+                        and before == self.database_state(parent, name, database, wal)
+                    )
+                break
+            finally:
+                self.prefix = kept
+                if wal is not None:
+                    os.close(wal)
+        if is_settled:
+            self.unsettled_databases.discard(path)
+        else:
+            self.unsettled_databases.add(path)
+            self.look_again(path)
+
+    # -- the database services -----------------------------------------------------------------
+
+    def add_dump(self, command: list[str]) -> None:
+        process = subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        errors: list[bytes] = []
+
+        def drain() -> None:
+            for line in iter(lambda: process.stderr.read1(4096), b""):
+                if len(errors) < 4:
+                    errors.append(line)
+
+        reader = threading.Thread(target=drain, daemon=True)
+        reader.start()
+        output = process.stdout.fileno()
+        piece, number, total, heard = bytearray(), 0, 0, time.monotonic()
+        try:
+            checked_header = False
+            while True:
+                if not select.select([output], [], [], 5)[0]:
+                    self.frames.beat({"phase": "database", "bytes": total})
+                    if time.monotonic() - heard > BW_DUMP_SILENCE_S:
+                        raise BackupWorkerError(504, "The database stopped answering while it was copied.")
+                    continue
+                chunk = os.read(output, BW_CHUNK)
+                heard = time.monotonic()
+                piece += chunk
+                total += len(chunk)
+                if not checked_header and (len(piece) >= 5 or (not chunk and total > 0)):
+                    checked_header = True
+                    if not bytes(piece[:5]).startswith(b"PGDMP"):
+                        raise BackupWorkerError(502, "The database gave an unexpected answer instead of a copy.")
+                if len(piece) >= BW_DUMP_PIECE or (not chunk and piece):
+                    self.count(len(piece))
+                    self.archive.put(f"postgres.dump/{number:06d}", bytes(piece))
+                    piece.clear()
+                    number += 1
+                self.frames.beat({"phase": "database", "bytes": total})
+                if not chunk:
+                    break
+            code = process.wait(timeout=60)
+            reader.join(timeout=5)
+            if code or not total:
+                detail = b"".join(errors).decode("utf-8", "replace").strip()[:200]
+                raise BackupWorkerError(502, "Could not copy the database" + (f": {detail}" if detail else ".") )
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+    def add_redis(self, root: int) -> None:
+        """Redis starts new files and deletes old ones, so all are opened at the same moment.
+
+        An open file stays readable after it is deleted, and the newest one is only added to.
+        """
+        for _attempt in range(40):
+            opened: list[tuple[str, int]] = []
+            try:
+                before = self.redis_files(root, opened)
+                sizes = [(path, source, os.fstat(source)) for path, source in opened]
+                if before == self.redis_files(root):
+                    for path, source, info in sizes:
+                        self.count(info.st_size, is_file=True)
+                        self.send_file(source, path, info)
+                    for path in ("data/redis/appendonlydir", "data/redis"):
+                        try:
+                            folder = backup_open_folder(root, path.split("/"))
+                        except FileNotFoundError:
+                            continue
+                        self.on_folder(folder, path)
+                        os.close(folder)
+                    self.skip.add("data/redis")
+                    return
+            except FileNotFoundError:
+                pass
+            finally:
+                for _path, source in opened:
+                    os.close(source)
+            time.sleep(0.25)
+        raise BackupWorkerError(409, "Redis kept rewriting its files. Try again in a few minutes.")
+
+    def redis_files(self, root: int, opened: list[tuple[str, int]] | None = None) -> list[Any]:
+        found: list[Any] = []
+        for path in ("data/redis", "data/redis/appendonlydir"):
+            try:
+                folder = backup_open_folder(root, path.split("/"))
+            except FileNotFoundError:
+                continue
+            try:
+                for name in sorted(os.listdir(folder)):
+                    info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+                    if name.startswith("temp") or self.is_secret(name) or not stat.S_ISREG(info.st_mode):
+                        continue
+                    is_index = name.endswith(".manifest")
+                    found.append((path, name, info.st_ino, info.st_mtime_ns if is_index else 0))
+                    if opened is not None:
+                        opened.append((f"{path}/{name}", os.open(name, BW_READ, dir_fd=folder)))
+            finally:
+                os.close(folder)
+        return found
+
+    # -- everything ----------------------------------------------------------------------------
+
+    def second_look(self, root: int) -> list[str]:
+        """Sends files again that changed while they were read. Returns those that still do."""
+        budget = BW_RESEND_BYTES
+        unsettled: list[str] = []
+        for attempt in range(BW_LOOKS):
+            if not self.pending:
+                break
+            time.sleep(1 + attempt)
+            paths, self.pending = self.pending, []
+            for path in paths:
+                self.beat()
+                parts = path.split("/")
+                try:
+                    folder = backup_open_folder(root, parts[:-1])
+                    try:
+                        size = os.stat(parts[-1], dir_fd=folder, follow_symlinks=False).st_size
+                        if size > budget:
+                            unsettled.append(path)
+                            continue
+                        budget -= size
+                        self.prefix = "again/"
+                        self.on_file(folder, parts[-1], path)
+                    finally:
+                        os.close(folder)
+                except FileNotFoundError:
+                    self.unsettled_databases.discard(path)
+                    self.count(0)
+                    self.archive.put(f"again-gone/{path}", b"")
+                finally:
+                    self.prefix = ""
+        return unsettled + self.pending
+
+    def run(self) -> dict[str, Any]:
+        job = self.job
+        self.archive.put("manifest.json", json.dumps({
+            "format": BIG_BACKUP_FORMAT, "slug": job["slug"], "services": job["services"],
+            "folders": job["folders"],
+        }).encode())
+        self.skip = set(job["skip"])
+        root = os.open(job["appDir"], BW_DIR)
+        if job["dump"]:
+            self.add_dump(job["dump"])
+        if "redis" in job["services"] and "data" in job["folders"]:
+            self.add_redis(root)
+        self.frames.send(b"S", {})
+        for name in job["folders"]:
+            folder = os.open(name, BW_DIR, dir_fd=root)
+            self.walk(folder, name)
+            self.on_folder(folder, name)
+            os.close(folder)
+        unsettled = self.second_look(root)
+        self.archive.put("summary.json", json.dumps({"entries": self.entries, "bytes": self.bytes}).encode())
+        self.archive.close()
+        return {
+            "files": self.files, "entries": self.entries, "bytes": self.bytes,
+            "archiveBytes": self.archive.size, "sha256": self.archive.sha256.hexdigest(),
+            "folders": list(job["folders"]),
+            "leftOut": self.left_out,
+            "changed": len(unsettled) + self.pending_lost,
+            "changedNames": [name.encode("utf-8", "replace").decode()[:200] for name in unsettled[:5]],
+            "unsettledDatabases": [
+                name.encode("utf-8", "replace").decode()[:200]
+                for name in sorted(self.unsettled_databases)[:20]
+            ],
+            "unsettledDatabaseCount": len(self.unsettled_databases),
+        }
+
+
+def backup_open_folder(root: int, parts: list[str], *, create: bool = False) -> int:
+    """Opens a folder one step at a time, so that a link anywhere on the way is refused."""
+    current = os.dup(root)
+    try:
+        for part in parts:
+            try:
+                inner = os.open(part, BW_DIR, dir_fd=current)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(part, 0o700, dir_fd=current)
+                inner = os.open(part, BW_DIR, dir_fd=current)
+            os.close(current)
+            current = inner
+        return current
+    except BaseException:
+        os.close(current)
+        raise
+
+
+class BackupTarInfo(tarfile.TarInfo):
+    """Refuses entry types and oversized headers before `tarfile` reads them into memory."""
+
+    def _proc_member(self, archive: Any) -> Any:
+        allowed = (tarfile.REGTYPE, tarfile.DIRTYPE, tarfile.SYMTYPE, tarfile.XHDTYPE)
+        if self.type not in allowed or (self.type == tarfile.XHDTYPE and not 0 < self.size <= 65536):
+            raise BackupWorkerError(400, BW_INVALID)
+        return super()._proc_member(archive)
+
+    def _refuse_sparse(self, *_args: Any) -> None:
+        raise BackupWorkerError(400, BW_INVALID)
+
+    _proc_gnusparse_00 = _proc_gnusparse_01 = _proc_gnusparse_10 = _refuse_sparse
+
+
+class BackupSource:
+    """Reads exactly the announced number of bytes and fingerprints them."""
+
+    def __init__(self, descriptor: int, length: int) -> None:
+        self.descriptor = descriptor
+        self.left = length
+        self.sha256 = hashlib.sha256()
+
+    def read(self, size: int = -1) -> bytes:
+        want = min(self.left, BW_CHUNK if size < 0 else size)
+        if not want:
+            return b""
+        data = os.read(self.descriptor, want)
+        if not data:
+            raise BackupWorkerError(400, "The recovery point was cut off on the way.")
+        self.left -= len(data)
+        self.sha256.update(data)
+        return data
+
+
+class BackupUnpacker(BackupWalker):
+    """Unpacks into a new folder next to the live data. Never touches the live data itself."""
+
+    def __init__(self, job: dict[str, Any], frames: BackupFrames, *, create_new: bool = True) -> None:
+        super().__init__(job, frames)
+        self.is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+        self.staging = os.open(job["staging"], BW_DIR)
+        if create_new:
+            os.mkdir("new", 0o700, dir_fd=self.staging)
+        self.root = os.open("new", BW_DIR, dir_fd=self.staging)
+        self.parent: tuple[tuple[str, ...], int] | None = None
+        self.unchecked = 0
+        self.dump_pieces = 0
+
+    def close(self) -> None:
+        if self.parent is not None:
+            os.close(self.parent[1])
+            self.parent = None
+        os.close(self.root)
+        os.close(self.staging)
+
+    def folder(self, parts: tuple[str, ...]) -> int:
+        if self.parent is None or self.parent[0] != parts:
+            if self.parent is not None:
+                os.close(self.parent[1])
+                self.parent = None
+            self.parent = (parts, backup_open_folder(self.root, list(parts), create=True))
+        return self.parent[1]
+
+    def check_room(self, written: int) -> None:
+        self.unchecked += written + 4096
+        if self.unchecked >= 32 * 1024 * 1024:
+            self.unchecked = 0
+            disk = os.fstatvfs(self.staging)
+            if disk.f_bavail * disk.f_frsize < self.job["reserveBytes"]:
+                raise BackupWorkerError(507, "The disk is almost full, so the restore stopped. The app was not changed.")
+
+    def own(self, descriptor: int, member: tarfile.TarInfo) -> None:
+        if self.is_root:
+            os.fchown(descriptor, member.uid, member.gid)
+        os.fchmod(descriptor, member.mode & 0o777)
+        os.utime(descriptor, (member.mtime, member.mtime))
+
+    def write_file(self, parent: int, name: str, content: Any, flags: int) -> int:
+        target = os.open(name, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | flags, 0o600, dir_fd=parent)
+        unsynced = 0
+        try:
+            while True:
+                chunk = content.read(BW_CHUNK)
+                if not chunk:
+                    return target
+                left = memoryview(chunk)
+                while left:
+                    left = left[os.write(target, left):]
+                self.check_room(len(chunk))
+                unsynced += len(chunk)
+                if unsynced >= BW_SYNC_EVERY:
+                    # Small steps, so that other apps do not wait behind gigabytes of writes.
+                    os.fdatasync(target)
+                    unsynced = 0
+        except BaseException:
+            os.close(target)
+            raise
+
+    def unlink(self, parent: int, name: str) -> None:
+        try:
+            os.unlink(name, dir_fd=parent)
+        except FileNotFoundError:
+            pass
+
+    def add(self, member: tarfile.TarInfo, content: Any) -> None:
+        parts = member.name.split("/")
+        kind = ""
+        if parts[0] in ("again", "again-db", "again-gone"):
+            kind, parts = parts[0], parts[1:]
+        if (
+            not 1 <= len(parts) <= BW_MAX_DEPTH + 1
+            or parts[0] not in self.job["folders"]
+            or any(part in ("", ".", "..") or "\0" in part or self.is_secret(part) for part in parts)
+            or ("postgres" in self.job["services"] and parts[:2] == ["data", "postgres"])
+            or (len(parts) == 1 and not member.isdir())
+            or (kind and not member.isreg())
+        ):
+            raise BackupWorkerError(400, BW_INVALID)
+        self.check_room(0)
+        if member.isdir():
+            self.own(self.folder(tuple(parts)), member)
+            return
+        parent, name = self.folder(tuple(parts[:-1])), parts[-1]
+        if member.issym():
+            if not member.linkname or len(member.linkname) > 4096 or "\0" in member.linkname:
+                raise BackupWorkerError(400, BW_INVALID)
+            os.symlink(member.linkname, name, dir_fd=parent)
+            if self.is_root:
+                os.chown(name, member.uid, member.gid, dir_fd=parent, follow_symlinks=False)
+            return
+        if kind:
+            self.unlink(parent, name)
+            for side in BW_SQLITE_SIDES if kind != "again" else ():
+                self.unlink(parent, name + side)
+        if kind == "again-gone":
+            return
+        target = self.write_file(parent, name, content, os.O_EXCL)
+        try:
+            self.own(target, member)
+        finally:
+            os.close(target)
+
+    def add_dump(self, member: tarfile.TarInfo, content: Any) -> None:
+        if (
+            "postgres" not in self.job["services"] or not member.isreg()
+            or member.name != f"postgres.dump/{self.dump_pieces:06d}"
+        ):
+            raise BackupWorkerError(400, BW_INVALID)
+        flags = os.O_EXCL if self.dump_pieces == 0 else os.O_APPEND
+        self.dump_pieces += 1
+        os.close(self.write_file(self.staging, "postgres.dump", content, flags))
+
+    def unpack(self, source: BackupSource) -> None:
+        data = gzip.GzipFile(fileobj=source, mode="rb")
+        archive = tarfile.open(
+            fileobj=data, mode="r|", bufsize=BW_CHUNK, tarinfo=BackupTarInfo,
+            encoding="utf-8", errors="surrogateescape",
+        )
+        summary: Any = None
+        is_first = True
+        while (member := archive.next()) is not None:
+            archive.members = []  # Otherwise a million files would all stay in memory.
+            if summary is not None or member.issparse() or member.size < 0:
+                raise BackupWorkerError(400, BW_INVALID)
+            content = archive.extractfile(member) if member.isreg() else None
+            if is_first or member.name == "summary.json":
+                if not member.isreg() or member.size > 65536:
+                    raise BackupWorkerError(400, BW_INVALID)
+                details = json.loads(content.read())
+                if is_first:
+                    expected = {key: self.job[key] for key in ("slug", "services", "folders")}
+                    if member.name != "manifest.json" or details != {"format": BIG_BACKUP_FORMAT, **expected}:
+                        raise BackupWorkerError(400, BW_INVALID)
+                    is_first = False
+                else:
+                    summary = details
+                continue
+            if not member.isreg() and member.size:
+                raise BackupWorkerError(400, BW_INVALID)
+            self.count(member.size)
+            if member.name.startswith("postgres.dump/"):
+                self.add_dump(member, content)
+            else:
+                self.add(member, content)
+        if summary != {"entries": self.entries, "bytes": self.bytes}:
+            raise BackupWorkerError(400, BW_INVALID)
+        if ("postgres" in self.job["services"]) != (self.dump_pieces > 0):
+            raise BackupWorkerError(400, BW_INVALID)
+        extra = 0
+        while chunk := data.read(BW_CHUNK):
+            extra += len(chunk)
+            if extra > 2 * 1024 * 1024:
+                raise BackupWorkerError(400, BW_INVALID)
+
+    # -- what backups leave out ------------------------------------------------------------------
+
+    def keep_left_out(self, *, refresh: bool = False) -> int:
+        """Passwords and keys are never in a backup, so the restored folders keep today's ones."""
+        app = os.open(self.job["appDir"], BW_DIR)
+        kept = 0
+        try:
+            for name in self.job["folders"]:
+                try:
+                    live = os.open(name, BW_DIR, dir_fd=app)
+                except FileNotFoundError:
+                    continue
+                kept += self.keep_in(
+                    live, os.open(name, BW_DIR, dir_fd=self.root), name, refresh=refresh
+                )
+        finally:
+            os.close(app)
+        return kept
+
+    def _has_kept_descendant(self, live_dir: int, path: str, *, allow_vanished: bool = True) -> bool:
+        """True if an ordinary live directory contains at least one excluded secret file/dir."""
+        dup = os.dup(live_dir)
+        try:
+            with os.scandir(dup) as listing:
+                for entry in listing:
+                    name, inner = entry.name, f"{path}/{entry.name}"
+                    if inner in self.job["skip"]:
+                        continue
+                    if self.is_secret(name):
+                        return True
+                    if entry.is_dir(follow_symlinks=False):
+                        try:
+                            child = os.open(name, BW_DIR, dir_fd=live_dir)
+                        except FileNotFoundError:
+                            if allow_vanished:
+                                continue
+                            raise
+                        try:
+                            if self._has_kept_descendant(child, inner, allow_vanished=allow_vanished):
+                                return True
+                        finally:
+                            os.close(child)
+        except OSError as error:
+            raise BackupWorkerError(
+                500, f"Could not inspect folder for excluded secret files during restore: {error}"
+            ) from error
+        finally:
+            os.close(dup)
+        return False
+
+    def keep_in(
+        self,
+        live: int,
+        new: int,
+        path: str,
+        *,
+        everything: bool = False,
+        refresh: bool = False,
+    ) -> int:
+        """Links excluded files into `new`, preserving parent dirs lazily when needed."""
+        kept = 0
+        try:
+            with os.scandir(live) as listing:
+                for entry in listing:
+                    name, inner = entry.name, f"{path}/{entry.name}"
+                    if inner in self.job["skip"]:
+                        continue
+                    is_kept = everything or self.is_secret(name)
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            folder = os.open(name, BW_DIR, dir_fd=live)
+                            info = os.fstat(folder)
+                            created_dir = False
+                            try:
+                                matching = os.open(name, BW_DIR, dir_fd=new)
+                            except FileNotFoundError:
+                                if not is_kept and not self._has_kept_descendant(
+                                    folder, inner, allow_vanished=not refresh
+                                ):
+                                    os.close(folder)
+                                    continue
+                                try:
+                                    os.mkdir(name, 0o700, dir_fd=new)
+                                    matching = os.open(name, BW_DIR, dir_fd=new)
+                                    created_dir = True
+                                except BaseException:
+                                    os.close(folder)
+                                    raise
+                            except BaseException:
+                                os.close(folder)
+                                raise
+                            if created_dir:
+                                if self.is_root:
+                                    os.fchown(matching, info.st_uid, info.st_gid)
+                                os.fchmod(matching, stat.S_IMODE(info.st_mode) & 0o777)
+                            kept += self.keep_in(
+                                folder, matching, inner, everything=is_kept, refresh=refresh
+                            )
+                        elif is_kept and entry.is_symlink():
+                            target = os.readlink(name, dir_fd=live)
+                            try:
+                                os.symlink(target, name, dir_fd=new)
+                                kept += 1
+                            except FileExistsError:
+                                if not refresh:
+                                    continue
+                                dst_info = os.lstat(name, dir_fd=new)
+                                if stat.S_ISLNK(dst_info.st_mode) and os.readlink(name, dir_fd=new) == target:
+                                    continue
+                                if not stat.S_ISDIR(dst_info.st_mode):
+                                    os.unlink(name, dir_fd=new)
+                                    os.symlink(target, name, dir_fd=new)
+                                    kept += 1
+                        elif is_kept and entry.is_file(follow_symlinks=False):
+                            try:
+                                os.link(name, name, src_dir_fd=live, dst_dir_fd=new, follow_symlinks=False)
+                                kept += 1
+                            except FileExistsError:
+                                if not refresh:
+                                    continue
+                                live_info = os.lstat(name, dir_fd=live)
+                                dst_info = os.lstat(name, dir_fd=new)
+                                if os.path.samestat(live_info, dst_info):
+                                    continue
+                                if not stat.S_ISDIR(dst_info.st_mode):
+                                    os.unlink(name, dir_fd=new)
+                                    os.link(name, name, src_dir_fd=live, dst_dir_fd=new, follow_symlinks=False)
+                                    kept += 1
+                    except FileNotFoundError:
+                        if not refresh:
+                            continue
+                        raise BackupWorkerError(
+                            500, f"Could not preserve excluded secret files during restore: {inner} vanished"
+                        )
+                    except FileExistsError:
+                        continue
+                    except OSError as error:
+                        raise BackupWorkerError(
+                            500, f"Could not preserve excluded secret files during restore: {error}"
+                        ) from error
+        except OSError as error:
+            raise BackupWorkerError(
+                500, f"Could not read folder while preserving excluded secret files: {error}"
+            ) from error
+        finally:
+            os.close(live)
+            os.close(new)
+        return kept
+
+    def run(self) -> dict[str, Any]:
+        source = BackupSource(0, self.job["length"])
+        try:
+            self.unpack(source)
+        except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile, ValueError, KeyError,
+                TypeError, RecursionError, FileExistsError, NotADirectoryError, IsADirectoryError) as error:
+            raise BackupWorkerError(400, BW_INVALID) from error
+        except OSError as error:
+            if error.errno in (errno.ELOOP, errno.ENAMETOOLONG, errno.EINVAL):
+                raise BackupWorkerError(400, BW_INVALID) from error
+            raise
+        while source.read(BW_CHUNK):
+            pass
+        if source.sha256.hexdigest() != self.job["sha256"]:
+            raise BackupWorkerError(400, "Recovery checksum mismatch.")
+        for name in self.job["folders"]:
+            self.folder((name,))
+        # Excluded secrets are linked from the stopped app right before the swap in BigBackups._swap,
+        # so late additions/replacements are kept and deleted secrets are never resurrected.
+        if subprocess.run(["sync", "-f", self.job["staging"]], check=False).returncode:
+            os.sync()
+        return {"entries": self.entries, "bytes": self.bytes, "kept": 0}
+
+
+def backup_worker_main(arguments: list[str]) -> int:
+    frames = BackupFrames(1)
+    try:
+        mode, job = arguments[0], json.loads(arguments[1])
+        if mode == "measure":
+            result = BackupMeasure(job, frames).run()
+        elif mode == "backup":
+            result = BackupCollector(job, frames, BackupArchive(frames)).run()
+        else:
+            result = BackupUnpacker(job, frames).run()
+        frames.send(b"Z", result)
+        return 0
+    except BrokenPipeError:
+        return 1
+    except BackupWorkerError as error:
+        failure = {"status": error.status, "error": str(error)}
+    except OSError as error:
+        is_full = error.errno in (errno.ENOSPC, errno.EDQUOT)
+        name = os.path.basename(str(error.filename or "")).encode("utf-8", "replace").decode()[:120]
+        failure = {
+            "status": 507 if is_full else 502,
+            "error": "The disk is full." if is_full
+            else f"Could not read or write {name or 'a file'} ({error.strerror or 'unknown error'}).",
+        }
+    except Exception:
+        traceback.print_exc()
+        failure = {"status": 500, "error": "The backup helper stopped because of an unexpected problem."}
+    try:
+        frames.send(b"E", failure)
+    except OSError:
+        pass
+    return 1
+# --- BACKUP WORKER: END ---
+
+
+MAX_BIG_BACKUP_BYTES = 50 * 1024 * 1024 * 1024
+MAX_BIG_BACKUP_ENTRIES = 2_000_000
+BIG_BACKUP_SOCKET_TIMEOUT_S = 1800
+BIG_BACKUP_BEAT_S = 5
+BIG_RESTORE_WAIT_S = 1200
+BIG_RESTORE_DB_TIMEOUT_S = 6 * 3600
+BIG_RESTORE_PREFIX = ".restoring-"
+BIG_BACKUP_DB_NAME = "vpsagent-backup"
+
+
+def _backup_worker_source() -> str:
+    """The marked part of this file, read when the bridge starts so that both always match."""
+    with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+        text = handle.read()
+    begin, end = "# --- BACKUP WORKER: BEGIN ---\n", "# --- BACKUP WORKER: END ---\n"
+    body = text.split("\n" + begin, 1)[1].split("\n" + end, 1)[0]
+    return (
+        "from __future__ import annotations\n" + body
+        + "\nraise SystemExit(backup_worker_main(sys.argv[1:]))\n"
+    )
+
+
+_BACKUP_WORKER_SOURCE = _backup_worker_source()
+
+
+def format_backup_size(size: float) -> str:
+    for unit in ("bytes", "KB", "MB"):
+        if size < 1024:
+            return f"{size:.0f} {unit}"
+        size /= 1024
+    return f"{size:.1f} GB"
+
+
+def _write_synced(path: str, text: str) -> None:
+    temporary = f"{path}.tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+    _sync_folder(os.path.dirname(path))
+
+
+def _sync_folder(path: str) -> None:
+    folder = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
+
+
+class _BigBackupJob:
+    def __init__(self, kind: str, slug: str) -> None:
+        self.kind = kind
+        self.slug = slug
+        self.stopped: str | None = None
+        self.worker: subprocess.Popen[bytes] | None = None
+
+    def stop(self, reason: str) -> None:
+        self.stopped = self.stopped or reason
+        worker = self.worker
+        if worker is not None and worker.poll() is None:
+            try:
+                os.killpg(worker.pid, signal.SIGKILL)
+            except (OSError, ProcessLookupError):
+                pass
+
+
+class BigBackups:
+    """Backups and restores of any size, as streams.
+
+    Backup: the worker reads the app's files and writes the archive straight into the answer;
+    nothing is stored on this disk. The app keeps running and is only locked while the start is
+    checked. Restore: the archive is unpacked and checked in a folder next to the live data
+    (`receive`), then `apply` stops the app, swaps the folders and starts it. A small state file
+    says how far the swap came, so that a crash or reboot in the middle is undone on start.
+    """
+
+    def __init__(self, service: "RuntimeService") -> None:
+        self.service = service
+        self._guard = threading.Lock()
+        self._job: _BigBackupJob | None = None
+        self._measuring = threading.Lock()
+        self._outcomes: dict[str, dict[str, Any]] = {}
+        self._waiting: dict[str, threading.Timer] = {}
+        self._removing: dict[str, threading.Thread] = {}
+
+    # -- jobs ----------------------------------------------------------------------------------
+
+    @contextmanager
+    def _only_job(self, kind: str, slug: str) -> Iterator[_BigBackupJob]:
+        job = _BigBackupJob(kind, slug)
+        with self._guard:
+            if self._job is not None:
+                raise BridgeRequestError(
+                    409, f'A {self._job.kind} of "{self._job.slug}" is still running on this server. Wait for it or cancel it.'
+                )
+            self._job = job
+        try:
+            yield job
+        finally:
+            job.stop("The request ended.")
+            if job.worker is not None:
+                job.worker.wait()
+                for pipe in (job.worker.stdin, job.worker.stdout):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+            with self._guard:
+                self._job = None
+
+    def stop_for(self, slug: str, reason: str) -> None:
+        """Before an app is deleted: nothing may read or write its folders any more."""
+        with self._guard:
+            job = self._job
+        if job is not None and job.slug == slug:
+            job.stop(reason)
+            deadline = time.monotonic() + 30
+            while self._job is job and time.monotonic() < deadline:
+                time.sleep(0.05)
+        with self._guard:
+            folder = os.path.join(self.service.apps_root, slug) + os.sep
+            removing = [thread for path, thread in self._removing.items() if path.startswith(folder)]
+        for thread in removing:
+            thread.join(timeout=200)
+
+    def refuse_during_job(self, slug: str) -> None:
+        with self._guard:
+            job = self._job
+        if job is not None and job.slug == slug:
+            raise BridgeRequestError(409, f"A {job.kind} of this app is still running. Wait for it or cancel it.")
+
+    def _refuse_half_restored(self, app_dir: str) -> None:
+        """While an undo is still owed, a backup would save the wrong data and a restore would be undone."""
+        for name in os.listdir(app_dir):
+            if name.startswith(BIG_RESTORE_PREFIX) and (self._load(os.path.join(app_dir, name)) or {}).get("phase") == "swapping":
+                raise BridgeRequestError(
+                    409, "An earlier restore of this app was interrupted and is not undone yet. "
+                    "Restart the server's Runtime Bridge, wait a minute and try again."
+                )
+
+    def _spawn(self, job: _BigBackupJob | None, mode: str, spec: dict[str, Any], *, stdin: Any = subprocess.DEVNULL
+               ) -> subprocess.Popen[bytes]:
+        """Starts the worker behind everything else on the server: lowest CPU and disk priority."""
+        source = os.memfd_create("vpsagent-backup-worker")
+        try:
+            with os.fdopen(os.dup(source), "w", encoding="utf-8") as handle:
+                handle.write(_BACKUP_WORKER_SOURCE)
+            os.lseek(source, 0, os.SEEK_SET)
+            behind: list[str] = []
+            if shutil.which("nice"):
+                behind += ["nice", "-n", "19"]
+            if shutil.which("ionice"):
+                behind += ["ionice", "-c", "2", "-n", "7", "-t"]
+            spec = {
+                "secretNames": sorted(SECRET_FILE_BASENAMES),
+                "secretPattern": BACKUP_SECRET_BASENAME_RE.pattern,
+                "maxBytes": MAX_BIG_BACKUP_BYTES,
+                "maxEntries": MAX_BIG_BACKUP_ENTRIES,
+                **spec,
+            }
+            worker = subprocess.Popen(
+                [*behind, sys.executable, "-I", "-B", f"/proc/self/fd/{source}", mode, json.dumps(spec)],
+                stdin=stdin, stdout=subprocess.PIPE, pass_fds=(source,),
+                env=_sanitized_subprocess_env(), start_new_session=True,
+            )
+        finally:
+            os.close(source)
+        if job is not None:
+            job.worker = worker
+            if job.stopped:
+                job.stop(job.stopped)
+        return worker
+
+    @staticmethod
+    def _read_frame(worker: subprocess.Popen[bytes]) -> tuple[bytes, bytes] | None:
+        head = worker.stdout.read(BW_FRAME.size)
+        if len(head) < BW_FRAME.size:
+            return None
+        kind, size = BW_FRAME.unpack(head)
+        body = worker.stdout.read(size)
+        return (kind, body) if len(body) == size else None
+
+    @staticmethod
+    def _failure(body: bytes) -> BridgeRequestError:
+        details = json.loads(body)
+        return BridgeRequestError(int(details["status"]), str(details["error"]))
+
+    # -- size ----------------------------------------------------------------------------------
+
+    def _folders(self, app_dir: str, slug: str, *, workspace: bool) -> list[str]:
+        names = ["data", "workspace"] if workspace else ["data"]
+        return [
+            name for name in names
+            if os.path.isdir(_validate_no_symlink_volume_source(app_dir, name, slug))
+        ]
+
+    def _postgres_database_bytes(self, slug: str, project: str, compose: str) -> int | None:
+        sized = self.service._run_docker(
+            [*self.service._compose_cmd_base(slug, project, compose), "exec", "-T", "postgres", "sh", "-c",
+             'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atqc "select pg_database_size(current_database())"'],
+            timeout=20, check=False,
+        )
+        text = (sized.stdout or "").strip()
+        return int(text) if sized.returncode == 0 and re.fullmatch(r"\d{1,18}", text) else None
+
+    def measure(self, payload: dict[str, Any]) -> dict[str, Any]:
+        slug = validate_slug(payload.get("slug"))
+        seconds = payload.get("seconds", 20)
+        if not isinstance(seconds, int) or isinstance(seconds, bool) or not 1 <= seconds <= 900:
+            raise BridgeRequestError(400, "Field 'seconds' must be between 1 and 900.")
+        svc = self.service
+        app_dir = resolve_scoped_app_dir(svc.apps_root, slug, require_exists=True)
+        database = None
+        with svc._validated_compose_context(app_dir, slug) as (compose, project):
+            services = self._services(compose)
+            if "postgres" in services:
+                database = self._postgres_database_bytes(slug, project, compose)
+        if not self._measuring.acquire(timeout=30):
+            raise BridgeRequestError(409, "The size of another app is still being measured. Try again in a moment.")
+        try:
+            worker = self._spawn(None, "measure", {
+                "appDir": app_dir, "folders": self._folders(app_dir, slug, workspace=True),
+                "skip": ["data/postgres"] if "postgres" in services else [], "seconds": seconds,
+            })
+            timer = threading.Timer(seconds + 30, worker.kill)
+            timer.start()
+            try:
+                frame = self._read_frame(worker)
+            finally:
+                timer.cancel()
+                worker.kill()
+                worker.wait()
+                worker.stdout.close()
+        finally:
+            self._measuring.release()
+        if frame is None:
+            raise BridgeRequestError(504, "Measuring the app took too long. Try again later.")
+        if frame[0] != b"Z":
+            raise self._failure(frame[1])
+        disk = os.statvfs(app_dir)
+        return {
+            **json.loads(frame[1]),
+            "hasDatabase": "postgres" in services, "databaseBytes": database,
+            "freeBytes": disk.f_bavail * disk.f_frsize,
+        }
+
+    @staticmethod
+    def _services(compose: str) -> list[str]:
+        with open(compose, encoding="utf-8") as handle:
+            return sorted(json.load(handle)["services"])
+
+    # -- backup --------------------------------------------------------------------------------
+
+    def stream_backup(self, payload: dict[str, Any], start: Callable[[], Callable[[bytes], Any]]) -> None:
+        """Checks the app, then answers with frames. After `start()` failures are frames too."""
+        slug = validate_slug(payload.get("slug"))
+        workspace = payload.get("workspace", False)
+        if not isinstance(workspace, bool):
+            raise BridgeRequestError(400, "Field 'workspace' must be a boolean.")
+        svc = self.service
+        with self._only_job("backup", slug) as job, ExitStack() as opened:
+            with svc._lock_for(slug):
+                # Waits for a rebuild or restore that is going on; none of them is half-way now.
+                app_dir = resolve_scoped_app_dir(svc.apps_root, slug, require_exists=True)
+                self._refuse_half_restored(app_dir)
+                folders = self._folders(app_dir, slug, workspace=workspace)
+                identity = self._keep_open(app_dir, folders, opened)
+            # Holds the app's settings in a private temporary folder until the database is copied.
+            with ExitStack() as held:
+                compose, project = held.enter_context(svc._validated_compose_context(app_dir, slug))
+                self._relay_backup(job, app_dir, folders, identity, compose, project, held, start)
+
+    def _relay_backup(
+        self, job: _BigBackupJob, app_dir: str, folders: list[str], identity: list[tuple[str, int]],
+        compose: str, project: str, held: ExitStack, start: Callable[[], Callable[[bytes], Any]],
+    ) -> None:
+        svc, slug = self.service, job.slug
+        base = svc._compose_cmd_base(slug, project, compose)
+        is_dumping = False
+        write: Callable[[bytes], Any] | None = None
+        try:
+            services = self._services(compose)
+            has_postgres = "postgres" in services
+            if has_postgres and svc._postgres_service_state(slug, project, compose) != "running":
+                raise BridgeRequestError(
+                    409, "The app's Postgres database is not running, so it cannot be copied. Start the app and try again."
+                )
+            measured_db_bytes = (
+                self._postgres_database_bytes(slug, project, compose)
+                if has_postgres
+                else None
+            )
+            worker = self._spawn(job, "backup", {
+                "slug": slug, "appDir": app_dir, "folders": folders, "services": services,
+                "skip": ["data/postgres"] if has_postgres else [],
+                "dump": [svc.docker_bin, *base, "exec", "-T", "postgres", "sh", "-c", self._dump_command()]
+                if has_postgres else None,
+            })
+            is_dumping = has_postgres
+            write = start()
+            while True:
+                frame = self._read_frame(worker)
+                if frame is None:
+                    self._send_failure(write, 502, job.stopped or "The backup helper stopped before it was done.")
+                    return
+                kind, body = frame
+                if kind == b"S":
+                    is_dumping = False
+                    held.close()
+                if kind == b"E":
+                    failure = self._failure(body)
+                    self._send_failure(write, failure.status_code, job.stopped or str(failure))
+                    return
+                if kind == b"Z" and (job.stopped or not self._is_same(identity)):
+                    # Half a deleted app must never pass for a complete backup.
+                    self._send_failure(write, 409, job.stopped or "The app's folders were replaced during the backup.")
+                    return
+                if kind == b"Z" and measured_db_bytes is not None:
+                    parsed_z = json.loads(body)
+                    parsed_z["databaseBytes"] = measured_db_bytes
+                    body = json.dumps(parsed_z).encode("utf-8")
+                write(BW_FRAME.pack(kind, len(body)) + body)
+                if kind == b"Z":
+                    return
+        except OSError:
+            if write is None:
+                raise
+            return  # The control panel hung up: cancelled, or it was restarted.
+        finally:
+            job.stop("The request ended.")
+            if is_dumping:
+                self._end_dump(base)
+
+    @staticmethod
+    def _keep_open(app_dir: str, folders: list[str], held: ExitStack) -> list[tuple[str, int]]:
+        """An open folder keeps its number for itself, so a replaced one is noticed for certain."""
+        opened: list[tuple[str, int]] = []
+        for path in (app_dir, *(os.path.join(app_dir, name) for name in folders)):
+            descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            held.callback(os.close, descriptor)
+            opened.append((path, descriptor))
+        return opened
+
+    @staticmethod
+    def _is_same(opened: list[tuple[str, int]]) -> bool:
+        try:
+            return all(os.path.samestat(os.lstat(path), os.fstat(descriptor)) for path, descriptor in opened)
+        except OSError:
+            return False
+
+    @staticmethod
+    def _dump_command() -> str:
+        dump = (
+            'pg_dump -Fc -Z1 --lock-wait-timeout=60000 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+        )
+        return (
+            f"export PGAPPNAME={BIG_BACKUP_DB_NAME}; "
+            "if timeout 5 nice -n 19 true 2>/dev/null; "
+            f"then exec timeout 43200 nice -n 19 {dump}; else exec {dump}; fi"
+        )
+
+    def _end_dump(self, base: list[str]) -> None:
+        """Ends the copy inside the container too; it would otherwise wait there for a reader."""
+        query = f"select pg_terminate_backend(pid) from pg_stat_activity where application_name = '{BIG_BACKUP_DB_NAME}'"
+        try:
+            self.service._run_docker(
+                [*base, "exec", "-T", "postgres", "sh", "-c",
+                 f'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atqc "{query}"'],
+                timeout=20, check=False,
+            )
+        except BridgeRequestError:
+            pass
+
+    @staticmethod
+    def _send_failure(write: Callable[[bytes], Any], status: int, message: str) -> None:
+        body = json.dumps({"status": status, "error": redact_secrets(message)}).encode()
+        write(BW_FRAME.pack(b"E", len(body)) + body)
+
+    # -- restore, part 1: next to the live data --------------------------------------------------
+
+    def _restore_request(self, payload: dict[str, Any]) -> dict[str, Any]:
+        numbers = {}
+        for key, most in (
+            ("unpackedBytes", MAX_BIG_BACKUP_BYTES), ("entries", MAX_BIG_BACKUP_ENTRIES),
+            ("databaseBytes", 2**50), ("length", 2 * MAX_BIG_BACKUP_BYTES),
+        ):
+            value = payload.get(key)
+            if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= most:
+                raise BridgeRequestError(400, f"Field '{key}' is not valid.")
+            numbers[key] = value
+        folders, digest, transfer = payload.get("folders"), payload.get("sha256"), payload.get("transfer")
+        if folders not in ([], ["data"], ["workspace"], ["data", "workspace"]):
+            raise BridgeRequestError(400, "Field 'folders' is not valid.")
+        if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise BridgeRequestError(400, "Field 'sha256' is not valid.")
+        return {
+            "slug": validate_slug(payload.get("slug")), "transfer": self._transfer(transfer),
+            "folders": folders, "sha256": digest, **numbers,
+        }
+
+    @staticmethod
+    def _transfer(value: Any) -> str:
+        if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{32}", value):
+            raise BridgeRequestError(400, "Invalid recovery transfer.")
+        return value
+
+    @staticmethod
+    def _reserve(disk: os.statvfs_result) -> int:
+        """Space that a restore never uses, so that the rest of the server keeps working."""
+        return max(1024**3, int(disk.f_blocks * disk.f_frsize * 0.02))
+
+    def _check_room(
+        self,
+        app_dir: str,
+        wanted: dict[str, Any],
+        *,
+        has_postgres: bool = False,
+        live_database_bytes: int | None = None,
+    ) -> int:
+        disk = os.statvfs(app_dir)
+        free = disk.f_bavail * disk.f_frsize
+        needed = wanted["unpackedBytes"] + wanted["entries"] * 4096
+        if wanted["databaseBytes"]:
+            needed += int(wanted["databaseBytes"] * 1.2) + 1024**3
+        elif has_postgres:
+            # Compressed pg_dump files expand substantially when Postgres rebuilds tables and indexes.
+            estimated_db = max(
+                int(wanted["unpackedBytes"] * 8),
+                int((live_database_bytes or 0) * 1.2),
+                512 * 1024 * 1024,
+            )
+            needed += estimated_db + 1024**3
+        needed += self._reserve(disk)
+        if free < needed:
+            raise BridgeRequestError(
+                507,
+                f"Not enough free disk space for this restore. It needs {format_backup_size(needed)}, because the "
+                f"restored files are first placed next to the current ones, and this server has "
+                f"{format_backup_size(free)} free. Nothing was changed.",
+            )
+        if disk.f_files and disk.f_favail < wanted["entries"] + 10_000:
+            raise BridgeRequestError(507, "This disk has no room for that many files. Nothing was changed.")
+        return needed
+
+    def check_restore(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Everything that can be refused before the download starts."""
+        wanted = self._restore_request(payload)
+        svc, slug = self.service, wanted["slug"]
+        self.refuse_during_job(slug)
+        app_dir = resolve_scoped_app_dir(svc.apps_root, slug, require_exists=True)
+        self._refuse_half_restored(app_dir)
+        for name in wanted["folders"]:
+            path = _validate_no_symlink_volume_source(app_dir, name, slug)
+            if os.path.ismount(path):
+                raise BridgeRequestError(409, f"The app's {name} folder is a disk of its own, so it cannot be swapped.")
+        with svc._validated_compose_context(app_dir, slug) as (compose, project):
+            has_postgres = "postgres" in self._services(compose)
+            live_db_bytes = (
+                self._postgres_database_bytes(slug, project, compose)
+                if has_postgres and not wanted["databaseBytes"]
+                else None
+            )
+        return {
+            "ok": True,
+            "neededBytes": self._check_room(
+                app_dir,
+                wanted,
+                has_postgres=has_postgres,
+                live_database_bytes=live_db_bytes,
+            ),
+        }
+
+    def _staging(self, slug: str, transfer: str) -> tuple[str, str]:
+        app_dir = resolve_scoped_app_dir(self.service.apps_root, slug, require_exists=True)
+        return app_dir, os.path.join(app_dir, BIG_RESTORE_PREFIX + transfer)
+
+    def receive(self, payload: dict[str, Any], length: int, read: Callable[[int], bytes]) -> dict[str, Any]:
+        wanted = self._restore_request(payload)
+        slug, transfer = wanted["slug"], wanted["transfer"]
+        if length != wanted["length"]:
+            raise BridgeRequestError(400, "Invalid Content-Length header.")
+        try:
+            return self._receive(wanted, read)
+        except Exception as error:
+            failure = error if isinstance(error, BridgeRequestError) else None
+            message = str(failure) if failure else "The restore could not be prepared. The app was not changed."
+            self._remember(transfer, "failed", message)
+            raise failure or BridgeRequestError(502, message) from error
+        finally:
+            if self._outcomes.get(transfer, {}).get("state") != "ready":
+                self._remove_in_background(
+                    os.path.join(self.service.apps_root, slug, BIG_RESTORE_PREFIX + transfer)
+                )
+
+    def _receive(self, wanted: dict[str, Any], read: Callable[[int], bytes]) -> dict[str, Any]:
+        svc, slug, transfer = self.service, wanted["slug"], wanted["transfer"]
+        with self._only_job("restore", slug) as job:
+            self._remove_leftovers()
+            app_dir, staging = self._staging(slug, transfer)
+            self._refuse_half_restored(app_dir)
+            self.check_restore_folders(app_dir, slug, wanted["folders"])
+            with svc._validated_compose_context(app_dir, slug) as (compose, project):
+                services = self._services(compose)
+                has_postgres = "postgres" in services
+                live_db_bytes = (
+                    self._postgres_database_bytes(slug, project, compose)
+                    if has_postgres and not wanted["databaseBytes"]
+                    else None
+                )
+            self._check_room(
+                app_dir,
+                wanted,
+                has_postgres=has_postgres,
+                live_database_bytes=live_db_bytes,
+            )
+            os.mkdir(staging, 0o700)
+            state = {
+                "slug": slug,
+                "folders": wanted["folders"],
+                "services": services,
+                "databaseBytes": wanted["databaseBytes"],
+                "phase": "unpacking",
+            }
+            self._save(staging, state)
+            worker = self._spawn(job, "unpack", {
+                "slug": slug, "appDir": app_dir, "staging": staging, "folders": wanted["folders"],
+                "services": services, "skip": ["data/postgres"] if "postgres" in services else [],
+                "length": wanted["length"], "sha256": wanted["sha256"],
+                "maxBytes": wanted["unpackedBytes"], "maxEntries": wanted["entries"],
+                "reserveBytes": self._reserve(os.statvfs(app_dir)),
+            }, stdin=subprocess.PIPE)
+            left = wanted["length"]
+            while left:
+                chunk = read(min(left, BW_CHUNK))
+                if not chunk:
+                    raise BridgeRequestError(400, "The recovery point was cut off on the way. The app was not changed.")
+                left -= len(chunk)
+                try:
+                    worker.stdin.write(chunk)
+                except OSError:
+                    break  # The worker stopped early; its last message says why.
+            try:
+                worker.stdin.close()
+            except OSError:
+                pass
+            frame = self._read_frame(worker)
+            if frame is None or job.stopped:
+                raise BridgeRequestError(502, job.stopped or "The restore helper stopped. The app was not changed.")
+            if frame[0] != b"Z":
+                raise self._failure(frame[1])
+            self._save(staging, {**state, "phase": "ready"})
+            self._remember(transfer, "ready", None)
+            timer = threading.Timer(BIG_RESTORE_WAIT_S, self._expire, (slug, transfer))
+            timer.daemon = True
+            self._waiting[transfer] = timer
+            timer.start()
+            return {"ready": True, **json.loads(frame[1])}
+
+    @staticmethod
+    def check_restore_folders(app_dir: str, slug: str, folders: list[str]) -> None:
+        for name in folders:
+            _validate_no_symlink_volume_source(app_dir, name, slug)
+
+    def _expire(self, slug: str, transfer: str) -> None:
+        try:
+            self.discard({"slug": slug, "transfer": transfer})
+        except BridgeRequestError:
+            pass
+
+    def discard(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Throws a prepared or pre-swap failed restore away. One that is swapping is left alone."""
+        slug, transfer = validate_slug(payload.get("slug")), self._transfer(payload.get("transfer"))
+        with self._guard:
+            outcome_state = self._outcomes.get(transfer, {}).get("state")
+            can_discard = outcome_state in ("ready", "failed")
+            if outcome_state == "ready":
+                self._outcomes[transfer] = {"state": "failed", "error": "The prepared restore was thrown away. The app was not changed."}
+        timer = self._waiting.pop(transfer, None)
+        if timer is not None:
+            timer.cancel()
+        if can_discard:
+            _app_dir, staging = self._staging(slug, transfer)
+            state = self._load(staging)
+            previous = os.path.join(staging, "previous")
+            has_previous = os.path.isdir(previous) and bool(os.listdir(previous))
+            if not has_previous and (state is None or state.get("phase") != "swapping"):
+                self._remove_in_background(staging)
+        return {"ok": True}
+
+    def _remember(self, transfer: str, state: str, error: str | None) -> None:
+        with self._guard:
+            self._outcomes[transfer] = {"state": state, "error": redact_secrets(error) if error else None}
+            while len(self._outcomes) > 50:
+                self._outcomes.pop(next(iter(self._outcomes)))
+
+    def outcome(self, payload: dict[str, Any]) -> dict[str, Any]:
+        transfer = self._transfer(payload.get("transfer"))
+        with self._guard:
+            return dict(self._outcomes.get(transfer) or {"state": "unknown", "error": None})
+
+    @staticmethod
+    def _save(staging: str, state: dict[str, Any]) -> None:
+        _write_synced(os.path.join(staging, "state.json"), json.dumps(state))
+
+    @staticmethod
+    def _load(staging: str) -> dict[str, Any] | None:
+        try:
+            state = json.loads(_read_regular_file_nofollow(os.path.join(staging, "state.json"), 65536, "restore state"))
+            return state if isinstance(state, dict) else None
+        except (OSError, ValueError, BridgeRequestError):
+            return None
+
+    def _remove_in_background(self, path: str) -> None:
+        def remove() -> None:
+            if os.path.isdir(path):
+                subprocess.run(["nice", "-n", "19", "rm", "-rf", "--", path], check=False, env=_sanitized_subprocess_env())
+            with self._guard:
+                self._removing.pop(path, None)
+
+        with self._guard:
+            if path in self._removing:
+                return
+            thread = self._removing[path] = threading.Thread(target=remove, daemon=True)
+            try:
+                thread.start()
+            except RuntimeError:
+                del self._removing[path]  # No thread to spare. The next restore or start tidies up.
+
+    # -- restore, part 2: the swap ---------------------------------------------------------------
+
+    def apply(self, payload: dict[str, Any], start: Callable[[], Callable[[bytes], Any]]) -> None:
+        """Swaps the prepared folders in. Goes on to the end even if the control panel hangs up."""
+        slug, transfer = validate_slug(payload.get("slug")), self._transfer(payload.get("transfer"))
+        app_dir, staging = self._staging(slug, transfer)
+        self.refuse_during_job(slug)
+        with self._guard:
+            if self._outcomes.get(transfer, {}).get("state") != "ready":
+                raise BridgeRequestError(409, "The prepared restore is gone. Start the restore again. The app was not changed.")
+            self._outcomes[transfer] = {"state": "running", "error": None}
+        timer = self._waiting.pop(transfer, None)
+        if timer is not None:
+            timer.cancel()
+        done = threading.Event()
+        try:
+            write = start()
+        except OSError:
+            write = len  # Nobody listens any more; the result can be asked for with `outcome`.
+
+        def send(data: bytes) -> None:
+            try:
+                write(data)
+            except OSError:
+                pass
+
+        def beat() -> None:
+            while not done.wait(BIG_BACKUP_BEAT_S):
+                send(BW_FRAME.pack(b"P", 2) + b"{}")
+
+        beating = threading.Thread(target=beat, daemon=True)
+        beating.start()
+        failure: str | None = None
+        status = 502
+        try:
+            with self.service._track_heavy_job("restore", slug), self.service._lock_for(slug):
+                self._swap(app_dir, staging, slug)
+        except BridgeRequestError as error:
+            failure, status = str(error), error.status_code
+        except Exception as error:
+            failure = f"The restore could not start, so the app was not changed. Reason: {redact_secrets(str(error))[:200]}"
+        done.set()
+        beating.join()
+        if failure is None:
+            self._remember(transfer, "done", None)
+            send(BW_FRAME.pack(b"Z", 17) + b'{"restored":true}')
+        else:
+            self._remember(transfer, "failed", failure)
+            state = self._load(staging)
+            previous = os.path.join(staging, "previous")
+            has_previous = os.path.isdir(previous) and bool(os.listdir(previous))
+            if not has_previous and (state is None or state.get("phase") == "ready"):
+                self._remove_in_background(staging)
+            self._send_failure(send, status, failure)
+
+    def _preserve_excluded_secrets(
+        self, app_dir: str, staging: str, folders: list[str], services: list[str]
+    ) -> None:
+        """Captures any excluded secret files created or replaced before the app stopped."""
+        unpacker = BackupUnpacker(
+            {
+                "appDir": app_dir,
+                "staging": staging,
+                "folders": folders,
+                "skip": ["data/postgres"] if "postgres" in services else [],
+                "secretNames": sorted(SECRET_FILE_BASENAMES),
+                "secretPattern": BACKUP_SECRET_BASENAME_RE.pattern,
+                "maxBytes": MAX_BIG_BACKUP_BYTES,
+                "maxEntries": MAX_BIG_BACKUP_ENTRIES,
+            },
+            BackupFrames(-1),
+            create_new=False,
+        )
+        try:
+            unpacker.keep_left_out(refresh=True)
+        except BackupWorkerError as error:
+            raise BridgeRequestError(error.status, str(error)) from error
+        finally:
+            unpacker.close()
+        if subprocess.run(["sync", "-f", staging], check=False).returncode:
+            os.sync()
+
+    def _verify_running_app(
+        self, app_dir: str, slug: str, project: str, compose: str, *, timeout_seconds: int = 60
+    ) -> tuple[bool, str | None]:
+        svc = self.service
+        if not svc._main_app_running(slug, project, compose):
+            return False, "Main app container is not running."
+        probe = svc._read_app_probe_config(app_dir, slug)
+        if probe is not None:
+            readiness = svc.check_readiness({
+                "slug": slug,
+                "internalPort": probe["internalPort"],
+                "probeHttp": probe.get("probeHttp", True),
+                "probePath": probe.get("probePath", "/"),
+                "timeoutSeconds": timeout_seconds,
+            })
+            if not readiness.get("ready"):
+                reason = str(readiness.get("reason") or "The app did not answer its health check.")
+                return False, reason
+        return True, None
+
+    def _swap(self, app_dir: str, staging: str, slug: str) -> None:
+        svc = self.service
+        state = self._load(staging)
+        if state is None or state.get("phase") != "ready" or state.get("slug") != slug:
+            raise BridgeRequestError(409, "The prepared restore is gone. Start the restore again. The app was not changed.")
+        folders = state["folders"]
+        self.check_restore_folders(app_dir, slug, folders)
+        with svc._validated_compose_context(app_dir, slug) as (compose, project):
+            if self._services(compose) != state["services"]:
+                raise BridgeRequestError(409, "The app's setup changed during the restore. Start the restore again. The app was not changed.")
+            if "postgres" in state["services"] and not state.get("databaseBytes"):
+                dump_path = os.path.join(staging, "postgres.dump")
+                if os.path.isfile(dump_path):
+                    dump_bytes = os.path.getsize(dump_path)
+                    disk = os.statvfs(app_dir)
+                    free = disk.f_bavail * disk.f_frsize
+                    needed = max(int(dump_bytes * 8), 512 * 1024 * 1024) + 1024**3 + self._reserve(disk)
+                    if free < needed:
+                        raise BridgeRequestError(
+                            507,
+                            f"Not enough free disk space to rebuild the Postgres database. It may need "
+                            f"{format_backup_size(needed)}, and this server has {format_backup_size(free)} free. "
+                            f"Nothing was changed.",
+                        )
+            base = svc._compose_cmd_base(slug, project, compose)
+            state["wasRunning"] = svc._main_app_running(slug, project, compose)
+            state["had"] = [name for name in folders if os.path.lexists(os.path.join(app_dir, name))]
+            state["phase"] = "swapping"
+            os.makedirs(os.path.join(staging, "previous"), mode=0o700, exist_ok=True)
+            self._save(staging, state)
+            try:
+                svc._run_docker([*base, "stop"], timeout=90)
+                svc._clear_host_health(slug)
+                self._preserve_excluded_secrets(app_dir, staging, folders, state["services"])
+                for name in folders:
+                    if name in state["had"]:
+                        os.rename(os.path.join(app_dir, name), os.path.join(staging, "previous", name))
+                    os.rename(os.path.join(staging, "new", name), os.path.join(app_dir, name))
+                for folder in (app_dir, staging, os.path.join(staging, "previous")):
+                    _sync_folder(folder)
+                with svc._validated_compose_context(app_dir, slug, prepare_volumes=True) as (prepared, root):
+                    ready = svc._compose_cmd_base(slug, root, prepared)
+                    if "postgres" in state["services"]:
+                        svc._restore_postgres(ready, os.path.join(staging, "postgres.dump"), timeout=BIG_RESTORE_DB_TIMEOUT_S)
+                    svc._run_docker([*ready, "up", "-d", "--force-recreate", "--wait", "--wait-timeout", "300"], timeout=400)
+                    is_ready, readiness_reason = self._verify_running_app(
+                        app_dir, slug, root, prepared, timeout_seconds=60
+                    )
+                    if not is_ready:
+                        raise BridgeRequestError(
+                            502,
+                            f"Restored app did not become ready: {readiness_reason or 'The app did not start.'}",
+                        )
+                # From here on a restart keeps the restored data. If this cannot be saved, undo now.
+                self._save(staging, {**state, "phase": "done"})
+            except Exception as error:
+                is_undone = self._undo(app_dir, staging, slug, state, base, project=project, compose=compose)
+                reason = str(error) if isinstance(error, BridgeRequestError) else "An unexpected problem came up."
+                raise BridgeRequestError(
+                    502,
+                    f"The restore did not work, so the app is back as it was. Reason: {reason[:300]}" if is_undone
+                    else f"The restore did not work, and putting the app back failed too. Its data is safe in {staging}. "
+                    f"Restart the server's Runtime Bridge to try again. Reason: {reason[:200]}",
+                ) from error
+        self._remove_in_background(staging)
+
+    def _undo(
+        self,
+        app_dir: str,
+        staging: str,
+        slug: str,
+        state: dict[str, Any],
+        base: list[str],
+        *,
+        project: str | None = None,
+        compose: str | None = None,
+    ) -> bool:
+        """Puts the previous folders back. Can be repeated; every step checks what is there."""
+        svc = self.service
+
+        def docker(arguments: list[str], timeout: int) -> bool:
+            try:
+                proc = svc._run_docker([*base, *arguments], timeout=timeout, check=False)
+                return proc.returncode == 0
+            except Exception:
+                return False
+
+        docker(["stop"], 90)
+        try:
+            os.makedirs(os.path.join(staging, "failed"), mode=0o700, exist_ok=True)
+            for name in state["folders"]:
+                live, before = os.path.join(app_dir, name), os.path.join(staging, "previous", name)
+                is_moved = os.path.lexists(before)
+                is_in_place = not os.path.lexists(os.path.join(staging, "new", name))
+                if os.path.lexists(live) and (is_moved or (is_in_place and name not in state["had"])):
+                    os.rename(live, os.path.join(staging, "failed", f"{name}-{time.time_ns()}"))
+                if is_moved:
+                    os.rename(before, live)
+            _sync_folder(app_dir)
+        except OSError:
+            state["isLate"] = True
+            try:
+                self._save(staging, state)
+            except OSError:
+                pass
+            return False
+        if state.get("wasRunning"):
+            restarted = docker(["up", "-d", "--force-recreate"], 180)
+            if restarted and project is not None and compose is not None:
+                restarted, _reason = self._verify_running_app(
+                    app_dir, slug, project, compose, timeout_seconds=60
+                )
+            if not restarted:
+                state["isLate"] = True
+                try:
+                    self._save(staging, state)
+                except OSError:
+                    pass
+                return False
+        try:
+            self._save(staging, {**state, "phase": "undone"})
+            if state.get("isLate"):
+                # The app may have been used since the first try, so what it wrote is not thrown away.
+                os.rename(staging, os.path.join(app_dir, f".before-undo-{time.time_ns()}"))
+        except OSError:
+            return True  # Undoing it once more after a restart changes nothing.
+        self._remove_in_background(staging)
+        return True
+
+    # -- after a crash or reboot -----------------------------------------------------------------
+
+    def _remove_leftovers(self) -> None:
+        """Deletes unpacked restores that nobody will finish."""
+        for app_dir, staging, state in self._stagings():
+            transfer = os.path.basename(staging)[len(BIG_RESTORE_PREFIX):]
+            is_live = self._outcomes.get(transfer, {}).get("state") in ("ready", "running")
+            previous = os.path.join(staging, "previous")
+            is_unclear = state is None and os.path.isdir(previous) and bool(os.listdir(previous))
+            if not is_live and not is_unclear and (state is None or state.get("phase") != "swapping"):
+                self._remove_in_background(staging)
+
+    def _stagings(self) -> list[tuple[str, str, dict[str, Any] | None]]:
+        found = []
+        try:
+            slugs = sorted(os.listdir(self.service.apps_root))
+        except OSError:
+            return []
+        for slug in slugs:
+            app_dir = os.path.join(self.service.apps_root, slug)
+            if not SLUG_PATTERN.match(slug) or os.path.islink(app_dir) or not os.path.isdir(app_dir):
+                continue
+            for name in os.listdir(app_dir):
+                staging = os.path.join(app_dir, name)
+                if re.fullmatch(re.escape(BIG_RESTORE_PREFIX) + r"[a-f0-9]{32}", name) and not os.path.islink(staging):
+                    found.append((app_dir, staging, self._load(staging)))
+        return found
+
+    def recover(self) -> None:
+        """On start: undoes a swap that a crash or reboot interrupted, before anything else runs."""
+        for app_dir, staging, state in self._stagings():
+            slug = os.path.basename(app_dir)
+            transfer = os.path.basename(staging)[len(BIG_RESTORE_PREFIX):]
+            if state is None or state.get("phase") != "swapping":
+                if state is not None and state.get("phase") == "done":
+                    self._remember(transfer, "done", None)
+                continue
+            self._remember(transfer, "running", None)
+            locked = threading.Event()
+
+            def undo(app_dir: str = app_dir, staging: str = staging, state: dict[str, Any] = state,
+                     slug: str = slug, transfer: str = transfer) -> None:
+                svc = self.service
+                message = "The server restarted during the restore, so the app is back as it was."
+                with svc._lock_for(slug):
+                    locked.set()
+                    try:
+                        with svc._validated_compose_context(app_dir, slug) as (compose, project):
+                            base = svc._compose_cmd_base(slug, project, compose)
+                            if not self._undo(app_dir, staging, slug, state, base, project=project, compose=compose):
+                                message = f"The server restarted during the restore. The app's data is safe in {staging}."
+                    except Exception as error:
+                        message = f"The interrupted restore could not be undone: {redact_secrets(str(error))[:200]}"
+                sys.stderr.write(f"[vpsagent-runtime] {slug}: {message}\n")
+                self._remember(transfer, "failed", message)
+
+            threading.Thread(target=undo, daemon=True).start()
+            locked.wait(timeout=10)
+        self._remove_leftovers()
+
+
 class RuntimeService:
     def __init__(
         self,
@@ -4573,6 +7990,14 @@ class RuntimeService:
         self._locks_guard = threading.Lock()
         self._slug_locks: dict[str, _SlugLockEntry] = {}
         self._caddy_lock = threading.Lock()
+        self._caddy_passwords_synced = False
+        # Next to apps.d, which Caddy's container can read, but not inside it.
+        self.app_passwords_dir = os.path.join(
+            os.path.dirname(os.path.abspath(caddy_apps_dir)), "app-passwords"
+        )
+        self._address_check_lock = threading.Lock()
+        self.address_resolver: DnsResolver = default_dns_resolver
+        self.address_probe: Callable[..., dict[str, Any]] = _https_probe
         self._host_health_lock = threading.Lock()
         self._host_health: dict[str, dict[str, Any]] = {}
         self._health_stop_event = threading.Event()
@@ -4592,6 +8017,8 @@ class RuntimeService:
         self._build_resource_limits_cache: bool | None = None
         self._heavy_jobs_lock = threading.Lock()
         self._active_heavy_jobs: dict[tuple[str, str | None], int] = {}
+        self._task_slots = threading.BoundedSemaphore(MAX_TASKS_AT_ONCE)
+        self.big_backups = BigBackups(self)
         self._io_pool = ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="vpsagent-io"
         )
@@ -5075,10 +8502,12 @@ class RuntimeService:
         check: bool = True,
         cwd: str | None = None,
         extra_env: dict[str, str] | None = None,
+        stdin_text: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         try:
             proc = subprocess.run(
                 cmd,
+                input=stdin_text,
                 cwd=cwd,
                 shell=False,
                 env=_sanitized_subprocess_env(extra_env),
@@ -5284,6 +8713,43 @@ class RuntimeService:
         if proc.returncode != 0:
             return "error"
         return derive_app_status(parse_compose_ps_output(proc.stdout))
+
+    def _main_app_running(
+        self, slug: str, project_dir: str, compose_path: str
+    ) -> bool:
+        proc = self._run_docker(
+            [
+                *self._compose_cmd_base(slug, project_dir, compose_path),
+                "ps",
+                "-a",
+                "--format",
+                "json",
+            ],
+            timeout=20,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return False
+        containers = parse_compose_ps_output(proc.stdout)
+        if derive_app_status(containers) != "running":
+            return False
+        if any(c.get("Service") is not None for c in containers):
+            app_containers = [
+                c for c in containers
+                if str(c.get("Service", "")).strip().lower() == "app"
+            ]
+            if not app_containers:
+                return False
+            return any(
+                str(c.get("State", "")).strip().lower() == "running"
+                and str(c.get("Health", "")).strip().lower() != "unhealthy"
+                for c in app_containers
+            )
+        return all(
+            str(c.get("State", "")).strip().lower() == "running"
+            and str(c.get("Health", "")).strip().lower() != "unhealthy"
+            for c in containers
+        )
 
     def _enter_heavy_job(self, action: str, slug: str | None) -> None:
         key = (action, slug)
@@ -5588,8 +9054,6 @@ class RuntimeService:
                             "-z",
                             "--name-only",
                             "HEAD",
-                            "--",
-                            *sparse_paths,
                         ],
                         timeout=min(10.0, attempt_timeout),
                         check=False,
@@ -5604,7 +9068,9 @@ class RuntimeService:
                                 secret_values,
                             ),
                         )
-                    existing_paths = [p for p in ls_proc.stdout.split("\0") if p]
+                    all_paths = [p for p in ls_proc.stdout.split("\0") if p]
+                    wanted = {*sparse_paths, *_project_files(all_paths)}
+                    existing_paths = [p for p in all_paths if p in wanted]
                     if existing_paths:
                         self._run_git(
                             [
@@ -5759,14 +9225,34 @@ class RuntimeService:
                 git_token=git_token,
                 sparse_paths=sparse_paths,
             )
-            info = _inspect_cloned_repo(
+            info = _inspect_project(
                 clone_dir, repo_url, resolved_branch, commit_sha, dockerfile_rel
             )
-            info.pop("generatedDockerfile", None)
+            for internal in ("generatedDockerfile", "build", "problem"):
+                info.pop(internal, None)
             info["usedAuth"] = bool(git_token)
             return info
         finally:
             shutil.rmtree(build_dir, ignore_errors=True)
+
+    def _require_project_variables(self, slug: str, build: dict[str, Any]) -> None:
+        """Says at once which secret is missing, instead of after a long build and a failed start."""
+        if not build.get("needs"):
+            return
+        app_dir = resolve_scoped_app_dir(self.apps_root, slug, require_exists=False)
+        env_path = os.path.join(app_dir, ".env")
+        if not os.path.lexists(env_path):
+            return
+        env = parse_and_validate_env_file(
+            _read_regular_file_nofollow(env_path, MAX_ENV_BYTES, f'.env for "{slug}"'), slug
+        )
+        for need in build["needs"]:
+            if not env.get(need["key"], "").strip():
+                raise BridgeRequestError(
+                    400,
+                    f"This {need['label']} project needs the variable {need['key']}, a secret of its own. "
+                    f"Add it to the app's variables and launch again. You can make one with: {need['make']}",
+                )
 
     def build_git(self, payload: dict[str, Any]) -> dict[str, Any]:
         slug = validate_slug(payload.get("slug"))
@@ -5907,7 +9393,7 @@ class RuntimeService:
                     (build_memory_mb is not None or build_cpu_quota_us is not None)
                     and self._build_resource_limits_supported()
                 )
-                inspected = _inspect_cloned_repo(
+                inspected = _inspect_project(
                     clone_dir,
                     repo_url,
                     resolved_branch,
@@ -5917,6 +9403,7 @@ class RuntimeService:
                     use_buildkit_cache=(
                         self._host_has_buildx() and not use_bounded_classic_builder
                     ),
+                    previous_kind=payload.get("previousRuntime"),
                 )
                 real_clone_dir = os.path.realpath(clone_dir)
                 used_auto_dockerfile = False
@@ -5930,6 +9417,7 @@ class RuntimeService:
                     and dockerfile_rel in ("Dockerfile", "auto")
                     and inspected.get("generatedDockerfile")
                 ):
+                    self._require_project_variables(slug, inspected.get("build", {}))
                     auto_df_path = os.path.join(build_dir, "Dockerfile.vpsagent")
                     with open(auto_df_path, "w", encoding="utf-8") as fh:
                         fh.write(str(inspected["generatedDockerfile"]))
@@ -5939,7 +9427,9 @@ class RuntimeService:
                 else:
                     raise BridgeRequestError(
                         400,
-                        f'Dockerfile "{dockerfile_rel}" was not found in repository, and no supported Node, Python, or static web project was detected.',
+                        inspected["problem"]
+                        if allow_auto_detect and inspected.get("problem")
+                        else f'Dockerfile "{dockerfile_rel}" was not found in repository, and no supported Next.js, Vite, Node.js, Python, Go, Rust, PHP, Ruby, Bun, Deno, or static web project was detected.',
                     )
 
                 remaining_s = deadline - time.monotonic()
@@ -5988,6 +9478,22 @@ class RuntimeService:
                                 )
                             )
                         os.chmod(dockerignore_path, 0o600)
+                elif used_auto_dockerfile and "build" in inspected:
+                    dockerignore_path = os.path.join(real_clone_dir, ".dockerignore")
+                    if not os.path.lexists(dockerignore_path):
+                        with open(dockerignore_path, "w", encoding="utf-8") as difh:
+                            difh.write("\n".join([*inspected["build"]["ignore"], ""]))
+                        os.chmod(dockerignore_path, 0o600)
+                    elif os.path.isfile(dockerignore_path) and not os.path.islink(dockerignore_path):
+                        # Keep repo-supplied ignores while still guaranteeing private .env files stay out.
+                        mandatory = [
+                            line
+                            for line in inspected["build"]["ignore"]
+                            if line in (".git", ".env", ".env.*", "**/.env*", "!.env")
+                        ]
+                        if mandatory:
+                            with open(dockerignore_path, "a", encoding="utf-8") as difh:
+                                difh.write("\n" + "\n".join(mandatory) + "\n")
                 elif used_auto_dockerfile and inspected["detectedRuntime"] in (
                     "node",
                     "nextjs",
@@ -6191,6 +9697,8 @@ class RuntimeService:
     def logs(self, payload: dict[str, Any]) -> dict[str, Any]:
         slug = validate_slug(payload.get("slug"))
         tail = validate_tail(payload.get("tail"))
+        if payload.get("since") is not None:
+            return self._logs_since(slug, tail, payload["since"])
 
         app_dir = resolve_scoped_app_dir(self.apps_root, slug)
         with self._validated_compose_context(app_dir, slug) as (
@@ -6203,7 +9711,8 @@ class RuntimeService:
                 timeout=20,
             )
             combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
-            redacted_blob = redact_secrets(combined)
+            # A colour code right before a token would hide it from the redaction.
+            redacted_blob = redact_secrets(_ANSI_ESCAPE_RE.sub("", combined))
             truncated = False
             raw_lines: list[str] = []
             for line in redacted_blob.splitlines():
@@ -6230,6 +9739,206 @@ class RuntimeService:
                 used_bytes += line_bytes
             kept_reversed.reverse()
             return {"slug": slug, "lines": kept_reversed, "truncated": truncated}
+
+    def _logs_since(self, slug: str, tail: int, since: Any) -> dict[str, Any]:
+        """
+        New log lines since a cursor from an earlier answer, or the newest ones for "start".
+        Position means file order, not time, so lines with equal, missing or unordered times are
+        neither repeated nor lost.
+        """
+        if not isinstance(since, str) or not (
+            since == "start" or LOG_CURSOR_RE.fullmatch(since)
+        ):
+            raise BridgeRequestError(400, "Invalid log cursor in field 'since'.")
+        resolve_scoped_app_dir(self.apps_root, slug)
+        is_start = since == "start"
+        seen: dict[str, tuple[int, int, int]] = {}
+        for entry in [] if is_start else since.split(".")[1:]:
+            short_id, started, last, count = entry.split("-")
+            seen[short_id] = (int(started), int(last), int(count))
+
+        listed = self._run_docker(
+            [
+                "ps", "-a", "--no-trunc",
+                "--filter", f"label=com.docker.compose.project=vpsagent-{slug}",
+                "--format", '{{.ID}}\t{{.Label "com.docker.compose.oneoff"}}',
+            ],
+            timeout=8,
+        )
+        rows = [row.split("\t") for row in listed.stdout.splitlines()]
+        ids = [
+            row[0].strip()
+            for row in rows
+            if re.fullmatch(r"[0-9a-f]{12,64}", row[0].strip())
+            and row[-1].strip().lower() != "true"
+        ][:MAX_LOG_CONTAINERS]
+        logs = {container_id: self._read_container_log(container_id, tail + LOG_CONTEXT_LINES)
+                for container_id in ids}
+        # Asked after reading: a restart in between is then reported with the next lines.
+        containers = self._log_container_states(ids)
+
+        fresh: list[tuple[int, str, str]] = []
+        cursor = ["1"]
+        skipped = False
+        restarted_ns: list[int] = []
+        for container_id, state in containers.items():
+            records, is_complete = logs[container_id]
+            started, last, count = seen.get(container_id[:12], (0, 0, 0))
+            if not is_start and started != state["started"]:
+                restarted_ns.append(state["started"])
+            first = 0
+            if count:
+                left = count
+                for index, record in enumerate(records):
+                    if record[0] == last:
+                        first = index + 1
+                        left -= 1
+                        if left == 0:
+                            break
+            if first == 0:
+                # The place is not in the lines read now: too many new ones, or an emptied log.
+                skipped = skipped or count > 0 or not (is_start or is_complete)
+                if not is_complete:
+                    # The oldest lines only show whether a secret was still open.
+                    first = min(LOG_CONTEXT_LINES, max(len(records) - tail, len(records) // 2))
+            if first < len(records):
+                base = max(0, first - LOG_CONTEXT_LINES)
+                texts = _redact_log_lines([(text, was_cut) for _, text, was_cut in records[base:]])
+                # Sorting must not change the order within one container.
+                order = 0
+                for (time_ns, _, _), text in list(zip(records[base:], texts))[first - base:]:
+                    order = max(order, time_ns)
+                    if text is not None and text.strip():
+                        fresh.append((order, state["service"], text))
+            last = records[-1][0] if records else 0
+            count = sum(1 for record in records if record[0] == last)
+            cursor.append(f"{container_id[:12]}-{state['started']}-{last}-{count}")
+
+        fresh.sort(key=lambda item: item[0])
+        lines: list[str] = []
+        used_bytes = 1024
+        is_cut = False
+        for _, service, text in reversed(fresh):
+            line = f"{service}  | {text}" if len(containers) > 1 else text
+            is_cut = is_cut or len(line) > MAX_LOG_LINE_CHARS
+            line = line[:MAX_LOG_LINE_CHARS]
+            used_bytes += len(json.dumps(line)) + 1
+            if len(lines) >= tail or used_bytes > MAX_LOGS_RESPONSE_BYTES:
+                is_cut = True
+                skipped = skipped or not is_start
+                break
+            lines.append(line)
+        lines.reverse()
+        kept = fresh[len(fresh) - len(lines):]
+        states = {state["state"] for state in containers.values()}
+        return {
+            "slug": slug,
+            "lines": lines,
+            "truncated": is_cut or skipped,
+            "cursor": ".".join(cursor),
+            "skipped": skipped,
+            # The first line after a restart, so the note about it can go in the right place.
+            "restartAt": sum(1 for item in kept if item[0] < min(restarted_ns))
+            if restarted_ns
+            else None,
+            "state": next(
+                (name for name in ("running", "restarting") if name in states), "stopped"
+            ),
+        }
+
+    def _log_container_states(self, ids: list[str]) -> dict[str, dict[str, Any]]:
+        """State of the containers that still exist. Only the app's own one counts, if known."""
+        if not ids:
+            return {}
+        inspected = self._run_docker(
+            [
+                "inspect", "--type", "container", "--format",
+                '{{.Id}}\t{{.State.Status}}\t{{.State.StartedAt}}\t{{index .Config.Labels "com.docker.compose.service"}}',
+                *ids,
+            ],
+            timeout=8,
+            check=False,
+        )
+        out: dict[str, dict[str, Any]] = {}
+        for row in inspected.stdout.splitlines():
+            parts = row.split("\t")
+            if len(parts) != 4 or parts[0] not in ids:
+                continue
+            service = parts[3] if SERVICE_NAME_PATTERN.fullmatch(parts[3]) else "app"
+            out[parts[0]] = {
+                "state": parts[1],
+                "started": _log_time_ns(parts[2]) or 0,
+                "service": service,
+            }
+        if not out:
+            raise BridgeRequestError(502, "The app's containers changed while reading. Try again.")
+        if any(state["service"] == "app" for state in out.values()):
+            for state in out.values():
+                if state["service"] != "app":
+                    state["state"] = ""
+        return out
+
+    def _read_container_log(
+        self, container_id: str, tail: int
+    ) -> tuple[list[tuple[int, str, bool]], bool]:
+        """
+        The newest lines of one container as (time, text, was cut off), and whether these are all
+        lines it has. Memory stays limited however much the app writes.
+        """
+        try:
+            proc = subprocess.Popen(
+                [self.docker_bin, "logs", "--timestamps", "--tail", str(tail), container_id],
+                shell=False,
+                env=_sanitized_subprocess_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+        except FileNotFoundError as exc:
+            raise BridgeRequestError(
+                503, f"Docker CLI binary not found ({self.docker_bin})."
+            ) from exc
+        assert proc.stdout is not None
+        killer = threading.Timer(10, proc.kill)
+        killer.start()
+        kept: deque[bytes] = deque()
+        kept_bytes = 0
+        parts = 0
+        is_line_start = True
+        try:
+            while part := proc.stdout.readline(MAX_LOG_RECORD_BYTES):
+                parts += 1
+                if is_line_start:
+                    kept.append(part)
+                    kept_bytes += len(part)
+                    while kept_bytes > MAX_LOG_READ_BYTES:
+                        kept_bytes -= len(kept.popleft())
+                        parts = tail
+                is_line_start = part.endswith(b"\n")
+            code = proc.wait()
+        finally:
+            killer.cancel()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stdout.close()
+        if code != 0:
+            # What was read may be a message of the app, so it does not belong in the error.
+            raise BridgeRequestError(
+                504 if code == -signal.SIGKILL else 502,
+                "Docker could not read the messages of this app.",
+            )
+        records: list[tuple[int, str, bool]] = []
+        time_ns = 0
+        for raw in kept:
+            text = raw.decode("utf-8", errors="replace")
+            own_time = _log_time_ns(text)
+            if own_time is not None:
+                time_ns = own_time
+                text = text[LOG_TIME_RE.match(text).end():]  # type: ignore[union-attr]
+            clean = _ANSI_ESCAPE_RE.sub("", text.rstrip("\r\n"))
+            records.append((time_ns, clean, not raw.endswith(b"\n")))
+        return records, parts < tail
 
     def _validate_and_reload_caddy(self) -> None:
         self._run_docker(
@@ -6408,6 +10117,7 @@ class RuntimeService:
         slug = validate_slug(payload.get("slug"))
         raw_domain = payload.get("domain")
         domain = None if raw_domain is None else validate_domain(raw_domain)
+        extra_domains = validate_extra_domains(payload.get("extraDomains"), domain)
         internal_port = validate_port(payload.get("internalPort"))
         network_name = f"vpsagent-{slug}_app_net"
 
@@ -6436,14 +10146,29 @@ class RuntimeService:
                         timeout=15,
                         check=False,
                     )
-                    return {"ok": True, "slug": slug, "domain": None, "routed": False}
+                    return {
+                        "ok": True,
+                        "slug": slug,
+                        "domain": None,
+                        "extraDomains": [],
+                        "routed": False,
+                        "passwordProtected": self._read_app_password(slug) is not None,
+                    }
 
-                owner = self._find_domain_owner(real_caddy_dir, domain, slug)
-                if owner is not None:
+                password = self._read_app_password(slug)
+                if password is None and payload.get("requirePassword") is True:
                     raise BridgeRequestError(
                         409,
-                        f'Domain "{domain}" is already routed to app "{owner}".',
+                        f'The password of "{slug}" is no longer on this server, so its address stays off. Turn the password on again on the app\'s Address page.',
                     )
+
+                for wanted in [domain, *(extra["domain"] for extra in extra_domains)]:
+                    owner = self._find_domain_owner(real_caddy_dir, wanted, slug)
+                    if owner is not None:
+                        raise BridgeRequestError(
+                            409,
+                            f'Domain "{wanted}" is already routed to app "{owner}".',
+                        )
 
                 connected_here = False
                 connect_proc = self._run_docker(
@@ -6477,12 +10202,14 @@ class RuntimeService:
                             ),
                         )
 
-                route_body = (
-                    f"# Managed by VPSAgent Runtime Bridge for app: {slug}\n"
-                    f"{domain} {{\n"
-                    f"\tencode zstd gzip\n"
-                    f"\treverse_proxy vpsagent-app-{slug}:{internal_port}\n"
-                    f"}}\n"
+                previous_route = _parse_app_route(slug, previous_content or "")
+                route_body = _render_app_route(
+                    slug,
+                    domain,
+                    extra_domains,
+                    internal_port,
+                    password,
+                    previous_route["checkToken"] if previous_route else None,
                 )
 
                 try:
@@ -6516,7 +10243,398 @@ class RuntimeService:
                         500, f"Failed writing Caddy route: {exc}"
                     ) from exc
 
-                return {"ok": True, "slug": slug, "domain": domain, "routed": True}
+                return {
+                    "ok": True,
+                    "slug": slug,
+                    "domain": domain,
+                    "extraDomains": extra_domains,
+                    "routed": True,
+                    "passwordProtected": password is not None,
+                    "passwordUser": password["user"] if password else None,
+                }
+
+    def _app_password_path(self, slug: str) -> str:
+        return os.path.join(self.app_passwords_dir, f"{validate_slug(slug)}.json")
+
+    def _read_app_password(self, slug: str) -> dict[str, str] | None:
+        """
+        User name and password hash of an app, or None without a password. An unreadable
+        file stops the caller: it must never count as "no password".
+        """
+        path = self._app_password_path(slug)
+        if not os.path.lexists(path):
+            return None
+        text = _read_regular_file_nofollow(path, 4096, f'Password file of "{slug}"')
+        try:
+            saved = json.loads(text)
+            user, hashed = saved["user"], saved["hash"]
+            if APP_PASSWORD_USER_PATTERN.match(user) and BCRYPT_HASH_RE.fullmatch(hashed):
+                return {"user": user, "hash": hashed}
+        except (ValueError, KeyError, TypeError):
+            pass
+        raise BridgeRequestError(
+            409,
+            f'The saved password of "{slug}" is damaged. Set a new one on the app\'s Address page.',
+        )
+
+    def _write_app_password(self, slug: str, record: dict[str, str] | None) -> None:
+        path = self._app_password_path(slug)
+        if record is None:
+            if os.path.lexists(path):
+                os.unlink(path)
+            return
+        os.makedirs(self.app_passwords_dir, mode=0o700, exist_ok=True)
+        ensure_real_directory(self.app_passwords_dir, "app passwords")
+        self._replace_file(path, json.dumps(record), 0o600)
+
+    @staticmethod
+    def _replace_file(path: str, text: str, mode: int) -> None:
+        """Swaps the whole file at once, so a full disk never leaves half of one."""
+        tmp_path = f"{path}.{secrets.token_hex(6)}.tmp"
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.chmod(tmp_path, mode)
+            os.replace(tmp_path, path)
+        except BaseException:
+            os.unlink(tmp_path)
+            raise
+
+    def _hash_app_password(self, password: str) -> str:
+        """Hashes with Caddy's own command. The password goes in through stdin only."""
+        base = [self.docker_bin, "exec", "-i", self.caddy_container, "caddy", "hash-password"]
+        proc = None
+        # Older Caddy versions always use bcrypt and do not know these options.
+        for options in (
+            ["--algorithm", "bcrypt", "--bcrypt-cost", str(APP_PASSWORD_BCRYPT_COST)],
+            [],
+        ):
+            proc = self._run_cmd(
+                [*base, *options],
+                label="Docker",
+                timeout=30,
+                check=False,
+                stdin_text=f"{password}\n",
+            )
+            if proc.returncode == 0 or "unknown flag" not in (proc.stderr or ""):
+                break
+        hashed = (proc.stdout or "").strip() if proc and proc.returncode == 0 else ""
+        if not BCRYPT_HASH_RE.fullmatch(hashed):
+            raise BridgeRequestError(
+                502, "Caddy, the web server of VPSAgent, could not prepare the password. Is it running?"
+            )
+        return hashed
+
+    def _rewrite_app_routes(self, passwords: dict[str, dict[str, str] | None]) -> None:
+        """
+        Gives each app this password (None for none) and writes its route again, all or
+        nothing. The caller holds `_caddy_lock`.
+        """
+        old_routes: dict[str, str] = {}
+        new_routes: dict[str, str] = {}
+        old_files: dict[str, str | None] = {}
+        for slug, record in passwords.items():
+            path = self._app_password_path(slug)
+            old_files[slug] = (
+                _read_regular_file_nofollow(path, 4096, f'Password file of "{slug}"')
+                if os.path.lexists(path)
+                else None
+            )
+            route_path = self._resolve_caddy_route_path(slug)
+            if not os.path.exists(route_path):
+                continue
+            old_routes[slug] = _read_regular_file_nofollow(
+                route_path, MAX_BODY_BYTES, f'Caddy route for "{slug}"'
+            )
+            route = _parse_app_route(slug, old_routes[slug])
+            if route is None:
+                raise BridgeRequestError(
+                    409, f'The address of "{slug}" was changed by hand. Save it again on its Address page first.'
+                )
+            new_routes[slug] = _render_app_route(
+                slug,
+                route["domain"],
+                route["extraDomains"],
+                route["internalPort"],
+                record,
+                route["checkToken"],
+            )
+
+        def write_routes(routes: dict[str, str]) -> None:
+            for name, text in routes.items():
+                self._replace_file(self._resolve_caddy_route_path(name), text, 0o644)
+
+        try:
+            # Clear sync flag before modifying routes so a timed-out reload or interrupted
+            # rollback never reports an unsynced route as protected.
+            if new_routes:
+                self._caddy_passwords_synced = False
+            # A password is saved before the route uses it and deleted after, so that a crash
+            # in between can only leave an app closed.
+            for slug, record in passwords.items():
+                if record is not None:
+                    self._write_app_password(slug, record)
+            write_routes(new_routes)
+            if new_routes:
+                self._validate_and_reload_caddy()
+            for slug, record in passwords.items():
+                if record is None:
+                    self._write_app_password(slug, None)
+            if new_routes:
+                self._caddy_passwords_synced = True
+        except Exception as exc:
+            self._caddy_passwords_synced = False
+            rolled_back = True
+            try:
+                write_routes(old_routes)
+                for slug, text in old_files.items():
+                    if text is None:
+                        self._write_app_password(slug, None)
+                    else:
+                        os.makedirs(self.app_passwords_dir, mode=0o700, exist_ok=True)
+                        ensure_real_directory(self.app_passwords_dir, "app passwords")
+                        self._replace_file(self._app_password_path(slug), text, 0o600)
+            except Exception:
+                rolled_back = False
+            if old_routes and rolled_back:
+                try:
+                    # After a time limit Caddy may already use the new files.
+                    self._validate_and_reload_caddy()
+                    self._caddy_passwords_synced = True
+                except Exception:
+                    rolled_back = False
+                    self._caddy_passwords_synced = False
+            if not rolled_back:
+                had_password = any(v is not None for v in old_files.values())
+                if had_password:
+                    raise BridgeRequestError(
+                        422,
+                        "Caddy did not accept the change, and restoring the previous password protection "
+                        "could not be confirmed — visitors may currently have access. Open the app's "
+                        f"Address page and save the password again: {exc}",
+                    ) from exc
+                raise BridgeRequestError(
+                    422, f"Caddy did not accept the change, so the password was not turned on: {exc}"
+                ) from exc
+            raise BridgeRequestError(
+                422, f"Caddy did not accept the change, so nothing was changed: {exc}"
+            ) from exc
+
+    def route_protected_app(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """
+        `route_caddy` for an app that has a password. It has its own path so that an older
+        bridge refuses the request instead of ignoring the password.
+        """
+        return self.route_caddy({**payload, "requirePassword": True})
+
+    def _route_has_basic_auth(self, slug: str) -> bool | None:
+        """None when no route file exists; True if the active Caddy route requires basic_auth."""
+        route_path = self._resolve_caddy_route_path(slug)
+        if not os.path.exists(route_path):
+            return None
+        try:
+            text = _read_regular_file_nofollow(
+                route_path, MAX_BODY_BYTES, f'Caddy route for "{slug}"'
+            )
+        except BridgeRequestError:
+            return False
+        return "\tbasic_auth {" in text or "\n\tbasic_auth " in text
+
+    def reconcile_app_passwords(self) -> None:
+        """On startup: re-apply saved app passwords and reload Caddy so live config matches disk."""
+        with self._caddy_lock:
+            if not os.path.isdir(self.app_passwords_dir):
+                self._caddy_passwords_synced = True
+                return
+            to_fix: dict[str, dict[str, str]] = {}
+            has_protected_route = False
+            try:
+                names = sorted(os.listdir(self.app_passwords_dir))
+            except OSError:
+                return
+            for name in names:
+                if not name.endswith(".json"):
+                    continue
+                slug = name[:-5]
+                if not SLUG_PATTERN.match(slug):
+                    continue
+                try:
+                    record = self._read_app_password(slug)
+                    route_auth = self._route_has_basic_auth(slug)
+                except BridgeRequestError as exc:
+                    # One damaged app must never keep the whole bridge from starting.
+                    sys.stderr.write(f"[vpsagent-runtime] Password check of {slug} skipped: {exc}\n")
+                    continue
+                if record is None:
+                    continue
+                if route_auth is False:
+                    to_fix[slug] = record
+                elif route_auth is True:
+                    has_protected_route = True
+            if to_fix:
+                try:
+                    self._rewrite_app_routes(to_fix)
+                except BridgeRequestError as exc:
+                    self._caddy_passwords_synced = False
+                    sys.stderr.write(f"[vpsagent-runtime] Password reconciliation failed: {exc}\n")
+            elif has_protected_route:
+                try:
+                    self._validate_and_reload_caddy()
+                    self._caddy_passwords_synced = True
+                except BridgeRequestError as exc:
+                    self._caddy_passwords_synced = False
+                    sys.stderr.write(f"[vpsagent-runtime] Password reconciliation reload failed: {exc}\n")
+            else:
+                self._caddy_passwords_synced = True
+
+    def app_password(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """
+        Reads (`action` "status"), sets ("set"), copies ("copy", from `copyFrom`) or removes
+        ("remove") the password of an app. `alsoSlugs` are its previews, which always have
+        the same one. The answer never contains the hash.
+        """
+        slug = validate_slug(payload.get("slug"))
+        action = payload.get("action")
+        also = payload.get("alsoSlugs", [])
+        if not isinstance(also, list) or len(also) > MAX_STATUS_SLUGS:
+            raise BridgeRequestError(400, "Field 'alsoSlugs' must be a short list.")
+        slugs = list(dict.fromkeys([slug, *(validate_slug(item) for item in also)]))
+
+        record: dict[str, str] | None = None
+        if action == "set":
+            user = payload.get("user")
+            password = payload.get("password")
+            if not isinstance(user, str) or not APP_PASSWORD_USER_PATTERN.match(user):
+                raise BridgeRequestError(400, "The user name has characters that are not allowed.")
+            if not isinstance(password, str) or not APP_PASSWORD_PATTERN.match(password):
+                raise BridgeRequestError(400, "The password must have 12 to 72 plain characters.")
+            record = {"user": user, "hash": self._hash_app_password(password)}
+        elif action not in ("status", "copy", "remove"):
+            raise BridgeRequestError(400, "Field 'action' is not known.")
+
+        with self._caddy_lock:
+            if action == "status":
+                record = self._read_app_password(slug)
+                if record is not None:
+                    route_auth = self._route_has_basic_auth(slug)
+                    if route_auth is False:
+                        # A crash left the password saved on disk without basic_auth in the route file.
+                        record = None
+                    elif route_auth is True and not self._caddy_passwords_synced:
+                        # Confirm Caddy actually loaded the protected route before reporting protected.
+                        try:
+                            self._validate_and_reload_caddy()
+                            self._caddy_passwords_synced = True
+                        except BridgeRequestError:
+                            record = None
+            else:
+                if action == "copy":
+                    source = validate_slug(payload.get("copyFrom"))
+                    record = self._read_app_password(source)
+                    if record is None:
+                        raise BridgeRequestError(
+                            409,
+                            f'The password of "{source}" is no longer on this server. Turn it on again on its Address page.',
+                        )
+                self._rewrite_app_routes(dict.fromkeys(slugs, record))
+        return {
+            "slug": slug,
+            "passwordProtected": record is not None,
+            "passwordUser": record["user"] if record else None,
+        }
+
+    def check_app_addresses(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """
+        Visits every saved address of an app. The addresses come from the app's own route
+        file and never from the request, so this cannot be used to look at other servers.
+        """
+        slug = validate_slug(payload.get("slug"))
+        expect_password = payload.get("expectPassword") is True
+        server_ips = _host_public_ips()
+        raw_ip = payload.get("serverIp")
+        if isinstance(raw_ip, str):
+            try:
+                server_ips.add(str(ipaddress.ip_address(raw_ip)))
+            except ValueError:
+                pass
+        if not self._address_check_lock.acquire(timeout=20):
+            raise BridgeRequestError(429, "Another address check is still running. Try again shortly.")
+        try:
+            with self._caddy_lock:
+                password = self._read_app_password(slug)
+                route = self._read_checkable_route(
+                    slug, password, skip_legacy_rewrite=expect_password and password is None
+                )
+            if route is None:
+                return {"slug": slug, "addresses": []}
+            addresses = [{"domain": route["domain"], "redirect": False}, *route["extraDomains"]]
+            results: dict[str, dict[str, Any]] = {}
+            waiting = list(reversed(addresses))
+
+            def work() -> None:
+                while waiting:
+                    try:
+                        address = waiting.pop()
+                    except IndexError:
+                        return
+                    results[address["domain"]] = _check_address(
+                        address,
+                        main_domain=route["domain"],
+                        token=route["checkToken"],
+                        needs_password=(password is not None) or expect_password,
+                        server_ips=server_ips,
+                        resolver=self.address_resolver,
+                        probe=self.address_probe,
+                    )
+
+            threads = [
+                threading.Thread(target=work, daemon=True, name="vpsagent-address")
+                for _ in range(min(6, len(addresses)))
+            ]
+            deadline = time.monotonic() + 20.0
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(max(0.0, deadline - time.monotonic()))
+            waiting.clear()
+            return {
+                "slug": slug,
+                "addresses": [
+                    results.get(address["domain"])
+                    or {**address, "state": "unknown", "reason": "too_slow", "pointsTo": []}
+                    for address in addresses
+                ],
+            }
+        finally:
+            self._address_check_lock.release()
+
+    def _read_checkable_route(
+        self,
+        slug: str,
+        password: dict[str, str] | None,
+        *,
+        skip_legacy_rewrite: bool = False,
+    ) -> dict[str, Any] | None:
+        """The app's route. One from before this check existed first gets its marker."""
+        route_path = self._resolve_caddy_route_path(slug)
+
+        def read() -> dict[str, Any] | None:
+            if not os.path.exists(route_path):
+                return None
+            text = _read_regular_file_nofollow(
+                route_path, MAX_BODY_BYTES, f'Caddy route for "{slug}"'
+            )
+            return _parse_app_route(slug, text)
+
+        route = read()
+        if route is not None and route["checkToken"] is None and not skip_legacy_rewrite:
+            try:
+                self._rewrite_app_routes({slug: password})
+            except BridgeRequestError:
+                return route
+            route = read()
+        return route
 
     def remove_workload(self, payload: dict[str, Any]) -> dict[str, Any]:
         slug = validate_slug(payload.get("slug"))
@@ -6526,6 +10644,7 @@ class RuntimeService:
         remove_files = raw_remove
         network_name = f"vpsagent-{slug}_app_net"
 
+        self.big_backups.stop_for(slug, "The app was deleted meanwhile.")
         with self._lock_for(slug):
             app_dir = resolve_scoped_app_dir(
                 self.apps_root, slug, require_exists=False
@@ -6573,6 +10692,10 @@ class RuntimeService:
                             fh.write(previous_content)
                         os.chmod(route_path, 0o644)
                         raise
+                # Kept with the app's files, and also when an AI deletes the app: creating
+                # it again must not be a way around the password.
+                if remove_files and payload.get("keepPassword") is not True:
+                    self._write_app_password(slug, None)
 
             if remove_files and os.path.exists(app_dir):
                 shutil.rmtree(app_dir)
@@ -7102,7 +11225,7 @@ class RuntimeService:
             if json.load(handle) != {"slug": slug, "services": services, "format": "vpsagent-recovery-1"}:
                 raise invalid
 
-    def _restore_postgres(self, base: list[str], dump: str) -> None:
+    def _restore_postgres(self, base: list[str], dump: str, *, timeout: float = 180) -> None:
         self._run_docker([*base, "up", "-d", "--force-recreate", "postgres"], timeout=90)
         execute = [*base, "exec", "-T", "postgres"]
         deadline = time.monotonic() + 60
@@ -7115,7 +11238,7 @@ class RuntimeService:
                 [self.docker_bin, *execute, "sh", "-c",
                  'exec pg_restore --single-transaction --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB"'],
                 stdin=source, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                env=_sanitized_subprocess_env(), timeout=180, check=False,
+                env=_sanitized_subprocess_env(), timeout=timeout, check=False,
             )
         if result.returncode:
             raise BridgeRequestError(502, "Postgres restore failed.")
@@ -7126,8 +11249,10 @@ class RuntimeService:
         if not isinstance(transfer, str) or not re.fullmatch(r"[a-f0-9]{32}", transfer):
             raise BridgeRequestError(400, "Invalid recovery transfer.")
         path = os.path.join(self.apps_root, ".restore-" + transfer)
+        self.big_backups.refuse_during_job(slug)
         with self._track_heavy_job("restore", slug), self._lock_for(slug):
             app_dir = resolve_scoped_app_dir(self.apps_root, slug, require_exists=True)
+            self.big_backups._refuse_half_restored(app_dir)
             data = _validate_no_symlink_volume_source(app_dir, "data", slug)
             staging = tempfile.mkdtemp(dir=app_dir, prefix=".recovery-")
             previous = os.path.join(staging, "previous")
@@ -7314,6 +11439,7 @@ class RuntimeService:
                         413, "Registry database exceeds backup staging size limit."
                     )
 
+            password_apps: list[str] = []
             for sub_name, dir_path in (
                 ("core.d", self.caddy_core_dir),
                 ("apps.d", self.caddy_apps_dir),
@@ -7321,6 +11447,11 @@ class RuntimeService:
                 if dir_path and os.path.isdir(dir_path) and not os.path.islink(dir_path):
                     for fname in sorted(os.listdir(dir_path)):
                         if not fname.endswith(".caddy"):
+                            continue
+                        if sub_name == "apps.d" and os.path.lexists(
+                            os.path.join(self.app_passwords_dir, f"{fname[:-6]}.json")
+                        ):
+                            password_apps.append(fname[:-6])
                             continue
                         self._copy_regular_file_for_backup(
                             os.path.join(dir_path, fname),
@@ -7372,6 +11503,7 @@ class RuntimeService:
                 "excludesSecrets": True,
                 "includeAppData": include_app_data,
                 "registryDbIncluded": registry_included,
+                "routesLeftOutBecauseOfPassword": password_apps,
                 "apps": app_summaries,
             }
             with open(
@@ -7393,7 +11525,8 @@ class RuntimeService:
                     "decrypt your saved app variables, alert webhooks, and GitHub tokens.\n\n"
                     "Contents:\n"
                     "- registry.db: clean SQLite snapshot of apps, deployments, approvals, and settings\n"
-                    "- caddy/: reverse-proxy site routes\n"
+                    "- caddy/: reverse-proxy site routes (without those of apps that have a password:\n"
+                    "  turn the password on again on the new server, then save the address again)\n"
                     "- apps/<slug>/: compose blueprints (plus /data and postgres.sql if selected)\n"
                 )
             tar_path = self._package_staging_dir_to_tar_gz(staging_dir, archive_stem)
@@ -8273,6 +12406,8 @@ class RuntimeService:
                 or candidate == "/var/lib/vpsagent/run"
                 or candidate.startswith("/var/lib/vpsagent/data/")
                 or candidate == "/var/lib/vpsagent/data"
+                # Password hashes of apps. Changing these files could also remove a password.
+                or f"{candidate}/".startswith("/var/lib/vpsagent/caddy/")
             ):
                 return True
             for part in candidate.split(os.sep):
@@ -8712,6 +12847,240 @@ class RuntimeService:
                     "durationMs": elapsed_ms,
                     "truncated": truncated,
                 }
+
+    # -- Scheduled tasks ------------------------------------------------------
+
+    @contextmanager
+    def _brief_lock_for(self, slug: str, wait_s: float) -> Iterator[None]:
+        """Like `_lock_for`, but gives up when a build or another change holds the app."""
+        with self._locks_guard:
+            entry = self._slug_locks.setdefault(slug, _SlugLockEntry())
+            entry.refs += 1
+        try:
+            if not entry.lock.acquire(timeout=wait_s):
+                raise BridgeRequestError(
+                    423, f'App "{slug}" is busy with another change.'
+                )
+            try:
+                yield
+            finally:
+                entry.lock.release()
+        finally:
+            with self._locks_guard:
+                entry.refs -= 1
+                if entry.refs == 0:
+                    self._slug_locks.pop(slug, None)
+
+    def _app_container_state(self, slug: str) -> dict[str, Any] | None:
+        """The app's own container, or None when there is none that VPSAgent made."""
+        res = self._run_docker(
+            ["inspect", "--type", "container", f"vpsagent-app-{slug}"],
+            timeout=15,
+            check=False,
+        )
+        if res.returncode != 0:
+            return None
+        try:
+            found = json.loads(res.stdout)[0]
+            labels = found["Config"].get("Labels") or {}
+            state = found["State"]
+            if labels.get("com.docker.compose.project") != f"vpsagent-{slug}":
+                return None
+            return {
+                "id": str(found["Id"]),
+                "running": bool(state["Running"])
+                and not state.get("Paused")
+                and not state.get("Restarting"),
+                "startedAt": str(state.get("StartedAt")),
+            }
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            return None
+
+    @staticmethod
+    def _task_wrapper(timeout_s: int, sentinel: str) -> str:
+        """
+        The same time limit inside the container as `exec_in_app`: the command gets its own
+        process group, which is stopped when the time is up. Because a task runs again and
+        again, nothing may stay behind: the watcher takes its own `sleep` with it, and
+        whatever the command left in the background is stopped when the command ends.
+        """
+        return (
+            'if command -v setsid >/dev/null 2>&1; then '
+            'setsid sh -lc "$1" & pid=$!; '
+            'else sh -lc "$1" & pid=$!; fi; '
+            "(trap 'kill \"$!\" 2>/dev/null; wait \"$!\" 2>/dev/null; exit 0' TERM; "
+            f'sleep {timeout_s} & wait "$!"; '
+            'if kill -0 "$pid" 2>/dev/null; then '
+            f'printf "\\n{sentinel}\\n" >&2; '
+            'kill -TERM -"$pid" 2>/dev/null; kill -TERM "$pid" 2>/dev/null; '
+            'sleep 1; '
+            'kill -KILL -"$pid" 2>/dev/null; kill -KILL "$pid" 2>/dev/null; '
+            'fi) & watcher=$!; '
+            'wait "$pid"; rc=$?; '
+            'kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null; '
+            'kill -KILL -"$pid" 2>/dev/null; '
+            'exit "$rc"'
+        )
+
+    @staticmethod
+    def _redacted_tail(raw: bytes, was_cut: bool) -> tuple[str, bool]:
+        """
+        The last part of the output, redacted. Where the start is missing, a secret could be
+        cut in half and no longer be recognised, so the first, incomplete line goes too.
+        """
+        text = raw.decode("utf-8", errors="replace").replace("\x00", "")
+        if was_cut:
+            newline = text.find("\n")
+            text = text[newline + 1 :] if 0 <= newline < len(text) - 1 else text[1024:]
+        end = re.search(r"-----END [A-Z0-9 ]*PRIVATE KEY-----", text)
+        if end and "PRIVATE KEY" not in text[: end.start()]:
+            text = "[REDACTED_PRIVATE_KEY]" + text[end.end() :]
+        redacted = redact_secrets(text)
+        redacted = re.sub(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*",
+            "[REDACTED_PRIVATE_KEY]",
+            redacted,
+            flags=re.S,
+        )
+        encoded = redacted.encode("utf-8", errors="replace")
+        if len(encoded) <= MAX_TASK_OUTPUT_BYTES:
+            return redacted, was_cut
+        return encoded[-MAX_TASK_OUTPUT_BYTES:].decode("utf-8", errors="ignore"), True
+
+    def exec_task(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """
+        Runs one scheduled task inside the app's own container: the same shell, user,
+        container limits and redaction as `exec_in_app`. The differences:
+
+        - The app lock is held only while the container is looked up, never while the command
+          runs, so a long task cannot hold up a build, a restart or a backup. When one of
+          those replaces the container, the command ends with it and `containerChanged` says so.
+        - It may take up to MAX_TASK_TIMEOUT_S. Reaching the limit is an answer, not an error.
+        - The END of the output is kept, because that is where a script says how it went.
+        """
+        slug = validate_slug(payload.get("slug"))
+        command = payload.get("command")
+        if not isinstance(command, str) or not command.strip() or len(command) > 8000:
+            raise BridgeRequestError(
+                400, "Field 'command' must be a non-empty string (max 8000 chars)."
+            )
+        if "\x00" in command:
+            raise BridgeRequestError(400, "Field 'command' is invalid.")
+        timeout_s = payload.get("timeoutSeconds")
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, int)
+            or not 1 <= timeout_s <= MAX_TASK_TIMEOUT_S
+        ):
+            raise BridgeRequestError(
+                400,
+                f"Field 'timeoutSeconds' must be a whole number from 1 to {MAX_TASK_TIMEOUT_S}.",
+            )
+        if not self._task_slots.acquire(blocking=False):
+            raise BridgeRequestError(423, "Too many tasks are running on this server.")
+        try:
+            with self._brief_lock_for(slug, 5):
+                resolve_scoped_app_dir(self.apps_root, slug)
+                before = self._app_container_state(slug)
+            if before is None or not before["running"]:
+                raise BridgeRequestError(409, f'App "{slug}" is not running.')
+            return self._run_task(slug, command, timeout_s, before)
+        finally:
+            self._task_slots.release()
+
+    def _run_task(
+        self, slug: str, command: str, timeout_s: int, before: dict[str, Any]
+    ) -> dict[str, Any]:
+        sentinel = f"__VPSAGENT_TASK_TIMEOUT_{os.urandom(8).hex()}__"
+        keep = 2 * MAX_TASK_OUTPUT_BYTES
+        tails = [bytearray(), bytearray()]
+        cut = [False, False]
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.Popen(
+                [
+                    self.docker_bin,
+                    "exec",
+                    before["id"],
+                    "sh",
+                    "-c",
+                    self._task_wrapper(timeout_s, sentinel),
+                    "vpsagent-task",
+                    command,
+                ],
+                shell=False,
+                env=_sanitized_subprocess_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+        except FileNotFoundError as exc:
+            raise BridgeRequestError(503, "Docker CLI binary not found.") from exc
+
+        def _drain(stream: Any, index: int) -> None:
+            tail = tails[index]
+            with stream:
+                while chunk := stream.read1(65536):
+                    tail += chunk
+                    if len(tail) > keep:
+                        del tail[: len(tail) - keep]
+                        cut[index] = True
+
+        readers = [
+            threading.Thread(target=_drain, args=(stream, index), daemon=True)
+            for index, stream in enumerate((proc.stdout, proc.stderr))
+        ]
+        for reader in readers:
+            reader.start()
+        timed_out = False
+        try:
+            # The limit inside the container comes first; this one is for a stuck Docker.
+            proc.wait(timeout=timeout_s + 10)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        for reader in readers:
+            reader.join(timeout=2)
+        elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
+
+        stdout, out_cut = self._redacted_tail(bytes(tails[0]), cut[0])
+        stderr, err_cut = self._redacted_tail(bytes(tails[1]), cut[1])
+        if sentinel.encode() in tails[1]:
+            timed_out = True
+            stderr = stderr.replace(f"\n{sentinel}\n", "")
+        exit_code = -9 if proc.returncode is None else int(proc.returncode)
+        # A command that was ended from outside (128 + signal) can finish a moment before
+        # Docker reports that the container stopped.
+        changed = False
+        if exit_code != 0 and not timed_out:
+            changed = self._task_container_changed(slug, before)
+            if not changed and (exit_code < 0 or exit_code in (137, 143)):
+                time.sleep(1)
+                changed = self._task_container_changed(slug, before)
+        return {
+            "exitCode": exit_code,
+            "stdout": stdout,
+            "stderr": stderr,
+            "durationMs": elapsed_ms,
+            "truncated": out_cut or err_cut,
+            "timedOut": timed_out,
+            "containerChanged": changed,
+        }
+
+    def _task_container_changed(self, slug: str, before: dict[str, Any]) -> bool:
+        try:
+            return self._app_container_state(slug) != before
+        except BridgeRequestError:
+            # Docker does not answer: it is not known whether the app is still the same.
+            return True
 
     def t3_pair(self, payload: dict[str, Any]) -> dict[str, Any]:
         """
@@ -12758,6 +17127,30 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                         break
                     self.wfile.write(chunk)
 
+        def _start_frames(self) -> Callable[[bytes], Any]:
+            """Begins an answer that can take hours; the frames themselves say when it is complete."""
+            self.connection.settimeout(BIG_BACKUP_SOCKET_TIMEOUT_S)
+            self.close_connection = self.is_streaming = True
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-vpsagent-frames")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return self.wfile.write
+
+        def _receive_restore(self) -> None:
+            """The body is the archive itself, so the details travel in a header."""
+            self.connection.settimeout(BIG_BACKUP_SOCKET_TIMEOUT_S)
+            self.close_connection = True
+            try:
+                details = json.loads(base64.b64decode(self.headers.get("X-VPSAgent-Restore", ""), validate=True))
+                length = int(self.headers.get("Content-Length", ""))
+            except ValueError as exc:
+                raise BridgeRequestError(400, "Invalid restore request.") from exc
+            if not isinstance(details, dict):
+                raise BridgeRequestError(400, "Invalid restore request.")
+            self._send_json(200, service.big_backups.receive(details, length, self.rfile.read))
+
         def _require_auth(self) -> bool:
             expected = service.runtime_token
             if not expected:
@@ -12814,6 +17207,7 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                         "service": "vpsagent-runtime",
                         "hostAdminEnabled": service.enable_host_admin,
                         "appsRoot": os.path.realpath(service.apps_root),
+                        "bigBackups": 2,
                     },
                 )
                 return
@@ -12872,7 +17266,11 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:
             if not self._require_auth():
                 return
+            self.is_streaming = False
             try:
+                if self.path == "/v1/apps/restore-stream":
+                    self._receive_restore()
+                    return
                 payload = self._read_json_body()
                 if self.path == "/v1/apps/lifecycle":
                     self._send_json(200, service.lifecycle(payload))
@@ -12884,6 +17282,12 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, service.logs(payload))
                 elif self.path == "/v1/apps/route-caddy":
                     self._send_json(200, service.route_caddy(payload))
+                elif self.path == "/v1/apps/route-protected":
+                    self._send_json(200, service.route_protected_app(payload))
+                elif self.path == "/v1/apps/password":
+                    self._send_json(200, service.app_password(payload))
+                elif self.path == "/v1/apps/check-addresses":
+                    self._send_json(200, service.check_app_addresses(payload))
                 elif self.path == "/v1/core/route-domain":
                     self._send_json(200, service.route_core_domain(payload))
                 elif self.path == "/v1/core/tls-check":
@@ -12898,6 +17302,18 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, service.rollback_app(payload))
                 elif self.path == "/v1/apps/restore":
                     self._send_json(200, service.restore_recovery_point(payload))
+                elif self.path == "/v1/apps/backup-size":
+                    self._send_json(200, service.big_backups.measure(payload))
+                elif self.path == "/v1/apps/backup-stream":
+                    service.big_backups.stream_backup(payload, self._start_frames)
+                elif self.path == "/v1/apps/restore-check":
+                    self._send_json(200, service.big_backups.check_restore(payload))
+                elif self.path == "/v1/apps/restore-apply":
+                    service.big_backups.apply(payload, self._start_frames)
+                elif self.path == "/v1/apps/restore-outcome":
+                    self._send_json(200, service.big_backups.outcome(payload))
+                elif self.path == "/v1/apps/restore-discard":
+                    self._send_json(200, service.big_backups.discard(payload))
                 elif self.path in ("/v1/apps/backup", "/v1/apps/recovery-point"):
                     create = service.create_app_backup if self.path == "/v1/apps/backup" else service.create_recovery_point
                     tar_path, filename = create(payload)
@@ -12921,6 +17337,8 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, service.check_readiness(payload))
                 elif self.path == "/v1/apps/exec":
                     self._send_json(200, service.exec_in_app(payload))
+                elif self.path == "/v1/apps/exec-task":
+                    self._send_json(200, service.exec_task(payload))
                 elif self.path == "/v1/apps/t3-pair":
                     self._send_json(200, service.t3_pair(payload))
                 elif self.path == "/v1/host/exec":
@@ -12948,11 +17366,15 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                 else:
                     self._send_json(404, {"error": "Not found."})
             except BridgeRequestError as exc:
+                if self.is_streaming:
+                    return  # The answer has begun; without a last frame it counts as failed.
                 err_body: dict[str, Any] = {"error": str(exc)}
                 if exc.build_log_tail:
                     err_body["buildLogTail"] = exc.build_log_tail
                 self._send_json(exc.status_code, err_body)
             except Exception as exc:  # pragma: no cover - defensive fallback
+                if self.is_streaming:
+                    return
                 self._send_json(500, {"error": redact_secrets(str(exc))})
 
     return RuntimeBridgeHandler
@@ -13516,6 +17938,8 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
 
+    service.reconcile_app_passwords()
+    service.big_backups.recover()
     service.start_health_monitor()
     try:
         server.serve_forever()

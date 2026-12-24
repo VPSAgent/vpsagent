@@ -22,6 +22,9 @@ import { EnvSection } from "./sections/EnvSection";
 import { HealthSection } from "./sections/HealthSection";
 import { LogsSection } from "./sections/LogsSection";
 import { SettingsSection } from "./sections/SettingsSection";
+import { FirstStepsSection } from "./sections/FirstStepsSection";
+import { isReadyMade, shortImage } from "./ready-made";
+import { TasksSection } from "./sections/TasksSection";
 import type { SectionProps } from "./types";
 import type { AppAction, AppActions } from "./useAppActions";
 import { useAppSection } from "./useAppSection";
@@ -83,12 +86,14 @@ export function AppDetail({
   const rebuild = () => act("rebuild");
 
   const sections: Array<[AppSection, string]> = [["deployments", "Versions"]];
+  if (isReadyMade(app)) sections.unshift(["start", "First steps"]);
   if (app.sourceType === "git" && !app.previewOfSlug) {
     sections.push(["previews", "Previews"]);
   }
   if (app.runtimeOptions?.template === "t3-code") sections.push(["pairing", "Pairing"]);
   sections.push(
     ["logs", "Logs"],
+    ["tasks", "Tasks"],
     ["domain", "Address"],
     ["env", "Variables"],
     ["security", "Health"],
@@ -124,7 +129,10 @@ export function AppDetail({
         </div>
       );
     }
-    if (!reachable && (!data.loaded || section === "previews" || section === "pairing")) {
+    if (
+      !reachable &&
+      (!data.loaded || section === "previews" || section === "pairing" || section === "tasks")
+    ) {
       return (
         <p className="text-[13px] text-muted">
           You can see this again when {server.name} is reachable.
@@ -132,6 +140,20 @@ export function AppDetail({
       );
     }
     switch (section) {
+      case "start":
+        return isReadyMade(app) ? (
+          <FirstStepsSection
+            app={app}
+            busy={isBusy}
+            onUpdateStarted={actions.followUpdate}
+            setError={setError}
+            setNotice={setNotice}
+          />
+        ) : (
+          <p className="text-[14px] text-muted">
+            Only ready-made apps have first steps. Choose another page above.
+          </p>
+        );
       case "previews":
         return (
           <AppPreviewsPanel
@@ -156,7 +178,9 @@ export function AppDetail({
           />
         );
       case "logs":
-        return <LogsSection logs={data.logs} onReload={data.reload} />;
+        return <LogsSection app={app} />;
+      case "tasks":
+        return <TasksSection app={app} setError={setError} setNotice={setNotice} />;
       case "domain":
         return <DomainSection app={app} {...common} />;
       case "env":
@@ -378,7 +402,9 @@ export function AppDetail({
               "Source",
               app.sourceType === "git"
                 ? `${app.gitRepoUrl?.replace(/^https?:\/\/(www\.)?github\.com\//, "") ?? "GitHub"}${app.gitBranch ? ` · ${app.gitBranch}` : ""}`
-                : app.image ?? "Docker image",
+                : app.image
+                  ? shortImage(app.image)
+                  : "Docker image",
             ],
             [
               "Made with",
@@ -429,9 +455,14 @@ export function AppDetail({
         })}
       </nav>
 
-      <ActionGate>
-        <div>{renderSection()}</div>
-      </ActionGate>
+      {section === "logs" ? (
+        // Changes nothing on the server, so reading and copying always work.
+        renderSection()
+      ) : (
+        <ActionGate>
+          <div>{renderSection()}</div>
+        </ActionGate>
+      )}
     </div>
   );
 }

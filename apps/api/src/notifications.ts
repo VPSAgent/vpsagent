@@ -46,6 +46,8 @@ export interface NotificationMessageEvent {
     | "self_healing"
     | "deploy_failed"
     | "backup_failed"
+    | "task_failed"
+    | "task_recovered"
     | "server_offline"
     | "server_back"
     | "server_blocked"
@@ -328,6 +330,12 @@ export class NotificationService {
       }
       if (event.kind === "deploy_failed" && !cfg.notifyOnDeployFailure) {
         return muted("Deploy failure alerts are disabled.");
+      }
+      if (
+        (event.kind === "task_failed" || event.kind === "task_recovered") &&
+        !cfg.notifyOnTaskFailure
+      ) {
+        return muted("Scheduled task alerts are disabled.");
       }
       if (
         event.kind === "backup_failed" &&

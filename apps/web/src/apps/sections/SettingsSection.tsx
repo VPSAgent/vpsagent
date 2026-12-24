@@ -4,6 +4,7 @@ import { Loader2 } from "../../components/Icons";
 import { buttonPrimary, buttonSecondary } from "../../components/PageHeader";
 import { errorMessage } from "../../errors";
 import { useApi } from "../../server/ServerScope";
+import { isReadyMade } from "../ready-made";
 import type { SectionProps } from "../types";
 
 function toForm(app: AppRecord) {
@@ -42,6 +43,8 @@ export function SettingsSection({
   const api = useApi();
   const [form, setForm] = useState<SettingsForm>(() => toForm(app));
   const [saving, setSaving] = useState(false);
+  // Version, port and database belong to the ready-made app; the server refuses changes.
+  const fixed = isReadyMade(app);
   const [needsRebuildBanner, setNeedsRebuildBanner] = useState(false);
   const change = (fields: Partial<SettingsForm>) =>
     setForm((prev) => ({ ...prev, ...fields }));
@@ -169,9 +172,10 @@ export function SettingsSection({
               min={1}
               max={65535}
               value={form.port}
+              disabled={fixed}
               onChange={(e) => change({ port: e.target.value })}
               required
-              className="field-input w-full rounded-lg px-3 py-2 text-sm tabular-nums"
+              className="field-input w-full rounded-lg px-3 py-2 text-sm tabular-nums disabled:opacity-45"
             />
           </div>
           <div>
@@ -256,6 +260,11 @@ export function SettingsSection({
               </div>
             )}
           </div>
+        ) : fixed ? (
+          <p className="text-[13px] text-muted">
+            The version, port and database of a ready-made app are fixed. You find updates
+            under “First steps”.
+          </p>
         ) : (
           <div>
             <label htmlFor="app-docker-image" className="field-label">
@@ -301,6 +310,7 @@ export function SettingsSection({
             <input
               type="checkbox"
               checked={form.postgres}
+              disabled={fixed}
               onChange={(e) => change({ postgres: e.target.checked })}
               className="tick"
             />
@@ -310,6 +320,7 @@ export function SettingsSection({
             <input
               type="checkbox"
               checked={form.redis}
+              disabled={fixed}
               onChange={(e) => change({ redis: e.target.checked })}
               className="tick"
             />

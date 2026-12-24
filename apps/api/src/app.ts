@@ -13,6 +13,7 @@ import {
   ApprovalPayloadMismatchError,
   ApprovalTokenRevokedError,
   CreateMcpTokenInputSchema,
+  ExtraDomainsSchema,
   FLEET_MAX_REPORT_BYTES,
   FleetKeyFileStore,
   type HostLookupFn,
@@ -67,6 +68,7 @@ import {
   needsFullReview,
   listOwnerApprovals,
 } from "./approval-list.js";
+import { LogFollowGate, TOO_MANY_LOG_READERS, readAppLogsSince } from "./app-logs.js";
 import { buildLocalCapacitySummary } from "./capacity-summary.js";
 import { registerFleetRoutes } from "./fleet-routes.js";
 import {
@@ -90,6 +92,8 @@ import { shortenBuildLogs } from "./deployment-list.js";
 import { readBoundedBody } from "./http-body.js";
 import { ManagedServerAlerts } from "./managed-alerts.js";
 import { McpSessionStore, buildMcpSetupSnippets } from "./mcp-clients.js";
+import { AppAccess } from "./app-access.js";
+import { registerAppAccessRoutes } from "./app-access-routes.js";
 import { createMcpContext } from "./mcp-context.js";
 import { createMcpToolRunner } from "./mcp-dispatch.js";
 import {
@@ -110,7 +114,11 @@ import { currentAuditNote, getRelayPrincipal } from "./relay-principal.js";
 import { registerRelayRoutes } from "./relay-routes.js";
 import type { S3CompatibleClient } from "./s3-client.js";
 import { BackupScheduler } from "./scheduled-backups.js";
+import { BackupBusyError, BackupCancelledError } from "./big-backup-runner.js";
 import { ServerDirectory } from "./server-directory.js";
+import { keepInstalledTemplateValues } from "./template-apps.js";
+import { registerTemplateRoutes } from "./template-routes.js";
+import { registerTaskRoutes } from "./task-routes.js";
 import {
   TelemetryCollector,
   getCoalescedHostPerformance,
@@ -214,6 +222,7 @@ const SetupAppsBaseDomainSchema = z.object({
 
 const SetAppDomainBodySchema = z.object({
   domain: z.string().trim().min(1).max(253).nullable(),
+  extraDomains: ExtraDomainsSchema.optional(),
 });
 
 const DecisionBodySchema = z.object({
@@ -336,6 +345,7 @@ const UpdateNotificationsBodySchema = z.object({
   notifyOnApproval: z.boolean().optional(),
   notifyOnAppDown: z.boolean().optional(),
   notifyOnDeployFailure: z.boolean().optional(),
+  notifyOnTaskFailure: z.boolean().optional(),
 });
 
 const MAX_GITHUB_WEBHOOK_BYTES = 1024 * 1024;
@@ -354,6 +364,9 @@ function handleError(err: unknown): {
   error: string;
 } {
   if (err instanceof RuntimeBridgeError) {
+    return { status: toStatusCode(err.statusCode), error: err.message };
+  }
+  if (err instanceof BackupBusyError || err instanceof BackupCancelledError) {
     return { status: toStatusCode(err.statusCode), error: err.message };
   }
   if (err instanceof CapacityAdmissionError) {
@@ -704,6 +717,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       onIntentionalStop: (slug) => healthAlerter.markIntentionalStop(slug),
       onAppStarted: (slug) => healthAlerter.clearIntentionalStop(slug),
     });
+  if (!options.executor && !options.shared?.executor) {
+    executor.setBackupActiveCheck((slug) => backupScheduler.hasActiveJobForApp(slug));
+  }
 
   let selfUpdatingActive = false;
   let manualBackupDownloadsActive = 0;
@@ -747,9 +763,11 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         offlineAfterMs: options.serverOfflineAlertMs,
         offlineRetryMs: options.serverOfflineAlertRetryMs,
       });
+  const appAccess = new AppAccess(store, bridge, options.publicIp);
   const mcpContext = createMcpContext({
     store,
     bridge,
+    serverIp: appAccess.serverIp,
     executor,
     links,
     appVersion: installedVersion,
@@ -2441,6 +2459,8 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     maxWebhookBytes: MAX_GITHUB_WEBHOOK_BYTES,
   });
 
+  registerAppAccessRoutes(app, { store, bridge, access: appAccess, executor, handleError });
+
   // Tab 2 — Apps
   app.get("/api/apps", async (c) => {
     const apps = await getCoalescedAppStatuses();
@@ -2449,7 +2469,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
 
   app.post("/api/apps", async (c) => {
     try {
-      const body = DeployAppInputSchema.parse(await c.req.json());
+      const body = DeployAppInputSchema.parse(
+        keepInstalledTemplateValues(store, await c.req.json()),
+      );
       const runAsync = c.req.query("async") === "true";
       if (runAsync) {
         const started = await executor.startDeployApp(body, "user", {
@@ -2464,6 +2486,8 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       return c.json({ error }, status);
     }
   });
+
+  registerTemplateRoutes(app, { store, handleError });
 
   app.get("/api/apps/:slug", (c) => {
     const appRecord = store.getApp(c.req.param("slug"));
@@ -2797,6 +2821,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     }
   });
 
+  const logFollowGate = new LogFollowGate();
   app.get("/api/apps/:slug/logs", async (c) => {
     try {
       const rawTail = Number.parseInt(c.req.query("tail") ?? "100", 10);
@@ -2804,6 +2829,13 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         ? Math.min(Math.max(rawTail, 1), 500)
         : 100;
       const slug = c.req.param("slug");
+      const since = c.req.query("since");
+      if (since !== undefined) {
+        const news = await logFollowGate.run("local", () =>
+          readAppLogsSince(store, bridge, slug, tail, since),
+        );
+        return news ? c.json(news) : c.json(TOO_MANY_LOG_READERS, 429);
+      }
       const detailed = bridge.getLogsDetailed
         ? await bridge.getLogsDetailed(slug, tail)
         : { slug, lines: await bridge.getLogs(slug, tail), truncated: false };
@@ -2864,12 +2896,14 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     return c.json({ selfHealing });
   });
 
+  registerTaskRoutes(app, { tasks: executor.tasks, handleError });
+
   app.put("/api/apps/:slug/domain", async (c) => {
     try {
       const body = SetAppDomainBodySchema.parse(await c.req.json());
       const updated = await executor.setAppDomain(
         c.req.param("slug"),
-        body.domain,
+        body,
         "user",
       );
       return c.json({ app: updated });
@@ -3963,10 +3997,23 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     return c.json({ runs: store.listBackupRuns(25) });
   });
 
-  app.get("/api/apps/:slug/recovery-points", (c) => {
+  app.get("/api/apps/:slug/backup-size", async (c) => {
+    const slug = c.req.param("slug");
+    if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
+    try {
+      const estimate = await backupScheduler.measureAppBackup(slug);
+      return c.json(estimate);
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.get("/api/apps/:slug/recovery-points", async (c) => {
     const slug = c.req.param("slug");
     if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
     const settings = store.getBackupStorageSettings();
+    const bigBackupsSupported = await backupScheduler.supportsBigBackups();
     return c.json({
       recoveryPoints: backupScheduler.listAppRecoveryPoints(slug),
       storageConfigured: Boolean(
@@ -3975,7 +4022,31 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           settings.accessKeyId &&
           settings.hasSecretAccessKey,
       ),
+      includeWorkspace: store.getAppBackupIncludeWorkspace(slug),
+      bigBackupsSupported,
+      activeJob: backupScheduler.getActiveBackupJob(slug),
+      recentJob: backupScheduler.getLatestBackupJob(slug),
     });
+  });
+
+  app.put("/api/apps/:slug/recovery-points/settings", async (c) => {
+    const csrfBlocked = assertSameOriginPost(c);
+    if (csrfBlocked) return csrfBlocked;
+    const slug = c.req.param("slug");
+    if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
+    try {
+      const body = z
+        .object({ includeWorkspace: z.boolean() })
+        .parse(await c.req.json());
+      const includeWorkspace = store.setAppBackupIncludeWorkspace(
+        slug,
+        body.includeWorkspace,
+      );
+      return c.json({ includeWorkspace });
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
   });
 
   app.post("/api/apps/:slug/recovery-points", async (c) => {
@@ -3984,7 +4055,27 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     const slug = c.req.param("slug");
     if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
     try {
-      const recoveryPoint = await backupScheduler.backupApp(slug, "manual");
+      const raw = await c.req.text();
+      const body = raw.trim()
+        ? z
+            .object({
+              includeWorkspace: z.boolean().optional(),
+              async: z.boolean().optional(),
+            })
+            .parse(JSON.parse(raw))
+        : {};
+      if (body.includeWorkspace !== undefined) {
+        store.setAppBackupIncludeWorkspace(slug, body.includeWorkspace);
+      }
+      if (body.async && (await backupScheduler.supportsBigBackups())) {
+        const { job } = await backupScheduler.startBackupAppJob(slug, "manual", {
+          includeWorkspace: body.includeWorkspace,
+        });
+        return c.json({ job }, 202);
+      }
+      const recoveryPoint = await backupScheduler.backupApp(slug, "manual", {
+        includeWorkspace: body.includeWorkspace,
+      });
       return c.json(
         {
           recoveryPoint,
@@ -4004,6 +4095,17 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     const slug = c.req.param("slug");
     if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
     try {
+      const raw = await c.req.text();
+      const body = raw.trim()
+        ? z.object({ async: z.boolean().optional() }).parse(JSON.parse(raw))
+        : {};
+      if (body.async) {
+        const { job } = backupScheduler.startVerifyRecoveryPointJob(
+          slug,
+          c.req.param("id"),
+        );
+        return c.json({ job }, 202);
+      }
       const recoveryPoint = await backupScheduler.verifyRecoveryPoint(slug, c.req.param("id"));
       return c.json({ verified: recoveryPoint.checkResult === "verified", recoveryPoint });
     } catch (err) {
@@ -4019,8 +4121,39 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     const id = c.req.param("id");
     if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
     try {
+      const raw = await c.req.text();
+      const body = raw.trim()
+        ? z.object({ async: z.boolean().optional() }).parse(JSON.parse(raw))
+        : {};
+      const rp = store.getRecoveryPoint(id);
+      if (body.async && rp?.details?.format === 3) {
+        const { job } = await backupScheduler.startRestoreRecoveryPointJob(slug, id);
+        return c.json({ job }, 202);
+      }
       const result = await backupScheduler.restoreRecoveryPoint(slug, id);
       return c.json(result);
+    } catch (err) {
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
+  app.get("/api/apps/:slug/backup-jobs/:jobId", (c) => {
+    const slug = c.req.param("slug");
+    if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
+    const job = backupScheduler.getBackupJob(c.req.param("jobId"));
+    if (!job || job.slug !== slug) return c.json({ error: "Backup job not found." }, 404);
+    return c.json({ job });
+  });
+
+  app.post("/api/apps/:slug/backup-jobs/:jobId/cancel", (c) => {
+    const csrfBlocked = assertSameOriginPost(c);
+    if (csrfBlocked) return csrfBlocked;
+    const slug = c.req.param("slug");
+    if (!store.getApp(slug)) return c.json({ error: "App not found." }, 404);
+    try {
+      const job = backupScheduler.cancelBackupJob(slug, c.req.param("jobId"));
+      return c.json({ job });
     } catch (err) {
       const { status, error } = handleError(err);
       return c.json({ error }, status);
@@ -4144,6 +4277,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
           : {}),
         ...(body.notifyOnDeployFailure !== undefined
           ? { notifyOnDeployFailure: body.notifyOnDeployFailure }
+          : {}),
+        ...(body.notifyOnTaskFailure !== undefined
+          ? { notifyOnTaskFailure: body.notifyOnTaskFailure }
           : {}),
       });
       store.recordAudit({

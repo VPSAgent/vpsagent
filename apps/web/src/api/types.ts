@@ -154,7 +154,7 @@ export interface FleetStatusOverviewResponse {
 
 export interface FleetRecommendRequest {
   sourceType?: "image" | "git";
-  template?: "t3-code" | null;
+  template?: string | null;
   cpuLimit?: string;
   memoryLimitMb?: number;
   companions?: Array<{ type: "postgres" | "redis" }>;
@@ -340,6 +340,33 @@ export interface GithubRepoSummary {
   credentialLabel: string;
 }
 
+/** One more web address of an app, next to its main one. */
+export interface ExtraDomain {
+  domain: string;
+  /** True sends visitors on to the main address. False shows the app here too. */
+  redirect: boolean;
+}
+
+/** Who can open an app, and the IP address its web addresses must point to. */
+export interface AppAccess {
+  /** The address of the server that runs the app, or null when it is not known. */
+  serverIp: string | null;
+  password: {
+    state: "on" | "off" | "missing" | "unavailable";
+    user: string | null;
+    /** The main app whose password this preview has. */
+    fromApp: string | null;
+  };
+}
+
+/** What a server says about one web address. Read it with `readAddressChecks`. */
+export interface AddressCheck {
+  domain: string;
+  state: "working" | "not_pointing" | "tls_failed" | "unprotected" | "unknown";
+  reason: string;
+  message: string;
+}
+
 export interface AppRecord {
   slug: string;
   name: string;
@@ -349,6 +376,10 @@ export interface AppRecord {
   gitBranch: string | null;
   dockerfilePath: string;
   domain: string | null;
+  /** Missing when the server's version only knows one address per app. */
+  extraDomains?: ExtraDomain[];
+  /** Visitors must enter a password. Missing when the server's version cannot do that. */
+  passwordProtected?: boolean;
   folderPath: string;
   internalPort: number;
   probeHttp?: boolean;
@@ -370,7 +401,8 @@ export interface AppRecord {
   previewBranch?: string | null;
   previewExpiresAt?: string | null;
   runtimeOptions?: {
-    template: "t3-code" | null;
+    /** A built-in template. A newer server can know more of them than this page. */
+    template: string | null;
     runAsUser: string | null;
     dataMountTarget: string | null;
     mountWorkspace: boolean;
@@ -640,6 +672,8 @@ export interface ApprovalExecutionReview {
   path?: string;
   cwd?: string | null;
   service?: string;
+  /** When a scheduled task will run. Missing from servers without scheduled tasks. */
+  schedule?: string;
   append?: boolean;
   createDirs?: boolean;
   bytes?: number;
@@ -802,6 +836,63 @@ export interface BackupRunRecord {
   summary: string | null;
 }
 
+export interface RecoveryPointDetails {
+  format: 3;
+  unpackedBytes: number;
+  entries: number;
+  databaseBytes: number;
+  folders: Array<"data" | "workspace">;
+  changed: number;
+  changedNames: string[];
+  leftOut: number;
+  unsettledDatabases?: string[];
+}
+
+export interface BigBackupFolderSize {
+  bytes: number;
+  files: number;
+  complete: boolean;
+}
+
+export interface BigBackupSize {
+  folders: {
+    data?: BigBackupFolderSize;
+    workspace?: BigBackupFolderSize;
+  };
+  leftOut: number;
+  hasDatabase: boolean;
+  databaseBytes: number | null;
+  freeBytes: number;
+}
+
+export type BigBackupSizeResponse =
+  | { supported: true; size: BigBackupSize; maxBytes: number }
+  | { supported: false; reason: string; maxBytes: number };
+
+export interface BackupJob {
+  id: string;
+  kind: "backup" | "check" | "restore";
+  slug: string;
+  trigger: "scheduled" | "manual";
+  status: "running" | "succeeded" | "failed" | "cancelled";
+  phase:
+    | "starting"
+    | "database"
+    | "uploading"
+    | "checking"
+    | "cleaning"
+    | "downloading"
+    | "swapping"
+    | "finished";
+  doneBytes: number;
+  totalBytes: number | null;
+  startedAt: string;
+  finishedAt: string | null;
+  pointId: string | null;
+  canCancel: boolean;
+  message: string | null;
+}
+
 export interface RecoveryPointRecord {
   id: string;
   slug: string;
@@ -814,6 +905,7 @@ export interface RecoveryPointRecord {
   checkedAt: string | null;
   checkResult: "verified" | "failed" | null;
   archived: boolean;
+  details?: RecoveryPointDetails | null;
 }
 
 export interface SystemUpdateStatus {
@@ -915,6 +1007,58 @@ export interface NotificationSettings {
   notifyOnApproval: boolean;
   notifyOnAppDown: boolean;
   notifyOnDeployFailure: boolean;
+  notifyOnTaskFailure: boolean;
   lastSentAt: string | null;
   lastError: string | null;
+}
+
+export type TaskSchedule =
+  | { kind: "minutes" | "hours"; every: number }
+  | { kind: "daily"; time: string }
+  | { kind: "weekly"; days: Array<"mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun">; time: string }
+  | { kind: "monthly"; day: number; time: string }
+  | { kind: "cron"; expression: string };
+
+export interface AppTaskRun {
+  id: number;
+  trigger: "schedule" | "manual";
+  status: "running" | "succeeded" | "failed" | "skipped" | "interrupted";
+  startedAt: string;
+  finishedAt: string | null;
+  durationMs: number | null;
+  exitCode: number | null;
+  detail: string | null;
+  output: string | null;
+  outputCut: boolean;
+  repeatCount: number;
+}
+
+/** A scheduled task, after `apps/tasks.ts` checked the server's answer. */
+export interface AppTask {
+  id: string;
+  name: string;
+  command: string;
+  schedule: TaskSchedule;
+  timeZone: string;
+  timeoutSeconds: number;
+  enabled: boolean;
+  offReason: string | null;
+  revision: number;
+  savedBy: { isAi: boolean; name: string; reviewed: boolean };
+  scheduleText: string;
+  nextRunAt: string | null;
+  nextRunText: string | null;
+  isRunning: boolean;
+  waitingReason: string | null;
+  lastRun: AppTaskRun | null;
+}
+
+/** What the form sends. In a change, only the fields that are present change. */
+export interface TaskFields {
+  name: string;
+  command: string;
+  schedule: TaskSchedule;
+  timeZone: string;
+  timeoutSeconds: number;
+  enabled: boolean;
 }
