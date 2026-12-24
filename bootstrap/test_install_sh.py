@@ -1342,6 +1342,56 @@ source "{INSTALL_SH}"
             self.assertIn("Debian 12 or 13", text, msg=path)
 
 
+class TestInstallScriptBusyPort(unittest.TestCase):
+    BUSY = "failed to bind host port 0.0.0.0:443/tcp: address already in use"
+
+    def _start(self, failures: int, problem: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        """Starts VPSAgent while Docker refuses the first `failures` times because of `problem`."""
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            (tmp / "calls").touch()
+            script = f"""
+set -euo pipefail
+export VPSAGENT_ROOT="{tmp}"
+export VPSAGENT_INSTALL_LIBRARY_ONLY=true
+source "{INSTALL_SH}"
+docker() {{
+  local all="$*"
+  case "$1" in
+    compose)
+      echo "up ${{all##* up }}" >> "{tmp}/calls"
+      (( $(grep -c ^up "{tmp}/calls") > {failures} )) ;;
+    inspect) echo "{problem}" ;;
+  esac
+}}
+ss() {{ echo "LISTEN nginx"; }}
+sleep() {{ echo "sleep $1" >> "{tmp}/calls"; }}
+reconnect_caddy_app_networks() {{ echo reconnect >> "{tmp}/calls"; }}
+start_core_stack
+"""
+            res = subprocess.run(["/bin/bash", "-c", script], capture_output=True, text=True, check=False)
+            return res, (tmp / "calls").read_text(encoding="utf-8").splitlines()
+
+    def test_a_port_that_is_busy_for_a_moment_does_not_stop_the_install(self) -> None:
+        res, calls = self._start(1, self.BUSY)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(calls, ["up -d --build", "sleep 5", "up -d --build --force-recreate", "reconnect"])
+
+    def test_a_port_that_stays_busy_names_the_program(self) -> None:
+        res, calls = self._start(99, self.BUSY)
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(sum(call.startswith("up") for call in calls), 4)
+        self.assertNotIn("reconnect", calls)
+        self.assertIn("LISTEN nginx", res.stderr)
+        self.assertIn("another program on this server uses a port", res.stderr)
+
+    def test_other_problems_stop_the_install_at_once(self) -> None:
+        res, calls = self._start(99, "no space left on device")
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(calls, ["up -d --build"])
+        self.assertIn("could not start", res.stderr)
+
+
 class TestInstallScriptAptCleanupAndResourceLimits(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.mkdtemp(prefix="vpsagent-install-cleanup-")

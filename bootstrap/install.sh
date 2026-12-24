@@ -807,9 +807,25 @@ start_core_stack() {
     docker network create "${CORE_NETWORK}"
   fi
   log "Building and starting VPSAgent core stack from ${REPO_ROOT} (vpsagent-core + Caddy Auto-TLS)..."
-  DOCKER_BUILDKIT=1 COMPOSE_DOCKER_CLI_BUILD=1 VPSAGENT_REPO_DIR="${REPO_ROOT}" docker compose --project-directory "${VPSAGENT_ROOT}" \
+  # A port can be busy for a moment. Then try again with new containers: Docker can leave the
+  # failed one without a network.
+  local tries=0 problem recreate=()
+  until DOCKER_BUILDKIT=1 COMPOSE_DOCKER_CLI_BUILD=1 VPSAGENT_REPO_DIR="${REPO_ROOT}" docker compose --project-directory "${VPSAGENT_ROOT}" \
     -f "${VPSAGENT_ROOT}/docker-compose.yml" \
-    --env-file "${VPSAGENT_ROOT}/.env" up -d --build
+    --env-file "${VPSAGENT_ROOT}/.env" up -d --build "${recreate[@]}"; do
+    problem="$(docker inspect -f '{{.State.Error}}' vpsagent-caddy vpsagent-core 2>/dev/null || true)"
+    if [[ "${problem}" != *"address already in use"* && "${problem}" != *"port is already allocated"* ]]; then
+      die "VPSAgent could not start. The reason is in the lines above."
+    fi
+    ss -tanp '( sport = :80 or sport = :443 or sport = :3001 or sport = :3002 )' >&2 || true
+    tries=$((tries + 1))
+    if (( tries >= 4 )); then
+      die "another program on this server uses a port that VPSAgent needs (80, 443, 3001 or 3002). The list above shows which one. Stop that program (often another web server, such as nginx or Apache), then run the installer again."
+    fi
+    log "A port that VPSAgent needs is busy. Trying again in 5 seconds..."
+    recreate=(--force-recreate)
+    sleep 5
+  done
   reconnect_caddy_app_networks
 }
 
