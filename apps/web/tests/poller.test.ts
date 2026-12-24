@@ -117,6 +117,66 @@ describe("shared loading", () => {
     assert.equal(clock.wait(), 20_000);
   });
 
+  it("tells nobody when the timer finds nothing new", async () => {
+    const clock = fakeEnv();
+    let answer = { rows: [{ id: 1 }] };
+    let calls = 0;
+    let fail = false;
+    const poller = new Poller({
+      load: async () => {
+        calls += 1;
+        if (fail) throw new Error("down");
+        return structuredClone(answer);
+      },
+      intervalMs: 10_000,
+      describeError: (err) => (err as Error).message,
+      env: clock.env,
+    });
+    let told = 0;
+    const seenLoading: boolean[] = [];
+    poller.subscribe(() => {
+      told += 1;
+      seenLoading.push(poller.getState().loading);
+    });
+    poller.activate();
+    await flush();
+    assert.deepEqual(seenLoading, [true, false]);
+
+    told = 0;
+    const before = poller.getState();
+    for (let i = 0; i < 5; i += 1) await clock.pass(10_000);
+    assert.equal(calls, 6);
+    assert.equal(told, 0);
+    assert.equal(poller.getState(), before);
+
+    // Real news, a problem and its end are each told once.
+    answer = { rows: [{ id: 1 }, { id: 2 }] };
+    await clock.pass(10_000);
+    assert.equal(told, 1);
+    fail = true;
+    await clock.pass(10_000);
+    assert.equal(told, 2);
+    fail = false;
+    await clock.pass(20_000);
+    assert.equal(told, 3);
+    assert.equal(poller.getState().error, null);
+    assert.ok(seenLoading.slice(2).every((loading) => !loading));
+  });
+
+  it("shows that it is loading when somebody asks for a newer answer", async () => {
+    const poller = new Poller({
+      load: async () => "same",
+      intervalMs: null,
+      describeError: String,
+      env: fakeEnv().env,
+    });
+    await poller.refresh();
+    const seen: boolean[] = [];
+    poller.subscribe(() => seen.push(poller.getState().loading));
+    await poller.refresh();
+    assert.deepEqual(seen, [true, false]);
+  });
+
   it("ignores an answer that was overtaken by a newer one", async () => {
     const answers: Array<(value: string) => void> = [];
     const poller = new Poller({

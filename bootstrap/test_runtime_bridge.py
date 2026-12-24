@@ -11,6 +11,8 @@ import json
 import os
 import re
 import shutil
+import socket
+import socketserver
 import sqlite3
 import stat
 import subprocess
@@ -22,13 +24,18 @@ import threading
 import unittest
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from unittest import mock
+from urllib.parse import parse_qs, unquote, urlsplit
 
 BRIDGE_PATH = Path(__file__).resolve().parent / "runtime-bridge.py"
 SPEC = importlib.util.spec_from_file_location("runtime_bridge", BRIDGE_PATH)
 assert SPEC and SPEC.loader
 rb = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(rb)
+
+# A Docker on the machine that runs the tests must never answer instead of the fake ones.
+os.environ["VPSAGENT_DOCKER_SOCKET"] = "/nonexistent/vpsagent-tests/docker.sock"
 
 
 @contextlib.contextmanager
@@ -714,6 +721,12 @@ sys.exit(0)
         self.assertIn("tls ops@example.com", content)
         self.assertIn("request_body {", content)
         self.assertIn("max_size 2MB", content)
+        # Answers of /mcp are passed on at once, also before a domain is set.
+        self.assertIn("handle /mcp {\n\t\treverse_proxy vpsagent-core:3001 {\n\t\t\tflush_interval -1\n", content)
+        shipped = (BRIDGE_PATH.parent / "caddy" / "core.d" / "dashboard.caddy").read_text(encoding="utf-8")
+        svc.route_core_domain({"domain": None})
+        local = Path(dash_caddy).read_text(encoding="utf-8")
+        self.assertEqual(local[local.index("127.0.0.1:80") :], shipped[shipped.index("127.0.0.1:80") :])
 
         # Failed TLS issuance reports httpsActive=False and tlsStatus="failed" even though Caddy reloaded
         tls_state["result"] = (False, "failed", "TLS handshake failed: unknown ca")
@@ -8952,6 +8965,495 @@ class RecoveryAndSelfHealingTests(unittest.TestCase):
         self.assertTrue(
             any(args[-3:] == ["restart", "--no-deps", "app"] for args in docker_calls)
         )
+
+
+APP_ID = "a" * 64
+DB_ID = "b" * 64
+
+
+def _log_frame(stream: int, text: bytes) -> bytes:
+    """One piece of a Docker log answer: which stream, three zeros, the length, the text."""
+    return bytes([stream, 0, 0, 0]) + len(text).to_bytes(4, "big") + text
+
+
+def _docker_stats(cpu: int, system: int, **more: Any) -> dict[str, Any]:
+    return {
+        "cpu_stats": {
+            "cpu_usage": {"total_usage": cpu},
+            "system_cpu_usage": system,
+            "online_cpus": 2,
+        },
+        # With one-shot, Docker leaves this empty.
+        "precpu_stats": {"cpu_usage": {"total_usage": 0}},
+        **more,
+    }
+
+
+class _FakeDockerSocket:
+    """Docker's HTTP API on a real Unix socket. Everything it is asked is in `requests`."""
+
+    def __init__(self, path: str) -> None:
+        self.containers: list[dict[str, Any]] = []
+        self.inspects: dict[str, dict[str, Any]] = {}
+        self.stats: dict[str, dict[str, Any]] = {}
+        self.logs: dict[str, bytes] = {}
+        self.fail_with: int | None = None
+        self.hold: threading.Barrier | None = None
+        self.delay_s = 0.0
+        self.requests: list[tuple[str, str, dict[str, str]]] = []
+        fake = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def address_string(self) -> str:
+                return "unix"
+
+            def log_message(self, *_args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                url = urlsplit(self.path)
+                query = {key: values[0] for key, values in parse_qs(url.query).items()}
+                fake.requests.append(("GET", url.path, query))
+                time.sleep(fake.delay_s)
+                if fake.fail_with is not None:
+                    return self.answer({"message": "broken"}, fake.fail_with)
+                if url.path == "/containers/json":
+                    return self.answer(fake.listed(query))
+                _, _, ref, what = url.path.split("/")
+                ref = unquote(ref)
+                if what == "logs" and ref in fake.logs:
+                    return self.answer_logs(fake.logs[ref])
+                found = {"json": fake.inspects, "stats": fake.stats}.get(what, {}).get(ref)
+                if found is None:
+                    return self.answer({"message": "No such container"}, 404)
+                return self.answer(found)
+
+            def answer(self, body: Any, status: int = 200) -> None:
+                raw = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def answer_logs(self, raw: bytes) -> None:
+                if fake.hold is not None:
+                    fake.hold.wait(timeout=5)
+                self.send_response(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                # Chunks that end in the middle of headers and lines, like on a real network.
+                for at in range(0, len(raw), 7):
+                    part = raw[at : at + 7]
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
+                self.wfile.write(b"0\r\n\r\n")
+
+        class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+            daemon_threads = True
+
+            def handle_error(self, *_args: Any) -> None:
+                pass  # The bridge hangs up when it has waited long enough.
+
+        self.server = Server(path, Handler)
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        self.thread.start()
+
+    def listed(self, query: dict[str, str]) -> list[dict[str, Any]]:
+        out = [c for c in self.containers if query.get("all") == "1" or c["State"] == "running"]
+        for label in json.loads(query.get("filters", "{}")).get("label", []):
+            key, has_value, value = label.partition("=")
+            out = [
+                c for c in out
+                if key in c["Labels"] and (not has_value or c["Labels"][key] == value)
+            ]
+        return out
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+
+class DirectDockerSocketTests(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory(prefix="vpsagent-sock-")
+        self.addCleanup(folder.cleanup)
+        self.tmp = os.path.realpath(folder.name)
+        self.cli_calls = os.path.join(self.tmp, "cli-calls")
+        self.cli = os.path.join(self.tmp, "fake-docker")
+        self.socket_path = os.path.join(self.tmp, "docker.sock")
+        for name in ("apps", "caddy"):
+            os.makedirs(os.path.join(self.tmp, name))
+        self.docker = _FakeDockerSocket(self.socket_path)
+        self.addCleanup(self.docker.close)
+        self.write_cli("exit 1")
+        self.svc = self.make_service(self.socket_path)
+
+    def make_service(self, docker_socket: str | None) -> Any:
+        svc = rb.RuntimeService(
+            apps_root=os.path.join(self.tmp, "apps"),
+            caddy_apps_dir=os.path.join(self.tmp, "caddy"),
+            caddy_container="vpsagent-caddy",
+            docker_bin=self.cli,
+            docker_socket=docker_socket,
+            allow_unauthenticated=True,
+        )
+        self.addCleanup(svc.close)
+        # Not about Docker, and slow the first time.
+        svc._build_resource_limits_cache = True
+        return svc
+
+    def write_cli(self, body: str) -> None:
+        with open(self.cli, "w", encoding="utf-8") as fh:
+            fh.write(f'#!/bin/sh\necho "$*" >> "{self.cli_calls}"\n{body}\n')
+        os.chmod(self.cli, 0o755)
+
+    def cli_was_used(self) -> bool:
+        return os.path.exists(self.cli_calls)
+
+    def asked(self, path: str) -> list[dict[str, str]]:
+        return [query for _, asked, query in self.docker.requests if asked == path]
+
+    def add_app(self, slug: str, *, probe: bool = False) -> None:
+        folder = Path(self.tmp, "apps", slug)
+        folder.mkdir()
+        (folder / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+        if probe:
+            (folder / "probe.json").write_text(
+                json.dumps({"probeHttp": True, "internalPort": 8080, "probePath": "/"}),
+                encoding="utf-8",
+            )
+
+    def add_container(
+        self,
+        container_id: str,
+        slug: str,
+        service: str = "app",
+        *,
+        state: str = "running",
+        status: str = "Up 3 minutes",
+        ip: str = "172.18.0.5",
+        **labels: str,
+    ) -> None:
+        name = f"/vpsagent-app-{slug}" if service == "app" else f"/vpsagent-{service}-{slug}"
+        all_labels = {
+            "com.docker.compose.project": f"vpsagent-{slug}",
+            "com.docker.compose.service": service,
+            **labels,
+        }
+        self.docker.containers.append(
+            {"Id": container_id, "Names": ["/other/link", name], "Labels": all_labels,
+             "State": state, "Status": status}
+        )
+        self.docker.inspects[container_id] = {
+            "Id": container_id,
+            "Name": name,
+            "RestartCount": 2,
+            "State": {"Status": state, "Running": state == "running", "ExitCode": 0,
+                      "StartedAt": "2026-12-23T10:00:00.5Z"},
+            "HostConfig": {"CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges:true"],
+                           "Memory": 256 * 1024 * 1024},
+            "Config": {"Image": f"{service}:1", "Labels": all_labels},
+            "NetworkSettings": {"Networks": {f"vpsagent-{slug}_app_net": {"IPAddress": ip}}},
+        }
+
+    def test_statuses(self) -> None:
+        for slug in ("blog", "shop", "wiki", "idle"):
+            self.add_app(slug)
+        self.add_container("1" * 64, "blog", status="Up 3 minutes (healthy)")
+        self.add_container("2" * 64, "shop", status="Up 3 minutes (unhealthy)")
+        self.add_container("3" * 64, "wiki", state="exited", status="Exited (1) 2 hours ago")
+        self.docker.containers.append(
+            {"Id": "4" * 64, "Names": ["/idle"], "Labels": {}, "State": "running", "Status": "Up"}
+        )
+        res = self.svc.statuses({"slugs": ["blog", "shop", "wiki", "idle"]})["statuses"]
+        self.assertEqual(
+            res, {"blog": "running", "shop": "error", "wiki": "error", "idle": "stopped"}
+        )
+        self.assertEqual(
+            self.asked("/containers/json"),
+            [{"all": "1", "filters": '{"label": ["com.docker.compose.project"]}'}],
+        )
+        self.assertFalse(self.cli_was_used())
+
+    def test_inspect_workload(self) -> None:
+        self.add_app("blog")
+        self.add_container(APP_ID, "blog")
+        self.add_container(DB_ID, "blog", "postgres", ip="172.18.0.6")
+        self.add_container("c" * 64, "shop")
+        res = self.svc.inspect_workload({"slug": "blog"})
+        self.assertEqual(res["status"], "running")
+        self.assertTrue(res["lockedApartmentCompliant"])
+        self.assertEqual(
+            [(c["id"], c["name"], c["ipAddress"], c["restartCount"]) for c in res["containers"]],
+            [(APP_ID[:12], "vpsagent-app-blog", "172.18.0.5", 2),
+             (DB_ID[:12], "vpsagent-postgres-blog", "172.18.0.6", 2)],
+        )
+        self.assertEqual(res["containers"][0]["security"]["memoryLimitMb"], 256)
+        # One question for the list and one per container, none on suspicion.
+        self.assertEqual(
+            [path for _, path, _ in self.docker.requests],
+            ["/containers/json", f"/containers/{APP_ID}/json", f"/containers/{DB_ID}/json"],
+        )
+        self.assertFalse(self.cli_was_used())
+
+    def test_inspect_without_labels_or_container(self) -> None:
+        self.assertEqual(self.svc.inspect_workload({"slug": "gone"})["status"], "stopped")
+        self.add_container(APP_ID, "old")
+        self.docker.containers.clear()
+        self.docker.inspects["vpsagent-app-old"] = self.docker.inspects[APP_ID]
+        self.assertEqual(self.svc.inspect_workload({"slug": "old"})["status"], "running")
+        self.assertFalse(self.cli_was_used())
+
+    def test_recurring_health_sweep(self) -> None:
+        for slug in ("blog", "shop"):
+            self.add_app(slug, probe=True)
+        self.add_container(APP_ID, "blog", ip="172.18.0.9")
+        self.add_container(DB_ID, "blog", "postgres", ip="172.18.0.6")
+        self.add_container("c" * 64, "shop", state="exited", status="Exited (0)")
+        ok = {"attempted": True, "ok": True, "statusCode": 200, "error": None}
+        with mock.patch.object(rb, "_probe_container_http", return_value=ok) as probe:
+            res = self.svc.run_recurring_health_sweep()
+        self.assertEqual(list(res), ["blog"])
+        self.assertEqual(probe.call_args.args[:2], ("172.18.0.9", 8080))
+        self.assertEqual(self.asked(f"/containers/{DB_ID}/json"), [])
+        self.assertFalse(self.cli_was_used())
+
+    def test_host_performance(self) -> None:
+        self.add_app("blog")
+        self.add_container(APP_ID, "blog")
+        self.add_container(DB_ID, "blog", "postgres")
+        self.add_container("c" * 64, "blog", "redis")  # Removed before its turn: no stats.
+        mib = 1024 * 1024
+        usage = {
+            "memory_stats": {"usage": 100 * mib, "limit": 200 * mib,
+                             "stats": {"inactive_file": 40 * mib}},
+            "networks": {"eth0": {"rx_bytes": 3 * mib, "tx_bytes": mib},
+                         "eth1": {"rx_bytes": mib, "tx_bytes": mib}},
+            "blkio_stats": {"io_service_bytes_recursive": [
+                {"op": "read", "value": 5 * mib}, {"op": "write", "value": 6 * mib},
+                {"op": "Read", "value": mib}, {"op": "Total", "value": 99 * mib}]},
+            "pids_stats": {"current": 7},
+        }
+        self.docker.stats[APP_ID] = _docker_stats(1_000, 100_000, **usage)
+        self.docker.stats[DB_ID] = _docker_stats(
+            500, 100_000, memory_stats={}, blkio_stats={"io_service_bytes_recursive": None}
+        )
+        started = time.monotonic()
+        first = self.svc.host_performance(force_refresh=True)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertTrue(first["dockerStatsAvailable"])
+        # Nothing to compare with yet.
+        self.assertEqual([c["cpuPercent"] for c in first["containers"]], [0.0, 0.0])
+
+        # Used 2,500 of 10,000 on a server with 2 CPUs. The other one restarted.
+        self.docker.stats[APP_ID] = _docker_stats(3_500, 110_000, **usage)
+        self.docker.stats[DB_ID] = _docker_stats(20, 110_000)
+        app, database = self.svc.host_performance(force_refresh=True)["containers"]
+        self.assertEqual(
+            app,
+            {
+                "id": APP_ID[:12], "name": "vpsagent-app-blog", "appSlug": "blog", "role": "app",
+                "cpuPercent": 50.0,
+                "memoryUsedMb": 60.0, "memoryLimitMb": 200.0, "memoryPercent": 30.0,
+                "netRxMb": 4.0, "netTxMb": 2.0, "blockReadMb": 6.0, "blockWriteMb": 6.0,
+                "pids": 7,
+            },
+        )
+        self.assertEqual(
+            (database["role"], database["cpuPercent"], database["memoryLimitMb"]),
+            ("companion", 0.0, None),
+        )
+        self.assertEqual(
+            self.asked(f"/containers/{APP_ID}/stats"),
+            [{"stream": "false", "one-shot": "true"}] * 2,
+        )
+        self.assertFalse(self.cli_was_used())
+
+    def test_one_container_without_stats_does_not_hide_the_others(self) -> None:
+        self.add_container(APP_ID, "blog")
+        self.add_container(DB_ID, "blog", "postgres")
+        self.docker.stats[APP_ID] = _docker_stats(1, 1)
+        self.docker.stats[DB_ID] = ["not", "stats"]  # type: ignore[assignment]
+        res = self.svc.host_performance(force_refresh=True)
+        self.assertEqual([c["id"] for c in res["containers"]], [APP_ID[:12]])
+        self.assertFalse(self.cli_was_used())
+
+    def test_logs_of_two_containers_are_read_at_the_same_time(self) -> None:
+        self.add_app("blog")
+        self.add_container(APP_ID, "blog")
+        self.add_container(DB_ID, "blog", "postgres")
+        self.add_container("c" * 64, "blog", **{"com.docker.compose.oneoff": "True"})
+        long_text = b"x" * 5_000
+        self.docker.logs[APP_ID] = (
+            _log_frame(1, b"2026-12-23T10:00:01.000000000Z hello \xc3\xa4\n")
+            + _log_frame(1, b"")
+            + _log_frame(2, b"2026-12-23T10:00:03.000000000Z an error\n")
+            # A long line comes in two pieces, each with its own time.
+            + _log_frame(1, b"2026-12-23T10:00:04.000000000Z " + long_text)
+            + _log_frame(1, b"end\n")
+        )
+        self.docker.logs[DB_ID] = _log_frame(2, b"2026-12-23T10:00:02.000000000Z ready\n")
+        # Neither answer comes before both were asked for.
+        self.docker.hold = threading.Barrier(2)
+        res = self.svc.logs({"slug": "blog", "tail": 50, "since": "start"})
+        self.assertEqual(
+            res["lines"][:3],
+            ["app  | hello \u00e4", "postgres  | ready", "app  | an error"],
+        )
+        self.assertEqual(res["lines"][3], ("app  | " + "x" * 5_000)[: rb.MAX_LOG_LINE_CHARS])
+        self.assertEqual((len(res["lines"]), res["state"]), (4, "running"))
+        self.assertEqual(
+            self.asked(f"/containers/{APP_ID}/logs"),
+            [{"stdout": "1", "stderr": "1", "timestamps": "1",
+              "tail": str(50 + rb.LOG_CONTEXT_LINES)}],
+        )
+        self.docker.hold = None
+        again = self.svc.logs({"slug": "blog", "tail": 50, "since": res["cursor"]})
+        self.assertEqual((again["lines"], again["skipped"]), ([], False))
+        self.assertFalse(self.cli_was_used())
+
+    def test_logs_of_an_app_with_a_terminal(self) -> None:
+        self.add_app("blog")
+        self.add_container(APP_ID, "blog")
+        self.docker.logs[APP_ID] = (
+            b"2026-12-23T10:00:01.000000000Z plain\r\n2026-12-23T10:00:02.000000000Z text\r\n"
+        )
+        res = self.svc.logs({"slug": "blog", "tail": 50, "since": "start"})
+        self.assertEqual(res["lines"], ["plain", "text"])
+        self.docker.logs[APP_ID] = b""
+        self.assertEqual(self.svc.logs({"slug": "blog", "since": "start"})["lines"], [])
+        self.assertFalse(self.cli_was_used())
+
+    def test_a_broken_log_answer_is_read_again_with_the_cli(self) -> None:
+        self.add_app("blog")
+        self.add_container(APP_ID, "blog")
+        self.write_cli('echo "2026-12-23T10:00:01.000000000Z from the cli"')
+        whole = _log_frame(1, b"2026-12-23T10:00:01.000000000Z half\n")
+        for broken in (
+            whole[:-3], whole + b"\x01\x00\x00", _log_frame(3, b"error from daemon"),
+        ):
+            with self.subTest(broken=broken[:4]):
+                self.docker.logs[APP_ID] = broken
+                res = self.svc.logs({"slug": "blog", "tail": 50, "since": "start"})
+                self.assertEqual(res["lines"], ["from the cli"])
+
+    def test_cli_is_used_when_the_socket_cannot_be(self) -> None:
+        self.add_app("blog")
+        self.write_cli("printf 'abc\\tvpsagent-blog\\trunning\\tUp 1 minute\\n'")
+        not_a_socket = os.path.join(self.tmp, "plain-file")
+        Path(not_a_socket).touch()
+        nobody_listens = os.path.join(self.tmp, "dead.sock")
+        with socket.socket(socket.AF_UNIX) as dead:
+            dead.bind(nobody_listens)
+        for path in (os.path.join(self.tmp, "missing.sock"), not_a_socket, nobody_listens):
+            with self.subTest(path=path):
+                Path(self.cli_calls).unlink(missing_ok=True)
+                res = self.make_service(path).statuses({"slugs": ["blog"]})
+                self.assertEqual(res, {"statuses": {"blog": "running"}})
+                self.assertTrue(self.cli_was_used())
+        with self.subTest("Docker answers with an error"):
+            Path(self.cli_calls).unlink()
+            self.docker.fail_with = 500
+            self.assertEqual(
+                self.svc.statuses({"slugs": ["blog"]}), {"statuses": {"blog": "running"}}
+            )
+            self.assertTrue(self.cli_was_used())
+
+    def test_a_docker_that_hangs_is_not_asked_twice(self) -> None:
+        self.docker.delay_s = 0.5
+        started = time.monotonic()
+        with self.assertRaises(rb.BridgeRequestError) as failed:
+            self.svc.inspect_workload({"slug": "blog"}, timeout_budget_s=0.1)
+        self.assertEqual(failed.exception.status_code, 504)
+        self.assertLess(time.monotonic() - started, 0.45)
+        self.assertFalse(self.cli_was_used())
+
+    def test_which_socket_is_used(self) -> None:
+        def resolve(env: dict[str, str], arg: str | None = None, cli: str = "docker") -> Any:
+            with mock.patch.dict(os.environ, env):
+                for key in {"VPSAGENT_DOCKER_SOCKET", "DOCKER_HOST"} - set(env):
+                    os.environ.pop(key, None)
+                return rb._resolve_docker_socket(arg, cli)
+
+        self.assertEqual(resolve({}), "/var/run/docker.sock")
+        self.assertEqual(resolve({"VPSAGENT_DOCKER_SOCKET": "/x.sock"}), "/x.sock")
+        self.assertIsNone(resolve({"VPSAGENT_DOCKER_SOCKET": "/x.sock"}, cli="/tmp/fake"))
+        self.assertEqual(resolve({}, arg="/y.sock", cli="/tmp/fake"), "/y.sock")
+        self.assertEqual(resolve({"DOCKER_HOST": "unix:///z.sock"}), "/z.sock")
+        self.assertIsNone(resolve({"DOCKER_HOST": "tcp://10.0.0.1:2376"}))
+
+
+class BridgeConcurrencyTests(unittest.TestCase):
+    def test_slow_network_work_does_not_hold_up_host_questions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = rb.RuntimeService(
+                apps_root=tmp,
+                caddy_apps_dir=tmp,
+                caddy_container="vpsagent-caddy",
+                allow_unauthenticated=True,
+            )
+            release = threading.Event()
+            try:
+                for _ in range(20):
+                    svc._net_pool.submit(release.wait, 5)
+                self.assertEqual(svc._io_pool.submit(lambda: "quick").result(timeout=1), "quick")
+            finally:
+                release.set()
+                svc.close()
+
+    def test_connections_beyond_the_limit_wait_for_a_free_thread(self) -> None:
+        release = threading.Event()
+        running: list[int] = []
+
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                running.append(1)
+                release.wait(5)
+                self.request.sendall(b"done")
+
+        class SmallServer(rb.ThreadingUnixHttpServer):
+            max_handler_threads = 2
+
+            def handle_error(self, *_args: Any) -> None:
+                pass  # The clients are gone at the end.
+
+        self.assertEqual(rb.ThreadingUnixHttpServer.max_handler_threads, 32)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "s.sock")
+            server = SmallServer(path, Handler)
+            thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+            thread.start()
+            clients = [socket.socket(socket.AF_UNIX) for _ in range(5)]
+            try:
+                for client in clients:
+                    client.settimeout(5)
+                    client.connect(path)
+                time.sleep(0.2)
+                self.assertEqual(len(running), 2)
+                release.set()
+                self.assertEqual([client.recv(4) for client in clients], [b"done"] * 5)
+
+                # Stopping also works while every thread is taken.
+                release.clear()
+                for client in clients:
+                    client.close()
+                clients = [socket.socket(socket.AF_UNIX) for _ in range(3)]
+                for client in clients:
+                    client.connect(path)
+                time.sleep(0.1)
+                stopper = threading.Thread(target=server.shutdown, daemon=True)
+                stopper.start()
+                stopper.join(timeout=2)
+                self.assertFalse(stopper.is_alive())
+            finally:
+                release.set()
+                for client in clients:
+                    client.close()
+                server.server_close()
 
 
 if __name__ == "__main__":

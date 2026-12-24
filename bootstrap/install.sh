@@ -619,7 +619,9 @@ ${tls_line}	encode zstd gzip
 		max_size 2MB
 	}
 	handle /mcp {
-		reverse_proxy vpsagent-core:3001
+		reverse_proxy vpsagent-core:3001 {
+			flush_interval -1
+		}
 	}
 	handle {
 		reverse_proxy vpsagent-core:3001

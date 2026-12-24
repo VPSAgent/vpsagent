@@ -14,6 +14,8 @@ import { useServerScope } from "../server/ServerScope";
 import { useConfirm } from "./ConfirmDialog";
 import { buttonPrimary, buttonSecondary } from "./PageHeader";
 
+const JOB_POLL_MS = 1_200;
+
 interface AppRecoveryPanelProps {
   slug: string;
   appStatus: string;
@@ -138,14 +140,19 @@ export function AppRecoveryPanel({
   }, [api, slug, configured, loading, retry]);
 
   // Poll an active async backup/check/restore job until it finishes.
+  // It rests while the tab is hidden and looks right away when it is shown again.
+  const runningJobId = activeJob?.status === "running" ? activeJob.id : null;
+  const kind = activeJob?.kind;
   useEffect(() => {
-    if (!activeJob || activeJob.status !== "running") return;
+    if (runningJobId === null) return;
     let stopped = false;
-    const jobId = activeJob.id;
-    const kind = activeJob.kind;
-    const timer = setInterval(() => {
+    let inFlight = false;
+    let timer: number | null = null;
+    const poll = () => {
+      if (inFlight || document.visibilityState === "hidden") return;
+      inFlight = true;
       void api
-        .getAppBackupJob(slug, jobId)
+        .getAppBackupJob(slug, runningJobId)
         .then(async ({ job }) => {
           if (stopped) return;
           setActiveJob(job);
@@ -183,13 +190,31 @@ export function AppRecoveryPanel({
             );
           }
           // Other errors (network hiccup, 502) retry on the next tick.
+        })
+        .finally(() => {
+          inFlight = false;
         });
-    }, 1200);
+    };
+    const stop = () => {
+      if (timer !== null) window.clearInterval(timer);
+      timer = null;
+    };
+    const follow = () => {
+      stop();
+      if (document.visibilityState !== "hidden") timer = window.setInterval(poll, JOB_POLL_MS);
+    };
+    const onVisibilityChange = () => {
+      follow();
+      poll();
+    };
+    follow();
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       stopped = true;
-      clearInterval(timer);
+      stop();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [activeJob, api, slug, refreshList, onError, onNotice, onRestored]);
+  }, [runningJobId, kind, api, slug, refreshList, onError, onNotice, onRestored]);
 
   const handleToggleWorkspace = async (checked: boolean) => {
     setIncludeWorkspace(checked);

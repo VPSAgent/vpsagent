@@ -6,34 +6,64 @@ import type {
   InspectResult,
 } from "../api";
 import { AppIcon } from "../components/AppIcon";
-import { AppPreviewsPanel } from "../components/AppPreviewsPanel";
 import { AppStatus } from "../components/AppStatus";
 import { ArrowLeft, RefreshCw, Rocket, RotateCcw } from "../components/Icons";
 import { buttonGhost, buttonPrimary, buttonSecondary } from "../components/PageHeader";
-import { T3PairingPanel } from "../components/T3PairingPanel";
 import { ALL_SERVERS, formatRoute, type AppSection } from "../server/routes";
 import { ActionGate, useServerScope } from "../server/ServerScope";
 import { useServers } from "../server/ServersProvider";
-import { AutoDeploySection, type WebhookSecret } from "./sections/AutoDeploySection";
-import { BackupDownloadSection } from "./sections/BackupDownloadSection";
+import type { WebhookSecret } from "./sections/AutoDeploySection";
 import { DeploymentsSection } from "./sections/DeploymentsSection";
-import { DomainSection } from "./sections/DomainSection";
-import { EnvSection } from "./sections/EnvSection";
-import { HealthSection } from "./sections/HealthSection";
-import { LogsSection } from "./sections/LogsSection";
-import { SettingsSection } from "./sections/SettingsSection";
-import { FirstStepsSection } from "./sections/FirstStepsSection";
 import { isReadyMade, shortImage } from "./ready-made";
-import { TasksSection } from "./sections/TasksSection";
 import type { SectionProps } from "./types";
 import type { AppAction, AppActions } from "./useAppActions";
 import { useAppSection } from "./useAppSection";
 import { formatFullTime } from "../format";
 
-const AppRecoveryPanel = lazy(() =>
-  import("../components/AppRecoveryPanel").then((m) => ({
-    default: m.AppRecoveryPanel,
-  })),
+// Only the versions are needed at once; every other section is loaded when it is opened.
+const loadRecovery = () => import("../components/AppRecoveryPanel");
+const loadSettings = () => import("./sections/SettingsSection");
+const loadAutoDeploy = () => import("./sections/AutoDeploySection");
+const loadBackupDownload = () => import("./sections/BackupDownloadSection");
+const loadPreviews = () => import("../components/AppPreviewsPanel");
+const loadPairing = () => import("../components/T3PairingPanel");
+const loadFirstSteps = () => import("./sections/FirstStepsSection");
+const loadLogs = () => import("./sections/LogsSection");
+const loadTasks = () => import("./sections/TasksSection");
+const loadDomain = () => import("./sections/DomainSection");
+const loadEnv = () => import("./sections/EnvSection");
+const loadHealth = () => import("./sections/HealthSection");
+
+const AppRecoveryPanel = lazy(() => loadRecovery().then((m) => ({ default: m.AppRecoveryPanel })));
+const SettingsSection = lazy(() => loadSettings().then((m) => ({ default: m.SettingsSection })));
+const AutoDeploySection = lazy(() =>
+  loadAutoDeploy().then((m) => ({ default: m.AutoDeploySection })),
+);
+const BackupDownloadSection = lazy(() =>
+  loadBackupDownload().then((m) => ({ default: m.BackupDownloadSection })),
+);
+const AppPreviewsPanel = lazy(() => loadPreviews().then((m) => ({ default: m.AppPreviewsPanel })));
+const T3PairingPanel = lazy(() => loadPairing().then((m) => ({ default: m.T3PairingPanel })));
+const FirstStepsSection = lazy(() =>
+  loadFirstSteps().then((m) => ({ default: m.FirstStepsSection })),
+);
+const LogsSection = lazy(() => loadLogs().then((m) => ({ default: m.LogsSection })));
+const TasksSection = lazy(() => loadTasks().then((m) => ({ default: m.TasksSection })));
+const DomainSection = lazy(() => loadDomain().then((m) => ({ default: m.DomainSection })));
+const EnvSection = lazy(() => loadEnv().then((m) => ({ default: m.EnvSection })));
+const HealthSection = lazy(() => loadHealth().then((m) => ({ default: m.HealthSection })));
+
+/** Sections that first load data. Their code is fetched meanwhile instead of afterwards. */
+const CODE_OF_SECTION: Partial<Record<AppSection, () => Promise<unknown>>> = {
+  env: loadEnv,
+  security: loadHealth,
+};
+
+const sectionFallback = (
+  <div className="space-y-2.5" aria-busy="true">
+    <div className="h-4 w-48 rounded skeleton-bar" />
+    <div className="h-16 w-full rounded-lg skeleton-bar" />
+  </div>
 );
 
 interface AppDetailProps extends SectionProps {
@@ -100,6 +130,11 @@ export function AppDetail({
     ["settings", "Settings"],
   );
 
+  useEffect(() => {
+    // Opening the section tries again and shows it when this fails.
+    CODE_OF_SECTION[section]?.().catch(() => {});
+  }, [section]);
+
   // On a phone the row is wider than the screen: bring the open section into view.
   const sectionsRef = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -121,14 +156,7 @@ export function AppDetail({
   };
 
   const renderSection = () => {
-    if (data.loading) {
-      return (
-        <div className="space-y-2.5" aria-busy="true">
-          <div className="h-4 w-48 rounded skeleton-bar" />
-          <div className="h-16 w-full rounded-lg skeleton-bar" />
-        </div>
-      );
-    }
+    if (data.loading) return sectionFallback;
     if (
       !reachable &&
       (!data.loaded || section === "previews" || section === "pairing" || section === "tasks")
@@ -457,10 +485,12 @@ export function AppDetail({
 
       {section === "logs" ? (
         // Changes nothing on the server, so reading and copying always work.
-        renderSection()
+        <Suspense fallback={sectionFallback}>{renderSection()}</Suspense>
       ) : (
         <ActionGate>
-          <div>{renderSection()}</div>
+          <div>
+            <Suspense fallback={sectionFallback}>{renderSection()}</Suspense>
+          </div>
         </ActionGate>
       )}
     </div>

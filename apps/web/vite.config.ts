@@ -90,6 +90,23 @@ function streamerMode(): Plugin {
   };
 }
 
+/**
+ * Small parts that many pages use. In one file of their own they are loaded once; otherwise the
+ * bundler merges them into some page, and every other page has to load that page as well.
+ */
+const SHARED_PARTS = new RegExp(
+  "/src/(?:" +
+    [
+      "(?:env-utils|format)",
+      "apps/addresses",
+      "components/(?:AppIcon|AppStatus|CopyBox|FilterBar|LoadFailed|ServerTag|Tabs|TextField|UnreadableNotice|useCopy|useMessages)",
+      "all/(?:AppRows|app-rows)",
+      "servers/(?:useLinkStatus|useOwnerCheck)",
+      "settings/(?:SettingsLayout|alert-state)",
+    ].join("|") +
+    ")\\.tsx?$",
+);
+
 export default defineConfig({
   plugins: [streamerMode(), react(), tailwindcss(), precompressStaticAssets()],
   server: {
@@ -113,6 +130,9 @@ export default defineConfig({
     modulePreload: { polyfill: false },
     rollupOptions: {
       output: {
+        // Tiny files cost more to ask for than to send, so they join a neighbour.
+        experimentalMinChunkSize: 12_000,
+        onlyExplicitManualChunks: true,
         manualChunks(id) {
           const normalized = id.replace(/\\/g, "/");
           if (
@@ -122,6 +142,7 @@ export default defineConfig({
           ) {
             return "react-vendor";
           }
+          if (SHARED_PARTS.test(normalized)) return "shared";
           return undefined;
         },
       },

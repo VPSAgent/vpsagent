@@ -40,6 +40,7 @@ import hashlib
 import heapq
 import hmac
 import http.client
+import io
 import ipaddress
 import json
 import os
@@ -67,7 +68,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler
 from typing import Any, Callable, Iterator
-from urllib.parse import urljoin, urlparse, urlsplit
+from urllib.parse import quote, urlencode, urljoin, urlparse, urlsplit
 
 MAX_BODY_BYTES = 512 * 1024
 MAX_COMMAND_OUTPUT_BYTES = 48 * 1024
@@ -183,6 +184,13 @@ MAX_LOGS_RESPONSE_BYTES = 64 * 1024
 MAX_TAIL_LINES = 500
 MAX_STATUS_SLUGS = 100
 DEFAULT_STATUS_DEADLINE_S = 25.0
+DEFAULT_DOCKER_SOCKET = "/var/run/docker.sock"
+MAX_DOCKER_ANSWER_BYTES = 16 * 1024 * 1024
+COMPOSE_PROJECT_LABEL = "com.docker.compose.project"
+COMPOSE_SERVICE_LABEL = "com.docker.compose.service"
+# Every open connection takes a thread, and small servers have only 512 MB of memory.
+# The Control API opens at most 16 at a time.
+MAX_HANDLER_THREADS = 32
 MAX_PROBE_BODY_BYTES = 4096
 MAX_PROBE_CONFIG_BYTES = 4 * 1024
 DEFAULT_PROBE_TIMEOUT_S = 3.0
@@ -7891,6 +7899,328 @@ class BigBackups:
         self._remove_leftovers()
 
 
+class _DockerSocketError(Exception):
+    """The direct connection gave no usable answer, so the Docker CLI should be asked."""
+
+
+class _DockerSocketConnection(http.client.HTTPConnection):
+    """HTTP over Docker's Unix socket on this host."""
+
+    def __init__(self, socket_path: str, timeout: float) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+        # Kept here too: http.client forgets its own once an answer says "Connection: close".
+        self.raw_sock: socket.socket | None = None
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(self.timeout)
+            sock.connect(self._socket_path)
+        except BaseException:
+            sock.close()
+            raise
+        self.sock = self.raw_sock = sock
+
+
+def _docker_time_left(deadline: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise socket.timeout("Docker took too long.")
+    return left
+
+
+class _DockerBody(io.RawIOBase):
+    """The body of one answer. However slowly it arrives, no read goes past the deadline."""
+
+    def __init__(
+        self, response: http.client.HTTPResponse, sock: socket.socket, deadline: float
+    ) -> None:
+        super().__init__()
+        self._response = response
+        self._sock = sock
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        self._sock.settimeout(_docker_time_left(self._deadline))
+        part = self._response.read1(len(buffer))
+        buffer[: len(part)] = part
+        return len(part)
+
+
+class _DockerLogText(io.RawIOBase):
+    """
+    The plain text of a log answer. Docker puts 8 bytes before every piece (which stream it is
+    from, and its length), except for an app with a terminal. Every line starts with its time
+    here, so the first byte tells which of the two it is.
+    """
+
+    def __init__(self, body: io.BufferedReader) -> None:
+        super().__init__()
+        self._body = body
+        self._is_framed: bool | None = None
+        self._left = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        if self._is_framed is None:
+            first = self._body.peek(1)[:1]
+            if not first:
+                return 0
+            self._is_framed = first[0] <= 3
+        size = len(buffer)
+        if self._is_framed:
+            while self._left == 0:
+                header = self._body.read(8)
+                if not header:
+                    return 0
+                # 1 is stdout and 2 is stderr. 3 is a message of Docker itself: reading failed.
+                if len(header) < 8 or header[0] > 2 or any(header[1:4]):
+                    raise _DockerSocketError("Docker could not read the whole log.")
+                self._left = int.from_bytes(header[4:8], "big")
+            size = min(size, self._left)
+        part = self._body.read1(size)
+        if self._is_framed:
+            if not part:
+                raise _DockerSocketError("The log answer ended too early.")
+            self._left -= len(part)
+        buffer[: len(part)] = part
+        return len(part)
+
+
+class DockerSocketClient:
+    """
+    Reads from Docker without starting its CLI, which takes much longer than the answer itself.
+    It only ever sends GET requests: everything that changes something stays with the CLI.
+    """
+
+    def __init__(self, socket_path: str) -> None:
+        self.socket_path = socket_path
+
+    def is_available(self) -> bool:
+        try:
+            return stat.S_ISSOCK(os.stat(self.socket_path).st_mode)
+        except OSError:
+            return False
+
+    @contextmanager
+    def _get(
+        self, path: str, query: dict[str, str], deadline: float
+    ) -> Iterator[io.BufferedReader | None]:
+        """The body of the answer, or None when Docker does not know this container (any more)."""
+        conn: _DockerSocketConnection | None = None
+        try:
+            conn = _DockerSocketConnection(self.socket_path, _docker_time_left(deadline))
+            conn.request("GET", f"{path}?{urlencode(query)}" if query else path)
+            assert conn.raw_sock is not None
+            conn.raw_sock.settimeout(_docker_time_left(deadline))
+            with conn.getresponse() as response:
+                if response.status == 404:
+                    yield None
+                    return
+                if response.status != 200:
+                    raise _DockerSocketError(f"Docker answered with HTTP {response.status}.")
+                yield io.BufferedReader(_DockerBody(response, conn.raw_sock, deadline), 65536)
+        except (socket.timeout, TimeoutError) as exc:
+            # The CLI would wait for the same Docker once more.
+            raise BridgeRequestError(504, "Docker took too long to answer.") from exc
+        except (OSError, http.client.HTTPException) as exc:
+            raise _DockerSocketError(f"No answer from Docker: {type(exc).__name__}") from exc
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def _get_json(self, path: str, query: dict[str, str], deadline: float) -> Any:
+        with self._get(path, query, deadline) as body:
+            if body is None:
+                return None
+            raw = body.read(MAX_DOCKER_ANSWER_BYTES + 1)
+        if len(raw) > MAX_DOCKER_ANSWER_BYTES:
+            raise _DockerSocketError("The answer of Docker is too large.")
+        try:
+            return json.loads(raw)
+        except ValueError as exc:
+            raise _DockerSocketError("The answer of Docker cannot be read.") from exc
+
+    def list_containers(
+        self, *, label: str | None = None, include_stopped: bool = False, deadline: float
+    ) -> list[dict[str, Any]]:
+        query: dict[str, str] = {}
+        if include_stopped:
+            query["all"] = "1"
+        if label is not None:
+            query["filters"] = json.dumps({"label": [label]})
+        listed = self._get_json("/containers/json", query, deadline)
+        if not isinstance(listed, list) or not all(
+            isinstance(item, dict) and isinstance(item.get("Id"), str) and item["Id"]
+            for item in listed
+        ):
+            raise _DockerSocketError("The container list of Docker cannot be read.")
+        return listed
+
+    def _get_of_container(
+        self, container: str, what: str, query: dict[str, str], deadline: float
+    ) -> dict[str, Any] | None:
+        answer = self._get_json(
+            f"/containers/{quote(container, safe='')}/{what}", query, deadline
+        )
+        if answer is not None and not isinstance(answer, dict):
+            raise _DockerSocketError("The answer of Docker cannot be read.")
+        return answer
+
+    def inspect_container(self, container: str, *, deadline: float) -> dict[str, Any] | None:
+        return self._get_of_container(container, "json", {}, deadline)
+
+    def container_stats(self, container: str, *, deadline: float) -> dict[str, Any] | None:
+        """One sample at once. Without `one-shot`, Docker takes two with a second in between."""
+        return self._get_of_container(
+            container, "stats", {"stream": "false", "one-shot": "true"}, deadline
+        )
+
+    @contextmanager
+    def open_logs(
+        self, container: str, *, tail: int, deadline: float
+    ) -> Iterator[io.BufferedReader]:
+        query = {"stdout": "1", "stderr": "1", "timestamps": "1", "tail": str(tail)}
+        path = f"/containers/{quote(container, safe='')}/logs"
+        with self._get(path, query, deadline) as body:
+            if body is None:
+                raise _DockerSocketError("Docker does not know this container.")
+            yield io.BufferedReader(_DockerLogText(body), 65536)
+
+
+def _resolve_docker_socket(docker_socket: str | None, docker_bin: str) -> str | None:
+    """
+    Path of the socket to read from directly, or None to always use the CLI. Another Docker
+    binary or DOCKER_HOST can mean another Docker, so the usual socket would be the wrong one.
+    """
+    explicit = (docker_socket or "").strip()
+    if explicit:
+        return explicit
+    if docker_bin != "docker" or not hasattr(socket, "AF_UNIX"):
+        return None
+    from_env = os.environ.get("VPSAGENT_DOCKER_SOCKET", "").strip()
+    if from_env:
+        return from_env
+    docker_host = os.environ.get("DOCKER_HOST", "").strip()
+    if docker_host:
+        return docker_host[len("unix://") :] if docker_host.startswith("unix://") else None
+    return DEFAULT_DOCKER_SOCKET
+
+
+def _docker_label(container: dict[str, Any], label: str) -> str:
+    labels = container.get("Labels")
+    value = labels.get(label) if isinstance(labels, dict) else None
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _docker_names(container: dict[str, Any]) -> list[str]:
+    """Own names of a listed container. One like "/other/alias" is a link from another one."""
+    names = container.get("Names")
+    return [
+        name.lstrip("/")
+        for name in (names if isinstance(names, list) else [])
+        if isinstance(name, str) and name.lstrip("/") and "/" not in name.lstrip("/")
+    ]
+
+
+def _docker_number(source: Any, *path: str) -> int:
+    """A counter from a stats answer. Docker leaves out what the host does not measure."""
+    for key in path:
+        source = source.get(key) if isinstance(source, dict) else None
+    is_number = isinstance(source, (int, float)) and not isinstance(source, bool)
+    return max(0, int(source)) if is_number else 0
+
+
+def docker_cpu_sample(stats: dict[str, Any]) -> tuple[int, int]:
+    """CPU time used so far by the container and by the whole server, in nanoseconds."""
+    return (
+        _docker_number(stats, "cpu_stats", "cpu_usage", "total_usage"),
+        _docker_number(stats, "cpu_stats", "system_cpu_usage"),
+    )
+
+
+def docker_cpu_percent(
+    previous: tuple[int, int] | None, current: tuple[int, int], cpu_count: int
+) -> float:
+    """
+    Like `docker stats`: 100% is one full CPU. 0 for a first sample, and after a restart, when
+    the counter begins again.
+    """
+    if previous is None:
+        return 0.0
+    used = current[0] - previous[0]
+    total = current[1] - previous[1]
+    if used <= 0 or total <= 0:
+        return 0.0
+    return round(used / total * max(1, cpu_count) * 100.0, 2)
+
+
+def docker_stats_row(
+    container: dict[str, Any],
+    stats: dict[str, Any],
+    previous_cpu: tuple[int, int] | None,
+    managed_slugs: set[str] | None = None,
+) -> dict[str, Any]:
+    """The same record as `parse_docker_stats_output` makes from the CLI."""
+    container_id = container["Id"][:12]
+    name = next(iter(_docker_names(container)), container_id)
+    app_slug, role = classify_container_role(
+        name,
+        _docker_label(container, COMPOSE_PROJECT_LABEL),
+        _docker_label(container, COMPOSE_SERVICE_LABEL),
+        managed_slugs=managed_slugs,
+    )
+
+    def to_mb(size: float) -> float:
+        return round(size / (1024 * 1024), 2)
+
+    cpu_usage = (stats.get("cpu_stats") or {}).get("cpu_usage") or {}
+    cpu_count = _docker_number(stats, "cpu_stats", "online_cpus") or len(
+        cpu_usage.get("percpu_usage") or []
+    )
+    # Files the kernel keeps in memory but can drop at any time do not count as used.
+    used = _docker_number(stats, "memory_stats", "usage")
+    droppable = _docker_number(
+        stats, "memory_stats", "stats", "total_inactive_file"  # cgroup v1
+    ) or _docker_number(stats, "memory_stats", "stats", "inactive_file")
+    if droppable < used:
+        used -= droppable
+    limit = _docker_number(stats, "memory_stats", "limit")
+
+    networks = stats.get("networks")
+    networks = list(networks.values()) if isinstance(networks, dict) else []
+    disk = (stats.get("blkio_stats") or {}).get("io_service_bytes_recursive") or []
+
+    def disk_bytes(operation: str) -> int:
+        return sum(
+            _docker_number(entry, "value")
+            for entry in disk
+            if isinstance(entry, dict) and str(entry.get("op", "")).lower() == operation
+        )
+
+    return {
+        "id": container_id,
+        "name": name,
+        "appSlug": app_slug,
+        "role": role,
+        "cpuPercent": docker_cpu_percent(previous_cpu, docker_cpu_sample(stats), cpu_count),
+        "memoryUsedMb": to_mb(used),
+        "memoryLimitMb": to_mb(limit) if limit > 0 else None,
+        "memoryPercent": round(used / limit * 100.0, 2) if limit > 0 else 0.0,
+        "netRxMb": to_mb(sum(_docker_number(net, "rx_bytes") for net in networks)),
+        "netTxMb": to_mb(sum(_docker_number(net, "tx_bytes") for net in networks)),
+        "blockReadMb": to_mb(disk_bytes("read")),
+        "blockWriteMb": to_mb(disk_bytes("write")),
+        "pids": _docker_number(stats, "pids_stats", "current"),
+    }
+
+
 class RuntimeService:
     def __init__(
         self,
@@ -7900,6 +8230,7 @@ class RuntimeService:
         caddy_core_dir: str | None = None,
         caddy_container: str,
         docker_bin: str = "docker",
+        docker_socket: str | None = None,
         git_bin: str = "git",
         systemctl_bin: str = "systemctl",
         tailscale_bin: str = "tailscale",
@@ -7942,6 +8273,10 @@ class RuntimeService:
         )
         self.caddy_container = caddy_container
         self.docker_bin = docker_bin
+        docker_socket_path = _resolve_docker_socket(docker_socket, docker_bin)
+        self._docker_socket = (
+            DockerSocketClient(docker_socket_path) if docker_socket_path else None
+        )
         self.git_bin = git_bin
         self.systemctl_bin = systemctl_bin
         raw_ts_target = (
@@ -8078,6 +8413,8 @@ class RuntimeService:
         self._perf_lock = threading.Lock()
         self._perf_cache: tuple[float, dict[str, Any]] | None = None
         self._perf_cache_ttl_s = 5.0
+        # Last (container, whole server) CPU time by container id. Protected by _perf_lock.
+        self._container_cpu: dict[str, tuple[int, int]] = {}
         self._buildx_lock = threading.Lock()
         self._has_buildx_cache: bool | None = None
         self._build_resource_limits_cache: bool | None = None
@@ -8085,8 +8422,13 @@ class RuntimeService:
         self._active_heavy_jobs: dict[tuple[str, str | None], int] = {}
         self._task_slots = threading.BoundedSemaphore(MAX_TASKS_AT_ONCE)
         self.big_backups = BigBackups(self)
+        # Quick questions to this host and its Docker.
         self._io_pool = ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="vpsagent-io"
+        )
+        # Work that can wait for the network, Git or an image, so it never holds up the above.
+        self._net_pool = ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="vpsagent-net"
         )
         self._sweep_pool = ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="vpsagent-sweep"
@@ -8307,41 +8649,58 @@ class RuntimeService:
         if not targets:
             return results
 
+        timeout = min(20.0, self.status_deadline_s)
         try:
-            ps_proc = self._run_docker(
-                [
-                    "ps",
-                    "--filter",
-                    "status=running",
-                    "--filter",
-                    "label=com.docker.compose.project",
-                    "--format",
-                    '{{.ID}}\t{{.Label "com.docker.compose.project"}}\t{{.Names}}',
-                ],
-                timeout=min(20.0, self.status_deadline_s),
-                check=False,
+            listed = self._ask_docker_socket(
+                lambda docker: docker.list_containers(
+                    label=COMPOSE_PROJECT_LABEL, deadline=time.monotonic() + timeout
+                )
             )
         except BridgeRequestError:
             return results
 
-        if ps_proc.returncode != 0:
-            return results
-
-        ps_lines = [ln for ln in (ps_proc.stdout or "").splitlines() if ln.strip()]
-        if ps_lines and not any("\t" in ln for ln in ps_lines):
-            return self._fallback_recurring_health_sweep(list(targets.keys()))
-
         running_by_project: dict[str, list[tuple[str, list[str]]]] = {}
-        for line in ps_lines:
-            parts = line.split("\t")
-            if len(parts) < 2:
-                continue
-            cid = parts[0].strip()
-            proj = parts[1].strip()
-            raw_names = parts[2].strip() if len(parts) > 2 else ""
-            names = [n.strip().lstrip("/") for n in raw_names.split(",") if n.strip()]
-            if proj and (cid or names):
-                running_by_project.setdefault(proj, []).append((cid, names))
+        if listed is not None:
+            for item in listed:
+                if item.get("State") == "running":
+                    running_by_project.setdefault(
+                        _docker_label(item, COMPOSE_PROJECT_LABEL), []
+                    ).append((item["Id"], _docker_names(item)))
+        else:
+            try:
+                ps_proc = self._run_docker(
+                    [
+                        "ps",
+                        "--filter",
+                        "status=running",
+                        "--filter",
+                        "label=com.docker.compose.project",
+                        "--format",
+                        '{{.ID}}\t{{.Label "com.docker.compose.project"}}\t{{.Names}}',
+                    ],
+                    timeout=timeout,
+                    check=False,
+                )
+            except BridgeRequestError:
+                return results
+
+            if ps_proc.returncode != 0:
+                return results
+
+            ps_lines = [ln for ln in (ps_proc.stdout or "").splitlines() if ln.strip()]
+            if ps_lines and not any("\t" in ln for ln in ps_lines):
+                return self._fallback_recurring_health_sweep(list(targets.keys()))
+
+            for line in ps_lines:
+                parts = line.split("\t")
+                if len(parts) < 2:
+                    continue
+                cid = parts[0].strip()
+                proj = parts[1].strip()
+                raw_names = parts[2].strip() if len(parts) > 2 else ""
+                names = [n.strip().lstrip("/") for n in raw_names.split(",") if n.strip()]
+                if proj and (cid or names):
+                    running_by_project.setdefault(proj, []).append((cid, names))
 
         running_targets: list[str] = []
         inspect_ids: list[str] = []
@@ -8375,39 +8734,56 @@ class RuntimeService:
         if not running_targets:
             return results
 
+        def _inspect_directly(docker: DockerSocketClient) -> list[tuple[str, Any]]:
+            deadline = time.monotonic() + timeout
+            found = [docker.inspect_container(ref, deadline=deadline) for ref in inspect_ids]
+            return [
+                (
+                    str(item.get("Name") or ""),
+                    (item.get("NetworkSettings") or {}).get("Networks"),
+                )
+                for item in found
+                if item is not None
+            ]
+
+        inspect_failed = False
         try:
-            inspect_proc = self._run_docker(
-                [
-                    "inspect",
-                    "--format",
-                    "{{.Name}}\t{{json .NetworkSettings.Networks}}",
-                    *inspect_ids,
-                ],
-                timeout=min(20.0, self.status_deadline_s),
-                check=False,
+            # Only ids from the direct list: a mix could mean two different Dockers.
+            networks_by_name = (
+                self._ask_docker_socket(_inspect_directly) if listed is not None else None
             )
+            if networks_by_name is None:
+                inspect_proc = self._run_docker(
+                    [
+                        "inspect",
+                        "--format",
+                        "{{.Name}}\t{{json .NetworkSettings.Networks}}",
+                        *inspect_ids,
+                    ],
+                    timeout=timeout,
+                    check=False,
+                )
+                inspect_failed = inspect_proc.returncode != 0
+                raw_inspect = (inspect_proc.stdout or "").strip()
+                if raw_inspect.startswith("["):
+                    return self._fallback_recurring_health_sweep(running_targets)
+                networks_by_name = []
+                for line in raw_inspect.splitlines():
+                    raw_cname, has_tab, raw_nets = line.partition("\t")
+                    if not has_tab:
+                        continue
+                    try:
+                        networks_by_name.append((raw_cname, json.loads(raw_nets.strip())))
+                    except json.JSONDecodeError:
+                        continue
         except BridgeRequestError:
             return results
 
-        raw_inspect = (inspect_proc.stdout or "").strip()
-        if raw_inspect.startswith("["):
-            return self._fallback_recurring_health_sweep(running_targets)
-
         slug_ips: dict[str, str] = {}
         parsed_any_line = False
-        for line in raw_inspect.splitlines():
-            if not line.strip() or "\t" not in line:
-                continue
-            raw_cname, raw_nets = line.split("\t", 1)
-            cname = raw_cname.strip().lstrip("/")
-            matched_slug = name_to_slug.get(cname)
-            if matched_slug is None:
-                continue
-            try:
-                nets_obj = json.loads(raw_nets.strip())
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(nets_obj, dict):
+        for raw_cname, nets_obj in networks_by_name:
+            matched_slug = name_to_slug.get(raw_cname.strip().lstrip("/"))
+            if matched_slug is None or not isinstance(nets_obj, dict):
                 continue
             parsed_any_line = True
             if matched_slug not in slug_ips:
@@ -8418,7 +8794,7 @@ class RuntimeService:
                     slug_ips[matched_slug] = ip
 
         if not parsed_any_line:
-            if inspect_proc.returncode != 0:
+            if inspect_failed:
                 return self._fallback_recurring_health_sweep(running_targets)
             for slug in running_targets:
                 self._clear_host_health(slug)
@@ -8491,6 +8867,7 @@ class RuntimeService:
         self._health_thread = None
         self._sweep_pool.shutdown(wait=True)
         self._io_pool.shutdown(wait=True)
+        self._net_pool.shutdown(wait=True)
 
     def close(self) -> None:
         self.stop_health_monitor()
@@ -8917,6 +9294,79 @@ class RuntimeService:
             True,
         )
 
+    def _ask_docker_socket(self, ask: Callable[[DockerSocketClient], Any]) -> Any:
+        """What `ask` returns, or None when the Docker CLI has to be used instead."""
+        docker = self._docker_socket
+        if docker is None or not docker.is_available():
+            return None
+        try:
+            return ask(docker)
+        except _DockerSocketError:
+            return None
+
+    def _container_stats_from_socket(self) -> list[dict[str, Any]] | None:
+        """
+        Usage of all running containers. CPU use is measured since the last time this was asked,
+        so it is 0 for a container seen for the first time. None: ask the CLI instead.
+        """
+        deadline = time.monotonic() + 10
+
+        def ask(docker: DockerSocketClient) -> list[dict[str, Any]]:
+            containers = docker.list_containers(deadline=deadline)
+            asked = [
+                self._io_pool.submit(docker.container_stats, item["Id"], deadline=deadline)
+                for item in containers
+            ]
+            managed_slugs = self._list_managed_slugs()
+            cpu: dict[str, tuple[int, int]] = {}
+            rows: list[dict[str, Any]] = []
+            failure: Exception | None = None
+            for container, future in zip(containers, asked):
+                try:
+                    stats = future.result()
+                except (_DockerSocketError, BridgeRequestError) as exc:
+                    failure = exc
+                    continue
+                if stats is None:
+                    continue  # It was removed in between.
+                container_id = container["Id"]
+                cpu[container_id] = docker_cpu_sample(stats)
+                rows.append(
+                    docker_stats_row(
+                        container, stats, self._container_cpu.get(container_id), managed_slugs
+                    )
+                )
+            if failure is not None and not rows:
+                raise failure
+            self._container_cpu = cpu
+            rows.sort(key=lambda r: (r["cpuPercent"], r["memoryUsedMb"]), reverse=True)
+            return rows
+
+        return self._ask_docker_socket(ask)
+
+    def _container_stats_from_cli(self) -> list[dict[str, Any]] | None:
+        ps_fut = self._io_pool.submit(
+            self._run_docker,
+            [
+                "ps",
+                "--no-trunc",
+                "--format",
+                '{{.ID}}\t{{.Names}}\t{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.service"}}',
+            ],
+            timeout=8,
+            check=False,
+        )
+        dstats_fut = self._io_pool.submit(
+            self._run_docker,
+            ["stats", "--no-stream", "--format", "{{json .}}"],
+            timeout=10,
+            check=False,
+        )
+        containers, is_available = self._parse_container_stats(
+            ps_fut.result(), dstats_fut.result()
+        )
+        return containers if is_available else None
+
     def _collect_top_processes(self) -> list[dict[str, Any]]:
         return self._process_tracker.collect(limit=12)
 
@@ -8932,43 +9382,24 @@ class RuntimeService:
                 return self._perf_cache[1]
 
             stats_fut = self._io_pool.submit(self.host_stats)
-            ps_fut = self._io_pool.submit(
-                self._run_docker,
-                [
-                    "ps",
-                    "--no-trunc",
-                    "--format",
-                    '{{.ID}}\t{{.Names}}\t{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.service"}}',
-                ],
-                timeout=8,
-                check=False,
-            )
-            dstats_fut = self._io_pool.submit(
-                self._run_docker,
-                ["stats", "--no-stream", "--format", "{{json .}}"],
-                timeout=10,
-                check=False,
-            )
             procs_fut = self._io_pool.submit(self._collect_top_processes)
-
+            containers: list[dict[str, Any]] | None = None
+            try:
+                containers = self._container_stats_from_socket()
+                if containers is None:
+                    containers = self._container_stats_from_cli()
+            except BridgeRequestError:
+                pass
             stats = stats_fut.result()
             top_processes = procs_fut.result()
-            try:
-                ps_proc = ps_fut.result()
-                stats_proc = dstats_fut.result()
-                containers, docker_available = self._parse_container_stats(
-                    ps_proc, stats_proc
-                )
-            except BridgeRequestError:
-                containers, docker_available = ([], False)
 
             result = {
                 "metrics": stats["metrics"],
                 "disk": stats["disk"],
                 "filesystems": stats.get("filesystems", []),
-                "containers": containers,
+                "containers": containers or [],
                 "topProcesses": top_processes,
-                "dockerStatsAvailable": docker_available,
+                "dockerStatsAvailable": containers is not None,
                 "collectedAt": datetime.now(timezone.utc).isoformat(),
             }
             self._perf_cache = (time.monotonic(), result)
@@ -9436,9 +9867,8 @@ class RuntimeService:
 
                 if previous_mode in ("clear", "save"):
                     # Keep long-running git clones on the caller thread so
-                    # overlapping rebuilds cannot starve self._io_pool workers
-                    # needed by inspect_workload / readiness checks.
-                    prev_fut = self._io_pool.submit(_prepare_previous_image)
+                    # overlapping rebuilds cannot fill up self._net_pool.
+                    prev_fut = self._net_pool.submit(_prepare_previous_image)
                     try:
                         commit_sha, resolved_branch = self._clone_repo(
                             repo_url,
@@ -9835,23 +10265,17 @@ class RuntimeService:
             short_id, started, last, count = entry.split("-")
             seen[short_id] = (int(started), int(last), int(count))
 
-        listed = self._run_docker(
-            [
-                "ps", "-a", "--no-trunc",
-                "--filter", f"label=com.docker.compose.project=vpsagent-{slug}",
-                "--format", '{{.ID}}\t{{.Label "com.docker.compose.oneoff"}}',
-            ],
-            timeout=8,
-        )
-        rows = [row.split("\t") for row in listed.stdout.splitlines()]
-        ids = [
-            row[0].strip()
-            for row in rows
-            if re.fullmatch(r"[0-9a-f]{12,64}", row[0].strip())
-            and row[-1].strip().lower() != "true"
-        ][:MAX_LOG_CONTAINERS]
-        logs = {container_id: self._read_container_log(container_id, tail + LOG_CONTEXT_LINES)
-                for container_id in ids}
+        ids = self._log_container_ids(slug)
+        reads = tail + LOG_CONTEXT_LINES
+        if len(ids) > 1:
+            asked = [self._io_pool.submit(self._read_container_log, i, reads) for i in ids]
+            try:
+                logs = {i: future.result() for i, future in zip(ids, asked)}
+            finally:
+                for future in asked:
+                    future.cancel()
+        else:
+            logs = {i: self._read_container_log(i, reads) for i in ids}
         # Asked after reading: a restart in between is then reported with the next lines.
         containers = self._log_container_states(ids)
 
@@ -9924,10 +10348,52 @@ class RuntimeService:
             ),
         }
 
-    def _log_container_states(self, ids: list[str]) -> dict[str, dict[str, Any]]:
-        """State of the containers that still exist. Only the app's own one counts, if known."""
-        if not ids:
-            return {}
+    def _log_container_ids(self, slug: str) -> list[str]:
+        label = f"{COMPOSE_PROJECT_LABEL}=vpsagent-{slug}"
+        found = self._ask_docker_socket(
+            lambda docker: docker.list_containers(
+                label=label, include_stopped=True, deadline=time.monotonic() + 8
+            )
+        )
+        if found is not None:
+            rows = [[c["Id"], _docker_label(c, "com.docker.compose.oneoff")] for c in found]
+        else:
+            listed = self._run_docker(
+                [
+                    "ps", "-a", "--no-trunc",
+                    "--filter", f"label={label}",
+                    "--format", '{{.ID}}\t{{.Label "com.docker.compose.oneoff"}}',
+                ],
+                timeout=8,
+            )
+            rows = [row.split("\t") for row in listed.stdout.splitlines()]
+        return [
+            row[0].strip()
+            for row in rows
+            if re.fullmatch(r"[0-9a-f]{12,64}", row[0].strip())
+            and row[-1].strip().lower() != "true"
+        ][:MAX_LOG_CONTAINERS]
+
+    def _inspect_for_logs(self, ids: list[str]) -> list[list[str]]:
+        """(Id, state, start time, service) of the containers that still exist."""
+
+        def ask(docker: DockerSocketClient) -> list[list[str]]:
+            deadline = time.monotonic() + 8
+            found = [docker.inspect_container(i, deadline=deadline) for i in ids]
+            return [
+                [
+                    str(item.get("Id") or ""),
+                    str((item.get("State") or {}).get("Status") or ""),
+                    str((item.get("State") or {}).get("StartedAt") or ""),
+                    _docker_label(item.get("Config") or {}, COMPOSE_SERVICE_LABEL),
+                ]
+                for item in found
+                if item is not None
+            ]
+
+        rows = self._ask_docker_socket(ask)
+        if rows is not None:
+            return rows
         inspected = self._run_docker(
             [
                 "inspect", "--type", "container", "--format",
@@ -9937,9 +10403,14 @@ class RuntimeService:
             timeout=8,
             check=False,
         )
+        return [row.split("\t") for row in inspected.stdout.splitlines()]
+
+    def _log_container_states(self, ids: list[str]) -> dict[str, dict[str, Any]]:
+        """State of the containers that still exist. Only the app's own one counts, if known."""
+        if not ids:
+            return {}
         out: dict[str, dict[str, Any]] = {}
-        for row in inspected.stdout.splitlines():
-            parts = row.split("\t")
+        for parts in self._inspect_for_logs(ids):
             if len(parts) != 4 or parts[0] not in ids:
                 continue
             service = parts[3] if SERVICE_NAME_PATTERN.fullmatch(parts[3]) else "app"
@@ -9963,6 +10434,15 @@ class RuntimeService:
         The newest lines of one container as (time, text, was cut off), and whether these are all
         lines it has. Memory stays limited however much the app writes.
         """
+
+        def ask(docker: DockerSocketClient) -> tuple[list[tuple[int, str, bool]], bool]:
+            deadline = time.monotonic() + 10
+            with docker.open_logs(container_id, tail=tail, deadline=deadline) as stream:
+                return self._newest_log_records(stream, tail)
+
+        read = self._ask_docker_socket(ask)
+        if read is not None:
+            return read
         try:
             proc = subprocess.Popen(
                 [self.docker_bin, "logs", "--timestamps", "--tail", str(tail), container_id],
@@ -9979,20 +10459,8 @@ class RuntimeService:
         assert proc.stdout is not None
         killer = threading.Timer(10, proc.kill)
         killer.start()
-        kept: deque[bytes] = deque()
-        kept_bytes = 0
-        parts = 0
-        is_line_start = True
         try:
-            while part := proc.stdout.readline(MAX_LOG_RECORD_BYTES):
-                parts += 1
-                if is_line_start:
-                    kept.append(part)
-                    kept_bytes += len(part)
-                    while kept_bytes > MAX_LOG_READ_BYTES:
-                        kept_bytes -= len(kept.popleft())
-                        parts = tail
-                is_line_start = part.endswith(b"\n")
+            read = self._newest_log_records(proc.stdout, tail)
             code = proc.wait()
         finally:
             killer.cancel()
@@ -10006,6 +10474,26 @@ class RuntimeService:
                 504 if code == -signal.SIGKILL else 502,
                 "Docker could not read the messages of this app.",
             )
+        return read
+
+    @staticmethod
+    def _newest_log_records(
+        stream: Any, tail: int
+    ) -> tuple[list[tuple[int, str, bool]], bool]:
+        """Reads a log to its end. See `_read_container_log`."""
+        kept: deque[bytes] = deque()
+        kept_bytes = 0
+        parts = 0
+        is_line_start = True
+        while part := stream.readline(MAX_LOG_RECORD_BYTES):
+            parts += 1
+            if is_line_start:
+                kept.append(part)
+                kept_bytes += len(part)
+                while kept_bytes > MAX_LOG_READ_BYTES:
+                    kept_bytes -= len(kept.popleft())
+                    parts = tail
+            is_line_start = part.endswith(b"\n")
         records: list[tuple[int, str, bool]] = []
         time_ns = 0
         for raw in kept:
@@ -10117,7 +10605,9 @@ class RuntimeService:
                     "\t\tmax_size 2MB\n"
                     "\t}\n"
                     "\thandle /mcp {\n"
-                    "\t\treverse_proxy vpsagent-core:3001\n"
+                    "\t\treverse_proxy vpsagent-core:3001 {\n"
+                    "\t\t\tflush_interval -1\n"
+                    "\t\t}\n"
                     "\t}\n"
                     "\thandle {\n"
                     "\t\treverse_proxy vpsagent-core:3001\n"
@@ -10133,7 +10623,9 @@ class RuntimeService:
                     "\t\tmax_size 2MB\n"
                     "\t}\n"
                     "\thandle /mcp {\n"
-                    "\t\treverse_proxy vpsagent-core:3001\n"
+                    "\t\treverse_proxy vpsagent-core:3001 {\n"
+                    "\t\t\tflush_interval -1\n"
+                    "\t\t}\n"
                     "\t}\n"
                     "\thandle {\n"
                     "\t\treverse_proxy vpsagent-core:3001\n"
@@ -11650,6 +12142,46 @@ class RuntimeService:
         except BridgeRequestError:
             return slug, "error"
 
+    def _list_container_states(self) -> list[tuple[str, str, str]] | None:
+        """(Compose project, state, status text) of all containers, or None when Docker fails."""
+        timeout = min(20.0, self.status_deadline_s)
+        listed = self._ask_docker_socket(
+            lambda docker: docker.list_containers(
+                label=COMPOSE_PROJECT_LABEL,
+                include_stopped=True,
+                deadline=time.monotonic() + timeout,
+            )
+        )
+        if listed is not None:
+            return [
+                (
+                    _docker_label(item, COMPOSE_PROJECT_LABEL),
+                    str(item.get("State") or ""),
+                    str(item.get("Status") or ""),
+                )
+                for item in listed
+            ]
+        ps_proc = self._run_docker(
+            [
+                "ps",
+                "-a",
+                "--filter",
+                "label=com.docker.compose.project",
+                "--format",
+                '{{.ID}}\t{{.Label "com.docker.compose.project"}}\t{{.State}}\t{{.Status}}',
+            ],
+            timeout=timeout,
+            check=False,
+        )
+        if ps_proc.returncode != 0:
+            return None
+        rows: list[tuple[str, str, str]] = []
+        for line in ps_proc.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 3:
+                rows.append((parts[1].strip(), parts[2], parts[3] if len(parts) > 3 else ""))
+        return rows
+
     def statuses(self, payload: dict[str, Any]) -> dict[str, Any]:
         raw_slugs = payload.get("slugs")
         if not isinstance(raw_slugs, list):
@@ -11690,40 +12222,20 @@ class RuntimeService:
         if not active_slugs:
             return {"statuses": out}
 
-        ps_proc = self._run_docker(
-            [
-                "ps",
-                "-a",
-                "--filter",
-                "label=com.docker.compose.project",
-                "--format",
-                '{{.ID}}\t{{.Label "com.docker.compose.project"}}\t{{.State}}\t{{.Status}}',
-            ],
-            timeout=min(20.0, self.status_deadline_s),
-            check=False,
-        )
-        if ps_proc.returncode != 0:
+        rows = self._list_container_states()
+        if rows is None:
             for slug in active_slugs:
                 out[slug] = "error"
             return {"statuses": out}
 
         project_to_slug = {f"vpsagent-{slug}": slug for slug in active_slugs}
         grouped: dict[str, list[dict[str, Any]]] = {slug: [] for slug in active_slugs}
-        for line in ps_proc.stdout.splitlines():
-            if not line.strip():
-                continue
-            parts = line.split("\t")
-            if len(parts) < 3:
-                continue
-            proj = parts[1].strip()
-            matched_slug = project_to_slug.get(proj)
-            if matched_slug is None:
-                continue
-            state_raw = parts[2]
-            status_raw = parts[3] if len(parts) > 3 else ""
-            grouped[matched_slug].append(
-                self._parse_docker_ps_row(state_raw, status_raw)
-            )
+        for project, state_raw, status_raw in rows:
+            matched_slug = project_to_slug.get(project)
+            if matched_slug is not None:
+                grouped[matched_slug].append(
+                    self._parse_docker_ps_row(state_raw, status_raw)
+                )
 
         for slug in active_slugs:
             raw_status = derive_app_status(grouped.get(slug, []))
@@ -11750,57 +12262,26 @@ class RuntimeService:
             (c for c in containers if c.get("running") and c.get("ipAddress")), None
         )
 
-    def inspect_workload(
-        self,
-        payload: dict[str, Any],
-        *,
-        timeout_budget_s: float | None = None,
-        _apply_host_health: bool = True,
-        _skip_caddy: bool = False,
-    ) -> dict[str, Any]:
-        slug = validate_slug(payload.get("slug"))
-        raw_probe_http = payload.get("probeHttp", False)
-        if not isinstance(raw_probe_http, bool):
-            raise BridgeRequestError(400, "Field 'probeHttp' must be a boolean.")
-        probe_http = raw_probe_http
-        probe_path = validate_probe_path(payload.get("probePath"))
-        raw_port = payload.get("internalPort")
-        internal_port = 8080 if raw_port is None else validate_port(raw_port)
+    def _inspect_from_socket(
+        self, slug: str, primary_name: str, deadline: float
+    ) -> list[dict[str, Any]] | None:
+        """The app's containers as `docker inspect` shows them. None: ask the CLI instead."""
 
-        deadline = (
-            time.monotonic() + max(0.05, float(timeout_budget_s))
-            if timeout_budget_s is not None
-            else None
-        )
+        def ask(docker: DockerSocketClient) -> list[dict[str, Any]]:
+            listed = docker.list_containers(
+                label=f"{COMPOSE_PROJECT_LABEL}=vpsagent-{slug}",
+                include_stopped=True,
+                deadline=deadline,
+            )
+            wanted = [item["Id"] for item in listed[:4]] or [primary_name]
+            found = [docker.inspect_container(ref, deadline=deadline) for ref in wanted]
+            return [item for item in found if item is not None]
 
-        def _budget(default_s: float) -> float:
-            if deadline is None:
-                return default_s
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                raise BridgeRequestError(504, "Readiness timeout budget exhausted.")
-            return min(default_s, rem)
+        return self._ask_docker_socket(ask)
 
-        app_dir = resolve_scoped_app_dir(self.apps_root, slug, require_exists=False)
-        workspace_exists = os.path.isdir(app_dir)
-        compose_exists = os.path.lexists(os.path.join(app_dir, "docker-compose.yml"))
-
-        caddy_route_configured = False
-        caddy_domains: list[str] = []
-        if not _skip_caddy:
-            route_path = self._resolve_caddy_route_path(slug)
-            caddy_route_configured = os.path.isfile(route_path)
-            if caddy_route_configured:
-                try:
-                    route_text = _read_regular_file_nofollow(
-                        route_path, MAX_BODY_BYTES, f'Caddy route for "{slug}"'
-                    )
-                    caddy_domains = sorted(_extract_domains_from_caddy_text(route_text))
-                except BridgeRequestError:
-                    caddy_domains = []
-
-        primary_name = f"vpsagent-app-{slug}"
-
+    def _inspect_from_cli(
+        self, slug: str, primary_name: str, deadline: float | None
+    ) -> list[Any]:
         def _remaining_wait() -> float | None:
             if deadline is None:
                 return None
@@ -11926,179 +12407,237 @@ class RuntimeService:
         if inspect_proc is None:
             targets = listed_ids if listed_ids else [primary_name]
             inspect_proc = self._run_docker(
-                ["inspect", *targets], timeout=_budget(15.0), check=False
+                ["inspect", *targets], timeout=min(15.0, _remaining_wait() or 15.0), check=False
             )
+        if inspect_proc.returncode != 0:
+            return []
+        try:
+            inspected_raw = json.loads(inspect_proc.stdout or "[]")
+        except json.JSONDecodeError:
+            return []
+        return inspected_raw if isinstance(inspected_raw, list) else []
+
+    def inspect_workload(
+        self,
+        payload: dict[str, Any],
+        *,
+        timeout_budget_s: float | None = None,
+        _apply_host_health: bool = True,
+        _skip_caddy: bool = False,
+    ) -> dict[str, Any]:
+        slug = validate_slug(payload.get("slug"))
+        raw_probe_http = payload.get("probeHttp", False)
+        if not isinstance(raw_probe_http, bool):
+            raise BridgeRequestError(400, "Field 'probeHttp' must be a boolean.")
+        probe_http = raw_probe_http
+        probe_path = validate_probe_path(payload.get("probePath"))
+        raw_port = payload.get("internalPort")
+        internal_port = 8080 if raw_port is None else validate_port(raw_port)
+
+        deadline = (
+            time.monotonic() + max(0.05, float(timeout_budget_s))
+            if timeout_budget_s is not None
+            else None
+        )
+
+        def _budget(default_s: float) -> float:
+            if deadline is None:
+                return default_s
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise BridgeRequestError(504, "Readiness timeout budget exhausted.")
+            return min(default_s, rem)
+
+        app_dir = resolve_scoped_app_dir(self.apps_root, slug, require_exists=False)
+        workspace_exists = os.path.isdir(app_dir)
+        compose_exists = os.path.lexists(os.path.join(app_dir, "docker-compose.yml"))
+
+        caddy_route_configured = False
+        caddy_domains: list[str] = []
+        if not _skip_caddy:
+            route_path = self._resolve_caddy_route_path(slug)
+            caddy_route_configured = os.path.isfile(route_path)
+            if caddy_route_configured:
+                try:
+                    route_text = _read_regular_file_nofollow(
+                        route_path, MAX_BODY_BYTES, f'Caddy route for "{slug}"'
+                    )
+                    caddy_domains = sorted(_extract_domains_from_caddy_text(route_text))
+                except BridgeRequestError:
+                    caddy_domains = []
+
+        primary_name = f"vpsagent-app-{slug}"
+
+        inspected_raw = self._inspect_from_socket(
+            slug, primary_name, time.monotonic() + _budget(15.0)
+        )
+        if inspected_raw is None:
+            inspected_raw = self._inspect_from_cli(slug, primary_name, deadline)
         containers: list[dict[str, Any]] = []
         expected_net = f"vpsagent-{slug}_app_net"
 
-        if inspect_proc.returncode == 0 and inspect_proc.stdout.strip():
-            try:
-                inspected_raw = json.loads(inspect_proc.stdout)
-            except json.JSONDecodeError:
-                inspected_raw = []
-            if isinstance(inspected_raw, list):
-                for item in inspected_raw:
-                    if not isinstance(item, dict):
-                        continue
-                    state_obj = item.get("State")
-                    if not isinstance(state_obj, dict):
-                        state_obj = {}
-                    host_cfg = item.get("HostConfig")
-                    if not isinstance(host_cfg, dict):
-                        host_cfg = {}
-                    config_obj = item.get("Config")
-                    if not isinstance(config_obj, dict):
-                        config_obj = {}
-                    net_settings = item.get("NetworkSettings")
-                    if not isinstance(net_settings, dict):
-                        net_settings = {}
-                    networks_map = net_settings.get("Networks")
-                    if not isinstance(networks_map, dict):
-                        networks_map = {}
+        for item in inspected_raw:
+            if not isinstance(item, dict):
+                continue
+            state_obj = item.get("State")
+            if not isinstance(state_obj, dict):
+                state_obj = {}
+            host_cfg = item.get("HostConfig")
+            if not isinstance(host_cfg, dict):
+                host_cfg = {}
+            config_obj = item.get("Config")
+            if not isinstance(config_obj, dict):
+                config_obj = {}
+            net_settings = item.get("NetworkSettings")
+            if not isinstance(net_settings, dict):
+                net_settings = {}
+            networks_map = net_settings.get("Networks")
+            if not isinstance(networks_map, dict):
+                networks_map = {}
 
-                    networks = sorted(str(k) for k in networks_map.keys())
-                    ip_address = self._extract_ip_from_networks(
-                        networks_map, expected_net
-                    )
+            networks = sorted(str(k) for k in networks_map.keys())
+            ip_address = self._extract_ip_from_networks(
+                networks_map, expected_net
+            )
 
-                    cap_drop_raw = host_cfg.get("CapDrop")
-                    cap_drop_list = (
-                        [str(x).upper() for x in cap_drop_raw]
-                        if isinstance(cap_drop_raw, list)
-                        else []
-                    )
-                    cap_drop_all = "ALL" in cap_drop_list
+            cap_drop_raw = host_cfg.get("CapDrop")
+            cap_drop_list = (
+                [str(x).upper() for x in cap_drop_raw]
+                if isinstance(cap_drop_raw, list)
+                else []
+            )
+            cap_drop_all = "ALL" in cap_drop_list
 
-                    sec_opt_raw = host_cfg.get("SecurityOpt")
-                    sec_opt_list = (
-                        [str(x).lower() for x in sec_opt_raw]
-                        if isinstance(sec_opt_raw, list)
-                        else []
-                    )
-                    no_new_privileges = any(
-                        opt in ("no-new-privileges:true", "no-new-privileges=true")
-                        for opt in sec_opt_list
-                    )
-                    privileged = bool(host_cfg.get("Privileged", False))
+            sec_opt_raw = host_cfg.get("SecurityOpt")
+            sec_opt_list = (
+                [str(x).lower() for x in sec_opt_raw]
+                if isinstance(sec_opt_raw, list)
+                else []
+            )
+            no_new_privileges = any(
+                opt in ("no-new-privileges:true", "no-new-privileges=true")
+                for opt in sec_opt_list
+            )
+            privileged = bool(host_cfg.get("Privileged", False))
 
-                    has_docker_socket_mount = False
-                    mounts = item.get("Mounts")
-                    if isinstance(mounts, list):
-                        for mount in mounts:
-                            if isinstance(mount, dict):
-                                src = str(mount.get("Source") or "")
-                                dst = str(mount.get("Destination") or "")
-                                if "docker.sock" in src or "docker.sock" in dst:
-                                    has_docker_socket_mount = True
-                                    break
-                    if not has_docker_socket_mount:
-                        binds = host_cfg.get("Binds")
-                        if isinstance(binds, list):
-                            for bind in binds:
-                                if "docker.sock" in str(bind):
-                                    has_docker_socket_mount = True
-                                    break
+            has_docker_socket_mount = False
+            mounts = item.get("Mounts")
+            if isinstance(mounts, list):
+                for mount in mounts:
+                    if isinstance(mount, dict):
+                        src = str(mount.get("Source") or "")
+                        dst = str(mount.get("Destination") or "")
+                        if "docker.sock" in src or "docker.sock" in dst:
+                            has_docker_socket_mount = True
+                            break
+            if not has_docker_socket_mount:
+                binds = host_cfg.get("Binds")
+                if isinstance(binds, list):
+                    for bind in binds:
+                        if "docker.sock" in str(bind):
+                            has_docker_socket_mount = True
+                            break
 
-                    mem_bytes = host_cfg.get("Memory")
-                    memory_limit_mb = (
-                        round(mem_bytes / (1024 * 1024))
-                        if isinstance(mem_bytes, (int, float))
-                        and not isinstance(mem_bytes, bool)
-                        and mem_bytes > 0
-                        else None
-                    )
-                    nano_cpus_raw = host_cfg.get("NanoCpus")
-                    nano_cpus = (
-                        int(nano_cpus_raw)
-                        if isinstance(nano_cpus_raw, (int, float))
-                        and not isinstance(nano_cpus_raw, bool)
-                        and nano_cpus_raw > 0
-                        else None
-                    )
+            mem_bytes = host_cfg.get("Memory")
+            memory_limit_mb = (
+                round(mem_bytes / (1024 * 1024))
+                if isinstance(mem_bytes, (int, float))
+                and not isinstance(mem_bytes, bool)
+                and mem_bytes > 0
+                else None
+            )
+            nano_cpus_raw = host_cfg.get("NanoCpus")
+            nano_cpus = (
+                int(nano_cpus_raw)
+                if isinstance(nano_cpus_raw, (int, float))
+                and not isinstance(nano_cpus_raw, bool)
+                and nano_cpus_raw > 0
+                else None
+            )
 
-                    isolated_network_only = len(networks) > 0 and all(
-                        n == expected_net for n in networks
-                    )
-                    locked_compliant = (
-                        cap_drop_all
-                        and no_new_privileges
-                        and (not privileged)
-                        and (not has_docker_socket_mount)
-                        and (not bool(host_cfg.get("CapAdd")))
-                        and ((host_cfg.get("PidMode") or "") != "host")
-                        and ((host_cfg.get("IpcMode") or "") != "host")
-                        and isolated_network_only
-                    )
+            isolated_network_only = len(networks) > 0 and all(
+                n == expected_net for n in networks
+            )
+            locked_compliant = (
+                cap_drop_all
+                and no_new_privileges
+                and (not privileged)
+                and (not has_docker_socket_mount)
+                and (not bool(host_cfg.get("CapAdd")))
+                and ((host_cfg.get("PidMode") or "") != "host")
+                and ((host_cfg.get("IpcMode") or "") != "host")
+                and isolated_network_only
+            )
 
-                    health_obj = state_obj.get("Health")
-                    if not isinstance(health_obj, dict):
-                        health_obj = {}
-                    raw_health = str(health_obj.get("Status") or "none").strip().lower()
-                    health_status = (
-                        raw_health
-                        if raw_health in ("healthy", "unhealthy", "starting", "none")
-                        else "none"
-                    )
-                    health_log = health_obj.get("Log")
-                    last_health_output: str | None = None
-                    if (
-                        isinstance(health_log, list)
-                        and health_log
-                        and isinstance(health_log[-1], dict)
-                    ):
-                        raw_out = str(health_log[-1].get("Output") or "").strip()
-                        if raw_out:
-                            last_health_output = redact_secrets(raw_out)[:300] or None
+            health_obj = state_obj.get("Health")
+            if not isinstance(health_obj, dict):
+                health_obj = {}
+            raw_health = str(health_obj.get("Status") or "none").strip().lower()
+            health_status = (
+                raw_health
+                if raw_health in ("healthy", "unhealthy", "starting", "none")
+                else "none"
+            )
+            health_log = health_obj.get("Log")
+            last_health_output: str | None = None
+            if (
+                isinstance(health_log, list)
+                and health_log
+                and isinstance(health_log[-1], dict)
+            ):
+                raw_out = str(health_log[-1].get("Output") or "").strip()
+                if raw_out:
+                    last_health_output = redact_secrets(raw_out)[:300] or None
 
-                    raw_state = str(state_obj.get("Status") or "unknown").strip().lower()
-                    running = bool(state_obj.get("Running", raw_state == "running"))
-                    raw_exit = state_obj.get("ExitCode", 0)
-                    exit_code = (
-                        int(raw_exit)
-                        if isinstance(raw_exit, int) and not isinstance(raw_exit, bool)
-                        else 0
-                    )
-                    raw_restarts = item.get("RestartCount", 0)
-                    restart_count = (
-                        int(raw_restarts)
-                        if isinstance(raw_restarts, int)
-                        and not isinstance(raw_restarts, bool)
-                        and raw_restarts >= 0
-                        else 0
-                    )
-                    raw_started = state_obj.get("StartedAt")
-                    started_at = (
-                        raw_started
-                        if isinstance(raw_started, str) and raw_started
-                        else None
-                    )
+            raw_state = str(state_obj.get("Status") or "unknown").strip().lower()
+            running = bool(state_obj.get("Running", raw_state == "running"))
+            raw_exit = state_obj.get("ExitCode", 0)
+            exit_code = (
+                int(raw_exit)
+                if isinstance(raw_exit, int) and not isinstance(raw_exit, bool)
+                else 0
+            )
+            raw_restarts = item.get("RestartCount", 0)
+            restart_count = (
+                int(raw_restarts)
+                if isinstance(raw_restarts, int)
+                and not isinstance(raw_restarts, bool)
+                and raw_restarts >= 0
+                else 0
+            )
+            raw_started = state_obj.get("StartedAt")
+            started_at = (
+                raw_started
+                if isinstance(raw_started, str) and raw_started
+                else None
+            )
 
-                    containers.append(
-                        {
-                            "id": str(item.get("Id") or "")[:12],
-                            "name": str(item.get("Name") or "").lstrip("/"),
-                            "image": str(config_obj.get("Image") or ""),
-                            "state": raw_state,
-                            "running": running,
-                            "exitCode": exit_code,
-                            "restartCount": restart_count,
-                            "startedAt": started_at,
-                            "healthStatus": health_status,
-                            "lastHealthOutput": last_health_output,
-                            "networks": networks,
-                            "ipAddress": ip_address,
-                            "security": {
-                                "capDropAll": cap_drop_all,
-                                "noNewPrivileges": no_new_privileges,
-                                "privileged": privileged,
-                                "hasDockerSocketMount": has_docker_socket_mount,
-                                "isolatedNetworkOnly": isolated_network_only,
-                                "memoryLimitMb": memory_limit_mb,
-                                "nanoCpus": nano_cpus,
-                                "lockedApartmentCompliant": locked_compliant,
-                            },
-                        }
-                    )
+            containers.append(
+                {
+                    "id": str(item.get("Id") or "")[:12],
+                    "name": str(item.get("Name") or "").lstrip("/"),
+                    "image": str(config_obj.get("Image") or ""),
+                    "state": raw_state,
+                    "running": running,
+                    "exitCode": exit_code,
+                    "restartCount": restart_count,
+                    "startedAt": started_at,
+                    "healthStatus": health_status,
+                    "lastHealthOutput": last_health_output,
+                    "networks": networks,
+                    "ipAddress": ip_address,
+                    "security": {
+                        "capDropAll": cap_drop_all,
+                        "noNewPrivileges": no_new_privileges,
+                        "privileged": privileged,
+                        "hasDockerSocketMount": has_docker_socket_mount,
+                        "isolatedNetworkOnly": isolated_network_only,
+                        "memoryLimitMb": memory_limit_mb,
+                        "nanoCpus": nano_cpus,
+                        "lockedApartmentCompliant": locked_compliant,
+                    },
+                }
+            )
 
         status = derive_app_status(
             [
@@ -14046,14 +14585,14 @@ class RuntimeService:
                 "detail": None,
             }
 
-        status_fut = self._io_pool.submit(
+        status_fut = self._net_pool.submit(
             self._run_cmd,
             [self.tailscale_bin, "status", "--json"],
             label="Tailscale",
             timeout=8,
             check=False,
         )
-        serve_fut = self._io_pool.submit(
+        serve_fut = self._net_pool.submit(
             self._run_cmd,
             [self.tailscale_bin, "serve", "status", "--json"],
             label="Tailscale",
@@ -15279,19 +15818,19 @@ class RuntimeService:
             }
 
         version = pkg_version or tag_version or meta_version
-        rev_fut = self._io_pool.submit(
+        rev_fut = self._net_pool.submit(
             self._run_repo_git,
             repo_dir,
             ["rev-parse", "HEAD", "--abbrev-ref", "HEAD"],
             timeout=10,
         )
-        status_fut = self._io_pool.submit(
+        status_fut = self._net_pool.submit(
             self._run_repo_git,
             repo_dir,
             ["status", "--porcelain"],
             timeout=10,
         )
-        remote_fut = self._io_pool.submit(
+        remote_fut = self._net_pool.submit(
             self._run_repo_git,
             repo_dir,
             ["remote", "get-url", "origin"],
@@ -15532,8 +16071,8 @@ class RuntimeService:
 
         release_result: dict[str, Any] | None = None
         if check_remote and not is_updating and self.release_repo:
-            # Run _inspect_core_repo on the caller thread so its own _io_pool tasks cannot nest.
-            rel_fut = self._io_pool.submit(
+            # Run _inspect_core_repo on the caller thread so its own _net_pool tasks cannot nest.
+            rel_fut = self._net_pool.submit(
                 self._fetch_latest_github_release, self.release_repo
             )
             repo_info = self._inspect_core_repo()
@@ -15597,14 +16136,14 @@ class RuntimeService:
                         )
                 elif fetch_proc is not None:
                     remote_ref = f"origin/{branch}"
-                    show_fut = self._io_pool.submit(
+                    show_fut = self._net_pool.submit(
                         self._run_repo_git,
                         repo_dir,
                         ["show", "-s", "--format=%H%n%s%n%cI", remote_ref],
                         timeout=10,
                     )
                     anc_fut = (
-                        self._io_pool.submit(
+                        self._net_pool.submit(
                             self._run_repo_git,
                             repo_dir,
                             ["merge-base", "--is-ancestor", "HEAD", remote_ref],
@@ -15614,7 +16153,7 @@ class RuntimeService:
                         else None
                     )
                     count_fut = (
-                        self._io_pool.submit(
+                        self._net_pool.submit(
                             self._run_repo_git,
                             repo_dir,
                             ["rev-list", "--count", f"HEAD..{remote_ref}"],
@@ -17521,19 +18060,49 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
     return RuntimeBridgeHandler
 
 
-if hasattr(socketserver, "UnixStreamServer"):
+class _LimitedThreadsMixIn(socketserver.ThreadingMixIn):
+    """One thread per connection, up to a limit. More connections wait until one is free."""
 
-    class ThreadingUnixHttpServer(
-        socketserver.ThreadingMixIn, socketserver.UnixStreamServer
-    ):
-        daemon_threads = True
-        request_queue_size = 32
-
-
-class ThreadingTcpHttpServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
-    allow_reuse_address = True
     daemon_threads = True
     request_queue_size = 32
+    max_handler_threads = MAX_HANDLER_THREADS
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._free_threads = threading.BoundedSemaphore(self.max_handler_threads)
+        self._is_stopping = threading.Event()
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        # Wakes up now and then, because shutdown() waits for this very loop.
+        while not self._free_threads.acquire(timeout=0.25):
+            if self._is_stopping.is_set():
+                self.shutdown_request(request)  # type: ignore[attr-defined]
+                return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._free_threads.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._free_threads.release()
+
+    def shutdown(self) -> None:
+        self._is_stopping.set()
+        super().shutdown()  # type: ignore[misc]
+
+
+if hasattr(socketserver, "UnixStreamServer"):
+
+    class ThreadingUnixHttpServer(_LimitedThreadsMixIn, socketserver.UnixStreamServer):
+        pass
+
+
+class ThreadingTcpHttpServer(_LimitedThreadsMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
 
 
 def prepare_unix_socket(socket_path: str) -> None:

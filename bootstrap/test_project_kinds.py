@@ -19,6 +19,9 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_project_kinds as samples  # noqa: E402
 
+# A Docker on the machine that runs the tests must never answer instead of the fake ones.
+os.environ["VPSAGENT_DOCKER_SOCKET"] = "/nonexistent/vpsagent-tests/docker.sock"
+
 rb = samples.rb
 
 GO_MAIN = 'package main\n\nfunc main() {\n\thttp.ListenAndServe(":"+os.Getenv("PORT"), nil)\n}\n'
