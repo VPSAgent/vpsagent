@@ -55,6 +55,16 @@ jobs:
           hash -r
           if command -v docker; then echo "Docker is still there." >&2; exit 1; fi
 
+      # Some of GitHub's machines run a program of GitHub itself on 127.0.0.2:443. Leave it alone, and
+      # use the web ports of the machine's own address only. The virtual servers below use them all.
+      - name: Keep away from the port that GitHub uses itself
+        run: |
+          set -euo pipefail
+          address="$(ip -4 route get 1.1.1.1 | sed -nE 's/.* src ([0-9.]+).*/\1/p')"
+          [[ -n "${address}" ]]
+          sed -i -E "s/- \"(80:80|443:443)\"/- \"${address}:\1\"/" bootstrap/docker-compose.core.yml
+          [[ "$(grep -cF -- "- \"${address}:" bootstrap/docker-compose.core.yml)" == 2 ]]
+
       - name: Install, use and check
         run: sudo bash scripts/fresh-servers/check.sh install
 

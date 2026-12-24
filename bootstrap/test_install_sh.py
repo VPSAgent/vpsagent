@@ -1346,13 +1346,10 @@ source "{INSTALL_SH}"
 class TestInstallScriptBusyPort(unittest.TestCase):
     BUSY = "failed to bind host port 0.0.0.0:443/tcp: address already in use"
 
-    def _start(
-        self, failures: int, problem: str, *, failed: str = "vpsagent-caddy", build_fails: bool = False
-    ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
-        """Starts VPSAgent while Docker refuses to start `failed` the first `failures` times."""
+    def _start(self, fails: str, problem: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        """Starts VPSAgent while Docker Compose cannot do the step `fails` because of `problem`."""
         with tempfile.TemporaryDirectory() as folder:
             tmp = Path(folder)
-            (tmp / "calls").touch()
             script = f"""
 set -euo pipefail
 export VPSAGENT_ROOT="{tmp}"
@@ -1361,48 +1358,35 @@ source "{INSTALL_SH}"
 docker() {{
   local all="$*"
   case "$1" in
-    compose)
-      echo "${{all##*/.env }}" >> "{tmp}/calls"
-      if [[ "$all" == *" build" ]]; then {'false' if build_fails else 'true'}; return; fi
-      (( $(grep -c ^up "{tmp}/calls") > {failures} )) ;;
-    inspect) if [[ "$all" == *" {failed}" ]]; then echo "{problem}"; fi ;;
-    rm) echo "$all" >> "{tmp}/calls" ;;
+    compose) echo "${{all##*/.env }}" >> "{tmp}/calls"; [[ "$all" != *" {fails}" ]] ;;
+    inspect) echo "{problem}" ;;
   esac
 }}
 ss() {{ echo "LISTEN nginx"; }}
-sleep() {{ echo "sleep $1" >> "{tmp}/calls"; }}
 reconnect_caddy_app_networks() {{ echo reconnect >> "{tmp}/calls"; }}
 start_core_stack
 """
             res = subprocess.run(["/bin/bash", "-c", script], capture_output=True, text=True, check=False)
             return res, (tmp / "calls").read_text(encoding="utf-8").splitlines()
 
-    def test_a_port_that_is_busy_for_a_moment_does_not_stop_the_install(self) -> None:
-        # Only the container that failed is replaced: the other one can be serving apps.
-        for failed in ("vpsagent-caddy", "vpsagent-core"):
-            with self.subTest(failed=failed):
-                res, calls = self._start(1, self.BUSY, failed=failed)
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(calls, ["build", "up -d", f"rm -f {failed}", "sleep 5", "up -d", "reconnect"])
-
-    def test_a_port_that_stays_busy_names_the_program_and_keeps_the_apps_connected(self) -> None:
-        res, calls = self._start(99, self.BUSY, failed="vpsagent-core")
+    def test_a_busy_port_names_the_program_and_keeps_the_apps_connected(self) -> None:
+        res, calls = self._start("up -d", self.BUSY)
         self.assertEqual(res.returncode, 1)
-        self.assertEqual(calls.count("up -d"), 4)
-        self.assertNotIn("rm -f vpsagent-caddy", calls)
-        self.assertEqual(calls[-1], "reconnect")
+        self.assertEqual(calls, ["build", "up -d", "reconnect"])
         self.assertIn("LISTEN nginx", res.stderr)
         self.assertIn("another program on this server uses a port", res.stderr)
 
-    def test_other_problems_stop_the_install_at_once(self) -> None:
-        res, calls = self._start(99, "no space left on device")
+    def test_other_problems_do_not_blame_a_port(self) -> None:
+        res, calls = self._start("up -d", "no space left on device")
         self.assertEqual(res.returncode, 1)
         self.assertEqual(calls, ["build", "up -d", "reconnect"])
         self.assertIn("could not start", res.stderr)
+        self.assertNotIn("another program", res.stderr)
         # An old message about a port says nothing about a failed build.
-        res, calls = self._start(99, self.BUSY, build_fails=True)
+        res, calls = self._start("build", self.BUSY)
         self.assertNotEqual(res.returncode, 0)
         self.assertEqual(calls, ["build"])
+        self.assertNotIn("another program", res.stderr)
 
 
 class TestInstallScriptAptCleanupAndResourceLimits(unittest.TestCase):

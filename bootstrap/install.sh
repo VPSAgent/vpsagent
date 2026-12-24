@@ -814,32 +814,17 @@ start_core_stack() {
   fi
   log "Building and starting VPSAgent core stack from ${REPO_ROOT} (vpsagent-core + Caddy Auto-TLS)..."
   core_compose build
-  # A port can be busy for a moment, so try again. Never touch a container that did start:
-  # a new Caddy has lost the networks of the apps.
-  local tries=0 container problem busy
-  until core_compose up -d; do
-    tries=$((tries + 1))
-    busy=()
-    for container in vpsagent-caddy vpsagent-core; do
-      problem="$(docker inspect -f '{{if not .State.Running}}{{.State.Error}}{{end}}' "${container}" 2>/dev/null || true)"
-      if [[ "${problem}" == *"address already in use"* || "${problem}" == *"port is already allocated"* ]]; then
-        busy+=("${container}")
-      fi
-    done
-    if (( ${#busy[@]} == 0 )); then
-      reconnect_caddy_app_networks
-      die "VPSAgent could not start. The reason is in the lines above."
-    fi
-    ss -tanp '( sport = :80 or sport = :443 or sport = :3001 or sport = :3002 )' >&2 || true
-    if (( tries >= 4 )); then
-      reconnect_caddy_app_networks
+  if ! core_compose up -d; then
+    # The apps must stay reachable when only the other container has a problem.
+    reconnect_caddy_app_networks
+    local problem
+    problem="$(docker inspect -f '{{if not .State.Running}}{{.State.Error}}{{end}}' vpsagent-caddy vpsagent-core 2>/dev/null || true)"
+    if [[ "${problem}" == *"address already in use"* || "${problem}" == *"port is already allocated"* ]]; then
+      ss -tlnp '( sport = :80 or sport = :443 or sport = :3001 or sport = :3002 )' >&2 || true
       die "another program on this server uses a port that VPSAgent needs (80, 443, 3001 or 3002). The list above shows which one. Stop that program (often another web server, such as nginx or Apache), then run the installer again."
     fi
-    log "A port that VPSAgent needs is busy. Trying again in 5 seconds..."
-    # Docker can leave a container that failed like this without a network. Its data is not in it.
-    docker rm -f "${busy[@]}" >/dev/null 2>&1 || true
-    sleep 5
-  done
+    die "VPSAgent could not start. The reason is in the lines above."
+  fi
   reconnect_caddy_app_networks
 }
 
