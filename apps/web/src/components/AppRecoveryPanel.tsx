@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, RotateCcw, X } from "./Icons";
-import type {
-  BackupJob,
-  BigBackupSizeResponse,
-  RecoveryPointRecord,
+import {
+  ApiHttpError,
+  type BackupJob,
+  type BigBackupSizeResponse,
+  type RecoveryPointRecord,
 } from "../api";
 import { errorMessage } from "../errors";
 import { formatFullTime } from "../format";
@@ -171,8 +172,17 @@ export function AppRecoveryPanel({
             }
           }
         })
-        .catch(() => {
-          // Transient poll hiccup; try again on next tick.
+        .catch(async (err: unknown) => {
+          if (stopped) return;
+          if (err instanceof ApiHttpError && err.status === 404) {
+            setActiveJob(null);
+            setCancelling(false);
+            await refreshList().catch(() => {});
+            onError(
+              `The previous ${kind} was interrupted (VPSAgent may have restarted). Check your recovery points below and try again if needed.`,
+            );
+          }
+          // Other errors (network hiccup, 502) retry on the next tick.
         });
     }, 1200);
     return () => {

@@ -52,7 +52,7 @@ const quickerHealthcheck = (...test: string[]) => ({
 });
 
 const FIRST_VISITOR_WARNING =
-  "Do this right away: until you do, the first person who finds the address becomes its owner.";
+  "This app starts private so nobody else can claim the admin account first. Open its Address page when you are ready, connect your web address, and open it right away to create your account.";
 
 export const UPTIME_KUMA_TEMPLATE: AppTemplateDefinition = {
   id: "uptime-kuma",
@@ -73,7 +73,8 @@ export const UPTIME_KUMA_TEMPLATE: AppTemplateDefinition = {
   probePath: "/",
   cpuLimit: "0.5",
   memoryLimitMb: 512,
-  noDomain: false,
+  noDomain: true,
+  firstVisitorAdmin: true,
   runtimeOptions: apartment("uptime-kuma", "1000:1000", null),
   companions: [],
   // Skips the "which database?" screen: SQLite in the kept folder.
@@ -195,7 +196,8 @@ export const ACTUAL_BUDGET_TEMPLATE: AppTemplateDefinition = {
   probePath: "/health",
   cpuLimit: "0.5",
   memoryLimitMb: 512,
-  noDomain: false,
+  noDomain: true,
+  firstVisitorAdmin: true,
   runtimeOptions: apartment("actual-budget", "1001:1001", "/data"),
   companions: [],
   fixedEnv: { ACTUAL_DATA_DIR: "/data" },
@@ -229,7 +231,8 @@ export const TRILIUM_TEMPLATE: AppTemplateDefinition = {
   probePath: "/api/health-check",
   cpuLimit: "0.5",
   memoryLimitMb: 512,
-  noDomain: false,
+  noDomain: true,
+  firstVisitorAdmin: true,
   runtimeOptions: apartment("trilium", "1000:1000", "/data"),
   companions: [],
   fixedEnv: { TRILIUM_DATA_DIR: "/data", TRILIUM_PORT: "8080" },

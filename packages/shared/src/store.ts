@@ -896,6 +896,7 @@ export class RegistryStore {
           created_at TEXT NOT NULL
         );
       `);
+      this.ensureColumn("backup_multipart_uploads", "completed_at", "TEXT");
       this.migrateBackupStorageKeys(this.readStoredBackupStorage());
       this.db.exec(`
         CREATE INDEX IF NOT EXISTS idx_recovery_points_slug_created
@@ -4568,9 +4569,29 @@ export class RegistryStore {
 
   recordPendingMultipartUpload(input: PendingMultipartUpload): void {
     this.stmt(
-      `INSERT OR REPLACE INTO backup_multipart_uploads (upload_id, destination_id, object_key, slug, created_at)
-       VALUES (?, ?, ?, ?, ?)`,
-    ).run(input.uploadId, input.destinationId, input.objectKey, validateAppSlug(input.slug), input.createdAt);
+      `INSERT OR REPLACE INTO backup_multipart_uploads (upload_id, destination_id, object_key, slug, created_at, completed_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(
+      input.uploadId,
+      input.destinationId,
+      input.objectKey,
+      validateAppSlug(input.slug),
+      input.createdAt,
+      input.completedAt ?? null,
+    );
+  }
+
+  markPendingMultipartUploadCompleted(uploadId: string, completedAt = new Date().toISOString()): void {
+    this.stmt(
+      `UPDATE backup_multipart_uploads SET completed_at = ? WHERE upload_id = ?`,
+    ).run(completedAt, uploadId);
+  }
+
+  hasRecoveryPointForObjectKey(objectKey: string): boolean {
+    const row = this.stmt(
+      `SELECT 1 AS ok FROM recovery_points WHERE object_key = ? LIMIT 1`,
+    ).get(objectKey) as { ok?: number } | undefined;
+    return Boolean(row?.ok);
   }
 
   deletePendingMultipartUpload(uploadId: string): void {
@@ -4581,11 +4602,11 @@ export class RegistryStore {
     const rows = (
       destinationId
         ? this.stmt(
-            `SELECT upload_id, destination_id, object_key, slug, created_at
+            `SELECT upload_id, destination_id, object_key, slug, created_at, completed_at
              FROM backup_multipart_uploads WHERE destination_id = ? ORDER BY created_at ASC LIMIT 100`,
           ).all(destinationId)
         : this.stmt(
-            `SELECT upload_id, destination_id, object_key, slug, created_at
+            `SELECT upload_id, destination_id, object_key, slug, created_at, completed_at
              FROM backup_multipart_uploads ORDER BY created_at ASC LIMIT 100`,
           ).all()
     ) as Array<Record<string, unknown>>;
@@ -4595,6 +4616,7 @@ export class RegistryStore {
       objectKey: String(row.object_key),
       slug: String(row.slug),
       createdAt: String(row.created_at),
+      completedAt: row.completed_at == null ? null : String(row.completed_at),
     }));
   }
 

@@ -13,6 +13,7 @@ export interface ReadyMadeApp {
   memoryMb: number;
   databases: string[];
   imageDiskMb: number;
+  startsPrivate?: boolean;
 }
 
 export interface FirstSteps {

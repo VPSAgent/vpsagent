@@ -289,7 +289,7 @@ export async function abortMultipartUpload(
   objectKey: string,
   uploadId: string,
   deadline?: number,
-): Promise<void> {
+): Promise<"aborted" | "not_found"> {
   const { req, response } = await s3.openSignedRequest({
     config,
     method: "DELETE",
@@ -302,11 +302,12 @@ export async function abortMultipartUpload(
   const res = await response;
   const body = await readTextBody(res);
   const status = res.statusCode ?? 0;
-  // 404 / NoSuchUpload means the upload is already gone.
+  // 404 / NoSuchUpload means the upload is already gone (either aborted or completed).
   if (status === 404 || /NoSuchUpload/i.test(body)) {
-    return;
+    return "not_found";
   }
   if (status < 200 || status >= 300) {
     throw new Error(`External storage rejected aborting an incomplete upload (HTTP ${status}).`);
   }
+  return "aborted";
 }

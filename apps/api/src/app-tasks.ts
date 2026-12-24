@@ -15,7 +15,6 @@ import {
   formatRunTime,
   nextRun,
   nextRuns,
-  redactSecrets,
   scrubSecretValuesFromText,
   validateAppSlug,
 } from "@vpsagent/shared";
@@ -102,7 +101,7 @@ export function describeSave(payload: SaveTaskPayload): string {
     ? `Change the scheduled task "${task.name}" of "${slug}" (${changes.join(", ")})`
     : `Add the scheduled task "${task.name}" to "${slug}"`;
   const state = task.enabled ? "" : ", switched off";
-  return `${what}: ${describeScheduleInZone(task.schedule, task.timeZone)}${state}. Command: ${redactSecrets(task.command).slice(0, 160)}`;
+  return `${what}: ${describeScheduleInZone(task.schedule, task.timeZone)}${state}`;
 }
 
 function changesBetween(before: AppTask, after: TaskDefinition): string[] {
@@ -262,7 +261,7 @@ export class AppTasks {
       actorTokenId: by.tokenId,
       action: "save_task",
       targetSlug: slug,
-      summary: `${taskId ? "Changed" : "Added"} the scheduled task "${task.name}" of "${slug}"${task.enabled ? "" : " (switched off)"}: ${describeScheduleInZone(task.schedule, task.timeZone)}. Command: ${redactSecrets(task.command).slice(0, 160)}`,
+      summary: `${taskId ? "Changed" : "Added"} the scheduled task "${task.name}" of "${slug}"${task.enabled ? "" : " (switched off)"}: ${describeScheduleInZone(task.schedule, task.timeZone)}`,
       riskLevel: "medium",
     });
     this.runner.wake();
@@ -318,7 +317,7 @@ export class AppTasks {
       actorTokenId: by.tokenId,
       action: "run_task",
       targetSlug: task.slug,
-      summary: `Started the task "${task.name}" of "${task.slug}" by hand: ${redactSecrets(task.command).slice(0, 160)}`,
+      summary: `Started the task "${task.name}" of "${task.slug}" by hand`,
       riskLevel: "medium",
     });
     return started;

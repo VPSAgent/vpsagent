@@ -61,12 +61,16 @@ export function ReadyMadeAppForm({
     return () => controller.abort();
   }, [api, server.name, attempt]);
 
+  const selected = shelf?.find((item) => item.id === draft.template) ?? null;
+  const mustStartPrivate = selected?.startsPrivate === true;
+
   const change = (fields: Partial<ReadyMadeDraft>) => setDraft({ ...draft, ...fields });
   const choose = (app: ReadyMadeApp) =>
     change({
       template: app.id,
       ...(draft.typed.name ? {} : { name: app.name }),
       ...(draft.typed.slug ? {} : { slug: pickUnusedSlug(app.id, null, apps) }),
+      ...(app.startsPrivate ? { noDomain: true, domain: "" } : { noDomain: false }),
     });
 
   const launch = async (e: React.FormEvent) => {
@@ -178,25 +182,34 @@ export function ReadyMadeAppForm({
           <input
             id="ready-made-address"
             type="text"
-            value={draft.domain}
-            disabled={draft.noDomain}
+            value={mustStartPrivate ? "" : draft.domain}
+            disabled={draft.noDomain || mustStartPrivate}
             onChange={(e) => change({ domain: e.target.value })}
             placeholder={
-              appsBaseDomain
-                ? `${draft.slug || "my-app"}.${appsBaseDomain}`
-                : "app.yourdomain.com"
+              mustStartPrivate
+                ? "Connect on the Address page after install"
+                : appsBaseDomain
+                  ? `${draft.slug || "my-app"}.${appsBaseDomain}`
+                  : "app.yourdomain.com"
             }
             className="field-input w-full rounded-lg px-3.5 py-2 text-sm disabled:opacity-45"
           />
-          <label className="mt-2 inline-flex cursor-pointer items-center gap-2 text-[13px] text-muted">
-            <input
-              type="checkbox"
-              checked={draft.noDomain}
-              onChange={(e) => change({ noDomain: e.target.checked })}
-              className="tick"
-            />
-            Give it an address later. Until then nobody can open it.
-          </label>
+          {mustStartPrivate ? (
+            <p className="mt-2 text-[13px] text-muted">
+              Starts private so nobody else can claim the admin account while it installs. Connect a
+              web address on its Address page when you are ready to open it right away.
+            </p>
+          ) : (
+            <label className="mt-2 inline-flex cursor-pointer items-center gap-2 text-[13px] text-muted">
+              <input
+                type="checkbox"
+                checked={draft.noDomain}
+                onChange={(e) => change({ noDomain: e.target.checked })}
+                className="tick"
+              />
+              Give it an address later. Until then nobody can open it.
+            </label>
+          )}
         </div>
       </div>
 

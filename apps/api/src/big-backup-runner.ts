@@ -158,26 +158,36 @@ export class BigBackupRunner {
       return { ...entry.job };
     }
     if (!entry.job.canCancel) {
-      throw new Error("This restore is swapping files right now and cannot be cancelled.");
+      throw new Error(
+        entry.job.kind === "restore"
+          ? "This restore is swapping files right now and cannot be cancelled."
+          : "This backup is already finishing and cannot be cancelled.",
+      );
     }
     entry.controller.abort();
     return { ...entry.job };
   }
 
-  async supportsBigBackups(forceRefresh = false): Promise<boolean> {
-    if (!this.opts.bridge.bigBackups) return false;
+  async probeBigBackupsSupport(
+    forceRefresh = false,
+  ): Promise<"supported" | "legacy" | "unavailable"> {
+    if (!this.opts.bridge.bigBackups) return "legacy";
     const now = Date.now();
     if (!forceRefresh && this.capabilityCache && now - this.capabilityCache.checkedAt < 5_000) {
-      return this.capabilityCache.supported;
+      return this.capabilityCache.supported ? "supported" : "legacy";
     }
     try {
       const health = await this.opts.bridge.health();
       const supported = typeof health.bigBackups === "number" && health.bigBackups >= 1;
       this.capabilityCache = { checkedAt: now, supported };
-      return supported;
+      return supported ? "supported" : "legacy";
     } catch {
-      return false;
+      return "unavailable";
     }
+  }
+
+  async supportsBigBackups(forceRefresh = false): Promise<boolean> {
+    return (await this.probeBigBackupsSupport(forceRefresh)) === "supported";
   }
 
   async measureApp(slugRaw: string): Promise<
@@ -285,13 +295,28 @@ export class BigBackupRunner {
     for (const item of pending) {
       if (deadline !== undefined && performance.now() >= deadline) break;
       try {
-        await abortMultipartUpload(
+        if (item.completedAt) {
+          // Upload finished before a crash; delete the S3 object if it was never registered.
+          if (!this.opts.store.hasRecoveryPointForObjectKey(item.objectKey)) {
+            await this.opts.s3.deleteObject(resolvedTarget, item.objectKey, deadline);
+          }
+          this.opts.store.deletePendingMultipartUpload(item.uploadId);
+          continue;
+        }
+        const abortResult = await abortMultipartUpload(
           this.opts.s3,
           resolvedTarget,
           item.objectKey,
           item.uploadId,
           deadline,
         );
+        if (
+          abortResult === "not_found" &&
+          !this.opts.store.hasRecoveryPointForObjectKey(item.objectKey)
+        ) {
+          // A lost CompleteMultipartUpload response can leave a completed object behind.
+          await this.opts.s3.deleteObject(resolvedTarget, item.objectKey, deadline);
+        }
         this.opts.store.deletePendingMultipartUpload(item.uploadId);
       } catch {
         // Leave in SQLite to retry on the next pass.
@@ -359,6 +384,7 @@ export class BigBackupRunner {
     const signal = managed.controller.signal;
     const app = store.getApp(slug);
     if (!app) throw new Error(`App "${slug}" not found.`);
+    const originalAppCreatedAt = app.createdAt;
     const { settings, target, encryptionKey, destinationId } = this.opts.getConfiguredTarget();
     const hasPostgres = app.companions.some((c) => c.type === "postgres");
 
@@ -507,7 +533,7 @@ export class BigBackupRunner {
         retry: this.opts.retryOptions,
       });
       completed = true;
-      store.deletePendingMultipartUpload(uploadId);
+      store.markPendingMultipartUploadCompleted(uploadId, this.opts.nowFn().toISOString());
 
       // Read-back verification before trusting the recovery point or pruning old ones.
       managed.job.phase = "checking";
@@ -539,16 +565,32 @@ export class BigBackupRunner {
           "Backup integrity check failed (size or checksum mismatch).",
         );
       }
+
+      // Ensure the app was not deleted or recreated while upload/verification was running.
+      const latestApp = store.getApp(slug);
+      if (!latestApp || latestApp.createdAt !== originalAppCreatedAt) {
+        throw new Error(`App "${slug}" was deleted or replaced while the backup was running.`);
+      }
     } catch (err) {
       const wasCancelled = isAbortLike(err, signal);
       let cleanupFailed = false;
       if (!completed && uploadId) {
-        const aborted = await abortMultipartUpload(s3, target, objectKey, uploadId).then(
-          () => true,
-          () => false,
+        const abortResult = await abortMultipartUpload(s3, target, objectKey, uploadId).catch(
+          () => null,
         );
-        if (aborted) {
+        if (abortResult === "aborted") {
           store.deletePendingMultipartUpload(uploadId);
+        } else if (abortResult === "not_found") {
+          const deleted = await s3.deleteObject(target, objectKey).then(
+            () => true,
+            () => false,
+          );
+          if (deleted) {
+            store.deletePendingMultipartUpload(uploadId);
+          } else {
+            cleanupFailed = true;
+            this.opts.queueCleanup(cleanupKey, objectKey);
+          }
         } else {
           cleanupFailed = true;
         }
@@ -557,7 +599,9 @@ export class BigBackupRunner {
           () => false,
           () => true,
         );
-        if (cleanupFailed) {
+        if (!cleanupFailed && uploadId) {
+          store.deletePendingMultipartUpload(uploadId);
+        } else if (cleanupFailed) {
           this.opts.queueCleanup(cleanupKey, objectKey);
         }
       }
@@ -581,6 +625,8 @@ export class BigBackupRunner {
       throw new Error(summary);
     }
 
+    managed.job.canCancel = false;
+    const archivedFolders = finishedResult.folders ?? (includeWorkspace ? ["data", "workspace"] : ["data"]);
     const created = store.createRecoveryPoint({
       id,
       slug,
@@ -595,12 +641,15 @@ export class BigBackupRunner {
         unpackedBytes: finishedResult.bytes,
         entries: finishedResult.entries,
         databaseBytes,
-        folders: includeWorkspace ? ["data", "workspace"] : ["data"],
+        folders: archivedFolders,
         changed: finishedResult.changed,
         changedNames: finishedResult.changedNames.slice(0, 20),
         leftOut: finishedResult.leftOut,
       },
     });
+    if (uploadId) {
+      store.deletePendingMultipartUpload(uploadId);
+    }
 
     store.recordAudit({
       actor: trigger === "scheduled" ? "system" : "user",
@@ -826,101 +875,171 @@ export class BigBackupRunner {
     };
 
     // Fail fast on insufficient disk space, inodes, or mount points BEFORE downloading anything.
-    await bridge.bigBackups!.checkRestore(restoreDetails);
+    const { neededBytes } = await bridge.bigBackups!.checkRestore(restoreDetails);
+
+    const admission = this.opts.admissionController;
+    let holdId: string | null = null;
+    if (admission?.isEnforced()) {
+      const dbFallback =
+        detailsMeta.databaseBytes > 0
+          ? Math.ceil(detailsMeta.databaseBytes * 1.2) + 1024 ** 3
+          : rp.includesPostgres
+            ? Math.max(Math.ceil(detailsMeta.unpackedBytes * 1.2), 512 * 1024 * 1024) + 1024 ** 3
+            : 0;
+      const peakMb = Math.max(
+        64,
+        Math.ceil(Math.max(neededBytes, detailsMeta.unpackedBytes + dbFallback) / (1024 * 1024)),
+      );
+      const acquired = await admission.acquireAdmission({
+        slug,
+        action: "restore",
+        additionalCpuMcpu: 0,
+        additionalMemoryMb: 0,
+        diskRequirements: [
+          { role: "app_data", peakGrowthMb: peakMb, peakInodes: Math.max(500, detailsMeta.entries) },
+        ],
+        requiresHeavyWork: true,
+      });
+      holdId = acquired.hold?.id ?? null;
+    }
 
     managed.job.phase = "downloading";
     managed.job.doneBytes = 0;
     managed.job.totalBytes = rp.sizeBytes;
     let prepared = false;
-
-    try {
-      let downloadedStats: { plaintextBytes: number; plaintextSha256: string } | null = null;
-      await s3.getObjectStream(
-        target,
-        rp.objectKey,
-        async (source) => {
-          const decrypted = decryptVpb3Chunks({
-            source,
-            key: encryptionKey,
-            aad: buildVpb3Aad(slug, rp.id),
-            maxPlaintextBytes: rp.sizeBytes,
-            onStats: (s) => {
-              downloadedStats = s;
-            },
-          });
-          async function* tracked(): AsyncGenerator<Buffer> {
-            let sent = 0;
-            for await (const chunk of decrypted) {
-              sent += chunk.length;
-              managed.job.doneBytes = sent;
-              yield chunk;
+    let restoreDispatchedToBridge = false;
+    const holdRefreshTimer =
+      holdId && admission
+        ? setInterval(() => {
+            try {
+              if (!admission.refreshUnstartedHold(holdId!)) {
+                managed.controller.abort();
+              }
+            } catch {
+              managed.controller.abort();
             }
-          }
-          await bridge.bigBackups!.prepareRestore(restoreDetails, tracked(), { signal });
-        },
-        { timeoutMode: "idle", signal },
-      );
+          }, 20_000)
+        : null;
+    holdRefreshTimer?.unref?.();
 
-      const finalStats = downloadedStats as { plaintextBytes: number; plaintextSha256: string } | null;
-      if (
-        !finalStats ||
-        finalStats.plaintextBytes !== rp.sizeBytes ||
-        finalStats.plaintextSha256 !== rp.plaintextSha256
-      ) {
-        throw new BackupIntegrityError(
-          "Backup integrity check failed (size or checksum mismatch).",
-        );
-      }
-      prepared = true;
-    } catch (err) {
-      await bridge.bigBackups!.discardRestore(slug, transfer).catch(() => {});
-      if (err instanceof BackupIntegrityError) {
-        store.recordRecoveryPointCheck(rp.id, "failed", destinationId);
-      }
-      throw err;
-    }
-
-    let checked: RecoveryPointRecord;
     try {
-      checked = store.recordRecoveryPointCheck(rp.id, "verified", destinationId);
-    } catch (err) {
-      await bridge.bigBackups!.discardRestore(slug, transfer).catch(() => {});
-      throw err;
-    }
-
-    return executor.runExclusiveForApp(slug, async () => {
-      if (signal.aborted) {
-        await bridge.bigBackups!.discardRestore(slug, transfer).catch(() => {});
-        throw new BackupCancelledError("Restore was cancelled before any files were changed.");
-      }
-      managed.job.phase = "swapping";
-      managed.job.canCancel = false;
-      this.opts.onIntentionalStop?.(slug);
       try {
-        await bridge.bigBackups!.applyRestore(slug, transfer);
+        let downloadedStats: { plaintextBytes: number; plaintextSha256: string } | null = null;
+        await s3.getObjectStream(
+          target,
+          rp.objectKey,
+          async (source) => {
+            const decrypted = decryptVpb3Chunks({
+              source,
+              key: encryptionKey,
+              aad: buildVpb3Aad(slug, rp.id),
+              maxPlaintextBytes: rp.sizeBytes,
+              onStats: (s) => {
+                downloadedStats = s;
+              },
+            });
+            async function* tracked(): AsyncGenerator<Buffer> {
+              let sent = 0;
+              for await (const chunk of decrypted) {
+                sent += chunk.length;
+                managed.job.doneBytes = sent;
+                yield chunk;
+              }
+            }
+            await bridge.bigBackups!.prepareRestore(restoreDetails, tracked(), { signal });
+          },
+          { timeoutMode: "idle", signal },
+        );
+
+        const finalStats = downloadedStats as { plaintextBytes: number; plaintextSha256: string } | null;
+        if (
+          !finalStats ||
+          finalStats.plaintextBytes !== rp.sizeBytes ||
+          finalStats.plaintextSha256 !== rp.plaintextSha256
+        ) {
+          throw new BackupIntegrityError(
+            "Backup integrity check failed (size or checksum mismatch).",
+          );
+        }
+        prepared = true;
       } catch (err) {
-        if (wasRunning) {
-          this.opts.onAppStarted?.(slug);
+        await bridge.bigBackups!.discardRestore(slug, transfer).catch(() => {});
+        if (err instanceof BackupIntegrityError) {
+          store.recordRecoveryPointCheck(rp.id, "failed", destinationId);
         }
-        if (prepared) {
-          await bridge.bigBackups!.discardRestore(slug, transfer).catch(() => {});
-        }
+        throw err;
+      } finally {
+        if (holdRefreshTimer) clearInterval(holdRefreshTimer);
+      }
+
+      let checked: RecoveryPointRecord;
+      try {
+        checked = store.recordRecoveryPointCheck(rp.id, "verified", destinationId);
+      } catch (err) {
+        await bridge.bigBackups!.discardRestore(slug, transfer).catch(() => {});
         throw err;
       }
 
-      store.updateAppStatus(slug, "running");
-      this.opts.onAppStarted?.(slug);
-      store.recordAudit({
-        actor: "user",
-        action: "app.restored",
-        targetSlug: slug,
-        summary: `Restored "${slug}" from recovery point ${rp.id} (${rp.createdAt})`,
-        riskLevel: "high",
+      return await executor.runExclusiveForApp(slug, async () => {
+        if (signal.aborted) {
+          await bridge.bigBackups!.discardRestore(slug, transfer).catch(() => {});
+          throw new BackupCancelledError("Restore was cancelled before any files were changed.");
+        }
+        if (holdId && admission) {
+          await admission.dispatchHoldWithPressureRecheck(holdId, null);
+        }
+        managed.job.phase = "swapping";
+        managed.job.canCancel = false;
+        this.opts.onIntentionalStop?.(slug);
+        try {
+          restoreDispatchedToBridge = true;
+          await bridge.bigBackups!.applyRestore(slug, transfer);
+        } catch (err) {
+          if (wasRunning) {
+            this.opts.onAppStarted?.(slug);
+          }
+          if (prepared) {
+            await bridge.bigBackups!.discardRestore(slug, transfer).catch(() => {});
+          }
+          throw err;
+        }
+
+        store.updateAppStatus(slug, "running");
+        this.opts.onAppStarted?.(slug);
+        store.recordAudit({
+          actor: "user",
+          action: "app.restored",
+          targetSlug: slug,
+          summary: `Restored "${slug}" from recovery point ${rp.id} (${rp.createdAt})`,
+          riskLevel: "high",
+        });
+        admission?.settleAfterSuccess(holdId, `Settled restore hold for "${slug}".`);
+        const recoveryPoint = checked.archived
+          ? store.resumeRecoveryPointRetention(rp.id, destinationId)
+          : checked;
+        return { restored: true as const, recoveryPoint };
       });
-      const recoveryPoint = checked.archived
-        ? store.resumeRecoveryPointRetention(rp.id, destinationId)
-        : checked;
-      return { restored: true as const, recoveryPoint };
-    });
+    } catch (err) {
+      if (holdRefreshTimer) clearInterval(holdRefreshTimer);
+      const isPostDispatchTimeout =
+        restoreDispatchedToBridge &&
+        ((err as { statusCode?: number } | null)?.statusCode === 504 ||
+          (err instanceof Error && /timeout|timed out|abort/i.test(err.message)));
+      if (isPostDispatchTimeout && holdId) {
+        admission?.markHoldUncertain(
+          holdId,
+          `Restore bridge request timed out for "${slug}"; retaining hold conservatively while host restore may still be finishing.`,
+        );
+      } else {
+        await admission
+          ?.releaseAfterFailure(holdId, {
+            slug,
+            existedBefore: true,
+            detail: `Released restore hold for "${slug}" after failure.`,
+          })
+          .catch(() => {});
+      }
+      throw err;
+    }
   }
 }

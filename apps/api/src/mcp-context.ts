@@ -16,6 +16,7 @@ import {
   isSlugAllowedForToken,
   redactStructuredValue,
   requiresApprovalForScope,
+  scrubSecretValuesFromText,
   syncAppStatuses,
 } from "@vpsagent/shared";
 import type { DashboardLinks } from "./dashboard-links.js";
@@ -498,11 +499,15 @@ export function createMcpContext(deps: McpToolDeps) {
         input.action === "promote_preview" &&
         input.payload.deletePreviewAfter === true)
     ) {
-      const safePreview = buildSafeApprovalPreview(input.action, input.payload);
+      const appSecrets = input.targetSlug
+        ? store.getAppSecretValuesForScrubbing(input.targetSlug)
+        : [];
+      const safeSummary = scrubSecretValuesFromText(input.summary, appSecrets);
+      const safePreview = buildSafeApprovalPreview(input.action, input.payload, appSecrets);
       const approval = store.createApproval({
         action: input.action,
         targetSlug: input.targetSlug,
-        summary: input.summary,
+        summary: safeSummary,
         payload: safePreview,
         executionPayload: input.payload,
         requestedBy: token.name,
@@ -515,7 +520,7 @@ export function createMcpContext(deps: McpToolDeps) {
         actorTokenId: token.id,
         action: "approval.requested",
         targetSlug: input.targetSlug,
-        summary: `AI key "${token.name}" requested approval (${approval.id}): ${input.summary}`,
+        summary: `AI key "${token.name}" requested approval (${approval.id}): ${safeSummary}`,
         riskLevel: input.riskLevel,
       });
       deps.notifier?.notifyApprovalPending(approval);

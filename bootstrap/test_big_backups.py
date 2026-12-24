@@ -1136,5 +1136,54 @@ class OldFormatTests(BigBackupCase):
         self.assertEqual(Path(app_dir, "data", "sub", "numbers.bin").read_bytes(), bytes(range(256)) * 4)
 
 
+class ReviewRegressionTests(BigBackupCase):
+    def test_absent_workspace_reports_only_archived_folders(self) -> None:
+        app_dir = self.app()
+        Path(app_dir, "data", "file.txt").write_text("hello")
+        data, result = self.backup("notes", workspace=True)
+        self.assertEqual(result["folders"], ["data"])
+        # Restore using the reported folders succeeds cleanly.
+        Path(app_dir, "data", "file.txt").write_text("changed")
+        self.assertEqual(self.receive(data, result, folders=result["folders"])["ready"], True)
+        self.assertEqual(self.apply(), ("Z", {"restored": True}))
+        self.assertEqual(Path(app_dir, "data", "file.txt").read_text(), "hello")
+
+    def test_newly_added_nested_secret_survives_restore(self) -> None:
+        app_dir = self.app()
+        Path(app_dir, "data", "a.txt").write_text("v1")
+        data, result = self.backup("notes")
+        # Create a brand-new ordinary subfolder containing a secret key after the backup.
+        new_sub = Path(app_dir, "data", "certs", "nested")
+        new_sub.mkdir(parents=True)
+        (new_sub / "private.key").write_text("super-secret-key")
+        (new_sub / "ordinary.txt").write_text("not-secret")
+        self.assertEqual(self.receive(data, result)["ready"], True)
+        self.assertEqual(self.apply(), ("Z", {"restored": True}))
+        self.assertEqual(Path(app_dir, "data", "a.txt").read_text(), "v1")
+        self.assertEqual((new_sub / "private.key").read_text(), "super-secret-key")
+        self.assertFalse((new_sub / "ordinary.txt").exists())
+
+    def test_swap_checks_configured_readiness_and_rolls_back_on_failure(self) -> None:
+        app_dir = self.app()
+        Path(app_dir, "data", "a.txt").write_text("v1")
+        Path(app_dir, "probe.json").write_text(
+            json.dumps({"internalPort": 3000, "probeHttp": True, "probePath": "/health"}),
+            encoding="utf-8",
+        )
+        data, result = self.backup("notes")
+        Path(app_dir, "data", "a.txt").write_text("live-v2")
+        self.assertEqual(self.receive(data, result)["ready"], True)
+        with mock.patch.object(
+            self.svc,
+            "check_readiness",
+            return_value={"ready": False, "reason": "HTTP 500 on /health"},
+        ) as mock_ready:
+            kind, payload = self.apply()
+        self.assertEqual(mock_ready.call_count, 1)
+        self.assertEqual(kind, "E")
+        self.assertIn("did not become ready", payload["error"])
+        self.assertEqual(Path(app_dir, "data", "a.txt").read_text(), "live-v2")
+
+
 if __name__ == "__main__":
     unittest.main()

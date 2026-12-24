@@ -87,7 +87,7 @@ describe("the shelf of ready-made apps", () => {
     expect(app.runtimeOptions.runAsUser).toMatch(/^[1-9]\d*:[1-9]\d*$/);
     expect(normalizeAppRuntimeOptions(app.runtimeOptions)).toEqual(app.runtimeOptions);
     expect(app.runtimeOptions.mountWorkspace).toBe(false);
-    expect(app.noDomain).toBe(false);
+    expect(app.noDomain).toBe(Boolean(app.firstVisitorAdmin));
     // Kept short enough for a list and an approval line.
     expect(app.summary.length).toBeLessThan(100);
     expect(app.licence).not.toBe("");
@@ -265,9 +265,9 @@ describe("what comes after the launch", () => {
     expect(steps.length).toBeGreaterThan(1);
     expect(steps.join(" ")).toContain("https://app.example.com");
     expect(steps.join(" ")).not.toContain("{address}");
-    // An app without a made-up password belongs to whoever opens it first.
+    // An app without a made-up password starts private so nobody else can claim admin first.
     if (app.secrets.length === 0) {
-      expect(steps[0]).toMatch(/^Open https:\/\/app\.example\.com now.*first person/);
+      expect(steps[0]).toMatch(/^Open https:\/\/app\.example\.com now.*admin account/);
     } else {
       expect(steps[0]).toContain("Show password");
     }

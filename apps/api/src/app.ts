@@ -717,6 +717,9 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       onIntentionalStop: (slug) => healthAlerter.markIntentionalStop(slug),
       onAppStarted: (slug) => healthAlerter.clearIntentionalStop(slug),
     });
+  if (!options.executor && !options.shared?.executor) {
+    executor.setBackupActiveCheck((slug) => backupScheduler.hasActiveJobForApp(slug));
+  }
 
   let selfUpdatingActive = false;
   let manualBackupDownloadsActive = 0;

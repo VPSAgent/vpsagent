@@ -60,8 +60,10 @@ export interface AppTemplateDefinition {
   probePath: string;
   cpuLimit: string;
   memoryLimitMb: number;
-  /** Private by default: reached through its own outbound tunnel, not a public domain. */
+  /** Private by default: reached through its own outbound tunnel, or kept private until setup. */
   noDomain: boolean;
+  /** True when the first visitor creates the admin account, so initial launch must stay private. */
+  firstVisitorAdmin?: boolean | undefined;
   runtimeOptions: AppRuntimeOptions;
   /** Databases that come with the app, with the setting names it expects. */
   companions: readonly CompanionService[];

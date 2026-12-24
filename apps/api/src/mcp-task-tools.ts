@@ -1,4 +1,4 @@
-import { TaskIdSchema, redactSecrets, validateAppSlug } from "@vpsagent/shared";
+import { TaskIdSchema, validateAppSlug } from "@vpsagent/shared";
 import { z } from "zod";
 import { type TaskRequester, describeSave } from "./app-tasks.js";
 import { type McpContext, type McpToolHandler, toolArguments } from "./mcp-context.js";
@@ -83,7 +83,7 @@ export function createTaskTools(context: McpContext): McpToolHandler {
         return handleMutation(token, {
           action: "run_task",
           targetSlug: slug,
-          summary: `Run ${name} now: ${redactSecrets(payload.command).slice(0, 160)}`,
+          summary: `Run ${name} now`,
           payload,
           riskLevel: "medium",
           run: () => executor.tasks.runForAgent(payload, requester, context.deployGraceMs),

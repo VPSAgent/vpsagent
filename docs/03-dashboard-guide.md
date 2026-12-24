@@ -79,7 +79,7 @@ Click **New app**, then **Ready-made**. Pick an app, give it a name and a web ad
 | **[Actual Budget](https://actualbudget.org)** | Keeps track of your money with a simple monthly budget. | 512 MB | none |
 | **[Trilium Notes](https://triliumnotes.org)** | Your personal notebook. | 512 MB | none |
 
-**After the launch, the app opens on its First steps page.** Follow it right away. With Uptime Kuma, Actual Budget and Trilium Notes, the first person who opens the address chooses the password, and that should be you. Vaultwarden and Miniflux come with a password your server made up: click **Show password** to see it. Your AI never gets to see it.
+**After the launch, the app opens on its First steps page.** Follow it right away. With Uptime Kuma, Actual Budget and Trilium Notes, the first person who opens the address chooses the password — so VPSAgent starts them private (no web address yet) until you open **Address**, connect a web address (or add a password gate first), and claim the account right away. Vaultwarden and Miniflux come with a password your server made up: click **Show password** to see it. Your AI never gets to see it.
 
 **Every app needs a web address** before you can open it. You can add or change it later under **Address**. Vaultwarden and Miniflux must know their own address, so VPSAgent tells them the new one and restarts them once.
 

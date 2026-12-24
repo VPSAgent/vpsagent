@@ -64,6 +64,7 @@ const FinishedBackupSchema = z.object({
   bytes: count,
   archiveBytes: count,
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  folders: z.array(z.enum(["data", "workspace"])).max(2).optional(),
   leftOut: count,
   changed: count,
   changedNames: z.array(z.string()).max(1000).default([]),
@@ -93,13 +94,14 @@ export interface RestoreOutcome {
   error: string | null;
 }
 
-/** An S3 multipart upload in flight, stored in SQLite so a crash or restart still aborts it. */
+/** An S3 multipart upload in flight, stored in SQLite so a crash or restart still aborts or deletes it. */
 export interface PendingMultipartUpload {
   uploadId: string;
   destinationId: string;
   objectKey: string;
   slug: string;
   createdAt: string;
+  completedAt?: string | null | undefined;
 }
 
 /** Present on a client; whether the bridge itself can do it is in its `health()`. */

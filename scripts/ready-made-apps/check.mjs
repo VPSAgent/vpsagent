@@ -300,9 +300,14 @@ export async function checkReadyMadeApp({ template, vps, docker, log, sleep = de
     fs.rmSync(path.join(appsRoot, slug), { recursive: true, force: true });
   };
 
-  const deploy = (domain) =>
+  const deploy = (chosenDomain) =>
     executor.deployApp(
-      vps.keepInstalledTemplateValues(store, { template: template.id, slug, domain }),
+      vps.keepInstalledTemplateValues(store, {
+        template: template.id,
+        slug,
+        domain: chosenDomain,
+        ...(chosenDomain === null ? { noDomain: true } : {}),
+      }),
       "user",
     );
   const everythingIsStillThere = async () => {
@@ -316,7 +321,14 @@ export async function checkReadyMadeApp({ template, vps, docker, log, sleep = de
   log(`${template.name} ${template.source.version}`);
   unfinished.add(cleanUp);
   try {
-    await step("install and first answer", () => deploy(domain));
+    await step("install and first answer", async () => {
+      if (template.firstVisitorAdmin) {
+        await deploy(null);
+        await executor.setAppDomain(slug, { domain }, "user");
+      } else {
+        await deploy(domain);
+      }
+    });
     keptSecrets = secretEnv();
     owner.secrets = Object.fromEntries(
       template.secrets.map(({ key }) => [key, keptSecrets[key]]),

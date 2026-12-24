@@ -43,6 +43,7 @@ export interface ShelfEntry {
   memoryMb: number;
   databases: string[];
   imageDiskMb: number;
+  startsPrivate?: boolean | undefined;
 }
 
 type DeployInput = {
@@ -192,9 +193,58 @@ export function addTemplateSettings(
       env[key] = crypto.randomBytes(24).toString("base64url");
       secretFlags[key] = true;
     }
+  } else {
+    for (const { key } of template.secrets) {
+      secretFlags[key] = true;
+    }
   }
   input.envVars = { ...input.envVars, ...env };
   input.envSecretFlags = { ...input.envSecretFlags, ...secretFlags };
+}
+
+/** Secret variable names managed by an app's template (always kept private/scrubbed). */
+export function templateSecretKeySet(
+  existing: AppRecord | null,
+  templateId?: string | undefined,
+): Set<string> {
+  const keys = new Set<string>();
+  for (const secret of templateOf(existing)?.secrets ?? []) {
+    keys.add(secret.key);
+  }
+  if (templateId) {
+    try {
+      for (const secret of getAppTemplate(templateId).secrets) {
+        keys.add(secret.key);
+      }
+    } catch {
+      // Unknown template IDs are rejected elsewhere.
+    }
+  }
+  return keys;
+}
+
+/**
+ * Apps whose first visitor becomes administrator must start private on initial launch so
+ * nobody can claim the admin account before the owner is sitting in front of the browser.
+ * Once installed, updates keep whatever address the owner connected.
+ */
+export function assertSafeFirstVisitorLaunch(
+  input: Pick<DeployInput, "template">,
+  existing: AppRecord | null,
+  safeDomain: string | null,
+  actor: Actor,
+): void {
+  if (existing || !input.template || !safeDomain) return;
+  const template = getAppTemplate(input.template);
+  if (!template.firstVisitorAdmin) return;
+  throw new RuntimeBridgeError(
+    400,
+    `${template.name} lets the first visitor create the administrator account, so it must start private (no web address yet). ${
+      actor === "agent"
+        ? "Launch it without a domain, then send the owner to First steps so they can connect an address when they are ready to open it right away."
+        : "Launch it private first, then connect its web address on First steps when you are ready to open it and create your account right away."
+    }`,
+  );
 }
 
 /** After an address change: tells the app its new address, which restarts it once. */
@@ -305,6 +355,7 @@ export function readyMadeShelf(templates: readonly AppTemplateDefinition[]): She
               type === "postgres" ? "Postgres" : "Redis",
             ),
             imageDiskMb: template.imageDiskMb ?? 0,
+            ...(template.firstVisitorAdmin ? { startsPrivate: true } : {}),
           },
         ]
       : [],

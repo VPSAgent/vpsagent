@@ -37,6 +37,7 @@ import {
 import { type McpToolResult, toolErr, toolOk } from "./mcp-results.js";
 import {
   assertAgentLeavesTemplateSecrets,
+  assertSafeFirstVisitorLaunch,
   describeTemplateDeploy,
   keepInstalledTemplateValues,
   templateFollowUp,
@@ -72,7 +73,13 @@ export function createChangeTools(context: McpContext): McpToolHandler {
           keepInstalledTemplateValues(store, args, (slug) => visibleApp(token, slug)),
         );
         const slug = validateAppSlug(input.slug);
-        assertAgentLeavesTemplateSecrets(visibleApp(token, slug), Object.keys(input.envVars));
+        const visibleExisting = visibleApp(token, slug);
+        assertAgentLeavesTemplateSecrets(visibleExisting, [
+          ...Object.keys(input.envVars),
+          ...Object.keys(input.envSecretFlags ?? {}),
+        ]);
+        const plannedDomain = executor.resolveDefaultDomain(slug, input.domain, input.noDomain);
+        assertSafeFirstVisitorLaunch(input, visibleExisting, plannedDomain, "agent");
         const templateSteps = () =>
           input.template
             ? templateFollowUp(

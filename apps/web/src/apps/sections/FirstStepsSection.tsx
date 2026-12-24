@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import type { AppRecord, DeploymentRecord } from "../../api";
+import { ApiHttpError, type AppRecord, type DeploymentRecord } from "../../api";
 import { useConfirm } from "../../components/ConfirmDialog";
 import { CopyBox } from "../../components/CopyBox";
 import { LoadFailed } from "../../components/LoadFailed";
@@ -196,7 +196,27 @@ function UpdatePanel({
     try {
       if (saveFirst) {
         setStep("saving");
-        await api.createAppRecoveryPoint(app.slug);
+        const started = await api.createAppRecoveryPoint(app.slug, { async: true });
+        if (started.job) {
+          let current = started.job;
+          while (current.status === "running") {
+            await new Promise((resolve) => setTimeout(resolve, 1500));
+            try {
+              const polled = await api.getAppBackupJob(app.slug, current.id);
+              current = polled.job;
+            } catch (pollErr) {
+              if (pollErr instanceof ApiHttpError && pollErr.status === 404) {
+                throw new Error(
+                  "The backup was interrupted (VPSAgent may have restarted). Check Settings, then Backups, and try again.",
+                );
+              }
+              throw pollErr;
+            }
+          }
+          if (current.status !== "succeeded") {
+            throw new Error(current.message || "The backup did not finish.");
+          }
+        }
       }
     } catch (err) {
       setStep(null);

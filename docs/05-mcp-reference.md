@@ -78,11 +78,11 @@ A template is a finished recipe for `deploy_app`, with the same Locked Apartment
 | Template | What it runs | Defaults |
 | :--- | :--- | :--- |
 | `t3-code` | A full [T3 Code](https://github.com/pingdotgg/t3code) server: Ubuntu 24.04, Node 24, pnpm, Python + uv, gh, git, ripgrep, jq, tmux, build tools, headless-Chrome libraries and fonts. Runs as non-root `dev` (uid 1000). | Private (no domain), 2 CPUs, 4 GB RAM, `pidsLimit` 2048, `shmSizeMb` 512, kept `/home/dev` and `/workspace` folders, 10-minute build window |
-| `uptime-kuma` | [Uptime Kuma](https://uptime.kuma.pet) 2.5.13 (MIT): watches websites and apps, and warns when one goes down. | 0.5 CPU, 512 MB RAM, port 3001, user 1000 |
+| `uptime-kuma` | [Uptime Kuma](https://uptime.kuma.pet) 2.5.13 (MIT): watches websites and apps, and warns when one goes down. | Private until the owner connects a web address, 0.5 CPU, 512 MB RAM, port 3001, user 1000 |
 | `vaultwarden` | [Vaultwarden](https://github.com/dani-garcia/vaultwarden) 1.38.0 (AGPL-3.0): a password manager for the Bitwarden apps. Sign-up is off except for people the owner invites. | 0.5 CPU, 256 MB RAM, port 8080, user 1000 |
 | `miniflux` | [Miniflux](https://miniflux.app) 2.3.6 (Apache-2.0): a news reader for RSS and Atom feeds. | 0.5 CPU, 256 MB RAM, port 8080, user 65534, plus Postgres 16 (256 MB) |
-| `actual-budget` | [Actual Budget](https://actualbudget.org) 26.12.0 (MIT): a budgeting app that syncs between devices. | 0.5 CPU, 512 MB RAM, port 5006, user 1001 |
-| `trilium` | [Trilium Notes](https://triliumnotes.org) 0.108.1 (AGPL-3.0): a personal notebook. | 0.5 CPU, 512 MB RAM, port 8080, user 1000 |
+| `actual-budget` | [Actual Budget](https://actualbudget.org) 26.12.0 (MIT): a budgeting app that syncs between devices. | Private until the owner connects a web address, 0.5 CPU, 512 MB RAM, port 5006, user 1001 |
+| `trilium` | [Trilium Notes](https://triliumnotes.org) 0.108.1 (AGPL-3.0): a personal notebook. | Private until the owner connects a web address, 0.5 CPU, 512 MB RAM, port 8080, user 1000 |
 
 #### Ready-made apps
 
@@ -90,7 +90,7 @@ A template is a finished recipe for `deploy_app`, with the same Locked Apartment
 deploy_app({ "template": "miniflux", "slug": "news", "domain": "news.example.com" })
 ```
 
-Without a `domain`, the app gets the server's default address when a base domain is set. The answer holds `afterDeploySteps` and `firstStepsUrl` (`/#apps/<slug>/start`). Send the owner that link: the first steps are theirs. For Uptime Kuma, Actual Budget and Trilium they are urgent, because the first visitor chooses the password.
+Without a `domain`, Vaultwarden and Miniflux get the server's default address when a base domain is set. Uptime Kuma, Actual Budget and Trilium always start private (no public address) on first install because their first visitor chooses the owner password — the owner connects a web address under **Address** when ready to open the app immediately. The answer holds `afterDeploySteps` and `firstStepsUrl` (`/#apps/<slug>/start`). Send the owner that link: the first steps are theirs.
 
 - **Passwords stay with the owner.** Secrets such as `ADMIN_TOKEN` or `ADMIN_PASSWORD` are made up on the server at the first install, stored encrypted, and never returned over MCP. The owner sees them on the First steps page. `update_app_env` refuses to change or remove them, and no rebuild, redeploy or update ever replaces them.
 - **Update with the same call.** Deploying the same `template` and `slug` again installs the version this VPSAgent offers and keeps the name, address, limits, settings and data. `rebuild_app` stays on the installed version.

@@ -6462,6 +6462,7 @@ class BackupCollector(BackupWalker):
         return {
             "files": self.files, "entries": self.entries, "bytes": self.bytes,
             "archiveBytes": self.archive.size, "sha256": self.archive.sha256.hexdigest(),
+            "folders": list(job["folders"]),
             "leftOut": self.left_out,
             "changed": len(unsettled) + self.pending_lost,
             "changedNames": [name.encode("utf-8", "replace").decode()[:200] for name in unsettled[:5]],
@@ -6692,8 +6693,35 @@ class BackupUnpacker(BackupWalker):
             os.close(app)
         return kept
 
+    def _has_kept_descendant(self, live_dir: int, path: str) -> bool:
+        """True if an ordinary live directory contains at least one excluded secret file/dir."""
+        dup = os.dup(live_dir)
+        try:
+            with os.scandir(dup) as listing:
+                for entry in listing:
+                    name, inner = entry.name, f"{path}/{entry.name}"
+                    if inner in self.job["skip"]:
+                        continue
+                    if self.is_secret(name):
+                        return True
+                    if entry.is_dir(follow_symlinks=False):
+                        try:
+                            child = os.open(name, BW_DIR, dir_fd=live_dir)
+                        except OSError:
+                            continue
+                        try:
+                            if self._has_kept_descendant(child, inner):
+                                return True
+                        finally:
+                            os.close(child)
+        except OSError:
+            return False
+        finally:
+            os.close(dup)
+        return False
+
     def keep_in(self, live: int, new: int, path: str, *, everything: bool = False) -> int:
-        """Links files into `new`. It costs no space, and removing one name keeps the other."""
+        """Links excluded files into `new`, preserving parent dirs lazily when needed."""
         kept = 0
         try:
             with os.scandir(live) as listing:
@@ -6705,15 +6733,25 @@ class BackupUnpacker(BackupWalker):
                     try:
                         if entry.is_dir(follow_symlinks=False):
                             folder = os.open(name, BW_DIR, dir_fd=live)
-                            try:
-                                if is_kept:
-                                    os.mkdir(name, 0o700, dir_fd=new)
-                                matching = os.open(name, BW_DIR, dir_fd=new)
-                            except OSError:
-                                os.close(folder)
-                                continue
                             info = os.fstat(folder)
-                            if is_kept:
+                            created_dir = False
+                            try:
+                                matching = os.open(name, BW_DIR, dir_fd=new)
+                            except FileNotFoundError:
+                                if not is_kept and not self._has_kept_descendant(folder, inner):
+                                    os.close(folder)
+                                    continue
+                                try:
+                                    os.mkdir(name, 0o700, dir_fd=new)
+                                    matching = os.open(name, BW_DIR, dir_fd=new)
+                                    created_dir = True
+                                except BaseException:
+                                    os.close(folder)
+                                    raise
+                            except BaseException:
+                                os.close(folder)
+                                raise
+                            if created_dir:
                                 if self.is_root:
                                     os.fchown(matching, info.st_uid, info.st_gid)
                                 os.fchmod(matching, stat.S_IMODE(info.st_mode) & 0o777)
@@ -6726,6 +6764,10 @@ class BackupUnpacker(BackupWalker):
                             kept += 1
                     except (FileNotFoundError, FileExistsError):
                         continue
+                    except OSError as error:
+                        raise BackupWorkerError(
+                            500, f"Could not preserve excluded secret files during restore: {error}"
+                        ) from error
         finally:
             os.close(live)
             os.close(new)
@@ -7192,12 +7234,15 @@ class BigBackups:
         """Space that a restore never uses, so that the rest of the server keeps working."""
         return max(1024**3, int(disk.f_blocks * disk.f_frsize * 0.02))
 
-    def _check_room(self, app_dir: str, wanted: dict[str, Any]) -> int:
+    def _check_room(self, app_dir: str, wanted: dict[str, Any], *, has_postgres: bool = False) -> int:
         disk = os.statvfs(app_dir)
         free = disk.f_bavail * disk.f_frsize
         needed = wanted["unpackedBytes"] + wanted["entries"] * 4096
         if wanted["databaseBytes"]:
             needed += int(wanted["databaseBytes"] * 1.2) + 1024**3
+        elif has_postgres:
+            # Database size could not be estimated; reserve conservative space to rebuild Postgres.
+            needed += max(int(wanted["unpackedBytes"] * 1.2), 512 * 1024 * 1024) + 1024**3
         needed += self._reserve(disk)
         if free < needed:
             raise BridgeRequestError(
@@ -7221,7 +7266,9 @@ class BigBackups:
             path = _validate_no_symlink_volume_source(app_dir, name, slug)
             if os.path.ismount(path):
                 raise BridgeRequestError(409, f"The app's {name} folder is a disk of its own, so it cannot be swapped.")
-        return {"ok": True, "neededBytes": self._check_room(app_dir, wanted)}
+        with svc._validated_compose_context(app_dir, slug) as (compose, _project):
+            has_postgres = "postgres" in self._services(compose)
+        return {"ok": True, "neededBytes": self._check_room(app_dir, wanted, has_postgres=has_postgres)}
 
     def _staging(self, slug: str, transfer: str) -> tuple[str, str]:
         app_dir = resolve_scoped_app_dir(self.service.apps_root, slug, require_exists=True)
@@ -7252,9 +7299,9 @@ class BigBackups:
             app_dir, staging = self._staging(slug, transfer)
             self._refuse_half_restored(app_dir)
             self.check_restore_folders(app_dir, slug, wanted["folders"])
-            self._check_room(app_dir, wanted)
             with svc._validated_compose_context(app_dir, slug) as (compose, _project):
                 services = self._services(compose)
+            self._check_room(app_dir, wanted, has_postgres="postgres" in services)
             os.mkdir(staging, 0o700)
             state = {"slug": slug, "folders": wanted["folders"], "services": services, "phase": "unpacking"}
             self._save(staging, state)
@@ -7439,10 +7486,22 @@ class BigBackups:
                     svc._run_docker([*ready, "up", "-d", "--force-recreate", "--wait", "--wait-timeout", "300"], timeout=400)
                     if svc._compose_status(slug, root, prepared) != "running":
                         raise BridgeRequestError(502, "Restored app failed to start.")
+                    probe = svc._read_app_probe_config(app_dir, slug)
+                    if probe is not None:
+                        readiness = svc.check_readiness({
+                            "slug": slug,
+                            "internalPort": probe["internalPort"],
+                            "probeHttp": probe.get("probeHttp", True),
+                            "probePath": probe.get("probePath", "/"),
+                            "timeoutSeconds": 60,
+                        })
+                        if not readiness.get("ready"):
+                            reason = str(readiness.get("reason") or "The app did not answer its health check.")
+                            raise BridgeRequestError(502, f"Restored app did not become ready: {reason}")
                 # From here on a restart keeps the restored data. If this cannot be saved, undo now.
                 self._save(staging, {**state, "phase": "done"})
             except Exception as error:
-                is_undone = self._undo(app_dir, staging, slug, state, base)
+                is_undone = self._undo(app_dir, staging, slug, state, base, project=project, compose=compose)
                 reason = str(error) if isinstance(error, BridgeRequestError) else "An unexpected problem came up."
                 raise BridgeRequestError(
                     502,
@@ -7452,15 +7511,26 @@ class BigBackups:
                 ) from error
         self._remove_in_background(staging)
 
-    def _undo(self, app_dir: str, staging: str, slug: str, state: dict[str, Any], base: list[str]) -> bool:
+    def _undo(
+        self,
+        app_dir: str,
+        staging: str,
+        slug: str,
+        state: dict[str, Any],
+        base: list[str],
+        *,
+        project: str | None = None,
+        compose: str | None = None,
+    ) -> bool:
         """Puts the previous folders back. Can be repeated; every step checks what is there."""
         svc = self.service
 
-        def docker(arguments: list[str], timeout: int) -> None:
+        def docker(arguments: list[str], timeout: int) -> bool:
             try:
-                svc._run_docker([*base, *arguments], timeout=timeout, check=False)
+                proc = svc._run_docker([*base, *arguments], timeout=timeout, check=False)
+                return proc.returncode == 0
             except Exception:
-                pass
+                return False
 
         docker(["stop"], 90)
         try:
@@ -7482,7 +7552,16 @@ class BigBackups:
                 pass
             return False
         if state.get("wasRunning"):
-            docker(["up", "-d", "--force-recreate"], 180)
+            restarted = docker(["up", "-d", "--force-recreate"], 180)
+            if restarted and project is not None and compose is not None:
+                restarted = svc._compose_status(slug, project, compose) == "running"
+            if not restarted:
+                state["isLate"] = True
+                try:
+                    self._save(staging, state)
+                except OSError:
+                    pass
+                return False
         try:
             self._save(staging, {**state, "phase": "undone"})
             if state.get("isLate"):
@@ -7542,7 +7621,7 @@ class BigBackups:
                     try:
                         with svc._validated_compose_context(app_dir, slug) as (compose, project):
                             base = svc._compose_cmd_base(slug, project, compose)
-                            if not self._undo(app_dir, staging, slug, state, base):
+                            if not self._undo(app_dir, staging, slug, state, base, project=project, compose=compose):
                                 message = f"The server restarted during the restore. The app's data is safe in {staging}."
                     except Exception as error:
                         message = f"The interrupted restore could not be undone: {redact_secrets(str(error))[:200]}"
@@ -10094,6 +10173,47 @@ class RuntimeService:
         """
         return self.route_caddy({**payload, "requirePassword": True})
 
+    def _route_has_basic_auth(self, slug: str) -> bool | None:
+        """None when no route file exists; True if the active Caddy route requires basic_auth."""
+        route_path = self._resolve_caddy_route_path(slug)
+        if not os.path.exists(route_path):
+            return None
+        try:
+            text = _read_regular_file_nofollow(
+                route_path, MAX_BODY_BYTES, f'Caddy route for "{slug}"'
+            )
+        except BridgeRequestError:
+            return False
+        return "\tbasic_auth {" in text or "\n\tbasic_auth " in text
+
+    def reconcile_app_passwords(self) -> None:
+        """On startup: re-apply any saved app password whose Caddy route was left public after a crash."""
+        if not os.path.isdir(self.app_passwords_dir):
+            return
+        with self._caddy_lock:
+            to_fix: dict[str, dict[str, str]] = {}
+            try:
+                names = sorted(os.listdir(self.app_passwords_dir))
+            except OSError:
+                return
+            for name in names:
+                if not name.endswith(".json"):
+                    continue
+                slug = name[:-5]
+                if not SLUG_PATTERN.match(slug):
+                    continue
+                try:
+                    record = self._read_app_password(slug)
+                except BridgeRequestError:
+                    continue
+                if record is not None and self._route_has_basic_auth(slug) is False:
+                    to_fix[slug] = record
+            if to_fix:
+                try:
+                    self._rewrite_app_routes(to_fix)
+                except BridgeRequestError as exc:
+                    sys.stderr.write(f"[vpsagent-runtime] Password reconciliation failed: {exc}\n")
+
     def app_password(self, payload: dict[str, Any]) -> dict[str, Any]:
         """
         Reads (`action` "status"), sets ("set"), copies ("copy", from `copyFrom`) or removes
@@ -10122,6 +10242,9 @@ class RuntimeService:
         with self._caddy_lock:
             if action == "status":
                 record = self._read_app_password(slug)
+                if record is not None and self._route_has_basic_auth(slug) is False:
+                    # A crash left the password saved on disk without basic_auth in the live Caddy route.
+                    record = None
             else:
                 if action == "copy":
                     source = validate_slug(payload.get("copyFrom"))
@@ -17532,6 +17655,7 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
 
+    service.reconcile_app_passwords()
     service.big_backups.recover()
     service.start_health_monitor()
     try:

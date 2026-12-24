@@ -72,8 +72,21 @@ const launch = (body: Record<string, unknown>) => node.call("POST", "/api/apps",
 const setDomain = (slug: string, domain: string | null) =>
   node.call("PUT", `/api/apps/${slug}/domain`, { domain });
 
-async function installed(template: string, slug: string, domain: string | null = `${slug}.example.com`) {
-  const res = await launch({ template, slug, domain, createOnly: true });
+async function installed(
+  template: string,
+  slug: string,
+  domain?: string | null,
+) {
+  const def = READY_MADE_APPS.find((t) => t.id === template);
+  const chosenDomain =
+    domain !== undefined ? domain : def?.firstVisitorAdmin ? null : `${slug}.example.com`;
+  const res = await launch({
+    template,
+    slug,
+    domain: chosenDomain,
+    ...(chosenDomain === null ? { noDomain: true } : {}),
+    createOnly: true,
+  });
   expect(res.status, JSON.stringify(res.body)).toBe(201);
   return node.store.getApp(slug)!;
 }
@@ -87,13 +100,14 @@ function runsVersion(slug: string, image: string, more: Partial<AppRecord> = {})
 describe("launching a ready-made app", () => {
   it.each(READY_MADE_APPS)("starts $name with its own settings", async (template) => {
     const app = await installed(template.id, "my-app");
+    const expectedDomain = template.firstVisitorAdmin ? null : "my-app.example.com";
     expect(app).toMatchObject({
       name: template.name,
       status: "running",
       sourceType: "image",
       image: imageOf(template),
       internalPort: template.internalPort,
-      domain: "my-app.example.com",
+      domain: expectedDomain,
       runtimeOptions: template.runtimeOptions,
       companions: template.companions,
     });
@@ -101,8 +115,18 @@ describe("launching a ready-made app", () => {
     expect(readiness).toEqual([
       expect.objectContaining({ timeoutSeconds: 60, probePath: template.probePath }),
     ]);
-    if (template.addressEnv) {
-      expect(env("my-app")[template.addressEnv]).toBe("https://my-app.example.com");
+    if (template.addressEnv && expectedDomain) {
+      expect(env("my-app")[template.addressEnv]).toBe(`https://${expectedDomain}`);
+    }
+    if (template.firstVisitorAdmin) {
+      const pub = await launch({
+        template: template.id,
+        slug: "too-open",
+        domain: "too-open.example.com",
+        createOnly: true,
+      });
+      expect(pub.status).toBe(400);
+      expect(pub.body.error).toContain("start private");
     }
   });
 
@@ -277,11 +301,26 @@ describe("updating a ready-made app", () => {
   });
 
   it("does not make a public app look private", async () => {
-    await installed("trilium", "notes");
-    const res = await launch({ template: "trilium", slug: "notes", domain: null });
+    await installed("miniflux", "news");
+    const res = await launch({ template: "miniflux", slug: "news", domain: null });
     expect(res.status).toBe(409);
-    expect(res.body.error).toContain("still public at https://notes.example.com");
+    expect(res.body.error).toContain("still public at https://news.example.com");
     expect(res.body.error).not.toContain("private by default");
+  });
+
+  it("keeps template secrets classified as secret on redeploy even if envSecretFlags tries to clear them", async () => {
+    await installed("vaultwarden", "safe");
+    const res = await launch({
+      slug: "safe",
+      name: "Vaultwarden",
+      sourceType: "image",
+      image: imageOf(VAULTWARDEN_TEMPLATE),
+      internalPort: VAULTWARDEN_TEMPLATE.internalPort,
+      envSecretFlags: { ADMIN_TOKEN: false },
+    });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const stored = node.store.listAppEnvVars("safe").find((v) => v.key === "ADMIN_TOKEN");
+    expect(stored?.isSecret).toBe(true);
   });
 
   it("fixes version, port and database in the settings, but not the rest", async () => {

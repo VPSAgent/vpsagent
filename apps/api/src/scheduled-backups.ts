@@ -132,6 +132,11 @@ export class BackupScheduler {
     return this.runInFlight || this.activeOpsCount > 0 || this.bigRunner.isRunning();
   }
 
+  /** True while a big backup, check, or restore job is active for this app. */
+  hasActiveJobForApp(slug: string): boolean {
+    return this.bigRunner.getActiveJobForApp(slug) !== null;
+  }
+
   constructor(options: BackupSchedulerOptions) {
     this.store = options.store;
     this.bridge = options.bridge;
@@ -414,16 +419,25 @@ export class BackupScheduler {
     trigger: BackupRunTrigger,
     options?: { includeWorkspace?: boolean | undefined },
   ): Promise<RecoveryPointRecord> {
-    if (await this.bigRunner.supportsBigBackups()) {
-      const { done } = this.bigRunner.startBigBackupJob(slugRaw, trigger, options);
+    const slug = validateAppSlug(slugRaw);
+    const includeWorkspace =
+      options?.includeWorkspace ?? this.store.getAppBackupIncludeWorkspace(slug);
+    const support = await this.bigRunner.probeBigBackupsSupport();
+    if (support === "supported") {
+      const { done } = this.bigRunner.startBigBackupJob(slug, trigger, { includeWorkspace });
       return done;
     }
-    if (options?.includeWorkspace) {
+    if (support === "unavailable") {
+      throw new BackupBusyError(
+        "The server helper did not answer in time to check backup capabilities. Try again shortly.",
+      );
+    }
+    if (includeWorkspace) {
       throw new Error(
         "Update the Runtime Bridge on this server before including /workspace in backups.",
       );
     }
-    return this.backupAppLegacy(slugRaw, trigger);
+    return this.backupAppLegacy(slug, trigger);
   }
 
   private async backupAppLegacy(

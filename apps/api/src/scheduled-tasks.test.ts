@@ -493,6 +493,28 @@ describe("tasks and the app's own changes", () => {
     expect(tasksOf(main)).toEqual([]);
     expect((await main.call("GET", `/api/apps/shop/tasks/${id}/runs`)).status).toBe(404);
   });
+
+  it("keeps app secret values out of audit summaries and approval previews", async () => {
+    const main = await node("main.example.com");
+    addApp(main, "shop");
+    const plainSecret = "ordinary-horse-staple-9921";
+    main.store.setAppEnvVars("shop", [{ key: "MY_APP_PASS", value: plainSecret, isSecret: true }]);
+    const { id } = await addTask(main, { command: `curl -u admin:${plainSecret} https://example.com` });
+    await main.call("POST", `/api/apps/shop/tasks/${id}/run`);
+    const auditText = JSON.stringify(main.store.listAuditEvents({ limit: 20 }));
+    expect(auditText).not.toContain(plainSecret);
+
+    const pass = await createPass(main, { scope: "approval-required" });
+    const asked = await tool(main, pass.raw, "save_app_task", {
+      slug: "shop",
+      ...TASK,
+      name: "Secret check",
+      command: `echo ${plainSecret}`,
+    });
+    expect(asked.isError, asked.text).toBe(false);
+    const approvalsText = JSON.stringify(main.store.listApprovals());
+    expect(approvalsText).not.toContain(plainSecret);
+  });
 });
 
 describe("a managed server", () => {

@@ -77,8 +77,10 @@ import { RestartRecovery } from "./restart-recovery.js";
 import {
   addTemplateSettings,
   assertAgentLeavesTemplateSecrets,
+  assertSafeFirstVisitorLaunch,
   runsTemplateImage,
   syncTemplateAddress,
+  templateSecretKeySet,
   templateSettingsConflict,
 } from "./template-apps.js";
 
@@ -526,8 +528,14 @@ export class AppExecutor {
     this.onAppStarted = options.onAppStarted;
   }
 
+  private isBackupActiveForApp?: ((slug: string) => boolean) | undefined;
+
   setAdmissionController(controller: AdmissionController | undefined): void {
     this.admissionController = controller;
+  }
+
+  setBackupActiveCheck(check: ((slug: string) => boolean) | undefined): void {
+    this.isBackupActiveForApp = check;
   }
 
   /**
@@ -1199,8 +1207,12 @@ export class AppExecutor {
       }
 
       if (actor === "agent" && existing) {
-        assertAgentLeavesTemplateSecrets(existing, Object.keys(input.envVars));
+        assertAgentLeavesTemplateSecrets(existing, [
+          ...Object.keys(input.envVars),
+          ...Object.keys(input.envSecretFlags ?? {}),
+        ]);
       }
+      assertSafeFirstVisitorLaunch(input, existing, safeDomain, actor);
       // Preserve existing companion passwords on re-deploy so DB access never breaks.
       const existingEnv = existing
         ? this.store.getAppEnvMapForRuntime(slug)
@@ -1395,6 +1407,7 @@ export class AppExecutor {
           }))
         : [];
       const prevEnvKeys = new Set(prevStoredEnv.map((entry) => entry.key));
+      const templateSecrets = templateSecretKeySet(existing, input.template);
       const envToStore = Object.entries(blueprint.envVars).map(
         ([key, value]) => {
           const explicitFlag = input.envSecretFlags?.[key];
@@ -1406,11 +1419,12 @@ export class AppExecutor {
             !isExplicitlyUpdated && existingSecretFlags.has(key)
               ? existingSecretFlags.get(key)
               : undefined;
-          const isSecret = companionCredKeys.has(key)
-            ? true
-            : explicitFlag !== undefined
-              ? explicitFlag
-              : preservedSecret;
+          const isSecret =
+            companionCredKeys.has(key) || templateSecrets.has(key)
+              ? true
+              : explicitFlag !== undefined
+                ? explicitFlag
+                : preservedSecret;
           return {
             key,
             value,
@@ -3399,6 +3413,13 @@ export class AppExecutor {
     const existing = this.store.getApp(slug);
     if (!existing) {
       throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
+    }
+
+    if (this.isBackupActiveForApp?.(slug)) {
+      throw new RuntimeBridgeError(
+        409,
+        `App "${slug}" has a backup, check, or restore running right now. Cancel or wait for it before deleting the app.`,
+      );
     }
 
     return this.withSlugLock(slug, async () => {

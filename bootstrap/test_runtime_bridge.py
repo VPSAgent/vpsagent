@@ -8476,6 +8476,17 @@ class AppPasswordAndAddressCheckTests(unittest.TestCase):
         self.assertEqual(parsed["domain"], "blog.com")
         self.assertEqual(parsed["internalPort"], 3000)
 
+    def test_status_detects_public_route_after_crash_and_reconcile_heals_it(self) -> None:
+        self.svc.route_caddy(self.route)
+        # Simulate crash between writing password file and updating Caddy route.
+        self.svc._write_app_password("blog", {"user": "visitor", "hash": self.HASH})
+        status = self.svc.app_password({"slug": "blog", "action": "status"})
+        self.assertEqual(status["passwordProtected"], False)
+        self.svc.reconcile_app_passwords()
+        healed = self.svc.app_password({"slug": "blog", "action": "status"})
+        self.assertEqual(healed["passwordProtected"], True)
+        self.assertIn("basic_auth", self._text())
+
 
 class RecoveryAndSelfHealingTests(unittest.TestCase):
     def setUp(self) -> None:
