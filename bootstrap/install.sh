@@ -503,7 +503,7 @@ ensure_repo_checkout() {
   if [[ -d "${VPSAGENT_REPO_DIR}/.git" ]]; then
     log "Updating VPSAgent repository in ${VPSAGENT_REPO_DIR}..."
     git -C "${VPSAGENT_REPO_DIR}" fetch --depth 1 origin "${VPSAGENT_REPO_REF}"
-    git -C "${VPSAGENT_REPO_DIR}" checkout -B "${VPSAGENT_REPO_REF}" "origin/${VPSAGENT_REPO_REF}"
+    git -C "${VPSAGENT_REPO_DIR}" checkout --force -B "${VPSAGENT_REPO_REF}" FETCH_HEAD
   else
     log "Cloning VPSAgent into ${VPSAGENT_REPO_DIR}..."
     git clone --depth 1 --branch "${VPSAGENT_REPO_REF}" "${VPSAGENT_REPO_URL}" "${VPSAGENT_REPO_DIR}"

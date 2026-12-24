@@ -57,6 +57,9 @@ jobs:
       - name: Build, typecheck and test (pnpm verify)
         run: pnpm verify
 
+      - name: Build single-file API runtime bundle
+        run: pnpm --filter @vpsagent/api bundle
+
   bridge-tests:
     name: Runtime Bridge and installer tests (Python)
     runs-on: ubuntu-latest

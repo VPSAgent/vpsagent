@@ -7378,6 +7378,105 @@ sys.exit(0)
         self.assertIn("pids_limit: 128", compose_text)
         self.assertEqual(compose_text.count("interval: 60s"), 2)
 
+    def test_release_worker_pulls_verified_digest_and_rolls_back_without_rebuilding(self) -> None:
+        """Default GitHub release updates pull the SHA256SUMS-verified image digest and roll back via :rollback without a cold build."""
+        import hashlib
+        import io
+        import tarfile
+        from unittest import mock
+
+        vpsagent_root = os.path.join(self.tmp, "rel-prebuilt-root")
+        prev_repo = os.path.join(vpsagent_root, "releases", "v0.1.0")
+        os.makedirs(os.path.join(prev_repo, "bootstrap"), exist_ok=True)
+        Path(os.path.join(vpsagent_root, "docker-compose.yml")).write_text("services: {}\n", encoding="utf-8")
+        Path(os.path.join(vpsagent_root, "Caddyfile")).write_text("old-caddy\n", encoding="utf-8")
+        Path(os.path.join(vpsagent_root, ".env")).write_text("VPSAGENT_RUNTIME_TOKEN=tok\n", encoding="utf-8")
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name, content in [
+                ("vpsagent-v0.2.0/package.json", b'{"name":"vpsagent","version":"0.2.0"}\n'),
+                ("vpsagent-v0.2.0/bootstrap/Dockerfile", b"FROM node:24-alpine\n"),
+                ("vpsagent-v0.2.0/bootstrap/docker-compose.core.yml", b"services: {}\n"),
+                ("vpsagent-v0.2.0/bootstrap/Caddyfile", b"new-caddy\n"),
+                ("vpsagent-v0.2.0/bootstrap/runtime-bridge.py", b"#!/usr/bin/env python3\n"),
+            ]:
+                info = tarfile.TarInfo(name)
+                info.size = len(content)
+                tf.addfile(info, io.BytesIO(content))
+        tar_bytes = buf.getvalue()
+        tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+        img_digest = "a" * 64
+        sums_bytes = f"{tar_sha}  vpsagent-v0.2.0.tar.gz\n{img_digest}  vpsagent-core-image\n".encode("utf-8")
+
+        apps_dir = os.path.join(vpsagent_root, "apps")
+        caddy_dir = os.path.join(vpsagent_root, "caddy")
+        os.makedirs(apps_dir, exist_ok=True)
+        os.makedirs(caddy_dir, exist_ok=True)
+        svc = rb.RuntimeService(
+            apps_root=apps_dir,
+            caddy_apps_dir=caddy_dir,
+            caddy_container="vpsagent-caddy",
+            vpsagent_root=vpsagent_root,
+            repo_dir=prev_repo,
+            release_repo="VPSAgent/vpsagent",
+            allow_unauthenticated=True,
+            docker_socket="",
+        )
+        try:
+            docker_calls: list[list[str]] = []
+            compose_cmds: list[list[str]] = []
+
+            def fake_run_docker(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                docker_calls.append(args)
+                if args[:2] == ["image", "inspect"]:
+                    return subprocess.CompletedProcess(["docker", *args], 0, stdout="sha256:old-img\n", stderr="")
+                return subprocess.CompletedProcess(["docker", *args], 0, stdout="", stderr="")
+
+            def fake_fetch(url: str, **kwargs: object) -> tuple[int, dict[str, str], bytes | None, str | None]:
+                stream_to = kwargs.get("stream_to_file")
+                if isinstance(stream_to, str):
+                    Path(stream_to).write_bytes(tar_bytes)
+                    return 200, {}, None, tar_sha
+                return 200, {}, sums_bytes, None
+
+            def fake_sub_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                compose_cmds.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            target = {
+                "tag": "v0.2.0",
+                "version": "0.2.0",
+                "releaseRepo": "VPSAgent/vpsagent",
+                "assetName": "vpsagent-v0.2.0.tar.gz",
+                "downloadUrl": "https://github.com/VPSAgent/vpsagent/releases/download/v0.2.0/vpsagent-v0.2.0.tar.gz",
+                "checksumUrl": "https://github.com/VPSAgent/vpsagent/releases/download/v0.2.0/SHA256SUMS",
+                "checksumAssetName": "SHA256SUMS",
+                "assetDigestSha256": None,
+            }
+
+            # Simulate Caddy reload failure after pulling the verified digest image:
+            # rollback must restore `vpsagent/core:rollback` and bring compose up with `--no-build`.
+            with mock.patch.object(svc, "_fetch_release_http", side_effect=fake_fetch), \
+                 mock.patch.object(svc, "_run_docker", side_effect=fake_run_docker), \
+                 mock.patch.object(svc, "_validate_and_reload_caddy", side_effect=RuntimeError("bad caddy")), \
+                 mock.patch("subprocess.run", side_effect=fake_sub_run):
+                svc._run_core_update_release_worker(target)
+
+            expected_ref = f"ghcr.io/vpsagent/vpsagent-core@sha256:{img_digest}"
+            self.assertIn(["tag", "vpsagent/core:local", "vpsagent/core:rollback"], docker_calls)
+            self.assertIn(["pull", expected_ref], docker_calls)
+            self.assertIn(["tag", expected_ref, "vpsagent/core:local"], docker_calls)
+            self.assertIn(["tag", "vpsagent/core:rollback", "vpsagent/core:local"], docker_calls)
+            self.assertIn(["image", "rm", "vpsagent/core:rollback"], docker_calls)
+            self.assertIn(["image", "rm", expected_ref], docker_calls)
+            self.assertEqual(len(compose_cmds), 2)
+            self.assertIn("--no-build", compose_cmds[0])
+            self.assertIn("--no-build", compose_cmds[1])
+            self.assertEqual(svc._update_state["state"], "failed")
+        finally:
+            svc.close()
+
     def test_no_buildx_fallback_skips_buildkit_env_and_cache_mounts(self) -> None:
         nb_dir = tempfile.mkdtemp(dir=self.tmp)
         git_py = os.path.join(nb_dir, "nb_git.py")

@@ -16528,7 +16528,10 @@ class RuntimeService:
 
     @staticmethod
     def _prebuilt_core_image_ref(
-        release_repo: str | None, tag: str | None
+        release_repo: str | None,
+        tag: str | None,
+        *,
+        digest: str | None = None,
     ) -> str | None:
         if os.environ.get("VPSAGENT_SKIP_PREBUILT_IMAGE") == "1":
             return None
@@ -16542,7 +16545,42 @@ class RuntimeService:
             return None
         if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z._-]+)?", clean_tag):
             return None
+        if digest:
+            clean_digest = digest.strip().lower()
+            if clean_digest.startswith("sha256:"):
+                clean_digest = clean_digest[len("sha256:") :]
+            if not re.fullmatch(r"[a-f0-9]{64}", clean_digest):
+                return None
+            return f"ghcr.io/{owner}/vpsagent-core@sha256:{clean_digest}"
         return f"ghcr.io/{owner}/vpsagent-core:{clean_tag}"
+
+    def _tag_core_rollback_image(self) -> bool:
+        try:
+            proc = self._run_docker(
+                ["tag", "vpsagent/core:local", "vpsagent/core:rollback"],
+                timeout=30,
+                check=False,
+            )
+            return proc.returncode == 0
+        except (BridgeRequestError, OSError, subprocess.SubprocessError):
+            return False
+
+    def _restore_core_rollback_image(self) -> bool:
+        try:
+            proc = self._run_docker(
+                ["tag", "vpsagent/core:rollback", "vpsagent/core:local"],
+                timeout=30,
+                check=False,
+            )
+            return proc.returncode == 0
+        except (BridgeRequestError, OSError, subprocess.SubprocessError):
+            return False
+
+    def _remove_image_ref_best_effort(self, image_ref: str) -> None:
+        try:
+            self._run_docker(["image", "rm", image_ref], timeout=30, check=False)
+        except (BridgeRequestError, OSError, subprocess.SubprocessError):
+            pass
 
     def _try_pull_prebuilt_core_image(
         self, image_ref: str, *, log_output: bool = True
@@ -16581,6 +16619,8 @@ class RuntimeService:
         log_output: bool = True,
         timeout: int = 600,
         prebuilt_image: str | None = None,
+        no_build: bool = False,
+        cleanup_old_image: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         compose_dst = os.path.join(self.vpsagent_root, "docker-compose.yml")
         env_file = os.path.join(self.vpsagent_root, ".env")
@@ -16588,18 +16628,22 @@ class RuntimeService:
             raise RuntimeError(
                 f"Core stack files not found in {self.vpsagent_root} (expected docker-compose.yml and .env)."
             )
-        old_image_id = self._inspect_core_image_id() if log_output else None
+        old_image_id = (
+            self._inspect_core_image_id() if (log_output and cleanup_old_image) else None
+        )
         used_prebuilt = bool(
-            prebuilt_image
+            not no_build
+            and prebuilt_image
             and self._try_pull_prebuilt_core_image(prebuilt_image, log_output=log_output)
         )
+        skip_build = no_build or used_prebuilt
         compose_env = {
             k: v
             for k, v in os.environ.items()
             if k not in ("DOCKER_BUILDKIT", "COMPOSE_DOCKER_CLI_BUILD")
         }
         compose_env["VPSAGENT_REPO_DIR"] = source_dir
-        if not used_prebuilt and self._host_has_buildx():
+        if not skip_build and self._host_has_buildx():
             compose_env["DOCKER_BUILDKIT"] = "1"
             compose_env["COMPOSE_DOCKER_CLI_BUILD"] = "1"
         proc = subprocess.run(
@@ -16614,7 +16658,7 @@ class RuntimeService:
                 env_file,
                 "up",
                 "-d",
-                "--no-build" if used_prebuilt else "--build",
+                "--no-build" if skip_build else "--build",
             ],
             capture_output=True,
             text=True,
@@ -16629,15 +16673,10 @@ class RuntimeService:
             for line in combined_out[-40:]:
                 if line.strip():
                     self._append_update_log(line)
-        if proc.returncode == 0 and log_output and old_image_id:
+        if proc.returncode == 0 and log_output and cleanup_old_image and old_image_id:
             new_image_id = self._inspect_core_image_id()
             if new_image_id and new_image_id != old_image_id:
-                try:
-                    self._run_docker(
-                        ["image", "rm", old_image_id], timeout=30, check=False
-                    )
-                except (BridgeRequestError, OSError, subprocess.SubprocessError):
-                    pass
+                self._remove_image_ref_best_effort(old_image_id)
         # `compose up` may recreate the Caddy container, which silently drops every
         # per-app network attached at runtime by route_caddy. Re-attach them so routed
         # apps keep working instead of returning 502 after an update or rollback.
@@ -17303,6 +17342,7 @@ class RuntimeService:
             checksum_asset_name = release_target.get("checksumAssetName") or ""
             asset_digest = release_target.get("assetDigestSha256")
             parsed_checksum: str | None = None
+            core_image_digest: str | None = None
 
             if checksum_url:
                 try:
@@ -17334,6 +17374,9 @@ class RuntimeService:
                     raise RuntimeError(
                         f'Release checksum file "{checksum_asset_name or "SHA256SUMS"}" did not contain a valid SHA-256 entry for {archive_name}.'
                     )
+                core_image_digest = parse_sha256_checksum(
+                    cs_text, "vpsagent-core-image", allow_bare_hash=False
+                )
 
             if parsed_checksum and asset_digest and not hmac.compare_digest(
                 parsed_checksum.lower(), str(asset_digest).lower()
@@ -17417,19 +17460,30 @@ class RuntimeService:
             )
             config_snapshots = self._sync_core_configs(final_release_dir)
 
-            # Step 5: Pull prebuilt image (if published) or rebuild & restart vpsagent-core container
-            prebuilt_image = (
-                self._prebuilt_core_image_ref(release_repo, tag)
-                if self.release_api_base is None
-                else None
-            )
+            # Step 5: Pull prebuilt image (digest-pinned when verified in SHA256SUMS)
+            # or rebuild & restart vpsagent-core container. Preserve the previous image
+            # under `vpsagent/core:rollback` until the whole update is committed.
+            prebuilt_image: str | None = None
+            if self.release_api_base == DEFAULT_GITHUB_API_BASE:
+                if core_image_digest:
+                    prebuilt_image = self._prebuilt_core_image_ref(
+                        release_repo, tag, digest=core_image_digest
+                    )
+                elif checksum_status != "verified":
+                    prebuilt_image = self._prebuilt_core_image_ref(release_repo, tag)
+
+            old_core_image_id = self._inspect_core_image_id()
+            has_rollback_image = bool(old_core_image_id and self._tag_core_rollback_image())
+            core_touch_started = True
             self._append_update_log(
                 "Updating and restarting VPSAgent core container...",
                 phase="building",
                 message="Updating VPSAgent container...",
             )
             compose_proc = self._run_core_compose_up(
-                final_release_dir, prebuilt_image=prebuilt_image
+                final_release_dir,
+                prebuilt_image=prebuilt_image,
+                cleanup_old_image=False,
             )
             if compose_proc.returncode != 0:
                 raise RuntimeError(
@@ -17459,6 +17513,14 @@ class RuntimeService:
             )
             self.repo_dir = final_release_dir
             source_persisted = True
+
+            # Safe to drop rollback tag and superseded image only after the update is committed.
+            if has_rollback_image:
+                self._remove_image_ref_best_effort("vpsagent/core:rollback")
+            if old_core_image_id:
+                new_core_image_id = self._inspect_core_image_id()
+                if new_core_image_id and new_core_image_id != old_core_image_id:
+                    self._remove_image_ref_best_effort(old_core_image_id)
 
             if backup_release_dir and os.path.isdir(backup_release_dir):
                 shutil.rmtree(backup_release_dir, ignore_errors=True)
@@ -17531,18 +17593,45 @@ class RuntimeService:
             )
 
             stack_rolled_back = False
-            if core_activated and prev_repo_dir and os.path.isdir(prev_repo_dir):
+            if (core_activated or locals().get("core_touch_started")) and prev_repo_dir and os.path.isdir(prev_repo_dir):
+                restored_from_tag = bool(
+                    locals().get("has_rollback_image") and self._restore_core_rollback_image()
+                )
                 try:
                     rb_proc = self._run_core_compose_up(
-                        prev_repo_dir, log_output=False, timeout=300
+                        prev_repo_dir,
+                        log_output=False,
+                        timeout=120 if restored_from_tag else 300,
+                        no_build=restored_from_tag,
+                        cleanup_old_image=False,
                     )
                     if rb_proc.returncode == 0:
                         stack_rolled_back = True
                         rollback_notes.append(
-                            "Rebuilt core container back to previous source."
+                            "Restored previous core container image."
+                            if restored_from_tag
+                            else "Rebuilt core container back to previous source."
                         )
-                except Exception:
-                    pass
+                    elif restored_from_tag:
+                        rb_proc2 = self._run_core_compose_up(
+                            prev_repo_dir,
+                            log_output=False,
+                            timeout=300,
+                            cleanup_old_image=False,
+                        )
+                        if rb_proc2.returncode == 0:
+                            stack_rolled_back = True
+                            rollback_notes.append(
+                                "Rebuilt core container back to previous source."
+                            )
+                except Exception as rb_exc:
+                    rollback_notes.append(
+                        f"Could not restore previous core container: {redact_secrets(str(rb_exc))}"
+                    )
+            if locals().get("has_rollback_image"):
+                self._remove_image_ref_best_effort("vpsagent/core:rollback")
+            if locals().get("prebuilt_image"):
+                self._remove_image_ref_best_effort(locals()["prebuilt_image"])
 
             has_same_tag_backup = bool(
                 backup_release_dir and os.path.isdir(backup_release_dir)
