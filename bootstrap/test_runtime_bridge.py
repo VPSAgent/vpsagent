@@ -8583,6 +8583,149 @@ class AppPasswordAndAddressCheckTests(unittest.TestCase):
             self.assertEqual(status["passwordProtected"], False)
 
 
+class WrongChipTests(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        for name in ("apps", "caddy"):
+            os.mkdir(os.path.join(folder.name, name))
+        self.svc = rb.RuntimeService(
+            apps_root=os.path.join(folder.name, "apps"), caddy_apps_dir=os.path.join(folder.name, "caddy"),
+            caddy_container="caddy",
+            allow_unauthenticated=True,
+        )
+
+    def test_a_failed_download_is_explained_for_the_servers_own_chip(self) -> None:
+        for error in (
+            "no matching manifest for linux/arm64/v8 in the manifest list entries",
+            "image with reference x was found but does not provide the specified platform (linux/arm64)",
+        ):
+            for machine, words in (("aarch64", "has an ARM chip"), ("x86_64", "has an Intel/AMD chip")):
+                failed = subprocess.CompletedProcess([], 1, stdout="", stderr=error)
+                with self.subTest(error=error, machine=machine), mock.patch.object(
+                    rb.subprocess, "run", return_value=failed
+                ), mock.patch.object(rb.platform, "machine", return_value=machine):
+                    with self.assertRaises(rb.BridgeRequestError) as caught:
+                        self.svc._run_docker(["compose", "up"])
+                    self.assertIn(words, str(caught.exception))
+                    self.assertIn(error, str(caught.exception))
+
+    def test_other_docker_errors_stay_as_they_are(self) -> None:
+        failed = subprocess.CompletedProcess([], 1, stdout="", stderr="port is already allocated")
+        with mock.patch.object(rb.subprocess, "run", return_value=failed):
+            with self.assertRaises(rb.BridgeRequestError) as caught:
+                self.svc._run_docker(["compose", "up"])
+        self.assertEqual(str(caught.exception), "port is already allocated")
+
+    def test_an_app_that_stops_at_once_is_explained_from_its_log(self) -> None:
+        def ready(status: str, log: str) -> tuple[str, int]:
+            waited = {"ready": False, "slug": "shop", "status": status, "reason": "It stopped."}
+            answer = subprocess.CompletedProcess([], 0, stdout="", stderr=log)
+            with mock.patch.object(self.svc, "_wait_until_ready", return_value=waited), mock.patch.object(
+                self.svc, "_run_docker", return_value=answer
+            ) as docker:
+                return self.svc.check_readiness({"slug": "shop"})["reason"], docker.call_count
+
+        reason, _ = ready("error", "exec /app/server: exec format error")
+        self.assertIn("does not seem to have a version for this server", reason)
+        self.assertIn("It stopped.", reason)
+        self.assertEqual(ready("error", "Error: no database"), ("It stopped.", 1))
+        # A running app started, so its chip is fine: its log is not read.
+        self.assertEqual(ready("running", "exec format error"), ("It stopped.", 0))
+
+    def test_the_log_is_only_read_in_the_time_that_is_left(self) -> None:
+        waited = {"ready": False, "slug": "shop", "status": "error", "reason": "It stopped."}
+        answer = subprocess.CompletedProcess([], 0, stdout="", stderr="exec format error")
+        for limit, now, expected in ((15.0, [0.0, 13.0, 14.0], 2.0), (60.0, [0.0, 1.0, 2.0], 5.0), (15.0, [0.0, 15.0], None)):
+            with self.subTest(limit=limit, now=now), mock.patch.object(
+                self.svc, "_wait_until_ready", return_value=dict(waited)
+            ), mock.patch.object(self.svc, "_run_docker", return_value=answer) as docker, mock.patch.object(
+                rb.time, "monotonic", side_effect=now
+            ):
+                result = self.svc.check_readiness({"slug": "shop", "timeoutSeconds": limit})
+                if expected is None:
+                    docker.assert_not_called()
+                    self.assertEqual(result["reason"], "It stopped.")
+                else:
+                    self.assertEqual(docker.call_args.kwargs["timeout"], expected)
+                    self.assertEqual(result["elapsedMs"], now[-1] * 1000)
+
+    def test_a_missing_log_keeps_the_first_reason(self) -> None:
+        waited = {"ready": False, "slug": "shop", "status": "error", "reason": "It stopped."}
+        with mock.patch.object(self.svc, "_wait_until_ready", return_value=waited), mock.patch.object(
+            self.svc, "_run_docker", side_effect=rb.BridgeRequestError(504, "too slow")
+        ):
+            self.assertEqual(self.svc.check_readiness({"slug": "shop"})["reason"], "It stopped.")
+
+
+class TempFilesOnDiskTests(unittest.TestCase):
+    DISK = "/dev/vda1 / ext4 rw 0 0\n"
+    MEMORY = "tmpfs /tmp tmpfs rw,nosuid,nodev,size=1000k 0 0\n"
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = folder.name
+        self.own = os.path.join(self.root, rb.TEMP_FOLDER_NAME)
+
+    def _chosen(self, mounts: str | None, env: dict[str, str] | None = None) -> str | None:
+        """What TMPDIR is after the bridge looked at this list of mounted folders."""
+        path = os.path.join(self.root, "mounts")
+        if mounts is not None:
+            Path(path).write_text(mounts, encoding="utf-8")
+        before = tempfile.tempdir
+        clean = {k: v for k, v in os.environ.items() if k != "TMPDIR"}
+        try:
+            tempfile.tempdir = None  # Python remembers its first answer.
+            with mock.patch.dict(os.environ, {**clean, **(env or {})}, clear=True):
+                rb.keep_temp_files_on_disk(self.root, path if mounts is not None else path + "-missing")
+                if os.environ.get("TMPDIR"):
+                    self.assertEqual(tempfile.gettempdir(), os.environ["TMPDIR"])
+                return os.environ.get("TMPDIR")
+        finally:
+            tempfile.tempdir = before
+
+    def test_temp_files_leave_a_tmp_that_is_in_memory(self) -> None:
+        self.assertIsNone(self._chosen(self.DISK))
+        self.assertIsNone(self._chosen(self.DISK + "/dev/vdb1 /tmp ext4 rw 0 0\n"))
+        # A disk mounted over it later is what programs see.
+        self.assertIsNone(self._chosen(self.DISK + self.MEMORY + "/dev/vdb1 /tmp ext4 rw 0 0\n"))
+        self.assertIsNone(self._chosen(None))
+        self.assertFalse(os.path.exists(self.own))
+
+        self.assertEqual(self._chosen(self.DISK + self.MEMORY), self.own)
+        self.assertEqual(stat.S_IMODE(os.stat(self.own).st_mode), 0o700)
+
+    def test_the_owners_own_choice_and_an_unusable_folder_change_nothing(self) -> None:
+        self.assertEqual(self._chosen(self.MEMORY, {"TMPDIR": self.root}), self.root)
+        elsewhere = os.path.join(self.root, "elsewhere")
+        os.mkdir(elsewhere)
+        os.symlink(elsewhere, self.own)
+        self.assertIsNone(self._chosen(self.MEMORY))
+
+    def test_a_start_removes_what_an_interrupted_job_left_behind(self) -> None:
+        kept = os.path.join(self.root, "kept")
+        os.mkdir(kept)
+        Path(kept, "file").write_text("x", encoding="utf-8")
+        rb.remove_abandoned_temp_files(self.root)  # No folder: nothing to do.
+        os.makedirs(os.path.join(self.own, "vpsagent-shop-1"))
+        Path(self.own, "vpsagent-shop-1", ".env").write_text("SECRET=1", encoding="utf-8")
+        Path(self.own, "vpsagent-backup-1.tar.gz").write_text("x", encoding="utf-8")
+        os.symlink(kept, os.path.join(self.own, "link"))
+        rb.remove_abandoned_temp_files(self.root, self.own)  # The owner chose it: hands off.
+        self.assertEqual(len(os.listdir(self.own)), 3)
+        with mock.patch.object(rb.os, "scandir", side_effect=PermissionError("no")):
+            rb.remove_abandoned_temp_files(self.root)  # Must not stop the bridge from starting.
+        rb.remove_abandoned_temp_files(self.root, "/somewhere/else")
+        self.assertEqual(os.listdir(self.own), [])
+        self.assertEqual(os.listdir(kept), ["file"])
+
+        os.rmdir(self.own)
+        os.symlink(kept, self.own)
+        rb.remove_abandoned_temp_files(self.root)
+        self.assertEqual(os.listdir(kept), ["file"])
+
+
 class RecoveryAndSelfHealingTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp_dir = tempfile.mkdtemp(prefix="vpsagent-recovery-test-")

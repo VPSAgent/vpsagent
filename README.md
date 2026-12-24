@@ -11,11 +11,12 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/VPSAgent/vpsagent/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/VPSAgent/vpsagent/actions/workflows/ci.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-111111?style=flat-square)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/VPSAgent/vpsagent?include_prereleases&style=flat-square&color=111111&label=Release)](https://github.com/VPSAgent/vpsagent/releases)
-[![Ubuntu LTS](https://img.shields.io/badge/Ubuntu-22.04%20%7C%2024.04%20LTS-111111?style=flat-square)](docs/01-getting-started.md)
+[![Ubuntu LTS](https://img.shields.io/badge/Ubuntu-22.04%20%7C%2024.04%20%7C%2026.04-111111?style=flat-square)](docs/01-getting-started.md)
+[![Debian](https://img.shields.io/badge/Debian-12%20%7C%2013-111111?style=flat-square)](docs/01-getting-started.md)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D24%20LTS-111111?style=flat-square)](package.json)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-111111?style=flat-square)](docs/05-mcp-reference.md)
 
-**A lean, self-hosted VPS control plane and Remote MCP Gateway for Ubuntu LTS.**
+**A lean, self-hosted VPS control plane and Remote MCP Gateway for Ubuntu LTS and Debian.**
 Install it once, hand a scoped **Visitor Pass** to **Claude Code, Cursor, or Codex**, and let your AI deploy and manage isolated apps — without ever giving it root SSH keys or `/var/run/docker.sock`.
 
 [Quick Start](#quick-start) · [How It Works](#how-it-works) · [Connect Your AI](#connect-your-ai-agent) · [Documentation](#documentation) · [Contributing](CONTRIBUTING.md)
@@ -30,7 +31,7 @@ Think of VPSAgent like a well-run **apartment building**:
 
 | Concept | Role in VPSAgent |
 | :--- | :--- |
-| **Your VPS** | The building itself — hardened Ubuntu 22.04 / 24.04 LTS. |
+| **Your VPS** | The building itself — hardened Ubuntu LTS or Debian. |
 | **Every App** | Lives in a **Locked Apartment** container (`cap_drop: ALL`, `no-new-privileges`, isolated network, CPU/RAM/process caps, size-capped rotating logs, zero Docker socket). |
 | **VPSAgent** | The front desk (`vpsagent-core`) paired with a strictly allowlisted host handyman (`vpsagent-runtime`) over a Unix socket (with host-level admin actions turned **off by default**). |
 | **Your AI** | Carries a scoped **Visitor Pass** (`read-only`, `approval-required`, `safe-auto-deploy`, `auto-approve`, or `host-admin` when host administration is explicitly enabled over SSH). |
@@ -61,7 +62,7 @@ flowchart LR
 
 ## Quick Start
 
-Requires a fresh **Ubuntu 22.04 or 24.04 LTS** server. Pick the setup that fits your network:
+Requires a fresh server with **Ubuntu 22.04, 24.04 or 26.04**, or **Debian 12 or 13**, on an Intel, AMD or ARM chip (64-bit). Pick the setup that fits your network:
 
 ### Option 1: One-Line Public Install (Custom Domain + Auto-TLS)
 
@@ -104,7 +105,7 @@ Your first server is the **main server**. You manage all the others from its das
 
 1. Give the main server an `https://` address (a domain or Tailscale).
 2. In the dashboard, choose **Add server** and give it a name.
-3. Run the command you get on the new Ubuntu server.
+3. Run the command you get on the new server.
 4. Compare the short code on both sides and click **Codes match**.
 
 The new server needs no login or domain of its own, and opens no port for management.
@@ -164,7 +165,7 @@ vpsagent/
 │   └── web/          # React 19 + Vite + Tailwind v4 sidebar dashboard
 ├── packages/
 │   └── shared/       # Shared types, schemas, and redaction/security helpers
-├── bootstrap/        # Ubuntu LTS installer & host Python Runtime Bridge
+├── bootstrap/        # Installer (Ubuntu LTS, Debian) & host Python Runtime Bridge
 ├── templates/        # Built-in deploy_app presets (e.g. t3-code Dockerfile)
 └── docs/             # User guides, architecture docs, and MCP reference
 ```

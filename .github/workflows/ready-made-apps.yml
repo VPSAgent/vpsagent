@@ -28,13 +28,14 @@ concurrency:
 
 jobs:
   run-app:
-    name: ${{ matrix.app }}
-    runs-on: ubuntu-latest
+    name: ${{ matrix.app }} (${{ matrix.chip }})
+    runs-on: ${{ matrix.chip == 'ARM' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 20
     strategy:
       # One broken app must not hide how the others are doing.
       fail-fast: false
       matrix:
+        chip: ["Intel/AMD", "ARM"]
         app:
           - uptime-kuma
           - vaultwarden

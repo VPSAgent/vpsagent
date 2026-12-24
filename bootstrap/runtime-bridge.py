@@ -2,7 +2,7 @@
 """
 VPSAgent Host Runtime Bridge (`vpsagent-runtime`).
 
-Runs on the Ubuntu host as a privileged systemd daemon listening exclusively on a
+Runs on the Ubuntu or Debian host as a privileged systemd daemon listening exclusively on a
 permission-scoped Unix domain socket (/var/lib/vpsagent/run/runtime.sock) mounted into
 the core control container — never exposing /var/run/docker.sock to any container.
 
@@ -170,6 +170,10 @@ SECRET_FILE_BASENAMES = frozenset(
         "registry.sqlite-wal",
         "registry.sqlite-shm",
     }
+)
+# Docker's words for an app that is only made for the other kind of chip (Intel/AMD or ARM).
+WRONG_CHIP_RE = re.compile(
+    r"no matching manifest for|does not provide the specified platform|exec format error", re.IGNORECASE
 )
 MAX_READ_SCAN_BYTES = 256 * 1024
 MAX_COMPOSE_BYTES = 512 * 1024
@@ -8530,7 +8534,10 @@ class RuntimeService:
             detail = (
                 proc.stderr or proc.stdout or f"exit code {proc.returncode}"
             ).strip()
-            raise BridgeRequestError(502, redact_secrets(detail))
+            detail = redact_secrets(detail)
+            if label == "Docker":
+                detail = explain_wrong_chip(detail)
+            raise BridgeRequestError(502, detail)
         return proc
 
     def _host_has_buildx(self) -> bool:
@@ -12112,6 +12119,26 @@ class RuntimeService:
         }
 
     def check_readiness(self, payload: dict[str, Any]) -> dict[str, Any]:
+        started = time.monotonic()
+        result = self._wait_until_ready(payload)
+        left = float(payload.get("timeoutSeconds", DEFAULT_READINESS_TIMEOUT_S)) - (time.monotonic() - started)
+        if not result["ready"] and result["status"] != "running" and left > 0.05:
+            # An app made for another kind of chip downloads fine, but stops at once.
+            try:
+                logs = self._run_docker(
+                    ["logs", "--tail", "20", f"vpsagent-app-{result['slug']}"],
+                    timeout=min(5.0, left),
+                    check=False,
+                )
+                result["reason"] = explain_wrong_chip(
+                    result["reason"], f"{logs.stdout or ''}{logs.stderr or ''}"
+                )
+            except BridgeRequestError:
+                pass  # Only the extra explanation is missing.
+            result["elapsedMs"] = round((time.monotonic() - started) * 1000, 1)
+        return result
+
+    def _wait_until_ready(self, payload: dict[str, Any]) -> dict[str, Any]:
         """
         Bounded startup readiness wait:
         - Fails fast if container is stopped/error or reports healthStatus == 'unhealthy'.
@@ -14591,6 +14618,8 @@ class RuntimeService:
                 extra_env["HOME"] = pw.pw_dir
                 extra_env["USER"] = pw.pw_name
                 extra_env["LOGNAME"] = pw.pw_name
+                if os.path.basename(os.environ.get("TMPDIR", "")) == TEMP_FOLDER_NAME:
+                    extra_env["TMPDIR"] = "/tmp"  # The bridge's own folder is closed to this user.
                 run_kwargs["user"] = st.st_uid
                 run_kwargs["group"] = st.st_gid
         except (OSError, KeyError):
@@ -17733,8 +17762,93 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def explain_wrong_chip(message: str, output: str | None = None) -> str:
+    """Puts a plain explanation before `message` when Docker says the app is for another chip."""
+    if not WRONG_CHIP_RE.search(message if output is None else output):
+        return message
+    chip = {"aarch64": "an ARM", "arm64": "an ARM", "x86_64": "an Intel/AMD"}.get(
+        platform.machine().lower(), "a different"
+    )
+    return (
+        f"This app does not seem to have a version for this server, which has {chip} chip. "
+        "Look for an image that supports it, or run the app on a server with the other kind of chip. "
+        f"Details: {message}"
+    )
+
+
+TEMP_FOLDER_NAME = ".bridge-tmp"
+
+
+def keep_temp_files_on_disk(root_dir: str, mounts_path: str = "/proc/self/mounts") -> None:
+    """
+    Some systems (Debian 13, Ubuntu 26.04) keep /tmp in memory. App builds and backups put
+    hundreds of MB there, more than a small server has, so they use a private folder on the
+    disk instead. A restart does not empty that one: see remove_abandoned_temp_files.
+    An owner's own TMPDIR is left alone.
+    """
+    if os.environ.get("TMPDIR"):
+        return
+    kind = ""
+    try:
+        with open(mounts_path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                fields = line.split()
+                if len(fields) >= 3 and fields[1] == "/tmp":
+                    kind = fields[2]  # The last one listed is on top.
+    except OSError:
+        return
+    if kind != "tmpfs":
+        return
+    folder = os.path.join(root_dir, TEMP_FOLDER_NAME)
+    try:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        if os.path.islink(folder):
+            return
+        os.chmod(folder, 0o700)
+    except OSError:
+        return
+    os.environ["TMPDIR"] = folder
+    tempfile.tempdir = None
+
+
+def remove_abandoned_temp_files(root_dir: str, owners_folder: str = "") -> None:
+    """
+    Copies of settings and backups can stay behind when the server stops in the middle of a job.
+    Only call this while the bridge starts: its jobs never outlive it, so nothing is in use then.
+    A folder that the owner chose (their own TMPDIR) can hold other things and is never emptied.
+    """
+    folder = os.path.join(root_dir, TEMP_FOLDER_NAME)
+    if os.path.islink(folder) or not os.path.isdir(folder):
+        return
+    if owners_folder and os.path.realpath(owners_folder) == os.path.realpath(folder):
+        return
+    try:
+        entries = list(os.scandir(folder))
+    except OSError as exc:
+        sys.stderr.write(f"[vpsagent-runtime] Could not look for old temporary files: {exc}\n")
+        return
+    for entry in entries:
+        try:
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path)
+            else:
+                os.unlink(entry.path)
+        except OSError as exc:
+            sys.stderr.write(f"[vpsagent-runtime] Could not remove an old temporary file: {exc}\n")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    owners_temp_folder = os.environ.get("TMPDIR", "")
+    keep_temp_files_on_disk(
+        args.vpsagent_root
+        or os.environ.get("VPSAGENT_ROOT", "").strip()
+        or (
+            os.path.dirname(os.path.abspath(args.apps_root))
+            if os.path.basename(os.path.abspath(args.apps_root)) == "apps"
+            else "/var/lib/vpsagent"
+        )
+    )
     if args.set_host_admin is not None:
         root_dir = (
             args.vpsagent_root
@@ -17938,6 +18052,7 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
 
+    remove_abandoned_temp_files(service.vpsagent_root, owners_temp_folder)
     service.reconcile_app_passwords()
     service.big_backups.recover()
     service.start_health_monitor()

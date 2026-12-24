@@ -21,9 +21,13 @@ concurrency:
 
 jobs:
   docker-samples:
-    name: Build and run sample projects under Locked Apartment rules
-    runs-on: ubuntu-latest
+    name: Build and run sample projects under Locked Apartment rules (${{ matrix.chip }})
+    runs-on: ${{ matrix.chip == 'ARM' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        chip: ["Intel/AMD", "ARM"]
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

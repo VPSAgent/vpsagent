@@ -255,8 +255,8 @@ function NameStep({ onStarted }: { onStarted: (started: Started) => Promise<void
       className="space-y-5"
     >
       <StepTitle title="What should the new server be called?">
-        You need a server with a fresh Ubuntu from any hosting company. You can also add one that
-        already runs VPSAgent.
+        You need a server with a fresh Ubuntu or Debian from any hosting company. You can also add
+        one that already runs VPSAgent.
       </StepTitle>
       {needsAddress && <NeedsAddress />}
       <TextField
@@ -446,7 +446,7 @@ function CommandStep({
         </>
       ) : (
         <>
-          <StepTitle title="Run this on the new Ubuntu server">
+          <StepTitle title="Run this on the new server">
             Log in to the new server as root, paste the command and press Enter. It installs
             VPSAgent and connects by itself. This takes a few minutes.
           </StepTitle>
