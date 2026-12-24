@@ -77,7 +77,7 @@ jobs:
         run: python3 -m unittest discover -s bootstrap -p "test_*.py" -v
 
   shellcheck:
-    name: ShellCheck (installer and template scripts)
+    name: ShellCheck (installer, template and test scripts)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -100,7 +100,7 @@ jobs:
       - name: Run ShellCheck
         run: |
           shellcheck --version
-          shellcheck bootstrap/install.sh templates/t3-code/*.sh
+          shellcheck bootstrap/install.sh templates/t3-code/*.sh scripts/fresh-servers/*.sh
 
   all-checks:
     # One stable name to require in branch protection, so adding or renaming

@@ -17,7 +17,7 @@ What you expected to happen instead.
 
 ## Environment
 - **VPSAgent version / commit:**
-- **Ubuntu version:** (e.g., 22.04 LTS / 24.04 LTS)
+- **Server system:** (e.g., Ubuntu 24.04 / Debian 13)
 - **Install mode:** (Custom Domain / Tailscale / SSH Tunnel)
 - **AI Client (if MCP-related):** (Claude Code / Cursor / Codex / Other)
 

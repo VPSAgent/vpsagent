@@ -1,6 +1,6 @@
 # Getting Started — Install & First-Time Setup
 
-This guide walks you through installing VPSAgent on a fresh **$5 Ubuntu LTS cloud server (VPS)** and completing the 2-step first-time setup. Everything is explained in plain English, with no prior server-management experience required.
+This guide walks you through installing VPSAgent on a fresh **$5 cloud server (VPS)** with Ubuntu LTS or Debian and completing the 2-step first-time setup. Everything is explained in plain English, with no prior server-management experience required.
 
 ---
 
@@ -8,7 +8,7 @@ This guide walks you through installing VPSAgent on a fresh **$5 Ubuntu LTS clou
 
 | Requirement | Details |
 | :--- | :--- |
-| **A fresh Ubuntu LTS VPS** | Ubuntu 22.04 or 24.04 LTS (1 vCPU / 1 GB RAM or more — any $4–$6/month server works). |
+| **A fresh VPS** | Ubuntu 22.04, 24.04 or 26.04, or Debian 12 or 13, on a 64-bit Intel, AMD or ARM chip. You pick these when you create the server at your hosting company. It needs 1 vCPU / 1 GB RAM or more — any $4–$6/month server works. |
 | **Root / `sudo` access** | You can log in to your server over SSH as `root` or a user with `sudo`. |
 | **One of two HTTPS options** | **Option A:** A domain or subdomain (like `vps.yourdomain.com`) pointed at your server's IP address.<br>**Option B:** **Tailscale** (free private network) — no domain name or DNS records needed! |
 
@@ -20,7 +20,7 @@ This guide walks you through installing VPSAgent on a fresh **$5 Ubuntu LTS clou
 
 ## 2. Choose Your Install Command
 
-Log in to your Ubuntu server via SSH and run **one** of the commands below. The installer automatically sets up Docker Engine, Docker Compose v2, the UFW firewall, the host Runtime Bridge (`vpsagent-runtime.service`), Caddy Auto-TLS, and the VPSAgent dashboard.
+Log in to your server via SSH and run **one** of the commands below. The installer automatically sets up Docker Engine, Docker Compose v2, the UFW firewall, the host Runtime Bridge (`vpsagent-runtime.service`), Caddy Auto-TLS, and the VPSAgent dashboard.
 
 ### Option A — Standard Install with a Domain (Works for Public or Private Repos)
 
@@ -66,6 +66,20 @@ When installing from a public repository:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/VPSAgent/vpsagent/main/bootstrap/install.sh | sudo bash -s -- --domain vps.yourdomain.com --email you@yourdomain.com
+```
+
+### ARM Servers
+
+Some hosting companies offer cheaper servers with an ARM chip (sold as "ARM", "Ampere" or "Graviton"). VPSAgent, its databases and all ready-made apps run on them. Projects from GitHub are built on the server itself, so most work without changes.
+
+The one thing to look out for is a prebuilt image from somebody else that is only made for Intel/AMD chips. It cannot start on an ARM server, and VPSAgent tells you so. If you need such an app, run it on an Intel/AMD server. You can manage both kinds from one dashboard.
+
+### If the Server Says a Command Is Not Found
+
+Very small Debian installations can come without `sudo`, `curl` or `git`. Log in as `root`, run this once, and then run your install command again:
+
+```bash
+apt-get update && apt-get install -y sudo curl git
 ```
 
 ### Installer Flags Reference
@@ -135,7 +149,7 @@ You can manage several servers from one dashboard. The server where you sign in 
 ### What you need
 
 - **An `https://` address on the main server**, through a domain or Tailscale. The other servers connect to it. Set it up under **Settings → Network** first.
-- **Another Ubuntu server.** It does not need its own domain, and it opens no extra port for management.
+- **Another server** with one of the [supported systems](#1-what-you-need-before-you-start). It does not have to be the same system as the main server. It does not need its own domain, and it opens no extra port for management.
 - If the main server uses **Tailscale**, the new server must be in the same Tailscale network.
 
 ### A new, empty server

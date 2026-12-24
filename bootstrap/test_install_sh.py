@@ -1193,6 +1193,155 @@ prepare_state_and_secrets
         self.assertIn("cannot use --enable-host-admin and --disable-host-admin together", conflict.stderr)
 
 
+class TestInstallScriptSupportedSystems(unittest.TestCase):
+    TESTED = {
+        "ubuntu-22.04": "jammy",
+        "ubuntu-24.04": "noble",
+        "ubuntu-26.04": "resolute",
+        "debian-12": "bookworm",
+        "debian-13": "trixie",
+    }
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="vpsagent-install-os-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.bin_dir = self.tmp / "bin"
+        self.bin_dir.mkdir()
+        self.calls = self.tmp / "calls.log"
+        self.calls.touch()
+
+    def _stub(self, name: str, body: str = "") -> None:
+        path = self.bin_dir / name
+        path.write_text(
+            f"#!/bin/bash\nprintf '%s\\n' \"{name} $*\" >> \"{self.calls}\"\n{body}\n", encoding="utf-8"
+        )
+        os.chmod(path, 0o755)
+
+    def _run(self, body: str, os_release: str, path: str | None = None) -> subprocess.CompletedProcess[str]:
+        release = self.tmp / "os-release"
+        release.write_text(os_release, encoding="utf-8")
+        script = f"""
+set -euo pipefail
+export PATH="{path or f'{self.bin_dir}:{os.environ["PATH"]}'}"
+export VPSAGENT_OS_RELEASE_PATH="{release}"
+export VPSAGENT_INSTALL_LIBRARY_ONLY=true
+source "{INSTALL_SH}"
+{body}
+"""
+        return subprocess.run(["/bin/bash", "-c", script], capture_output=True, text=True, check=False)
+
+    @staticmethod
+    def _release(system: str, codename: str) -> str:
+        os_id, _, version = system.partition("-")
+        lines = [f'PRETTY_NAME="{system} pretty"', f"ID={os_id}"]
+        if version:
+            lines.append(f'VERSION_ID="{version}"')
+        if codename:
+            lines.append(f"VERSION_CODENAME={codename}")
+        return "\n".join(lines) + "\n"
+
+    def test_every_tested_system_is_accepted_without_a_note(self) -> None:
+        for system, codename in self.TESTED.items():
+            with self.subTest(system):
+                proc = self._run(
+                    'require_supported_os; echo "${OS_ID} ${OS_CODENAME}"',
+                    self._release(system, codename),
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertIn(f"{system.partition('-')[0]} {codename}\n", proc.stdout)
+                self.assertNotIn("not tested", proc.stdout)
+
+    def test_other_versions_get_a_note_and_other_systems_are_refused(self) -> None:
+        for system, codename in (("ubuntu-25.10", "questing"), ("debian-14", "forky")):
+            with self.subTest(system):
+                proc = self._run("require_supported_os", self._release(system, codename))
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertIn("not tested", proc.stdout)
+        for system, codename in (
+            ("debian-11", "bullseye"),
+            ("debian", "forky"),  # Debian testing has no number.
+            ("fedora-43", ""),
+            ("rocky-10.1", ""),
+            ("linuxmint-22", "wilma"),
+        ):
+            with self.subTest(system):
+                proc = self._run("require_supported_os; echo WENT-ON", self._release(system, codename))
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertNotIn("WENT-ON", proc.stdout)
+                self.assertIn(f"{system} pretty", proc.stderr)
+                self.assertIn("Debian 12 or 13", proc.stderr)
+        self.assertEqual(self.calls.read_text(encoding="utf-8"), "")
+
+    def test_64_bit_intel_amd_and_arm_are_accepted_and_other_chips_are_refused(self) -> None:
+        release = self._release("debian-13", "trixie")
+        for chip, accepted in (("amd64", True), ("arm64", True), ("armhf", False), ("i386", False), ("riscv64", False)):
+            with self.subTest(chip):
+                self._stub("dpkg", f"echo {chip}")
+                proc = self._run("require_supported_os; echo WENT-ON", release)
+                self.assertEqual("WENT-ON" in proc.stdout, accepted, msg=proc.stderr)
+                self.assertIn(chip, proc.stdout if accepted else proc.stderr)
+
+    def test_docker_and_tailscale_come_from_the_folder_of_the_system(self) -> None:
+        install_text = INSTALL_SH.read_text(encoding="utf-8")
+        self.assertNotIn("linux/ubuntu", install_text)
+        self.assertNotIn("stable/ubuntu", install_text)
+        # Never write to this computer's own /etc: only follow the downloads.
+        self._stub("install")
+        self._stub("systemctl")
+        self._stub("dpkg", "echo arm64")
+        self._stub("curl", "exit 22")
+        for system, codename in self.TESTED.items():
+            os_id = system.partition("-")[0]
+            for step, expected in (
+                ("ensure_docker", f"https://download.docker.com/linux/{os_id}/gpg"),
+                ("ensure_tailscale", f"https://pkgs.tailscale.com/stable/{os_id}/{codename}.noarmor.gpg"),
+            ):
+                with self.subTest(system=system, step=step):
+                    self.calls.write_text("", encoding="utf-8")
+                    proc = self._run(
+                        "command() { return 1; }\nARG_TAILSCALE=true\nAPT_BASE_DEPS_READY=true\n"
+                        f"require_supported_os\n{step}",
+                        self._release(system, codename),
+                    )
+                    self.assertEqual(proc.returncode, 22, msg=proc.stderr)
+                    curls = [c for c in self.calls.read_text(encoding="utf-8").splitlines() if c.startswith("curl ")]
+                    self.assertEqual(len(curls), 1)
+                    self.assertIn(expected, curls[0])
+
+    def test_the_firewall_tool_is_installed_when_only_that_is_missing(self) -> None:
+        # Debian's own server images have everything except ufw.
+        for name in ("git", "python3", "curl", "openssl", "apt-get"):
+            self._stub(name)
+        ensure = f'PATH="{self.bin_dir}"\nensure_packages'
+        proc = self._run(ensure, "")
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        calls = self.calls.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(calls[0], "apt-get update -y")
+        self.assertIn(" ufw", calls[1])
+
+        self._stub("ufw")
+        self.calls.write_text("", encoding="utf-8")
+        proc = self._run(ensure, "")
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(self.calls.read_text(encoding="utf-8"), "")
+
+    def test_system_tools_are_found_with_the_path_of_a_normal_user(self) -> None:
+        proc = self._run('echo "${PATH}"', "", path="/usr/local/bin:/usr/bin:/bin")
+        self.assertEqual(proc.stdout.strip(), "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin")
+
+    def test_the_lists_of_systems_agree(self) -> None:
+        workflow = (REPO_ROOT / ".github/workflows/fresh-servers.yml").read_text(encoding="utf-8")
+        runner = (REPO_ROOT / "scripts/fresh-servers/run.sh").read_text(encoding="utf-8")
+        for system, codename in self.TESTED.items():
+            self.assertIn(f"          - {system}\n", workflow)
+            self.assertIn(f"  {system}) CODENAME={codename} ;;\n", runner)
+        self.assertEqual(workflow.count("          - ubuntu-") + workflow.count("          - debian-"), len(self.TESTED))
+        for path in ("README.md", "docs/01-getting-started.md"):
+            text = (REPO_ROOT / path).read_text(encoding="utf-8")
+            self.assertIn("Ubuntu 22.04, 24.04 or 26.04", text, msg=path)
+            self.assertIn("Debian 12 or 13", text, msg=path)
+
+
 class TestInstallScriptAptCleanupAndResourceLimits(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.mkdtemp(prefix="vpsagent-install-cleanup-")

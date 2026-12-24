@@ -10,7 +10,7 @@ Think of your server like an apartment building:
 
 | Real-World Concept | What It Is in VPSAgent |
 | :--- | :--- |
-| **The Building** | Your Ubuntu VPS. |
+| **The Building** | Your VPS (Ubuntu LTS or Debian). |
 | **Locked Apartments** | Each app runs in its own isolated Docker container (`vpsagent-app-<slug>`) with strict resource caps, no root capabilities, and its own private network. |
 | **The Front Desk** | `vpsagent-core` — serves the React web dashboard, Control API, and the Remote MCP doorway (`POST /mcp`). |
 | **The Trusted Handyman** | `vpsagent-runtime` (`runtime-bridge.py`) — a small host service that only accepts an allowlist of safe actions over a permissioned Unix socket. |
@@ -48,7 +48,7 @@ flowchart TB
         DB[("SQLite WAL<br/>registry.db + AES-256-GCM Secrets")]
     end
 
-    subgraph Host["Ubuntu Host"]
+    subgraph Host["Your Server (Ubuntu or Debian)"]
         Sock{{"Unix Socket<br/>/var/lib/vpsagent/run/runtime.sock"}}
         Bridge["vpsagent-runtime.service<br/>(runtime-bridge.py Allowlist)"]
         subgraph Apt1["Locked Apartment: app-1"]

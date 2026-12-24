@@ -1,0 +1,89 @@
+# Installs VPSAgent on a fresh virtual server of every supported system, launches an app, backs it
+# up, installs again and restarts the server. See scripts/fresh-servers/run.sh.
+#
+# It downloads system images and packages from the internet, so a hiccup there can turn it red.
+# That is why it is separate from ci.yml. Look at it before publishing a release.
+name: Fresh servers
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/fresh-servers.yml
+      - scripts/fresh-servers/**
+      - bootstrap/install.sh
+      - bootstrap/runtime-bridge.py
+      - bootstrap/docker-compose.core.yml
+      - bootstrap/Dockerfile
+  schedule:
+    # Every Monday: systems and Docker change without a change here.
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A new push to a pull request cancels the older run.
+  group: fresh-servers-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # GitHub's ARM machines are fresh Ubuntu servers themselves, so this installs right on them
+  # (it cannot restart them). Debian on ARM has to be tried by hand.
+  install-arm:
+    name: ${{ matrix.system }} on ARM
+    runs-on: ${{ matrix.system }}-arm
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ["ubuntu-22.04", "ubuntu-24.04", "ubuntu-26.04"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Remove the Docker that GitHub put there, so the installer has to install it
+        run: |
+          set -euo pipefail
+          mapfile -t found < <(dpkg-query -W -f '${binary:Package}\n' 'docker*' 'containerd*' 'moby*' 2>/dev/null || true)
+          if (( ${#found[@]} )); then sudo apt-get purge -y "${found[@]}"; fi
+          sudo rm -f /usr/local/bin/docker-compose
+          hash -r
+          if command -v docker; then echo "Docker is still there." >&2; exit 1; fi
+
+      - name: Install, use and check
+        run: sudo bash scripts/fresh-servers/check.sh install
+
+  install:
+    name: ${{ matrix.system }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      # One broken system must not hide how the others are doing.
+      fail-fast: false
+      matrix:
+        # Keep this list the same as in require_supported_os in bootstrap/install.sh.
+        system:
+          - ubuntu-22.04
+          - ubuntu-24.04
+          - ubuntu-26.04
+          - debian-12
+          - debian-13
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the virtual server tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils genisoimage
+          sudo chmod 666 /dev/kvm
+
+      - name: Install, use, restart and check
+        env:
+          SYSTEM: ${{ matrix.system }}
+        run: scripts/fresh-servers/run.sh "${SYSTEM}"

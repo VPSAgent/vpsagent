@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# VPSAgent — Lean One-Command Ubuntu LTS Installer
-# Usage (from an authenticated clone as a standard Ubuntu user — works for private repos):
+# VPSAgent — Lean One-Command Installer for Ubuntu LTS and Debian
+# Usage (from an authenticated clone as a standard user — works for private repos):
 #   git clone git@github.com:VPSAgent/vpsagent.git "$HOME/vpsagent"
 #   sudo bash "$HOME/vpsagent/bootstrap/install.sh" [--domain vps.yourdomain.com --email you@yourdomain.com]
 # Usage (when repository or release asset is public):
@@ -16,6 +16,8 @@ VPSAGENT_REPO_REF="${VPSAGENT_REPO_REF:-main}"
 VPSAGENT_REPO_DIR="${VPSAGENT_REPO_DIR:-/opt/vpsagent}"
 CORE_NETWORK="${CORE_NETWORK:-vpsagent-core}"
 
+# On Debian, `su` keeps the normal user's PATH, which has no ufw, sysctl, mkswap or swapon in it.
+export PATH="${PATH}:/usr/local/sbin:/usr/sbin:/sbin"
 export DEBIAN_FRONTEND="${DEBIAN_FRONTEND:-noninteractive}"
 export NEEDRESTART_MODE="${NEEDRESTART_MODE:-a}"
 
@@ -43,6 +45,11 @@ CORE_MANAGED_BY=""
 # True once the link to the earlier main server turned out not to work.
 CORE_LINK_LOST="false"
 APT_BASE_DEPS_READY="${APT_BASE_DEPS_READY:-false}"
+
+OS_RELEASE_PATH="${VPSAGENT_OS_RELEASE_PATH:-/etc/os-release}"
+# Set by require_supported_os. OS_ID is also the folder name on the Docker and Tailscale servers.
+OS_ID=""
+OS_CODENAME=""
 
 SWAPFILE_PATH="${VPSAGENT_SWAPFILE:-/swapfile}"
 MEMINFO_PATH="${VPSAGENT_MEMINFO_PATH:-/proc/meminfo}"
@@ -121,7 +128,7 @@ parse_args() {
         ;;
       --help|-h)
         cat <<'EOF'
-VPSAgent — One-Command Ubuntu Installer
+VPSAgent — One-Command Installer for Ubuntu LTS and Debian
 
 Options:
   --domain <host>       Optional dashboard domain for automatic HTTPS (e.g. vps.yourdomain.com)
@@ -308,18 +315,38 @@ require_root() {
   fi
 }
 
-require_ubuntu() {
-  if [[ ! -f /etc/os-release ]]; then
-    echo "Error: /etc/os-release not found." >&2
-    exit 1
+# Keep this list the same as in README.md, docs/01-getting-started.md and
+# .github/workflows/fresh-servers.yml, which installs on each of these systems.
+require_supported_os() {
+  local supported="Ubuntu 22.04, 24.04 or 26.04, or Debian 12 or 13"
+  if [[ ! -f "${OS_RELEASE_PATH}" ]]; then
+    die "this system has no ${OS_RELEASE_PATH}, so the installer cannot tell what it is. VPSAgent needs ${supported}."
   fi
+  local ID="" VERSION_ID="" VERSION_CODENAME="" PRETTY_NAME=""
   # shellcheck source=/dev/null
-  source /etc/os-release
-  if [[ "${ID:-}" != "ubuntu" ]]; then
-    echo "Error: Ubuntu LTS is required (detected: ${ID:-unknown})." >&2
-    exit 1
+  source "${OS_RELEASE_PATH}"
+  local name="${PRETTY_NAME:-${ID:-unknown} ${VERSION_ID}}"
+  if [[ "${ID}" != "ubuntu" && "${ID}" != "debian" ]]; then
+    die "VPSAgent does not run on this system yet (${name}). It needs ${supported}. Nothing was changed on this server."
   fi
-  log "Detected Ubuntu ${VERSION_ID:-unknown}"
+  # Debian's test versions have no number.
+  if [[ -z "${VERSION_CODENAME}" ]] \
+    || { [[ "${ID}" == "debian" ]] && { [[ ! "${VERSION_ID}" =~ ^[0-9]+$ ]] || (( VERSION_ID < 12 )); }; }; then
+    die "this version is not supported (${name}). VPSAgent needs ${supported}. Nothing was changed on this server."
+  fi
+  # The kind of the installed system, not of the chip: a 64-bit chip can run a 32-bit system.
+  local chip=""
+  chip="$(dpkg --print-architecture)"
+  if [[ "${chip}" != "amd64" && "${chip}" != "arm64" ]]; then
+    die "VPSAgent needs a 64-bit system for an Intel, AMD or ARM chip (this one is ${chip:-unknown}). Nothing was changed on this server."
+  fi
+  OS_ID="${ID}"
+  OS_CODENAME="${VERSION_CODENAME}"
+  log "Detected ${name} (${chip})"
+  case "${ID}-${VERSION_ID}" in
+    ubuntu-22.04 | ubuntu-24.04 | ubuntu-26.04 | debian-12 | debian-13) ;;
+    *) log "Note: VPSAgent is not tested on this version. The tested ones are ${supported}." ;;
+  esac
 }
 
 ensure_base_apt_prereqs() {
@@ -336,12 +363,17 @@ ensure_base_apt_prereqs() {
 }
 
 ensure_packages() {
-  if ! command -v git >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
-    log "Installing prerequisite packages (git, python3, curl, openssl, ufw)..."
-    apt-get update -y
-    apt-get install -y ca-certificates curl gnupg git python3 openssl ufw
-    APT_BASE_DEPS_READY="true"
-  fi
+  local tool
+  # Debian comes without ufw, also when all the others are there.
+  for tool in git python3 curl openssl ufw; do
+    if ! command -v "${tool}" >/dev/null 2>&1; then
+      log "Installing prerequisite packages (git, python3, curl, openssl, ufw)..."
+      apt-get update -y
+      apt-get install -y ca-certificates curl gnupg git python3 openssl ufw
+      APT_BASE_DEPS_READY="true"
+      return
+    fi
+  done
 }
 
 ensure_docker() {
@@ -369,12 +401,10 @@ ensure_docker() {
   log "Installing Docker Engine and Docker Compose v2..."
   ensure_base_apt_prereqs
   install -m 0755 -d /etc/apt/keyrings
-  curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  curl -fsSL "https://download.docker.com/linux/${OS_ID}/gpg" -o /etc/apt/keyrings/docker.asc
   chmod a+r /etc/apt/keyrings/docker.asc
-  # shellcheck source=/dev/null
-  source /etc/os-release
-  printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu %s stable\n' \
-    "$(dpkg --print-architecture)" "${VERSION_CODENAME}" > /etc/apt/sources.list.d/docker.list
+  printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/%s %s stable\n' \
+    "$(dpkg --print-architecture)" "${OS_ID}" "${OS_CODENAME}" > /etc/apt/sources.list.d/docker.list
   apt-get update -y
   apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
   systemctl enable --now docker
@@ -388,11 +418,9 @@ ensure_tailscale() {
     log "Installing Tailscale for private HTTPS access..."
     ensure_base_apt_prereqs
     install -m 0755 -d /usr/share/keyrings
-    # shellcheck source=/dev/null
-    source /etc/os-release
-    local codename="${VERSION_CODENAME:-noble}"
-    curl -fsSL "https://pkgs.tailscale.com/stable/ubuntu/${codename}.noarmor.gpg" -o /usr/share/keyrings/tailscale-archive-keyring.gpg
-    curl -fsSL "https://pkgs.tailscale.com/stable/ubuntu/${codename}.tailscale-keyring.list" -o /etc/apt/sources.list.d/tailscale.list
+    local packages="https://pkgs.tailscale.com/stable/${OS_ID}/${OS_CODENAME}"
+    curl -fsSL "${packages}.noarmor.gpg" -o /usr/share/keyrings/tailscale-archive-keyring.gpg
+    curl -fsSL "${packages}.tailscale-keyring.list" -o /etc/apt/sources.list.d/tailscale.list
     apt-get update -y
     apt-get install -y tailscale
   else
@@ -1421,7 +1449,7 @@ main() {
   parse_args "$@"
   validate_join_options
   require_root
-  require_ubuntu
+  require_supported_os
   check_join_possible
   ensure_packages
   if [[ -n "${ARG_JOIN_CODE}" && -z "${JOIN_ORIGIN}" ]]; then

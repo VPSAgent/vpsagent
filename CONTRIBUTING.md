@@ -44,11 +44,15 @@ GitHub runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on Ubuntu for
 
 - `pnpm install --frozen-lockfile`, then `pnpm verify` (build, typecheck and the JavaScript tests)
 - the Python Runtime Bridge and installer tests
-- [ShellCheck](https://www.shellcheck.net) on `bootstrap/install.sh` and `templates/t3-code/*.sh`
+- [ShellCheck](https://www.shellcheck.net) on `bootstrap/install.sh`, `templates/t3-code/*.sh` and `scripts/fresh-servers/*.sh`
 
 The **All checks passed** job only succeeds when every check above passes. The release workflow runs the same checks on the exact commit being released and publishes nothing if any of them fail.
 
 A separate workflow, [`ready-made-apps.yml`](.github/workflows/ready-made-apps.yml), starts every ready-made app from the shelf in real containers when a pull request touches the templates or the Compose code. It checks that each app stays locked down, answers, and keeps its data and secrets. Releases do not wait for it. To run it yourself on a Linux computer with Docker: `pnpm build && sudo env "PATH=$PATH" node scripts/ready-made-apps/check.mjs [app ...]`.
+
+Another separate workflow, [`fresh-servers.yml`](.github/workflows/fresh-servers.yml), installs VPSAgent on a fresh virtual server of every supported system when a pull request touches the installer or the Runtime Bridge, and every Monday. It launches an app, downloads a backup, installs again and restarts the server. It also installs on GitHub's own ARM machines, without the restart. Releases do not wait for it, so look at it before you publish one. To run it yourself: `scripts/fresh-servers/run.sh debian-13`.
+
+To support another system, add it to `require_supported_os` in `bootstrap/install.sh`, to that workflow and script, and to the README and the first guide. A test checks that these lists agree.
 
 ## Branch & Pull Request Workflow
 
