@@ -47,7 +47,9 @@ jobs:
       - name: Remove the Docker that GitHub put there, so the installer has to install it
         run: |
           set -euo pipefail
-          mapfile -t found < <(dpkg-query -W -f '${binary:Package}\n' 'docker*' 'containerd*' 'moby*' 2>/dev/null || true)
+          # dpkg also lists packages it only heard of: keep the installed ones ("ii").
+          mapfile -t found < <(dpkg-query -W -f '${db:Status-Abbrev} ${binary:Package}\n' 'docker*' 'containerd*' 'moby*' 2>/dev/null \
+            | awk '$1 == "ii" { print $2 }')
           if (( ${#found[@]} )); then sudo apt-get purge -y "${found[@]}"; fi
           sudo rm -f /usr/local/bin/docker-compose
           hash -r
