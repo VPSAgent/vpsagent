@@ -660,5 +660,49 @@ describe("an AI with the shelf", () => {
     });
     expect(replacePrivate.isError).toBe(true);
     expect(replacePrivate.text).toContain("must start private");
+
+    // Replacing an existing public ordinary app using noDomain: true (which keeps existing.domain) is also blocked.
+    const replacePublicNoDomain = await tool(node, pass.raw, "deploy_app", {
+      slug: "public-plain",
+      name: "Public Plain",
+      sourceType: "image",
+      image: "louislam/uptime-kuma:2.5.13",
+      internalPort: 3001,
+      noDomain: true,
+    });
+    expect(replacePublicNoDomain.isError, replacePublicNoDomain.text).toBe(false);
+    expect(replacePublicNoDomain.data.status).toBe("pending_approval");
+    expect(node.store.getApp("public-plain")?.image).toBe("nginx:1.29.1");
+
+    // Changing a public app's image via update_app_settings to a first-visitor-admin image requires approval / is blocked.
+    const switchImage = await tool(node, pass.raw, "update_app_settings", {
+      slug: "public-plain",
+      image: "louislam/uptime-kuma:2.5.13",
+    });
+    expect(switchImage.isError, switchImage.text).toBe(false);
+    expect(switchImage.data.status).toBe("pending_approval");
+    expect(node.store.getApp("public-plain")?.image).toBe("nginx:1.29.1");
+
+    // Rolling back a now-public app to a previously private first-visitor-admin image also requires approval.
+    await launch({
+      slug: "rb-kuma",
+      name: "RB Kuma",
+      sourceType: "image",
+      image: "louislam/uptime-kuma:2.5.13",
+      internalPort: 3001,
+      noDomain: true,
+    });
+    await launch({
+      slug: "rb-kuma",
+      name: "RB Kuma",
+      sourceType: "image",
+      image: "nginx:1.29.1",
+      internalPort: 80,
+      domain: "rb-kuma.example.com",
+    });
+    const rollback = await tool(node, pass.raw, "rollback_app", { slug: "rb-kuma" });
+    expect(rollback.isError, rollback.text).toBe(false);
+    expect(rollback.data.status).toBe("pending_approval");
+    expect(node.store.getApp("rb-kuma")?.image).toBe("nginx:1.29.1");
   });
 });

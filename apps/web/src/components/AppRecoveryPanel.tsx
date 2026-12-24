@@ -256,8 +256,12 @@ export function AppRecoveryPanel({
           current.map((p) => (p.id === rp.id ? res.recoveryPoint! : p)),
         );
         if (res.verified) {
+          const hasUnsettledDb =
+            (res.recoveryPoint.details?.unsettledDatabases?.length ?? 0) > 0;
           onNotice(
-            `The backup of ${slug} from ${formatFullTime(rp.createdAt)} works. Nothing was restored.`,
+            hasUnsettledDb
+              ? `The backup file of ${slug} from ${formatFullTime(rp.createdAt)} is intact, but a SQLite database kept changing while it was copied — keep a clean backup too. Nothing was restored.`
+              : `The backup of ${slug} from ${formatFullTime(rp.createdAt)} works. Nothing was restored.`,
           );
         } else {
           onError(

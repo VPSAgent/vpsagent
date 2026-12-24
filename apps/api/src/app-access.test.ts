@@ -376,6 +376,19 @@ describe("an AI and the password", () => {
     expect(all).not.toContain("visitor\"");
     expect(all).not.toContain(PASSWORD);
 
+    // If the host no longer confirms password protection, inspect_app and list_apps report false + warning.
+    host.passwords.delete("blog");
+    const unconfirmed = await tool(node, raw, "inspect_app", { slug: "blog" });
+    expect(unconfirmed.data.app.passwordProtected).toBe(false);
+    expect(unconfirmed.data.passwordProtectionUnconfirmed).toBe(true);
+    const listed = await tool(node, raw, "list_apps");
+    expect(
+      (listed.data.apps as Array<{ slug: string; passwordProtected: boolean }>).find(
+        (a) => a.slug === "blog",
+      )?.passwordProtected,
+    ).toBe(false);
+    host.passwords.set("blog", "visitor");
+
     // The dashboard's own paths need the owner's session.
     for (const method of ["PUT", "DELETE"]) {
       const res = await node.app.request(`https://${node.domain}/api/apps/blog/password`, {

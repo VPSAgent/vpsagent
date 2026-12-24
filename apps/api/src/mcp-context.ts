@@ -488,27 +488,38 @@ export function createMcpContext(deps: McpToolDeps) {
 
     let firstPubAdminTemplateName: string | null = null;
     if (
-      (input.action === "set_domain" || input.action === "deploy_app") &&
+      (input.action === "set_domain" ||
+        input.action === "deploy_app" ||
+        input.action === "update_app_settings" ||
+        input.action === "rollback_app") &&
       input.targetSlug
     ) {
       const existingForPub = store.getApp(input.targetSlug);
-      const requestedDomain =
-        typeof input.payload.domain === "string" && input.payload.domain.trim()
-          ? input.payload.domain.trim()
-          : input.action === "deploy_app" &&
-              input.payload.noDomain !== true &&
-              (!existingForPub || existingForPub.domain === null) &&
-              store.getSetupState().appsBaseDomain
-            ? `${input.targetSlug}.${store.getSetupState().appsBaseDomain}`
-            : null;
+      const effectiveDomain =
+        input.action === "set_domain"
+          ? typeof input.payload.domain === "string" && input.payload.domain.trim()
+            ? input.payload.domain.trim()
+            : null
+          : input.action === "deploy_app"
+            ? typeof input.payload.domain === "string" && input.payload.domain.trim()
+              ? input.payload.domain.trim()
+              : existingForPub?.domain ??
+                (input.payload.noDomain !== true && store.getSetupState().appsBaseDomain
+                  ? `${input.targetSlug}.${store.getSetupState().appsBaseDomain}`
+                  : null)
+            : (existingForPub?.domain ?? null);
       const requestedTemplate =
         typeof input.payload.template === "string" ? input.payload.template : null;
       const requestedImage =
-        typeof input.payload.image === "string" ? input.payload.image : null;
+        input.action === "rollback_app"
+          ? (existingForPub?.previousImage ?? null)
+          : typeof input.payload.image === "string"
+            ? input.payload.image
+            : null;
       const firstPub = firstPublicationAdminTemplate(
         existingForPub,
         requestedTemplate,
-        requestedDomain,
+        effectiveDomain,
         requestedImage,
       );
       if (firstPub && !(await hasConfirmedHostPassword(bridge, input.targetSlug))) {

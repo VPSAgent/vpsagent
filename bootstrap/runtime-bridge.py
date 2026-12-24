@@ -10385,21 +10385,38 @@ class RuntimeService:
                 self._caddy_passwords_synced = True
         except Exception as exc:
             self._caddy_passwords_synced = False
-            write_routes(old_routes)
-            for slug, text in old_files.items():
-                if text is None:
-                    self._write_app_password(slug, None)
-                else:
-                    os.makedirs(self.app_passwords_dir, mode=0o700, exist_ok=True)
-                    ensure_real_directory(self.app_passwords_dir, "app passwords")
-                    self._replace_file(self._app_password_path(slug), text, 0o600)
-            if old_routes:
+            rolled_back = True
+            try:
+                write_routes(old_routes)
+                for slug, text in old_files.items():
+                    if text is None:
+                        self._write_app_password(slug, None)
+                    else:
+                        os.makedirs(self.app_passwords_dir, mode=0o700, exist_ok=True)
+                        ensure_real_directory(self.app_passwords_dir, "app passwords")
+                        self._replace_file(self._app_password_path(slug), text, 0o600)
+            except Exception:
+                rolled_back = False
+            if old_routes and rolled_back:
                 try:
                     # After a time limit Caddy may already use the new files.
                     self._validate_and_reload_caddy()
                     self._caddy_passwords_synced = True
                 except BridgeRequestError:
+                    rolled_back = False
                     self._caddy_passwords_synced = False
+            if not rolled_back:
+                had_password = any(v is not None for v in old_files.values())
+                if had_password:
+                    raise BridgeRequestError(
+                        422,
+                        "Caddy did not accept the change, and restoring the previous password protection "
+                        "could not be confirmed — visitors may currently have access. Open the app's "
+                        f"Address page and save the password again: {exc}",
+                    ) from exc
+                raise BridgeRequestError(
+                    422, f"Caddy did not accept the change, so the password was not turned on: {exc}"
+                ) from exc
             raise BridgeRequestError(
                 422, f"Caddy did not accept the change, so nothing was changed: {exc}"
             ) from exc

@@ -1232,12 +1232,18 @@ export class AppExecutor {
           }
         }
       }
-      assertSafeFirstVisitorLaunch(input, existing, safeDomain, actor);
+      // Preserve existing companion passwords on re-deploy so DB access never breaks.
+      const existingEnv = existing
+        ? this.store.getAppEnvMapForRuntime(slug)
+        : {};
+      addTemplateSettings(input, existing, existingEnv, safeDomain);
+      const effectiveDomain = safeDomain ?? existing?.domain ?? null;
+      assertSafeFirstVisitorLaunch(input, existing, effectiveDomain, actor);
       if (actor === "agent" && !options?.ownerApproved) {
         const firstPub = firstPublicationAdminTemplate(
           existing,
           input.template,
-          safeDomain,
+          effectiveDomain,
           input.sourceType === "image" ? input.image : null,
         );
         if (firstPub && !(await hasConfirmedHostPassword(this.bridge, slug))) {
@@ -1247,11 +1253,6 @@ export class AppExecutor {
           );
         }
       }
-      // Preserve existing companion passwords on re-deploy so DB access never breaks.
-      const existingEnv = existing
-        ? this.store.getAppEnvMapForRuntime(slug)
-        : {};
-      addTemplateSettings(input, existing, existingEnv, safeDomain);
       const mergedUserEnv: Record<string, string> = {
         ...existingEnv,
         ...input.envVars,
@@ -2699,6 +2700,7 @@ export class AppExecutor {
     rawInput: UpdateAppSettingsInput,
     actor: Actor,
     actorTokenId?: string | null,
+    options?: { ownerApproved?: boolean },
   ): Promise<{ app: AppRecord; needsRebuild: boolean; needsStart: boolean }> {
     const slug = validateAppSlug(slugRaw);
     const input = UpdateAppSettingsInputSchema.parse(rawInput);
@@ -2746,6 +2748,23 @@ export class AppExecutor {
         current.sourceType === "image"
           ? (input.image?.trim() || current.image)
           : current.image;
+      if (current.sourceType === "image" && nextImage && nextImage !== current.image) {
+        assertSafeFirstVisitorLaunch({ image: nextImage }, current, current.domain, actor);
+        if (actor === "agent" && !options?.ownerApproved) {
+          const firstPub = firstPublicationAdminTemplate(
+            current,
+            null,
+            current.domain,
+            nextImage,
+          );
+          if (firstPub && !(await hasConfirmedHostPassword(this.bridge, slug))) {
+            throw new RuntimeBridgeError(
+              403,
+              `${firstPub.name} lets the first visitor create the administrator account. The server owner must approve publishing it or add an app password gate first.`,
+            );
+          }
+        }
+      }
       const nextGitBranch =
         current.sourceType === "git"
           ? input.gitBranch === undefined
@@ -3057,6 +3076,7 @@ export class AppExecutor {
     slugRaw: string,
     actor: Actor,
     actorTokenId?: string | null,
+    options?: { ownerApproved?: boolean },
   ): Promise<{ app: AppRecord; deployment: DeploymentRecord }> {
     const slug = validateAppSlug(slugRaw);
     const existing = this.store.getApp(slug);
@@ -3157,6 +3177,21 @@ export class AppExecutor {
             );
           }
           const targetImage = current.previousImage;
+          assertSafeFirstVisitorLaunch({ image: targetImage }, current, current.domain, actor);
+          if (actor === "agent" && !options?.ownerApproved) {
+            const firstPub = firstPublicationAdminTemplate(
+              current,
+              null,
+              current.domain,
+              targetImage,
+            );
+            if (firstPub && !(await hasConfirmedHostPassword(this.bridge, slug))) {
+              throw new RuntimeBridgeError(
+                403,
+                `${firstPub.name} lets the first visitor create the administrator account. The server owner must approve publishing it or add an app password gate first.`,
+              );
+            }
+          }
           const currentEnv = this.store.getAppEnvMapForRuntime(slug);
           const userEnv = { ...currentEnv };
           delete userEnv.APP_SLUG;
@@ -4234,6 +4269,7 @@ export class AppExecutor {
             settingsPatch as UpdateAppSettingsInput,
             "agent",
             tokenId,
+            { ownerApproved: true },
           );
           data = res;
           summary = `Updated app settings for "${res.app.slug}"${res.needsRebuild ? " (rebuild needed)" : ""}`;
@@ -4241,7 +4277,9 @@ export class AppExecutor {
         }
         case "rollback_app": {
           const slug = String(execPayload.slug ?? claimed.targetSlug ?? "");
-          const res = await this.rollbackApp(slug, "agent", tokenId);
+          const res = await this.rollbackApp(slug, "agent", tokenId, {
+            ownerApproved: true,
+          });
           deployment = res.deployment;
           data = res;
           summary = `Rolled back "${res.app.slug}" (${res.app.status})`;

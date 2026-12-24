@@ -8564,8 +8564,9 @@ class AppPasswordAndAddressCheckTests(unittest.TestCase):
                 "_write_app_password",
                 side_effect=OSError("permission denied"),
             ):
-                with self.assertRaises(rb.BridgeRequestError):
+                with self.assertRaises(rb.BridgeRequestError) as ctx:
                     self.svc.app_password({"slug": "blog", "action": "remove"})
+            self.assertIn("visitors may currently have access", str(ctx.exception))
             self.assertEqual(self.svc._caddy_passwords_synced, False)
             status = self.svc.app_password({"slug": "blog", "action": "status"})
             self.assertEqual(status["passwordProtected"], False)
