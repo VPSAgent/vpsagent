@@ -365,20 +365,7 @@ export function createReadTools(context: McpContext): McpToolHandler {
       }
 
       case "list_apps": {
-        const rawApps = await listVisibleApps(token);
-        const apps = await Promise.all(
-          rawApps.map(async (entry) => {
-            if (!entry.passwordProtected || !bridge.appPassword) return entry;
-            try {
-              const hostPw = await bridge.appPassword({ action: "status", slug: entry.slug });
-              return hostPw.passwordProtected === true
-                ? entry
-                : { ...entry, passwordProtected: false };
-            } catch {
-              return { ...entry, passwordProtected: false };
-            }
-          }),
-        );
+        const apps = await listVisibleApps(token);
         callResult = toolOk({ apps });
         break;
       }
@@ -531,23 +518,12 @@ export function createReadTools(context: McpContext): McpToolHandler {
           app && args.checkAddresses === true
             ? await checkAddresses(store, bridge, slug, serverIp)
             : null;
-        let appForInspect = app;
-        let passwordProtectionUnconfirmed = false;
-        if (app?.passwordProtected && bridge.appPassword) {
-          try {
-            const hostPw = await bridge.appPassword({ action: "status", slug });
-            if (hostPw.passwordProtected !== true) {
-              appForInspect = { ...app, passwordProtected: false };
-              passwordProtectionUnconfirmed = true;
-            }
-          } catch {
-            appForInspect = { ...app, passwordProtected: false };
-            passwordProtectionUnconfirmed = true;
-          }
-        }
+        const confirmed = app
+          ? await context.confirmLiveAppPassword(app)
+          : { app: null, unconfirmed: false };
         callResult = toolOk({
-          app: appForInspect,
-          ...(passwordProtectionUnconfirmed
+          app: confirmed.app,
+          ...(confirmed.unconfirmed
             ? {
                 passwordProtectionUnconfirmed: true,
                 passwordWarning:

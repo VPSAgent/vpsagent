@@ -704,5 +704,18 @@ describe("an AI with the shelf", () => {
     expect(rollback.isError, rollback.text).toBe(false);
     expect(rollback.data.status).toBe("pending_approval");
     expect(node.store.getApp("rb-kuma")?.image).toBe("nginx:1.29.1");
+
+    // Direct unapproved rollback fails cleanly WITHOUT setting the running app status to error.
+    await expect(node.executor.rollbackApp("rb-kuma", "agent")).rejects.toThrow(/must start private|approve publishing/);
+    expect(node.store.getApp("rb-kuma")?.status).toBe("running");
+
+    // Approving the queued rollback succeeds once the owner explicitly approves it.
+    const approvedRb = await node.call(
+      "POST",
+      `/api/approvals/${rollback.data.approvalId}/approve`,
+      {},
+    );
+    expect(approvedRb.status, JSON.stringify(approvedRb.body)).toBe(200);
+    expect(node.store.getApp("rb-kuma")?.image).toBe("louislam/uptime-kuma:2.5.13");
   });
 });

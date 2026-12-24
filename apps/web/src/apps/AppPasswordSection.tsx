@@ -236,12 +236,16 @@ export function AppPasswordSection({
     </form>
   );
 
-  const isOn = app.passwordProtected === true;
+  const confirmedState = !problem ? access?.password.state : undefined;
+  const showBadge =
+    app.passwordProtected !== undefined &&
+    (confirmedState === "on" || confirmedState === "off");
+  const isOn = confirmedState === "on";
   return (
     <section className="space-y-3 border-t border-line pt-6">
       <div className="flex items-center gap-2">
         <h2 className="section-title">Password for visitors</h2>
-        {app.passwordProtected !== undefined && access?.password.state !== "missing" && (
+        {showBadge && (
           <span
             className={`inline-flex items-center rounded-full px-2 py-0.5 text-[12px] font-medium ${
               isOn ? "bg-ok-soft text-ok" : "bg-fill text-muted"

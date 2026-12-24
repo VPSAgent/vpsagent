@@ -178,9 +178,28 @@ export function createMcpContext(deps: McpToolDeps) {
   const telemetryCollector =
     deps.telemetryCollector ?? new TelemetryCollector({ store, bridge });
 
+  async function confirmLiveAppPassword(
+    app: AppRecord,
+  ): Promise<{ app: AppRecord; unconfirmed: boolean }> {
+    if (!app.passwordProtected) return { app, unconfirmed: false };
+    if (!bridge.appPassword) {
+      return { app: { ...app, passwordProtected: false }, unconfirmed: true };
+    }
+    try {
+      const status = await bridge.appPassword({ action: "status", slug: app.slug });
+      if (status.passwordProtected === true) {
+        return { app, unconfirmed: false };
+      }
+      return { app: { ...app, passwordProtected: false }, unconfirmed: true };
+    } catch {
+      return { app: { ...app, passwordProtected: false }, unconfirmed: true };
+    }
+  }
+
   async function listVisibleApps(token: McpTokenRecord) {
     const allApps = await getCoalescedSyncAppStatuses(store, bridge);
-    return allApps.filter((a) => isSlugAllowedForToken(token, a.slug));
+    const visible = allApps.filter((a) => isSlugAllowedForToken(token, a.slug));
+    return Promise.all(visible.map(async (app) => (await confirmLiveAppPassword(app)).app));
   }
 
   function listVisibleApprovals(
@@ -622,6 +641,7 @@ export function createMcpContext(deps: McpToolDeps) {
     appVersion: deps.appVersion,
     deployGraceMs,
     telemetryCollector,
+    confirmLiveAppPassword,
     listVisibleApps,
     listVisibleApprovals,
     listVisibleAuditEvents,

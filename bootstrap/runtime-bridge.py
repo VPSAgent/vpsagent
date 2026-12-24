@@ -10402,7 +10402,7 @@ class RuntimeService:
                     # After a time limit Caddy may already use the new files.
                     self._validate_and_reload_caddy()
                     self._caddy_passwords_synced = True
-                except BridgeRequestError:
+                except Exception:
                     rolled_back = False
                     self._caddy_passwords_synced = False
             if not rolled_back:

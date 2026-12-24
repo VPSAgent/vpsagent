@@ -1238,7 +1238,9 @@ export class AppExecutor {
         : {};
       addTemplateSettings(input, existing, existingEnv, safeDomain);
       const effectiveDomain = safeDomain ?? existing?.domain ?? null;
-      assertSafeFirstVisitorLaunch(input, existing, effectiveDomain, actor);
+      if (!options?.ownerApproved) {
+        assertSafeFirstVisitorLaunch(input, existing, effectiveDomain, actor);
+      }
       if (actor === "agent" && !options?.ownerApproved) {
         const firstPub = firstPublicationAdminTemplate(
           existing,
@@ -2749,7 +2751,9 @@ export class AppExecutor {
           ? (input.image?.trim() || current.image)
           : current.image;
       if (current.sourceType === "image" && nextImage && nextImage !== current.image) {
-        assertSafeFirstVisitorLaunch({ image: nextImage }, current, current.domain, actor);
+        if (!options?.ownerApproved) {
+          assertSafeFirstVisitorLaunch({ image: nextImage }, current, current.domain, actor);
+        }
         if (actor === "agent" && !options?.ownerApproved) {
           const firstPub = firstPublicationAdminTemplate(
             current,
@@ -3095,6 +3099,32 @@ export class AppExecutor {
           `No previous working version is available to roll back "${slug}".`,
         );
       }
+      if (current.sourceType !== "git") {
+        if (!current.previousImage) {
+          throw new RuntimeBridgeError(
+            400,
+            `No previous Docker image is recorded for "${slug}".`,
+          );
+        }
+        const targetImage = current.previousImage;
+        if (!options?.ownerApproved) {
+          assertSafeFirstVisitorLaunch({ image: targetImage }, current, current.domain, actor);
+        }
+        if (actor === "agent" && !options?.ownerApproved) {
+          const firstPub = firstPublicationAdminTemplate(
+            current,
+            null,
+            current.domain,
+            targetImage,
+          );
+          if (firstPub && !(await hasConfirmedHostPassword(this.bridge, slug))) {
+            throw new RuntimeBridgeError(
+              403,
+              `${firstPub.name} lets the first visitor create the administrator account. The server owner must approve publishing it or add an app password gate first.`,
+            );
+          }
+        }
+      }
 
       const deployment = this.store.createDeployment({
         slug,
@@ -3170,28 +3200,7 @@ export class AppExecutor {
             rollbackAvailable: rbRes.swapped || Boolean(nextPrevSha),
           });
         } else {
-          if (!current.previousImage) {
-            throw new RuntimeBridgeError(
-              400,
-              `No previous Docker image is recorded for "${slug}".`,
-            );
-          }
-          const targetImage = current.previousImage;
-          assertSafeFirstVisitorLaunch({ image: targetImage }, current, current.domain, actor);
-          if (actor === "agent" && !options?.ownerApproved) {
-            const firstPub = firstPublicationAdminTemplate(
-              current,
-              null,
-              current.domain,
-              targetImage,
-            );
-            if (firstPub && !(await hasConfirmedHostPassword(this.bridge, slug))) {
-              throw new RuntimeBridgeError(
-                403,
-                `${firstPub.name} lets the first visitor create the administrator account. The server owner must approve publishing it or add an app password gate first.`,
-              );
-            }
-          }
+          const targetImage = current.previousImage!;
           const currentEnv = this.store.getAppEnvMapForRuntime(slug);
           const userEnv = { ...currentEnv };
           delete userEnv.APP_SLUG;

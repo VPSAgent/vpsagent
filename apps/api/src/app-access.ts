@@ -224,9 +224,8 @@ export class AppAccess {
       }
       return { state: known === null ? "off" : "missing", user: known };
     } catch (err) {
-      if (known !== null) return { state: "on", user: known };
       const isOutdated = err instanceof RuntimeBridgeError && err.statusCode === 501;
-      if (isOutdated) return { state: "unavailable", user: null };
+      if (isOutdated) return { state: "unavailable", user: known };
       throw err;
     }
   }

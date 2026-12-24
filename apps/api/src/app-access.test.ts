@@ -387,6 +387,12 @@ describe("an AI and the password", () => {
         (a) => a.slug === "blog",
       )?.passwordProtected,
     ).toBe(false);
+    const resList = await rpc(node, raw, "resources/read", { uri: "vpsagent://apps/list" });
+    const resourceApps = JSON.parse(resList.body.result.contents[0].text).apps as Array<{
+      slug: string;
+      passwordProtected: boolean;
+    }>;
+    expect(resourceApps.find((a) => a.slug === "blog")?.passwordProtected).toBe(false);
     host.passwords.set("blog", "visitor");
 
     // The dashboard's own paths need the owner's session.
