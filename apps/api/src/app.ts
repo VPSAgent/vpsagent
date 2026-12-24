@@ -111,6 +111,7 @@ import { RelayClient } from "./relay-client.js";
 import { createRelayExecutor } from "./relay-executor.js";
 import { RelayHub } from "./relay-hub.js";
 import { currentAuditNote, getRelayPrincipal } from "./relay-principal.js";
+import { isPublicApiPath } from "./public-api-routes.js";
 import { registerRelayRoutes } from "./relay-routes.js";
 import type { S3CompatibleClient } from "./s3-client.js";
 import { BackupScheduler } from "./scheduled-backups.js";
@@ -1018,6 +1019,19 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     return defaultBodyLimit(c, next);
   });
 
+  // Default-deny: every `/api/*` path needs the owner, except the list in public-api-routes.ts.
+  // Stays above all routes, because Hono only applies it to what is registered after it.
+  app.use("/api/*", async (c, next) => {
+    if (
+      !isPublicApiPath(c.req.path) &&
+      !getRelayPrincipal(c) &&
+      !sessions.isAuthenticatedRequest(c)
+    ) {
+      return c.json({ error: "Authentication required." }, 401);
+    }
+    await next();
+  });
+
   // ---------------------------------------------------------------------------
   // Public Health & Session State
   // ---------------------------------------------------------------------------
@@ -1535,46 +1549,8 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   });
 
   // ---------------------------------------------------------------------------
-  // Authenticated Owner Dashboard API (`/api/*`)
+  // Authenticated Owner Dashboard API (protected by the default-deny check above)
   // ---------------------------------------------------------------------------
-
-  const requireOwner = async (
-    c: Parameters<Parameters<typeof app.use>[1]>[0],
-    next: () => Promise<void>,
-  ) => {
-    if (!getRelayPrincipal(c) && !sessions.isAuthenticatedRequest(c)) {
-      return c.json({ error: "Authentication required." }, 401);
-    }
-    await next();
-  };
-
-  app.use("/api/auth/change-password", requireOwner);
-  app.use("/api/auth/logout-all", requireOwner);
-  app.use("/api/auth/2fa/*", requireOwner);
-  app.use("/api/setup/domain", requireOwner);
-  app.use("/api/setup/apps-base-domain", requireOwner);
-  app.use("/api/setup/tls-recheck", requireOwner);
-  app.use("/api/overview", requireOwner);
-  app.use("/api/metrics", requireOwner);
-  app.use("/api/performance", requireOwner);
-  app.use("/api/capacity/*", requireOwner);
-  app.use("/api/fleet/*", (c, next) =>
-    c.req.path.startsWith("/api/fleet/ingress/") ? next() : requireOwner(c, next),
-  );
-  app.use("/api/servers/*", requireOwner);
-  app.use("/api/git/*", requireOwner);
-  app.use("/api/deployments/*", requireOwner);
-  app.use("/api/deployments", requireOwner);
-  app.use("/api/apps/*", requireOwner);
-  app.use("/api/apps", requireOwner);
-  app.use("/api/approvals/*", requireOwner);
-  app.use("/api/approvals", requireOwner);
-  app.use("/api/audit", requireOwner);
-  app.use("/api/mcp/*", requireOwner);
-  app.use("/api/system/*", requireOwner);
-  app.use("/api/tailscale/*", requireOwner);
-  app.use("/api/notifications/*", requireOwner);
-  app.use("/api/notifications", requireOwner);
 
   app.post("/api/auth/change-password", async (c) => {
     let transport: { isHttps: boolean; isLocalLoopback: boolean };
@@ -2588,7 +2564,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     }
   });
 
-  // Owner-only (requireOwner on /api/apps/*): mints a one-time T3 Code pairing link.
+  // Owner-only (default-deny check on /api/*): mints a one-time T3 Code pairing link.
   // Never exposed over MCP; the credential is shown once in the dashboard and not stored.
   app.post("/api/apps/:slug/t3-pairing-link", async (c) => {
     c.header("Cache-Control", "no-store");

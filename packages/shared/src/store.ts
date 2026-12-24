@@ -1,31 +1,30 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { DatabaseSync, type StatementSync } from "node:sqlite";
-import {
-  type BackupRunRecord,
-  BackupRunRecordSchema,
-  type BackupRunStatus,
-  type BackupRunTrigger,
-  type BackupStorageSettings,
-  BackupStorageSettingsSchema,
-  type RecoveryPointRecord,
-  RecoveryPointRecordSchema,
-  type UpdateBackupStorageInput,
-  backupStorageKeys,
-  parseS3Endpoint,
+import { DatabaseSync } from "node:sqlite";
+import type {
+  BackupRunRecord,
+  BackupRunStatus,
+  BackupRunTrigger,
+  BackupStorageSettings,
+  RecoveryPointRecord,
+  UpdateBackupStorageInput,
 } from "./backups.js";
-import {
-  type PendingMultipartUpload,
-  type RecoveryPointDetails,
-  RecoveryPointDetailsSchema,
-} from "./big-backups.js";
+import type { PendingMultipartUpload, RecoveryPointDetails } from "./big-backups.js";
 import { AdmissionStore } from "./admission-store.js";
+import { BackupStore } from "./backup-store.js";
 import { FleetStore } from "./fleet-store.js";
 import { AppPasswordStore } from "./app-passwords.js";
 import { parseRuntimeOptionsJson, runtimeOptionsToJson } from "./runtime-options-json.js";
 import { SelfHealingStore } from "./self-healing.js";
+import {
+  type StatementCache,
+  createStatementCache,
+  ensureColumn,
+  runInImmediateTransaction,
+} from "./sqlite-helpers.js";
 import { TaskStore } from "./task-store.js";
+import { TelemetryStore } from "./telemetry-store.js";
 import {
   type CreateMcpTokenInput,
   type McpTokenRecord,
@@ -87,19 +86,9 @@ import {
   type SetupState,
   SetupStateSchema,
   type TelemetrySample,
-  TelemetrySampleSchema,
   DEFAULT_APP_RUNTIME_OPTIONS,
 } from "./types.js";
 
-function parseRecoveryPointDetails(raw: unknown): RecoveryPointDetails | null {
-  if (typeof raw !== "string" || !raw) return null;
-  try {
-    const parsed = RecoveryPointDetailsSchema.safeParse(JSON.parse(raw));
-    return parsed.success ? parsed.data : null;
-  } catch {
-    return null;
-  }
-}
 function parseExtraDomainsJson(
   raw: string | null | undefined,
   mainDomain: string | null,
@@ -421,9 +410,11 @@ export class RegistryStore {
   readonly fleet: FleetStore;
   readonly admission: AdmissionStore;
   readonly tasks: TaskStore;
+  private readonly telemetry: TelemetryStore;
+  private readonly backups: BackupStore;
   private readonly db: DatabaseSync;
   private readonly encryptionKey: Buffer | null;
-  private readonly stmts = new Map<string, StatementSync>();
+  private readonly stmt: StatementCache;
   private setupStateCache: { dataVersion: number; value: SetupState } | null =
     null;
   private sessionVersionMemo: { dataVersion: number; value: number } | null =
@@ -432,7 +423,6 @@ export class RegistryStore {
     string,
     { fingerprint: string; dataVersion: number; value: string[] }
   >();
-  private telemetryWriteVersion = 0;
   private auditWriteCount = 0;
   private lastExpireStaleApprovalsAtMs = 0;
   private readonly approvalListeners = new Map<
@@ -455,6 +445,7 @@ export class RegistryStore {
       1000,
     );
     this.db = new DatabaseSync(dbPath);
+    this.stmt = createStatementCache(this.db);
     this.db.function("unicode_lower", { deterministic: true }, (value) =>
       typeof value === "string" ? value.toLowerCase() : "",
     );
@@ -466,24 +457,22 @@ export class RegistryStore {
     this.db.exec("PRAGMA temp_store = MEMORY;");
     this.db.exec("PRAGMA cache_size = -8000;");
     this.db.exec("PRAGMA mmap_size = 67108864;");
+    const cipher = {
+      encrypt: (value: string) => encryptValue(value, this.encryptionKey),
+      decrypt: (stored: string) => decryptValue(stored, this.encryptionKey),
+    };
+    this.telemetry = new TelemetryStore(this.db);
+    // Before `migrate`, which brings the backup tables up to date through it.
+    this.backups = new BackupStore(this.db, cipher, {
+      get: (key) => this.getSetting(key),
+      set: (key, value) => this.setSetting(key, value),
+    });
     this.migrate();
     this.selfHealing = new SelfHealingStore(this.db);
     this.appPasswords = new AppPasswordStore(this.db, () => this.emitDataChanged("apps"));
     this.fleet = new FleetStore(this.db);
     this.admission = new AdmissionStore(this.db);
-    this.tasks = new TaskStore(this.db, {
-      encrypt: (value) => encryptValue(value, this.encryptionKey),
-      decrypt: (stored) => decryptValue(stored, this.encryptionKey),
-    });
-  }
-
-  private stmt(sql: string): StatementSync {
-    let cached = this.stmts.get(sql);
-    if (!cached) {
-      cached = this.db.prepare(sql);
-      this.stmts.set(sql, cached);
-    }
-    return cached;
+    this.tasks = new TaskStore(this.db, cipher);
   }
 
   /**
@@ -724,41 +713,44 @@ export class RegistryStore {
         updated_at TEXT NOT NULL
       );
     `);
-    this.migrateRecoveryPoints();
-    this.ensureColumn("apps", "probe_http", "INTEGER NOT NULL DEFAULT 1");
-    this.ensureColumn("apps", "probe_path", "TEXT NOT NULL DEFAULT '/'");
-    this.ensureColumn("apps", "last_commit_sha", "TEXT");
-    this.ensureColumn("apps", "detected_runtime", "TEXT");
-    this.ensureColumn(
+    this.backups.migrate();
+    ensureColumn(this.db, "apps", "probe_http", "INTEGER NOT NULL DEFAULT 1");
+    ensureColumn(this.db, "apps", "probe_path", "TEXT NOT NULL DEFAULT '/'");
+    ensureColumn(this.db, "apps", "last_commit_sha", "TEXT");
+    ensureColumn(this.db, "apps", "detected_runtime", "TEXT");
+    ensureColumn(
+      this.db,
       "apps",
       "env_example_keys_json",
       "TEXT NOT NULL DEFAULT '[]'",
     );
-    this.ensureColumn("apps", "git_credential_id", "TEXT");
-    this.ensureColumn("apps", "webhook_enabled", "INTEGER NOT NULL DEFAULT 0");
-    this.ensureColumn("apps", "webhook_secret_enc", "TEXT");
-    this.ensureColumn("apps", "webhook_last_triggered_at", "TEXT");
-    this.ensureColumn("apps", "previous_commit_sha", "TEXT");
-    this.ensureColumn("apps", "previous_image", "TEXT");
-    this.ensureColumn("apps", "rollback_available", "INTEGER NOT NULL DEFAULT 0");
-    this.ensureColumn("apps", "preview_of_slug", "TEXT");
-    this.ensureColumn("apps", "preview_branch", "TEXT");
-    this.ensureColumn("apps", "preview_expires_at", "TEXT");
-    this.ensureColumn("apps", "runtime_options_json", "TEXT");
-    this.ensureColumn("apps", "extra_domains_json", "TEXT NOT NULL DEFAULT '[]'");
-    this.ensureColumn("approval_requests", "token_id", "TEXT");
-    this.ensureColumn("audit_events", "actor_token_id", "TEXT");
-    this.ensureColumn(
+    ensureColumn(this.db, "apps", "git_credential_id", "TEXT");
+    ensureColumn(this.db, "apps", "webhook_enabled", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(this.db, "apps", "webhook_secret_enc", "TEXT");
+    ensureColumn(this.db, "apps", "webhook_last_triggered_at", "TEXT");
+    ensureColumn(this.db, "apps", "previous_commit_sha", "TEXT");
+    ensureColumn(this.db, "apps", "previous_image", "TEXT");
+    ensureColumn(this.db, "apps", "rollback_available", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(this.db, "apps", "preview_of_slug", "TEXT");
+    ensureColumn(this.db, "apps", "preview_branch", "TEXT");
+    ensureColumn(this.db, "apps", "preview_expires_at", "TEXT");
+    ensureColumn(this.db, "apps", "runtime_options_json", "TEXT");
+    ensureColumn(this.db, "apps", "extra_domains_json", "TEXT NOT NULL DEFAULT '[]'");
+    ensureColumn(this.db, "approval_requests", "token_id", "TEXT");
+    ensureColumn(this.db, "audit_events", "actor_token_id", "TEXT");
+    ensureColumn(
+      this.db,
       "mcp_tokens",
       "allowed_slugs_json",
       "TEXT NOT NULL DEFAULT '[]'",
     );
     this.migrateScopeCheckConstraints();
-    this.ensureColumn("mcp_tokens", "expires_at", "TEXT");
-    this.ensureColumn("mcp_tokens", "server_access_json", `TEXT NOT NULL DEFAULT '"main"'`);
+    ensureColumn(this.db, "mcp_tokens", "expires_at", "TEXT");
+    ensureColumn(this.db, "mcp_tokens", "server_access_json", `TEXT NOT NULL DEFAULT '"main"'`);
     // NULL: created here and usable for sign-in. Otherwise a mirrored pass.
-    this.ensureColumn("mcp_tokens", "origin", "TEXT");
-    this.ensureColumn(
+    ensureColumn(this.db, "mcp_tokens", "origin", "TEXT");
+    ensureColumn(
+      this.db,
       "approval_requests",
       "execution_payload_sha256",
       "TEXT",
@@ -808,8 +800,7 @@ export class RegistryStore {
       if (batch.length === 0) {
         break;
       }
-      this.db.exec("BEGIN IMMEDIATE;");
-      try {
+      runInImmediateTransaction(this.db, () => {
         for (const row of batch) {
           lastMissingId = row.id;
           try {
@@ -819,11 +810,7 @@ export class RegistryStore {
             // Leave NULL so execution refuses to run an undecryptable legacy payload.
           }
         }
-        this.db.exec("COMMIT;");
-      } catch (err) {
-        try { this.db.exec("ROLLBACK;"); } catch { /* ignore */ }
-        throw err;
-      }
+      });
     }
 
     // 2. One-time upgrade from legacy unkeyed SHA-256 to keyed HMAC-SHA256
@@ -860,8 +847,7 @@ export class RegistryStore {
       if (batch.length === 0) {
         break;
       }
-      this.db.exec("BEGIN IMMEDIATE;");
-      try {
+      runInImmediateTransaction(this.db, () => {
         for (const row of batch) {
           lastLegacyId = row.id;
           try {
@@ -880,11 +866,7 @@ export class RegistryStore {
             // Leave row untouched so undecryptable/tampered payloads remain rejected.
           }
         }
-        this.db.exec("COMMIT;");
-      } catch (err) {
-        try { this.db.exec("ROLLBACK;"); } catch { /* ignore */ }
-        throw err;
-      }
+      });
     }
 
     this.db
@@ -898,73 +880,6 @@ export class RegistryStore {
         JSON.stringify({ completed: true }),
         new Date().toISOString(),
       );
-  }
-
-  private migrateRecoveryPoints(): void {
-    // Recovery points belong to the original slug, not the lifetime of a
-    // workload. Reusing a slug must not make old backups eligible for pruning.
-    this.db.exec("BEGIN IMMEDIATE;");
-    try {
-      const hasCascade = this.db.prepare("PRAGMA foreign_key_list(recovery_points)").all()
-        .some((fk) => fk.table === "apps" && fk.from === "slug" && fk.on_delete === "CASCADE");
-      if (hasCascade) {
-        this.ensureColumn("recovery_points", "checked_at", "TEXT");
-        this.ensureColumn("recovery_points", "check_result", "TEXT");
-        this.ensureColumn("recovery_points", "destination_id", "TEXT");
-        this.db.exec("ALTER TABLE recovery_points RENAME TO previous_recovery_points;");
-      }
-      this.db.exec(`
-        CREATE TABLE IF NOT EXISTS recovery_points (
-          id TEXT PRIMARY KEY,
-          slug TEXT NOT NULL,
-          object_key TEXT NOT NULL,
-          size_bytes INTEGER NOT NULL,
-          plaintext_sha256 TEXT NOT NULL,
-          includes_postgres INTEGER NOT NULL DEFAULT 0,
-          trigger TEXT NOT NULL CHECK (trigger IN ('scheduled', 'manual')),
-          created_at TEXT NOT NULL,
-          checked_at TEXT,
-          check_result TEXT,
-          destination_id TEXT,
-          archived INTEGER NOT NULL DEFAULT 0
-        );
-      `);
-      if (hasCascade) {
-        this.db.exec(`
-          INSERT INTO recovery_points (id, slug, object_key, size_bytes, plaintext_sha256,
-            includes_postgres, trigger, created_at, checked_at, check_result, destination_id)
-          SELECT id, slug, object_key, size_bytes, plaintext_sha256,
-            includes_postgres, trigger, created_at, checked_at, check_result, destination_id
-          FROM previous_recovery_points ORDER BY rowid;
-          DROP TABLE previous_recovery_points;
-        `);
-      }
-      this.ensureColumn("recovery_points", "cleanup_attempted_at", "TEXT");
-      this.ensureColumn("recovery_points", "details_json", "TEXT");
-      this.db.exec(`
-        CREATE TABLE IF NOT EXISTS backup_multipart_uploads (
-          upload_id TEXT PRIMARY KEY,
-          destination_id TEXT NOT NULL,
-          object_key TEXT NOT NULL,
-          slug TEXT NOT NULL,
-          created_at TEXT NOT NULL
-        );
-      `);
-      this.ensureColumn("backup_multipart_uploads", "completed_at", "TEXT");
-      this.migrateBackupStorageKeys(this.readStoredBackupStorage());
-      this.db.exec(`
-        CREATE INDEX IF NOT EXISTS idx_recovery_points_slug_created
-          ON recovery_points (slug, created_at DESC);
-        CREATE TRIGGER IF NOT EXISTS archive_app_recovery_points AFTER DELETE ON apps
-        BEGIN
-          UPDATE recovery_points SET archived = 1 WHERE slug = OLD.slug;
-        END;
-        COMMIT;
-      `);
-    } catch (err) {
-      this.db.exec("ROLLBACK;");
-      throw err;
-    }
   }
 
   private migrateDeploymentActionConstraint(): void {
@@ -1114,21 +1029,12 @@ export class RegistryStore {
     }
   }
 
-  private ensureColumn(table: string, column: string, definition: string): void {
-    const cols = this.db
-      .prepare(`PRAGMA table_info(${table})`)
-      .all() as unknown as Array<{ name: string }>;
-    if (!cols.some((c) => c.name === column)) {
-      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
-    }
-  }
-
   close(): void {
     this.setupStateCache = null;
     this.sessionVersionMemo = null;
     this.appSecretScrubCache.clear();
     this.approvalListeners.clear();
-    this.stmts.clear();
+    this.stmt.clear();
     try {
       // Best-effort query-planner refresh on shutdown; harmless if the DB is
       // already closed or unhealthy.
@@ -1145,7 +1051,7 @@ export class RegistryStore {
    * direct `recordTelemetrySample` calls are always visible on the next read.
    */
   getTelemetryWriteVersion(): number {
-    return this.telemetryWriteVersion;
+    return this.telemetry.getWriteVersion();
   }
 
   /** Subscribes to status updates for a specific approval ID; returns an unsubscribe callback. */
@@ -1444,19 +1350,14 @@ export class RegistryStore {
       "UPDATE apps SET status = ?, updated_at = ? WHERE slug = ?",
     );
     let changed = false;
-    this.db.exec("BEGIN IMMEDIATE;");
-    try {
+    runInImmediateTransaction(this.db, () => {
       for (const item of updates) {
         const res = stmt.run(item.status, now, item.slug);
         if (Number(res.changes) > 0) {
           changed = true;
         }
       }
-      this.db.exec("COMMIT;");
-    } catch (err) {
-      try { this.db.exec("ROLLBACK;"); } catch { /* ignore */ }
-      throw err;
-    }
+    });
     if (changed) {
       this.emitDataChanged("apps");
     }
@@ -1655,8 +1556,7 @@ export class RegistryStore {
          is_secret = excluded.is_secret,
          updated_at = excluded.updated_at`,
     );
-    this.db.exec("BEGIN IMMEDIATE;");
-    try {
+    runInImmediateTransaction(this.db, () => {
       for (const row of rows) {
         if (skipKeys?.has(row.key)) {
           continue;
@@ -1664,11 +1564,7 @@ export class RegistryStore {
         upsertStmt.run(safeTarget, row.key, row.value_enc, row.is_secret, now);
         copied++;
       }
-      this.db.exec("COMMIT;");
-    } catch (err) {
-      try { this.db.exec("ROLLBACK;"); } catch { /* ignore */ }
-      throw err;
-    }
+    });
     return copied;
   }
 
@@ -1988,16 +1884,11 @@ export class RegistryStore {
       return { safeKey, isSecret, encrypted };
     });
 
-    this.db.exec("BEGIN IMMEDIATE;");
-    try {
+    runInImmediateTransaction(this.db, () => {
       for (const item of prepared) {
         stmt.run(slug, item.safeKey, item.encrypted, item.isSecret ? 1 : 0, now);
       }
-      this.db.exec("COMMIT;");
-    } catch (err) {
-      this.db.exec("ROLLBACK;");
-      throw err;
-    }
+    });
 
     // Evict immediately: a same-millisecond rotation would leave an identical
     // COUNT/MAX(updated_at) fingerprint but must never serve stale secrets.
@@ -2499,8 +2390,7 @@ export class RegistryStore {
       "DELETE FROM approval_execution_payloads WHERE approval_id = ?",
     );
     const expiredIds: string[] = [];
-    this.db.exec("BEGIN IMMEDIATE;");
-    try {
+    runInImmediateTransaction(this.db, () => {
       for (const { id, expires_at } of stale) {
         const note = expires_at && expires_at <= decidedAt
           ? APPROVAL_TOKEN_EXPIRED_NOTE
@@ -2509,11 +2399,7 @@ export class RegistryStore {
         dropPayload.run(id);
         expiredIds.push(id);
       }
-      this.db.exec("COMMIT;");
-    } catch (err) {
-      try { this.db.exec("ROLLBACK;"); } catch { /* ignore */ }
-      throw err;
-    }
+    });
     for (const id of expiredIds) {
       if (this.approvalListeners.has(id)) {
         const row = this.stmt(
@@ -3085,13 +2971,11 @@ export class RegistryStore {
     let revoked = false;
 
     this.withDurableSync(() => {
-      this.db.exec("BEGIN IMMEDIATE;");
-      try {
+      runInImmediateTransaction(this.db, () => {
         const res = this.stmt(
           `UPDATE mcp_tokens SET revoked_at = ? WHERE id = ? AND ${ACTIVE_TOKEN_SQL}`,
         ).run(now, id, now);
         if (Number(res.changes) === 0) {
-          this.db.exec("COMMIT;");
           return;
         }
         revoked = true;
@@ -3149,16 +3033,7 @@ export class RegistryStore {
             riskLevel: "medium",
           });
         }
-
-        this.db.exec("COMMIT;");
-      } catch (err) {
-        try {
-          this.db.exec("ROLLBACK;");
-        } catch {
-          // ignore rollback error
-        }
-        throw err;
-      }
+      });
     });
 
     if (!revoked) {
@@ -3378,8 +3253,7 @@ export class RegistryStore {
     const tokenEnc = encryptValue(safeToken, this.encryptionKey);
     const tokenHint = formatGitTokenHint(safeToken);
 
-    this.db.exec("BEGIN IMMEDIATE;");
-    try {
+    runInImmediateTransaction(this.db, () => {
       const existingCountRow = this.db
         .prepare("SELECT COUNT(*) AS cnt FROM git_credentials")
         .get() as { cnt: number };
@@ -3406,11 +3280,7 @@ export class RegistryStore {
           now,
           now,
         );
-      this.db.exec("COMMIT;");
-    } catch (err) {
-      this.db.exec("ROLLBACK;");
-      throw err;
-    }
+    });
 
     return this.getGitCredential(id)!;
   }
@@ -3487,27 +3357,20 @@ export class RegistryStore {
 
   setDefaultGitCredential(id: string): GitCredentialRecord | null {
     const now = new Date().toISOString();
-    this.db.exec("BEGIN IMMEDIATE;");
-    try {
+    const found = runInImmediateTransaction(this.db, () => {
       const existing = this.db
         .prepare("SELECT id FROM git_credentials WHERE id = ?")
         .get(id) as { id: string } | undefined;
-      if (!existing) {
-        this.db.exec("ROLLBACK;");
-        return null;
-      }
+      if (!existing) return false;
       this.db.prepare("UPDATE git_credentials SET is_default = 0").run();
       this.db
         .prepare(
           "UPDATE git_credentials SET is_default = 1, updated_at = ? WHERE id = ?",
         )
         .run(now, id);
-      this.db.exec("COMMIT;");
-    } catch (err) {
-      this.db.exec("ROLLBACK;");
-      throw err;
-    }
-    return this.getGitCredential(id);
+      return true;
+    });
+    return found ? this.getGitCredential(id) : null;
   }
 
   updateGitCredentialMeta(
@@ -3538,20 +3401,15 @@ export class RegistryStore {
   }
 
   deleteGitCredential(id: string): boolean {
-    let deleted = false;
-    this.db.exec("BEGIN IMMEDIATE;");
-    try {
+    return runInImmediateTransaction(this.db, () => {
       const existing = this.db
         .prepare("SELECT is_default FROM git_credentials WHERE id = ?")
         .get(id) as { is_default: number } | undefined;
-      if (!existing) {
-        this.db.exec("ROLLBACK;");
-        return false;
-      }
+      if (!existing) return false;
       const res = this.db
         .prepare("DELETE FROM git_credentials WHERE id = ?")
         .run(id);
-      deleted = Number(res.changes) > 0;
+      const deleted = Number(res.changes) > 0;
       this.db
         .prepare(
           "UPDATE apps SET git_credential_id = NULL WHERE git_credential_id = ?",
@@ -3571,12 +3429,8 @@ export class RegistryStore {
             .run(new Date().toISOString(), nextRow.id);
         }
       }
-      this.db.exec("COMMIT;");
-    } catch (err) {
-      this.db.exec("ROLLBACK;");
-      throw err;
-    }
-    return deleted;
+      return deleted;
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -3607,8 +3461,7 @@ export class RegistryStore {
   bumpSessionVersion(): number {
     let nextVersion = 2;
     this.withDurableSync(() => {
-      this.db.exec("BEGIN IMMEDIATE;");
-      try {
+      runInImmediateTransaction(this.db, () => {
         const current = this.getSessionVersion();
         nextVersion = Math.max(1, current) + 1;
         const now = new Date().toISOString();
@@ -3617,11 +3470,7 @@ export class RegistryStore {
            VALUES ('session_version', ?, ?)
            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
         ).run(JSON.stringify({ version: nextVersion }), now);
-        this.db.exec("COMMIT;");
-      } catch (err) {
-        this.db.exec("ROLLBACK;");
-        throw err;
-      }
+      });
     });
     this.sessionVersionMemo = null;
     return nextVersion;
@@ -4131,251 +3980,30 @@ export class RegistryStore {
   }
 
   // ---------------------------------------------------------------------------
-  // Persistent Host Telemetry History
+  // Persistent Host Telemetry History (telemetry-store.ts)
   // ---------------------------------------------------------------------------
 
   recordTelemetrySample(sample: TelemetrySample): void {
-    const parsed = TelemetrySampleSchema.parse(sample);
-    this.stmt(
-      `INSERT OR REPLACE INTO telemetry_samples (
-          collected_at,
-          cpu_percent, cpu_user_percent, cpu_system_percent, cpu_iowait_percent, cpu_steal_percent,
-          load_1m, load_5m, load_15m,
-          memory_used_mb, memory_total_mb, memory_percent,
-          swap_used_mb, swap_total_mb, swap_percent,
-          disk_used_gb, disk_total_gb, disk_percent,
-          disk_read_kbps, disk_write_kbps, net_rx_kbps, net_tx_kbps,
-          psi_cpu_some10, psi_memory_some10, psi_io_some10
-        ) VALUES (
-          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-        )`,
-    ).run(
-        parsed.collectedAt,
-        parsed.cpuPercent,
-        parsed.cpuUserPercent,
-        parsed.cpuSystemPercent,
-        parsed.cpuIowaitPercent,
-        parsed.cpuStealPercent,
-        parsed.load1m,
-        parsed.load5m,
-        parsed.load15m,
-        parsed.memoryUsedMb,
-        parsed.memoryTotalMb,
-        parsed.memoryPercent,
-        parsed.swapUsedMb,
-        parsed.swapTotalMb,
-        parsed.swapPercent,
-        parsed.diskUsedGb,
-        parsed.diskTotalGb,
-        parsed.diskPercent,
-        parsed.diskReadKbPerSec,
-        parsed.diskWriteKbPerSec,
-        parsed.netRxKbPerSec,
-        parsed.netTxKbPerSec,
-        parsed.psiCpuSome10,
-        parsed.psiMemorySome10,
-        parsed.psiIoSome10,
-      );
-    this.telemetryWriteVersion += 1;
+    this.telemetry.record(sample);
   }
 
   listTelemetrySamples(options?: {
     sinceIso?: string | undefined;
     limit?: number | undefined;
   }): TelemetrySample[] {
-    const defaultLimit = options?.sinceIso ? 25_000 : 3_000;
-    const limit = Math.min(
-      Math.max(Math.trunc(options?.limit ?? defaultLimit), 1),
-      25_000,
-    );
-    const rows = (
-      options?.sinceIso
-        ? this.stmt(
-            `SELECT * FROM (
-              SELECT * FROM telemetry_samples
-              WHERE collected_at >= ?
-              ORDER BY collected_at DESC
-              LIMIT ?
-            ) ORDER BY collected_at ASC`,
-          ).all(options.sinceIso, limit)
-        : this.stmt(
-            `SELECT * FROM (
-              SELECT * FROM telemetry_samples
-              ORDER BY collected_at DESC
-              LIMIT ?
-            ) ORDER BY collected_at ASC`,
-          ).all(limit)
-    ) as Array<Record<string, unknown>>;
-
-    // Rows are schema-validated on write in recordTelemetrySample, so skip the
-    // per-row zod parse and map columns straight into the TelemetrySample shape.
-    return rows.map((row) => ({
-      collectedAt: String(row.collected_at),
-      cpuPercent: Number(row.cpu_percent),
-      cpuUserPercent:
-        row.cpu_user_percent === null ? null : Number(row.cpu_user_percent),
-      cpuSystemPercent:
-        row.cpu_system_percent === null ? null : Number(row.cpu_system_percent),
-      cpuIowaitPercent:
-        row.cpu_iowait_percent === null ? null : Number(row.cpu_iowait_percent),
-      cpuStealPercent:
-        row.cpu_steal_percent === null ? null : Number(row.cpu_steal_percent),
-      load1m: Number(row.load_1m),
-      load5m: row.load_5m === null ? null : Number(row.load_5m),
-      load15m: row.load_15m === null ? null : Number(row.load_15m),
-      memoryUsedMb: Number(row.memory_used_mb),
-      memoryTotalMb: Number(row.memory_total_mb),
-      memoryPercent: Number(row.memory_percent),
-      swapUsedMb: row.swap_used_mb === null ? null : Number(row.swap_used_mb),
-      swapTotalMb:
-        row.swap_total_mb === null ? null : Number(row.swap_total_mb),
-      swapPercent: row.swap_percent === null ? null : Number(row.swap_percent),
-      diskUsedGb: Number(row.disk_used_gb),
-      diskTotalGb: Number(row.disk_total_gb),
-      diskPercent: Number(row.disk_percent),
-      diskReadKbPerSec:
-        row.disk_read_kbps === null ? null : Number(row.disk_read_kbps),
-      diskWriteKbPerSec:
-        row.disk_write_kbps === null ? null : Number(row.disk_write_kbps),
-      netRxKbPerSec:
-        row.net_rx_kbps === null ? null : Number(row.net_rx_kbps),
-      netTxKbPerSec:
-        row.net_tx_kbps === null ? null : Number(row.net_tx_kbps),
-      psiCpuSome10:
-        row.psi_cpu_some10 === null ? null : Number(row.psi_cpu_some10),
-      psiMemorySome10:
-        row.psi_memory_some10 === null ? null : Number(row.psi_memory_some10),
-      psiIoSome10:
-        row.psi_io_some10 === null ? null : Number(row.psi_io_some10),
-    }));
+    return this.telemetry.list(options);
   }
 
   pruneTelemetrySamples(olderThanIso: string): number {
-    const res = this.stmt(
-      "DELETE FROM telemetry_samples WHERE collected_at < ?",
-    ).run(olderThanIso);
-    const pruned = Number(res.changes ?? 0);
-    if (pruned > 0) {
-      this.telemetryWriteVersion += 1;
-    }
-    return pruned;
+    return this.telemetry.prune(olderThanIso);
   }
 
   // ---------------------------------------------------------------------------
-  // Scheduled Backups & Recovery Points (encrypted off-server S3 storage)
+  // Scheduled Backups & Recovery Points (backup-store.ts)
   // ---------------------------------------------------------------------------
-
-  private readStoredBackupStorage(): {
-    enabled: boolean;
-    endpoint: string;
-    region: string;
-    bucket: string;
-    prefix: string;
-    accessKeyId: string;
-    secretAccessKeyEnc: string | null;
-    encryptionKeyEnc: string | null;
-    scheduleHourUtc: number;
-    retentionCount: number;
-    lastRunAt: string | null;
-    lastRunStatus: "succeeded" | "partial" | "failed" | null;
-    lastRunSummary: string | null;
-    lastScheduledDateUtc: string | null;
-  } {
-    const raw = this.getSetting<Record<string, unknown>>("backup_storage_v1");
-    const lastStatus =
-      raw?.lastRunStatus === "succeeded" ||
-      raw?.lastRunStatus === "partial" ||
-      raw?.lastRunStatus === "failed"
-        ? raw.lastRunStatus
-        : null;
-    const rawHour =
-      typeof raw?.scheduleHourUtc === "number" &&
-      Number.isInteger(raw.scheduleHourUtc) &&
-      raw.scheduleHourUtc >= 0 &&
-      raw.scheduleHourUtc <= 23
-        ? raw.scheduleHourUtc
-        : 3;
-    const rawRetention =
-      typeof raw?.retentionCount === "number" &&
-      Number.isInteger(raw.retentionCount) &&
-      raw.retentionCount >= 1 &&
-      raw.retentionCount <= 30
-        ? raw.retentionCount
-        : 7;
-    return {
-      enabled: Boolean(raw?.enabled),
-      endpoint: typeof raw?.endpoint === "string" ? raw.endpoint : "",
-      region: typeof raw?.region === "string" && raw.region ? raw.region : "auto",
-      bucket: typeof raw?.bucket === "string" ? raw.bucket : "",
-      prefix: typeof raw?.prefix === "string" ? raw.prefix : "vpsagent",
-      accessKeyId: typeof raw?.accessKeyId === "string" ? raw.accessKeyId : "",
-      secretAccessKeyEnc:
-        typeof raw?.secretAccessKeyEnc === "string" ? raw.secretAccessKeyEnc : null,
-      encryptionKeyEnc:
-        typeof raw?.encryptionKeyEnc === "string" ? raw.encryptionKeyEnc : null,
-      scheduleHourUtc: rawHour,
-      retentionCount: rawRetention,
-      lastRunAt: typeof raw?.lastRunAt === "string" ? raw.lastRunAt : null,
-      lastRunStatus: lastStatus,
-      lastRunSummary:
-        typeof raw?.lastRunSummary === "string" ? raw.lastRunSummary : null,
-      lastScheduledDateUtc:
-        typeof raw?.lastScheduledDateUtc === "string"
-          ? raw.lastScheduledDateUtc
-          : null,
-    };
-  }
-
-  private migrateBackupStorageKeys({ endpoint, bucket, prefix }: Pick<BackupStorageSettings, "endpoint" | "bucket" | "prefix">): void {
-    if (!endpoint || !bucket || !URL.canParse(endpoint)) return;
-    const { url, basePath, canonical } = parseS3Endpoint(endpoint);
-    if (url.protocol !== "https:" && url.protocol !== "http:") return;
-    const aliases = new Set([endpoint]);
-    if (!url.port) {
-      const port = url.protocol === "https:" ? 443 : 80;
-      aliases.add(`${url.origin}:${port}${basePath}`);
-    }
-    aliases.delete(canonical);
-    if (!aliases.size) return;
-
-    const current = backupStorageKeys(canonical, bucket);
-    const slugs = this.stmt("SELECT slug FROM apps UNION SELECT slug FROM recovery_points").all();
-    // A null slug is the connection-test queue. Only move exact old keys;
-    // never infer the destination from an object name or a successful read.
-    for (const alias of aliases) {
-      const old = backupStorageKeys(alias, bucket);
-      this.stmt("UPDATE recovery_points SET destination_id = ? WHERE destination_id = ?")
-        .run(current.destinationId, old.destinationId);
-      for (const slug of [null, ...slugs.map((row) => String(row.slug))]) {
-        const from = old.cleanupKey(prefix, slug);
-        const pending = this.getSetting<string[]>(from);
-        if (!pending?.length) continue;
-        const to = current.cleanupKey(prefix, slug);
-        const existing = this.getSetting<string[]>(to) ?? [];
-        this.setSetting(to, [...new Set([...existing, ...pending])]);
-        this.stmt("DELETE FROM system_settings WHERE key = ?").run(from);
-      }
-    }
-  }
 
   getBackupStorageSettings(): BackupStorageSettings {
-    const stored = this.readStoredBackupStorage();
-    return BackupStorageSettingsSchema.parse({
-      enabled: stored.enabled,
-      endpoint: stored.endpoint,
-      region: stored.region,
-      bucket: stored.bucket,
-      prefix: stored.prefix,
-      accessKeyId: stored.accessKeyId,
-      hasSecretAccessKey: Boolean(stored.secretAccessKeyEnc),
-      hasEncryptionKey: Boolean(stored.encryptionKeyEnc),
-      scheduleHourUtc: stored.scheduleHourUtc,
-      retentionCount: stored.retentionCount,
-      lastRunAt: stored.lastRunAt,
-      lastRunStatus: stored.lastRunStatus,
-      lastRunSummary: stored.lastRunSummary,
-      lastScheduledDateUtc: stored.lastScheduledDateUtc,
-    });
+    return this.backups.getBackupStorageSettings();
   }
 
   getBackupStorageSecrets(): {
@@ -4383,114 +4011,11 @@ export class RegistryStore {
     secretAccessKey: string | null;
     encryptionKey: Buffer | null;
   } {
-    const stored = this.readStoredBackupStorage();
-    const secretAccessKey = stored.secretAccessKeyEnc
-      ? decryptValue(stored.secretAccessKeyEnc, this.encryptionKey)
-      : null;
-    const encryptionKey = stored.encryptionKeyEnc
-      ? Buffer.from(
-          decryptValue(stored.encryptionKeyEnc, this.encryptionKey),
-          "base64",
-        )
-      : null;
-    return {
-      settings: this.getBackupStorageSettings(),
-      secretAccessKey,
-      encryptionKey:
-        encryptionKey && encryptionKey.length === 32 ? encryptionKey : null,
-    };
+    return this.backups.getBackupStorageSecrets();
   }
 
-  updateBackupStorageSettings(
-    input: UpdateBackupStorageInput,
-  ): BackupStorageSettings {
-    const current = this.readStoredBackupStorage();
-    const nextEndpoint =
-      input.endpoint !== undefined ? input.endpoint.trim().replace(/\/+$/, "") : current.endpoint;
-    const nextRegion =
-      input.region !== undefined ? input.region.trim() || "auto" : current.region;
-    const nextBucket =
-      input.bucket !== undefined ? input.bucket.trim() : current.bucket;
-    const nextPrefix =
-      input.prefix !== undefined
-        ? input.prefix.trim().replace(/^\/+|\/+$/g, "")
-        : current.prefix;
-    const nextAccessKeyId =
-      input.accessKeyId !== undefined
-        ? input.accessKeyId.trim()
-        : current.accessKeyId;
-
-    let nextSecretAccessKeyEnc = current.secretAccessKeyEnc;
-    if (input.secretAccessKey !== undefined) {
-      const cleaned = input.secretAccessKey?.trim() ?? "";
-      nextSecretAccessKeyEnc = cleaned
-        ? encryptValue(cleaned, this.encryptionKey)
-        : null;
-    }
-
-    let nextEncryptionKeyEnc = current.encryptionKeyEnc;
-    if (input.encryptionPassphrase !== undefined) {
-      const derived = crypto.scryptSync(
-        input.encryptionPassphrase,
-        "vpsagent-backup-key-v1",
-        32,
-      );
-      nextEncryptionKeyEnc = encryptValue(
-        derived.toString("base64"),
-        this.encryptionKey,
-      );
-    } else if (
-      !nextEncryptionKeyEnc &&
-      nextEndpoint &&
-      nextBucket &&
-      nextAccessKeyId &&
-      nextSecretAccessKeyEnc
-    ) {
-      const randomKey = crypto.randomBytes(32);
-      nextEncryptionKeyEnc = encryptValue(
-        randomKey.toString("base64"),
-        this.encryptionKey,
-      );
-    }
-
-    const configured = Boolean(
-      nextEndpoint && nextBucket && nextAccessKeyId && nextSecretAccessKeyEnc,
-    );
-    const nextEnabled =
-      input.enabled !== undefined
-        ? Boolean(input.enabled && configured)
-        : Boolean(current.enabled && configured);
-
-    // Owners can reconnect a previously inactive bucket after upgrading.
-    // Reconcile both spellings before replacing the saved endpoint.
-    if (nextEndpoint !== current.endpoint || nextBucket !== current.bucket || nextPrefix !== current.prefix) {
-      this.db.exec("BEGIN IMMEDIATE;");
-      try {
-        this.migrateBackupStorageKeys(current);
-        this.migrateBackupStorageKeys({ endpoint: nextEndpoint, bucket: nextBucket, prefix: nextPrefix });
-        this.db.exec("COMMIT;");
-      } catch (err) {
-        this.db.exec("ROLLBACK;");
-        throw err;
-      }
-    }
-    this.setSetting("backup_storage_v1", {
-      enabled: nextEnabled,
-      endpoint: nextEndpoint,
-      region: nextRegion,
-      bucket: nextBucket,
-      prefix: nextPrefix,
-      accessKeyId: nextAccessKeyId,
-      secretAccessKeyEnc: nextSecretAccessKeyEnc,
-      encryptionKeyEnc: nextEncryptionKeyEnc,
-      scheduleHourUtc: input.scheduleHourUtc ?? current.scheduleHourUtc,
-      retentionCount: input.retentionCount ?? current.retentionCount,
-      lastRunAt: current.lastRunAt,
-      lastRunStatus: current.lastRunStatus,
-      lastRunSummary: current.lastRunSummary,
-      lastScheduledDateUtc: current.lastScheduledDateUtc,
-    });
-    return this.getBackupStorageSettings();
+  updateBackupStorageSettings(input: UpdateBackupStorageInput): BackupStorageSettings {
+    return this.backups.updateBackupStorageSettings(input);
   }
 
   recordBackupRunStatus(update: {
@@ -4499,69 +4024,11 @@ export class RegistryStore {
     lastRunSummary: string;
     lastScheduledDateUtc?: string | null;
   }): void {
-    const current = this.readStoredBackupStorage();
-    this.setSetting("backup_storage_v1", {
-      ...current,
-      lastRunAt: update.lastRunAt,
-      lastRunStatus: update.lastRunStatus,
-      lastRunSummary: redactSecrets(update.lastRunSummary).slice(0, 300),
-      lastScheduledDateUtc:
-        update.lastScheduledDateUtc !== undefined
-          ? update.lastScheduledDateUtc
-          : current.lastScheduledDateUtc,
-    });
-  }
-
-  private mapBackupRunRow(row: Record<string, unknown>): BackupRunRecord {
-    return BackupRunRecordSchema.parse({
-      id: String(row.id),
-      trigger: row.trigger,
-      status: row.status,
-      startedAt: String(row.started_at),
-      finishedAt: row.finished_at ? String(row.finished_at) : null,
-      appsAttempted: Number(row.apps_attempted),
-      appsSucceeded: Number(row.apps_succeeded),
-      appsFailed: Number(row.apps_failed),
-      summary: row.summary ? String(row.summary) : null,
-    });
-  }
-
-  private mapRecoveryPointRow(row: Record<string, unknown>): RecoveryPointRecord {
-    return RecoveryPointRecordSchema.parse({
-      id: String(row.id),
-      slug: String(row.slug),
-      objectKey: String(row.object_key),
-      sizeBytes: Number(row.size_bytes),
-      plaintextSha256: String(row.plaintext_sha256),
-      includesPostgres: Number(row.includes_postgres) === 1,
-      trigger: row.trigger,
-      createdAt: String(row.created_at),
-      checkedAt: row.checked_at,
-      checkResult: row.check_result,
-      destinationId: row.destination_id,
-      archived: Number(row.archived) === 1,
-      details: parseRecoveryPointDetails(row.details_json),
-    });
+    this.backups.recordBackupRunStatus(update);
   }
 
   createBackupRun(trigger: BackupRunTrigger): BackupRunRecord {
-    const id = `bakrun_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
-    const now = new Date().toISOString();
-    this.stmt(
-      `INSERT INTO backup_runs (id, trigger, status, started_at, finished_at, apps_attempted, apps_succeeded, apps_failed, summary)
-       VALUES (?, ?, 'running', ?, NULL, 0, 0, 0, NULL)`,
-    ).run(id, trigger, now);
-    return BackupRunRecordSchema.parse({
-      id,
-      trigger,
-      status: "running",
-      startedAt: now,
-      finishedAt: null,
-      appsAttempted: 0,
-      appsSucceeded: 0,
-      appsFailed: 0,
-      summary: null,
-    });
+    return this.backups.createBackupRun(trigger);
   }
 
   finishBackupRun(
@@ -4574,33 +4041,11 @@ export class RegistryStore {
       summary: string;
     },
   ): BackupRunRecord | null {
-    const now = new Date().toISOString();
-    const safeSummary = redactSecrets(patch.summary).slice(0, 400);
-    this.stmt(
-      `UPDATE backup_runs
-       SET status = ?, finished_at = ?, apps_attempted = ?, apps_succeeded = ?, apps_failed = ?, summary = ?
-       WHERE id = ?`,
-    ).run(
-      patch.status,
-      now,
-      patch.appsAttempted,
-      patch.appsSucceeded,
-      patch.appsFailed,
-      safeSummary,
-      id,
-    );
-    const row = this.stmt("SELECT * FROM backup_runs WHERE id = ?").get(id) as
-      | Record<string, unknown>
-      | undefined;
-    return row ? this.mapBackupRunRow(row) : null;
+    return this.backups.finishBackupRun(id, patch);
   }
 
-  listBackupRuns(limit = 15): BackupRunRecord[] {
-    const safeLimit = Math.max(1, Math.min(50, Math.trunc(limit)));
-    const rows = this.stmt(
-      "SELECT * FROM backup_runs ORDER BY started_at DESC LIMIT ?",
-    ).all(safeLimit) as Array<Record<string, unknown>>;
-    return rows.map((row) => this.mapBackupRunRow(row));
+  listBackupRuns(limit?: number): BackupRunRecord[] {
+    return this.backups.listBackupRuns(limit);
   }
 
   createRecoveryPoint(input: {
@@ -4614,28 +4059,7 @@ export class RegistryStore {
     verifiedDestinationId?: string;
     details?: RecoveryPointDetails;
   }): RecoveryPointRecord {
-    const id =
-      input.id ?? `rp_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
-    const safeSlug = validateAppSlug(input.slug);
-    const now = new Date().toISOString();
-    this.stmt(
-      `INSERT INTO recovery_points (id, slug, object_key, size_bytes, plaintext_sha256, includes_postgres, trigger, created_at, checked_at, check_result, destination_id, details_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      id,
-      safeSlug,
-      input.objectKey,
-      input.sizeBytes,
-      input.plaintextSha256,
-      input.includesPostgres ? 1 : 0,
-      input.trigger,
-      now,
-      input.verifiedDestinationId ? now : null,
-      input.verifiedDestinationId ? "verified" : null,
-      input.verifiedDestinationId ?? null,
-      input.details ? JSON.stringify(input.details) : null,
-    );
-    return this.getRecoveryPoint(id)!;
+    return this.backups.createRecoveryPoint(input);
   }
 
   recordRecoveryPointCheck(
@@ -4643,60 +4067,19 @@ export class RegistryStore {
     result: NonNullable<RecoveryPointRecord["checkResult"]>,
     destinationId: string,
   ): RecoveryPointRecord {
-    const row = this.stmt(
-      `UPDATE recovery_points SET checked_at = ?, check_result = ?,
-         destination_id = COALESCE(destination_id, ?)
-       WHERE id = ? AND (destination_id IS NULL OR destination_id = ?) RETURNING *`,
-    ).get(new Date().toISOString(), result, result === "verified" ? destinationId : null, id, destinationId);
-    if (!row) throw new Error("Recovery point not found.");
-    return this.mapRecoveryPointRow(row);
+    return this.backups.recordRecoveryPointCheck(id, result, destinationId);
   }
 
   resumeRecoveryPointRetention(id: string, destinationId: string): RecoveryPointRecord {
-    const row = this.stmt(
-      `UPDATE recovery_points SET archived = 0
-       WHERE id = ? AND destination_id = ? AND check_result = 'verified' RETURNING *`,
-    ).get(id, destinationId);
-    if (!row) throw new Error("Recovery point not found.");
-    return this.mapRecoveryPointRow(row);
+    return this.backups.resumeRecoveryPointRetention(id, destinationId);
   }
 
   listExpiredRecoveryPoints(created: RecoveryPointRecord, retentionCount: number): RecoveryPointRecord[] {
-    if (
-      created.checkResult !== "verified" ||
-      !created.destinationId ||
-      (created.details?.unsettledDatabases?.length ?? 0) > 0
-    ) {
-      return [];
-    }
-    // Choose what to keep by creation time among currently verified, consistent,
-    // non-archived points only. Failed checks and unsettled SQLite backups never
-    // take a retention slot away from good backups.
-    const rows = this.stmt(`
-      SELECT * FROM recovery_points
-      WHERE slug = ? AND destination_id = ? AND archived = 0 AND id != ?
-        AND check_result = 'verified'
-      ORDER BY created_at DESC, rowid DESC
-    `).all(created.slug, created.destinationId, created.id) as Array<Record<string, unknown>>;
-    const consistent = rows
-      .map((row) => ({
-        record: this.mapRecoveryPointRow(row),
-        cleanupAt:
-          typeof row.cleanup_attempted_at === "string"
-            ? row.cleanup_attempted_at
-            : String(row.created_at),
-      }))
-      .filter((entry) => (entry.record.details?.unsettledDatabases?.length ?? 0) === 0);
-    const expired = consistent.slice(Math.max(0, retentionCount - 1));
-    expired.sort((a, b) =>
-      a.cleanupAt.localeCompare(b.cleanupAt) || a.record.id.localeCompare(b.record.id),
-    );
-    return expired.slice(0, 100).map((entry) => entry.record);
+    return this.backups.listExpiredRecoveryPoints(created, retentionCount);
   }
 
   deferRecoveryPointCleanup(id: string): void {
-    this.stmt("UPDATE recovery_points SET cleanup_attempted_at = ? WHERE id = ?")
-      .run(new Date().toISOString(), id);
+    this.backups.deferRecoveryPointCleanup(id);
   }
 
   listRecoveryPoints(options?: {
@@ -4705,97 +4088,42 @@ export class RegistryStore {
     destinationId?: string;
     includeUnassigned?: boolean;
   }): RecoveryPointRecord[] {
-    const safeLimit = Math.max(1, Math.min(100, Math.trunc(options?.limit ?? 30)));
-    if (options?.slug && options.destinationId) {
-      const rows = this.stmt(
-        `SELECT * FROM recovery_points WHERE slug = ?
-         AND (destination_id = ? OR (? = 1 AND destination_id IS NULL))
-         ORDER BY created_at DESC, rowid DESC LIMIT ?`,
-      ).all(validateAppSlug(options.slug), options.destinationId, options.includeUnassigned ? 1 : 0, safeLimit);
-      return rows.map((row) => this.mapRecoveryPointRow(row));
-    }
-    const rows = options?.slug
-      ? (this.stmt(
-          "SELECT * FROM recovery_points WHERE slug = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
-        ).all(validateAppSlug(options.slug), safeLimit) as Array<Record<string, unknown>>)
-      : (this.stmt(
-          "SELECT * FROM recovery_points ORDER BY created_at DESC LIMIT ?",
-        ).all(safeLimit) as Array<Record<string, unknown>>);
-    return rows.map((row) => this.mapRecoveryPointRow(row));
+    return this.backups.listRecoveryPoints(options);
   }
 
   getRecoveryPoint(id: string): RecoveryPointRecord | null {
-    const row = this.stmt("SELECT * FROM recovery_points WHERE id = ?").get(
-      id,
-    ) as Record<string, unknown> | undefined;
-    return row ? this.mapRecoveryPointRow(row) : null;
+    return this.backups.getRecoveryPoint(id);
   }
 
   deleteRecoveryPoint(id: string): boolean {
-    const res = this.stmt("DELETE FROM recovery_points WHERE id = ?").run(id);
-    return Number(res.changes ?? 0) > 0;
+    return this.backups.deleteRecoveryPoint(id);
   }
 
   recordPendingMultipartUpload(input: PendingMultipartUpload): void {
-    this.stmt(
-      `INSERT OR REPLACE INTO backup_multipart_uploads (upload_id, destination_id, object_key, slug, created_at, completed_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run(
-      input.uploadId,
-      input.destinationId,
-      input.objectKey,
-      validateAppSlug(input.slug),
-      input.createdAt,
-      input.completedAt ?? null,
-    );
+    this.backups.recordPendingMultipartUpload(input);
   }
 
-  markPendingMultipartUploadCompleted(uploadId: string, completedAt = new Date().toISOString()): void {
-    this.stmt(
-      `UPDATE backup_multipart_uploads SET completed_at = ? WHERE upload_id = ?`,
-    ).run(completedAt, uploadId);
+  markPendingMultipartUploadCompleted(uploadId: string, completedAt?: string): void {
+    this.backups.markPendingMultipartUploadCompleted(uploadId, completedAt);
   }
 
   hasRecoveryPointForObjectKey(objectKey: string): boolean {
-    const row = this.stmt(
-      `SELECT 1 AS ok FROM recovery_points WHERE object_key = ? LIMIT 1`,
-    ).get(objectKey) as { ok?: number } | undefined;
-    return Boolean(row?.ok);
+    return this.backups.hasRecoveryPointForObjectKey(objectKey);
   }
 
   deletePendingMultipartUpload(uploadId: string): void {
-    this.stmt("DELETE FROM backup_multipart_uploads WHERE upload_id = ?").run(uploadId);
+    this.backups.deletePendingMultipartUpload(uploadId);
   }
 
   listPendingMultipartUploads(destinationId?: string): PendingMultipartUpload[] {
-    const rows = (
-      destinationId
-        ? this.stmt(
-            `SELECT upload_id, destination_id, object_key, slug, created_at, completed_at
-             FROM backup_multipart_uploads WHERE destination_id = ? ORDER BY created_at ASC LIMIT 100`,
-          ).all(destinationId)
-        : this.stmt(
-            `SELECT upload_id, destination_id, object_key, slug, created_at, completed_at
-             FROM backup_multipart_uploads ORDER BY created_at ASC LIMIT 100`,
-          ).all()
-    ) as Array<Record<string, unknown>>;
-    return rows.map((row) => ({
-      uploadId: String(row.upload_id),
-      destinationId: String(row.destination_id),
-      objectKey: String(row.object_key),
-      slug: String(row.slug),
-      createdAt: String(row.created_at),
-      completedAt: row.completed_at == null ? null : String(row.completed_at),
-    }));
+    return this.backups.listPendingMultipartUploads(destinationId);
   }
 
   getAppBackupIncludeWorkspace(slug: string): boolean {
-    return this.getSetting<boolean>(`backup_workspace_${validateAppSlug(slug)}`) === true;
+    return this.backups.getAppBackupIncludeWorkspace(slug);
   }
 
   setAppBackupIncludeWorkspace(slug: string, includeWorkspace: boolean): boolean {
-    const safeSlug = validateAppSlug(slug);
-    this.setSetting(`backup_workspace_${safeSlug}`, Boolean(includeWorkspace));
-    return Boolean(includeWorkspace);
+    return this.backups.setAppBackupIncludeWorkspace(slug, includeWorkspace);
   }
 }

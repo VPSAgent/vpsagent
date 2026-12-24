@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
-import type { DatabaseSync, StatementSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { TaskScheduleSchema } from "./schedule.js";
+import { type StatementCache, createStatementCache } from "./sqlite-helpers.js";
 import {
   TASK_LIMITS,
   type AppTask,
@@ -50,12 +51,13 @@ function text(value: unknown): string | null {
  * foreign keys.
  */
 export class TaskStore {
-  private readonly stmts = new Map<string, StatementSync>();
+  private readonly stmt: StatementCache;
 
   constructor(
-    private readonly db: DatabaseSync,
+    db: DatabaseSync,
     private readonly cipher: TaskValueCipher,
   ) {
+    this.stmt = createStatementCache(db);
     db.exec(`
       CREATE TABLE IF NOT EXISTS app_tasks (
         id TEXT PRIMARY KEY,
@@ -102,15 +104,6 @@ export class TaskStore {
       CREATE INDEX IF NOT EXISTS idx_app_task_runs_running
         ON app_task_runs (status) WHERE status = 'running';
     `);
-  }
-
-  private stmt(sql: string): StatementSync {
-    let cached = this.stmts.get(sql);
-    if (!cached) {
-      cached = this.db.prepare(sql);
-      this.stmts.set(sql, cached);
-    }
-    return cached;
   }
 
   private mapTask(row: Row): AppTask {

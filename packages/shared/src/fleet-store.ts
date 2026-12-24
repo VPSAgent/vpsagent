@@ -1,5 +1,4 @@
-import crypto from "node:crypto";
-import type { DatabaseSync, StatementSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import {
   FLEET_INVITE_MAX_ATTEMPTS,
   FLEET_MAX_AUDIT_EVENTS,
@@ -12,6 +11,12 @@ import {
   type FleetQuarantineReason,
   type FleetStateEventType,
 } from "./fleet.js";
+import {
+  type StatementCache,
+  createStatementCache,
+  ensureColumn,
+  runInImmediateTransaction,
+} from "./sqlite-helpers.js";
 
 export interface FleetInviteRecord {
   id: string;
@@ -132,9 +137,10 @@ export const isConnectedStatus = (status: FleetMemberStatus): boolean =>
  * and `create_core_backup` additionally scrubs these fleet link tables from backup copies.
  */
 export class FleetStore {
-  private readonly stmts = new Map<string, StatementSync>();
+  private readonly stmt: StatementCache;
 
   constructor(private readonly db: DatabaseSync) {
+    this.stmt = createStatementCache(db);
     db.exec(`
       CREATE TABLE IF NOT EXISTS fleet_invites (
         id TEXT PRIMARY KEY,
@@ -211,56 +217,28 @@ export class FleetStore {
 
     `);
     // Additive column migrations for existing databases
-    this.ensureColumn("fleet_member_link", "pending_exchange_json", "TEXT");
+    ensureColumn(db, "fleet_member_link", "pending_exchange_json", "TEXT");
     // Links made before management existed must never become controllable by an upgrade.
-    this.ensureColumn(
+    ensureColumn(
+      db,
       "fleet_member_link",
       "management_mode",
       "TEXT NOT NULL DEFAULT 'monitor'",
     );
-    this.ensureColumn("fleet_member_link", "managed_pairing", "TEXT");
-    this.ensureColumn("fleet_member_link", "auto_confirm_until", "TEXT");
-    this.ensureColumn("fleet_members", "relay_opened_at", "TEXT");
-    this.ensureColumn("fleet_members", "relay_app_version", "TEXT");
-    this.ensureColumn(
+    ensureColumn(db, "fleet_member_link", "managed_pairing", "TEXT");
+    ensureColumn(db, "fleet_member_link", "auto_confirm_until", "TEXT");
+    ensureColumn(db, "fleet_members", "relay_opened_at", "TEXT");
+    ensureColumn(db, "fleet_members", "relay_app_version", "TEXT");
+    ensureColumn(
+      db,
       "fleet_members",
       "relay_host_admin_enabled",
       "INTEGER NOT NULL DEFAULT 0",
     );
   }
 
-  private ensureColumn(table: string, column: string, definition: string): void {
-    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{
-      name: string;
-    }>;
-    if (!cols.some((c) => c.name === column)) {
-      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
-    }
-  }
-
-  private stmt(sql: string): StatementSync {
-    let cached = this.stmts.get(sql);
-    if (!cached) {
-      cached = this.db.prepare(sql);
-      this.stmts.set(sql, cached);
-    }
-    return cached;
-  }
-
   runInImmediateTransaction<T>(fn: () => T): T {
-    this.db.exec("BEGIN IMMEDIATE;");
-    try {
-      const result = fn();
-      this.db.exec("COMMIT;");
-      return result;
-    } catch (err) {
-      try {
-        this.db.exec("ROLLBACK;");
-      } catch {
-        // ignore rollback error
-      }
-      throw err;
-    }
+    return runInImmediateTransaction(this.db, fn);
   }
 
   // --- Fleet State Transition Events (bounded ring buffer) ---

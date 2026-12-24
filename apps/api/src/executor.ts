@@ -69,6 +69,7 @@ import {
   type TaskActionPayload,
   type TaskRequester,
 } from "./app-tasks.js";
+import { snapshotBlueprintFiles } from "./blueprint-files.js";
 import { listGithubReposForToken } from "./github.js";
 import type { NotificationService } from "./notifications.js";
 import { previousRuntimeOf, startWaitSeconds } from "./project-kinds.js";
@@ -1432,17 +1433,6 @@ export class AppExecutor {
       }
 
       const appDir = resolveScopedAppDir(this.appsRoot, slug);
-      const appDirExistedBefore = fs.existsSync(appDir);
-      const composePath = path.join(appDir, "docker-compose.yml");
-      const envPath = path.join(appDir, ".env");
-      const probeConfigPath = path.join(appDir, "probe.json");
-      const prevCompose = fs.existsSync(composePath)
-        ? fs.readFileSync(composePath, "utf8")
-        : null;
-      const prevProbe = fs.existsSync(probeConfigPath)
-        ? fs.readFileSync(probeConfigPath, "utf8")
-        : null;
-      const envExistedBefore = appDirExistedBefore && fs.existsSync(envPath);
       const prevStoredEnv = existing
         ? this.store.listAppEnvVars(slug).map((entry) => ({
             key: entry.key,
@@ -1451,6 +1441,15 @@ export class AppExecutor {
           }))
         : [];
       const prevEnvKeys = new Set(prevStoredEnv.map((entry) => entry.key));
+      // The old .env is made again from the encrypted store, never copied as plaintext.
+      const filesBefore = snapshotBlueprintFiles(appDir, {
+        renderEnv: () =>
+          prevStoredEnv.length > 0
+            ? formatEnvFile(
+                Object.fromEntries(prevStoredEnv.map((entry) => [entry.key, entry.value])),
+              )
+            : null,
+      });
       const templateSecrets = templateSecretKeySet(existing, input.template);
       const envToStore = Object.entries(blueprint.envVars).map(
         ([key, value]) => {
@@ -1551,36 +1550,9 @@ export class AppExecutor {
             finishedAt: new Date().toISOString(),
           });
         }
-        // Roll back startup files safely — NEVER delete preserved files from a pre-existing directory,
-        // and re-render .env directly from the encrypted SQLite store without creating plaintext temp files.
+        // NEVER deletes preserved files from a folder that was already there.
         try {
-          if (!appDirExistedBefore) {
-            fs.rmSync(appDir, { recursive: true, force: true });
-          } else {
-            if (prevCompose !== null) {
-              fs.writeFileSync(composePath, prevCompose, { encoding: "utf8", mode: 0o644 });
-            } else {
-              fs.rmSync(composePath, { force: true });
-            }
-            if (envExistedBefore && prevStoredEnv.length > 0) {
-              const restoredEnvContent = formatEnvFile(
-                Object.fromEntries(
-                  prevStoredEnv.map((entry) => [entry.key, entry.value]),
-                ),
-              );
-              fs.writeFileSync(envPath, restoredEnvContent, {
-                encoding: "utf8",
-                mode: 0o600,
-              });
-            } else if (!envExistedBefore) {
-              fs.rmSync(envPath, { force: true });
-            }
-            if (prevProbe !== null) {
-              fs.writeFileSync(probeConfigPath, prevProbe, { encoding: "utf8", mode: 0o644 });
-            } else {
-              fs.rmSync(probeConfigPath, { force: true });
-            }
-          }
+          filesBefore.restoreAndRemoveNew();
         } catch {
           // Best-effort file rollback
         }
@@ -2579,14 +2551,9 @@ export class AppExecutor {
       // Snapshot existing blueprint files so a failed write/apply rolls back cleanly
       // and NEVER commits broken changes to SQLite.
       const appDir = resolveScopedAppDir(this.appsRoot, slug);
-      const composePath = path.join(appDir, "docker-compose.yml");
-      const envPath = path.join(appDir, ".env");
-      const prevCompose = fs.existsSync(composePath)
-        ? fs.readFileSync(composePath, "utf8")
-        : null;
-      const prevEnv = fs.existsSync(envPath)
-        ? fs.readFileSync(envPath, "utf8")
-        : null;
+      const filesBefore = snapshotBlueprintFiles(appDir, {
+        files: ["docker-compose.yml", ".env"],
+      });
 
       try {
         writeApartmentBlueprint(this.appsRoot, blueprint);
@@ -2595,18 +2562,7 @@ export class AppExecutor {
         }
       } catch (err) {
         try {
-          if (prevCompose !== null) {
-            fs.writeFileSync(composePath, prevCompose, {
-              encoding: "utf8",
-              mode: 0o644,
-            });
-          }
-          if (prevEnv !== null) {
-            fs.writeFileSync(envPath, prevEnv, {
-              encoding: "utf8",
-              mode: 0o600,
-            });
-          }
+          filesBefore.restore();
         } catch {
           // Best-effort restore on failure
         }
@@ -2857,18 +2813,7 @@ export class AppExecutor {
       });
 
       const appDir = resolveScopedAppDir(this.appsRoot, slug);
-      const composePath = path.join(appDir, "docker-compose.yml");
-      const envPath = path.join(appDir, ".env");
-      const probeConfigPath = path.join(appDir, "probe.json");
-      const prevCompose = fs.existsSync(composePath)
-        ? fs.readFileSync(composePath, "utf8")
-        : null;
-      const prevEnv = fs.existsSync(envPath)
-        ? fs.readFileSync(envPath, "utf8")
-        : null;
-      const prevProbe = fs.existsSync(probeConfigPath)
-        ? fs.readFileSync(probeConfigPath, "utf8")
-        : null;
+      const filesBefore = snapshotBlueprintFiles(appDir);
 
       // Compute the change flags before any Docker calls so metadata-only
       // updates (rename, branch change, etc.) can skip them entirely.
@@ -3001,24 +2946,7 @@ export class AppExecutor {
       } catch (err) {
         let rollbackSucceeded = true;
         try {
-          if (prevCompose !== null) {
-            fs.writeFileSync(composePath, prevCompose, {
-              encoding: "utf8",
-              mode: 0o644,
-            });
-          }
-          if (prevEnv !== null) {
-            fs.writeFileSync(envPath, prevEnv, {
-              encoding: "utf8",
-              mode: 0o600,
-            });
-          }
-          if (prevProbe !== null) {
-            fs.writeFileSync(probeConfigPath, prevProbe, {
-              encoding: "utf8",
-              mode: 0o644,
-            });
-          }
+          filesBefore.restore();
           if (lifecycleApplied) {
             await this.bridge.lifecycle(slug, "start");
           }
@@ -3239,18 +3167,7 @@ export class AppExecutor {
           });
 
           const appDir = resolveScopedAppDir(this.appsRoot, slug);
-          const composePath = path.join(appDir, "docker-compose.yml");
-          const envPath = path.join(appDir, ".env");
-          const probeConfigPath = path.join(appDir, "probe.json");
-          const prevCompose = fs.existsSync(composePath)
-            ? fs.readFileSync(composePath, "utf8")
-            : null;
-          const prevEnv = fs.existsSync(envPath)
-            ? fs.readFileSync(envPath, "utf8")
-            : null;
-          const prevProbe = fs.existsSync(probeConfigPath)
-            ? fs.readFileSync(probeConfigPath, "utf8")
-            : null;
+          const filesBefore = snapshotBlueprintFiles(appDir);
 
           this.store.updateDeployment(deployment.id, {
             status: "starting",
@@ -3286,24 +3203,7 @@ export class AppExecutor {
             }
           } catch (err) {
             try {
-              if (prevCompose !== null) {
-                fs.writeFileSync(composePath, prevCompose, {
-                  encoding: "utf8",
-                  mode: 0o644,
-                });
-              }
-              if (prevEnv !== null) {
-                fs.writeFileSync(envPath, prevEnv, {
-                  encoding: "utf8",
-                  mode: 0o600,
-                });
-              }
-              if (prevProbe !== null) {
-                fs.writeFileSync(probeConfigPath, prevProbe, {
-                  encoding: "utf8",
-                  mode: 0o644,
-                });
-              }
+              filesBefore.restore();
               if (lifecycleStarted) {
                 const restoreRes = await this.bridge.lifecycle(
                   slug,

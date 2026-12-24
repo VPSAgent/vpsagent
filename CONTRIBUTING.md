@@ -26,9 +26,10 @@ pnpm verify
 ```
 
 This runs:
-- `pnpm build`
-- `pnpm typecheck`
+- `pnpm build`, which also type-checks every package and stops on any type error
 - `pnpm test`
+
+`pnpm typecheck` runs only the type check.
 
 The Runtime Bridge and installer tests are separate:
 

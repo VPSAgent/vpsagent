@@ -1,4 +1,5 @@
-import type { DatabaseSync, StatementSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { type StatementCache, createStatementCache } from "./sqlite-helpers.js";
 
 export const APP_PASSWORD_MIN_LENGTH = 12;
 export const APP_PASSWORD_MAX_LENGTH = 72;
@@ -58,26 +59,18 @@ export function validateAppPassword(password: string, context: { user: string; s
  * must not make it public.
  */
 export class AppPasswordStore {
-  private readonly stmts = new Map<string, StatementSync>();
+  private readonly stmt: StatementCache;
 
   constructor(
-    private readonly db: DatabaseSync,
+    db: DatabaseSync,
     private readonly onChange: () => void,
   ) {
+    this.stmt = createStatementCache(db);
     db.exec(`CREATE TABLE IF NOT EXISTS app_passwords (
       slug TEXT PRIMARY KEY,
       username TEXT NOT NULL,
       updated_at TEXT NOT NULL
     )`);
-  }
-
-  private stmt(sql: string): StatementSync {
-    let cached = this.stmts.get(sql);
-    if (!cached) {
-      cached = this.db.prepare(sql);
-      this.stmts.set(sql, cached);
-    }
-    return cached;
   }
 
   /** The user name visitors enter, or null when the app has no password. */
