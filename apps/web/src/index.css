@@ -116,6 +116,17 @@
   contain-intrinsic-size: auto 64px;
 }
 
+/*
+ * One line of text per row, in a box that follows its end. The newest rows are always laid
+ * out, so their height is known and the box does not stop just above its end.
+ */
+.cv-line {
+  contain-intrinsic-size: auto 1lh;
+}
+.cv-line:nth-last-child(-n + 100) {
+  content-visibility: visible;
+}
+
 @layer components {
   /* Rows of tabs: they still scroll, without a bar on top of the line. */
   .no-scrollbar {

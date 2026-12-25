@@ -1,6 +1,7 @@
 import {
   memo,
   useCallback,
+  useEffect,
   useId,
   useMemo,
   useRef,
@@ -98,6 +99,8 @@ export const ResourceChartPanel = memo(function ResourceChartPanel({
   });
   const [inspectIdx, setInspectIdx] = useState<number | null>(null);
   const plotRef = useRef<HTMLDivElement | null>(null);
+  /** Where the chart is, so moving the pointer does not measure the page every time. */
+  const plotBoxRef = useRef<{ left: number; width: number } | null>(null);
 
   const isBarMode = displayMode === "bar";
 
@@ -201,17 +204,23 @@ export const ResourceChartPanel = memo(function ResourceChartPanel({
 
   const updatePointerIndex = useCallback(
     (clientX: number) => {
-      const el = plotRef.current;
-      if (!el) return;
-      const rect = el.getBoundingClientRect();
-      const ratio = Math.max(
-        0,
-        Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)),
-      );
+      const box = (plotBoxRef.current ??= plotRef.current?.getBoundingClientRect() ?? null);
+      if (!box) return;
+      const ratio = Math.max(0, Math.min(1, (clientX - box.left) / Math.max(1, box.width)));
       setInspectIdx(Math.round(ratio * maxIdx));
     },
     [maxIdx],
   );
+  const measureAgain = useCallback(() => {
+    plotBoxRef.current = null;
+  }, []);
+  useEffect(() => {
+    const plot = plotRef.current;
+    if (!plot) return;
+    const observer = new ResizeObserver(measureAgain);
+    observer.observe(plot);
+    return () => observer.disconnect();
+  }, [isBarMode, measureAgain]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -381,6 +390,7 @@ export const ResourceChartPanel = memo(function ResourceChartPanel({
                       .join(", ")}`
                   : `CPU ${clampPercent(cpuPercent)}%, Memory ${clampPercent(memoryPercent)}%, Disk ${clampPercent(diskPercent)}%`
               }
+              onPointerEnter={measureAgain}
               onPointerMove={(e) => updatePointerIndex(e.clientX)}
               onPointerDown={(e) => updatePointerIndex(e.clientX)}
               onPointerLeave={() => setInspectIdx(null)}

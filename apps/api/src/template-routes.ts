@@ -5,7 +5,7 @@ import { firstStepsFor, readyMadeShelf, revealFirstPassword } from "./template-a
 
 /**
  * The shelf of ready-made apps and the "First steps" page of an app made from it.
- * Owner only, through `requireOwner` on /api/apps/*; nothing here is reachable over MCP.
+ * Owner only, through the default-deny check on /api/*; nothing here is reachable over MCP.
  *
  * `_ready-made` can never be an app: short names have no underscore. A managed server that
  * does not know the shelf yet looks for an app with that name and answers 404.

@@ -512,7 +512,7 @@ describe("Streaming backup endpoints", () => {
       const closed = new Promise<void>((resolve) =>
         server.close(() => resolve()),
       );
-      server.closeAllConnections();
+      (server as http.Server).closeAllConnections();
       await closed;
       store.close();
       fs.rmSync(tmp, { recursive: true, force: true });
@@ -606,7 +606,7 @@ describe("Streaming backup endpoints", () => {
       realBridge.close();
       await new Promise<void>((resolve) => {
         apiServer.close(() => resolve());
-        apiServer.closeAllConnections();
+        (apiServer as http.Server).closeAllConnections();
       });
       await new Promise<void>((resolve) => {
         bridgeServer.close(() => resolve());

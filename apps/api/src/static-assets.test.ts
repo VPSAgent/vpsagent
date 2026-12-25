@@ -236,6 +236,40 @@ describe("Static dashboard asset serving optimization", () => {
     expect(await plainRes.text()).toBe(brDecompressed);
   });
 
+  it("serves build-time pre-compressed .br and .gz sidecar files directly", async () => {
+    const assetPath = path.join(tmpDir, "assets", "sidecar-1234.js");
+    const source = `export const payload = "${"a".repeat(2048)}";`;
+    const preBr = zlib.brotliCompressSync(Buffer.from(source, "utf8"), {
+      params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 },
+    });
+    const preGz = zlib.gzipSync(Buffer.from(source, "utf8"), { level: 9 });
+    fs.writeFileSync(assetPath, source, "utf8");
+    fs.writeFileSync(`${assetPath}.br`, preBr);
+    fs.writeFileSync(`${assetPath}.gz`, preGz);
+
+    const { app } = createVpsAgentApp({
+      store,
+      bridge: createStubBridge(),
+      appsRoot: path.join(tmpDir, "apps"),
+      sessionSecret: "test-session-secret-32-bytes-long",
+      webDistDir: tmpDir,
+    });
+
+    const brRes = await app.request("/assets/sidecar-1234.js", {
+      headers: { "Accept-Encoding": "br, gzip" },
+    });
+    expect(brRes.status).toBe(200);
+    expect(brRes.headers.get("content-encoding")).toBe("br");
+    expect(Buffer.from(await brRes.arrayBuffer())).toEqual(preBr);
+
+    const gzRes = await app.request("/assets/sidecar-1234.js", {
+      headers: { "Accept-Encoding": "gzip" },
+    });
+    expect(gzRes.status).toBe(200);
+    expect(gzRes.headers.get("content-encoding")).toBe("gzip");
+    expect(Buffer.from(await gzRes.arrayBuffer())).toEqual(preGz);
+  });
+
   it("compresses large JSON/MCP responses with gzip and wakes wait_for_approval immediately", async () => {
     store.updateSetupState({ claimed: true, claimedAt: new Date().toISOString() });
     const { record: token, rawToken } = store.createMcpToken({

@@ -46,6 +46,7 @@ describe("AppExecutor.updateAppSettings no-op Docker call skip", () => {
         gitRepoUrl: "https://github.com/acme/demo.git",
         gitBranch: "main",
         dockerfilePath: "Dockerfile",
+        domain: null,
         folderPath: path.join(tmp, "demo"),
         internalPort: 3000,
         status: "running",

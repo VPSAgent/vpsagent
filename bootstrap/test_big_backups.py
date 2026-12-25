@@ -33,6 +33,9 @@ assert SPEC and SPEC.loader
 rb = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(rb)
 
+# A Docker on the machine that runs the tests must never answer instead of the fake ones.
+os.environ["VPSAGENT_DOCKER_SOCKET"] = "/nonexistent/vpsagent-tests/docker.sock"
+
 # One test really flushes; elsewhere waiting for the disk takes long and proves nothing.
 WITH_REAL_FLUSH = {"test_workspace_is_optional_and_restored_with_the_data"}
 

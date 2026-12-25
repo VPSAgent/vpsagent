@@ -14,6 +14,7 @@ on:
       - bootstrap/runtime-bridge.py
       - bootstrap/docker-compose.core.yml
       - bootstrap/Dockerfile
+      - apps/api/scripts/**
   schedule:
     # Every Monday: systems and Docker change without a change here.
     - cron: "17 5 * * 1"

@@ -1,8 +1,66 @@
+import fs from "node:fs";
+import path from "node:path";
+import zlib from "node:zlib";
+import { promisify } from "node:util";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin } from "vite";
 import { collectOwnWording } from "./src/streamer/own-wording.ts";
+
+const brotliCompressAsync = promisify(zlib.brotliCompress);
+const gzipAsync = promisify(zlib.gzip);
+const PRECOMPRESS_EXTS = new Set([".html", ".js", ".css", ".svg", ".json"]);
+
+/** Pre-compresses built dashboard assets (.br q=11 and .gz level=9) so the API never stalls on cold load. */
+function precompressStaticAssets(): Plugin {
+  let outDir = "dist";
+  return {
+    name: "vpsagent-precompress-static",
+    apply: "build",
+    configResolved(config) {
+      outDir = path.resolve(config.root, config.build.outDir);
+    },
+    async closeBundle() {
+      const files: string[] = [];
+      const walk = async (dir: string): Promise<void> => {
+        const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+        for (const entry of entries) {
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) {
+            await walk(full);
+          } else if (
+            entry.isFile() &&
+            PRECOMPRESS_EXTS.has(path.extname(entry.name).toLowerCase())
+          ) {
+            files.push(full);
+          }
+        }
+      };
+      await walk(outDir);
+      await Promise.all(
+        files.map(async (filePath) => {
+          const raw = await fs.promises.readFile(filePath);
+          if (raw.length < 1024) return;
+          const [br, gz] = await Promise.all([
+            brotliCompressAsync(raw, {
+              params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 },
+            }),
+            gzipAsync(raw, { level: 9 }),
+          ]);
+          const writes: Promise<void>[] = [];
+          if (br.length < raw.length) {
+            writes.push(fs.promises.writeFile(`${filePath}.br`, br));
+          }
+          if (gz.length < raw.length) {
+            writes.push(fs.promises.writeFile(`${filePath}.gz`, gz));
+          }
+          await Promise.all(writes);
+        }),
+      );
+    },
+  };
+}
 
 const sourceFile = (path: string) => fileURLToPath(new URL(`./src/${path}`, import.meta.url));
 
@@ -32,8 +90,25 @@ function streamerMode(): Plugin {
   };
 }
 
+/**
+ * Small parts that many pages use. In one file of their own they are loaded once; otherwise the
+ * bundler merges them into some page, and every other page has to load that page as well.
+ */
+const SHARED_PARTS = new RegExp(
+  "/src/(?:" +
+    [
+      "(?:env-utils|format)",
+      "apps/addresses",
+      "components/(?:AppIcon|AppStatus|CopyBox|FilterBar|LoadFailed|ServerTag|Tabs|TextField|UnreadableNotice|useCopy|useMessages)",
+      "all/(?:AppRows|app-rows)",
+      "servers/(?:useLinkStatus|useOwnerCheck)",
+      "settings/(?:SettingsLayout|alert-state)",
+    ].join("|") +
+    ")\\.tsx?$",
+);
+
 export default defineConfig({
-  plugins: [streamerMode(), react(), tailwindcss()],
+  plugins: [streamerMode(), react(), tailwindcss(), precompressStaticAssets()],
   server: {
     port: 5173,
     proxy: {
@@ -55,6 +130,9 @@ export default defineConfig({
     modulePreload: { polyfill: false },
     rollupOptions: {
       output: {
+        // Tiny files cost more to ask for than to send, so they join a neighbour.
+        experimentalMinChunkSize: 12_000,
+        onlyExplicitManualChunks: true,
         manualChunks(id) {
           const normalized = id.replace(/\\/g, "/");
           if (
@@ -64,6 +142,7 @@ export default defineConfig({
           ) {
             return "react-vendor";
           }
+          if (SHARED_PARTS.test(normalized)) return "shared";
           return undefined;
         },
       },

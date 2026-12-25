@@ -427,10 +427,50 @@ export class BigBackupRunner {
       buildVpb3Aad(slug, id),
       this.chunkSizeBytes,
     );
+    const MAX_CONCURRENT_PARTS = 3;
     const parts: CompletedPart[] = [];
+    const inFlightParts = new Set<Promise<void>>();
+    const partsController = new AbortController();
+    const onParentAbort = () => partsController.abort();
+    if (signal.aborted) {
+      partsController.abort();
+    } else {
+      signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+    let partError: unknown = null;
+    let holdLostReason: string | null = null;
     let partNumber = 0;
     let partChunks: Buffer[] = [];
     let partBytes = 0;
+
+    const admission = this.opts.admissionController;
+    let holdId: string | null = null;
+    if (admission?.isEnforced()) {
+      const acquired = await admission.acquireAdmission({
+        slug,
+        action: "backup",
+        additionalCpuMcpu: 0,
+        additionalMemoryMb: 0,
+        diskRequirements: [],
+        requiresHeavyWork: true,
+      });
+      holdId = acquired.hold?.id ?? null;
+    }
+    const holdRefreshTimer =
+      holdId && admission
+        ? setInterval(() => {
+            try {
+              if (!admission.refreshUnstartedHold(holdId!)) {
+                holdLostReason = "The server capacity reservation for this backup expired before upload finished.";
+                managed.controller.abort();
+              }
+            } catch {
+              holdLostReason = "Could not renew the server capacity reservation for this backup.";
+              managed.controller.abort();
+            }
+          }, 20_000)
+        : null;
+    holdRefreshTimer?.unref?.();
 
     const ensureMultipartStarted = async (): Promise<string> => {
       if (uploadId) return uploadId;
@@ -451,6 +491,11 @@ export class BigBackupRunner {
 
     const flushPart = async (force: boolean): Promise<void> => {
       while (partBytes >= this.partSizeBytes || (force && partBytes > 0)) {
+        if (partError !== null) throw partError;
+        if (inFlightParts.size >= MAX_CONCURRENT_PARTS) {
+          await Promise.race(inFlightParts);
+          if (partError !== null) throw partError;
+        }
         const take = force && partBytes < this.partSizeBytes ? partBytes : this.partSizeBytes;
         const combined =
           partChunks.length === 1 ? partChunks[0]! : Buffer.concat(partChunks, partBytes);
@@ -461,17 +506,34 @@ export class BigBackupRunner {
 
         const currentUploadId = await ensureMultipartStarted();
         partNumber += 1;
-        const completedPart = await uploadMultipartPart(
+        const thisPartNumber = partNumber;
+        const task: Promise<void> = uploadMultipartPart(
           s3,
           target,
           objectKey,
           currentUploadId,
-          partNumber,
+          thisPartNumber,
           body,
-          { signal, retry: this.opts.retryOptions },
-        );
-        parts.push(completedPart);
+          { signal: partsController.signal, retry: this.opts.retryOptions },
+        )
+          .then((completedPart) => {
+            parts.push(completedPart);
+          })
+          .catch((err: unknown) => {
+            if (partError === null) {
+              partError = err;
+              partsController.abort();
+            }
+          })
+          .finally(() => {
+            inFlightParts.delete(task);
+          });
+        inFlightParts.add(task);
       }
+      if (force && inFlightParts.size > 0) {
+        await Promise.all(inFlightParts);
+      }
+      if (partError !== null) throw partError;
     };
 
     try {
@@ -531,6 +593,7 @@ export class BigBackupRunner {
         throw new Error("Backup upload produced no data.");
       }
 
+      parts.sort((a, b) => a.partNumber - b.partNumber);
       await completeMultipartUpload(s3, target, objectKey, uploadId, parts, {
         signal,
         retry: this.opts.retryOptions,
@@ -574,8 +637,23 @@ export class BigBackupRunner {
       if (!latestApp || latestApp.createdAt !== originalAppCreatedAt) {
         throw new Error(`App "${slug}" was deleted or replaced while the backup was running.`);
       }
+      if (holdRefreshTimer) clearInterval(holdRefreshTimer);
+      signal.removeEventListener("abort", onParentAbort);
     } catch (err) {
-      const wasCancelled = isAbortLike(err, signal);
+      if (holdRefreshTimer) clearInterval(holdRefreshTimer);
+      signal.removeEventListener("abort", onParentAbort);
+      partsController.abort();
+      if (inFlightParts.size > 0) {
+        await Promise.allSettled(inFlightParts);
+      }
+      await admission
+        ?.releaseAfterFailure(holdId, {
+          slug,
+          existedBefore: true,
+          detail: `Released backup hold for "${slug}" after failure.`,
+        })
+        .catch(() => {});
+      const wasCancelled = holdLostReason === null && isAbortLike(err, signal);
       let cleanupFailed = false;
       if (!completed && uploadId) {
         const abortResult = await abortMultipartUpload(s3, target, objectKey, uploadId).catch(
@@ -609,7 +687,8 @@ export class BigBackupRunner {
         }
       }
 
-      const reason = err instanceof Error ? redactSecrets(err.message) : "failed";
+      const reason =
+        holdLostReason ?? (err instanceof Error ? redactSecrets(err.message) : "failed");
       const summary = wasCancelled
         ? `Backup for "${slug}" was cancelled. Previous backups were kept.${cleanupFailed ? ` Storage cleanup failed for ${id}.` : ""}`
         : `Could not ${completed ? "verify" : "upload"} the new backup for "${slug}" (${reason.slice(0, 140)}). Previous backups were kept.${cleanupFailed ? ` Storage cleanup failed for ${id}.` : ""}`;
@@ -657,6 +736,11 @@ export class BigBackupRunner {
     });
     if (uploadId) {
       store.deletePendingMultipartUpload(uploadId);
+    }
+    try {
+      admission?.settleAfterSuccess(holdId, `Settled backup hold for "${slug}".`);
+    } catch {
+      // Never delete a verified backup over a post-commit bookkeeping error.
     }
 
     store.recordAudit({

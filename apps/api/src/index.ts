@@ -216,14 +216,30 @@ function startServerFromEnv(): void {
   }
 
   // Release waiting relay polls at once so managed servers reconnect without a long wait,
-  // and give running requests a moment to answer.
+  // stop background timers, give running requests a moment to answer, and close SQLite cleanly.
   const shutdown = () => {
     executor.tasks.runner.stop();
     relayClient.stop();
     relayHub.close();
     managedAlerts?.stop();
     fleetService.stopMemberReporter();
-    void closeServers(servers, SHUTDOWN_GRACE_MS).then(() => process.exit(0));
+    telemetryCollector.stop();
+    healthAlerter.stop();
+    previewSweeper.stop();
+    backupScheduler.stop();
+    void closeServers(servers, SHUTDOWN_GRACE_MS).finally(() => {
+      try {
+        bridge?.close();
+      } catch {
+        // Ignore bridge cleanup error on exit.
+      }
+      try {
+        store.close();
+      } catch {
+        // Ignore DB close error on exit.
+      }
+      process.exit(0);
+    });
   };
   process.once("SIGTERM", shutdown);
   process.once("SIGINT", shutdown);

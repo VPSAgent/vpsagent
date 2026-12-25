@@ -6,6 +6,8 @@ import {
   ProposedWorkloadInputSchema,
   type RegistryStore,
   type ServerPlacementEvaluation,
+  canScopeMutate,
+  isHostAdminAction,
   isSlugAllowedForToken,
 } from "@vpsagent/shared";
 import type { FleetService } from "./fleet-service.js";
@@ -78,11 +80,58 @@ export class McpServerRouter {
     return coveredServers(this.deps.store, token);
   }
 
-  listTools(token: McpTokenRecord): McpToolDefinition[] {
+  listTools(
+    token: McpTokenRecord,
+    options?: { hostAdminEnabled?: boolean },
+  ): McpToolDefinition[] {
     const covered = this.covered(token);
-    return coversOnlyMain(covered)
+    const base = coversOnlyMain(covered)
       ? MCP_TOOLS
       : multiServerTools({ canFindRoom: canFindRoom(token, covered) });
+    const canMutate = canScopeMutate(token.scope);
+    const isAppLocked = token.allowedSlugs.length > 0;
+    const hostAdminEnabled = options?.hostAdminEnabled ?? false;
+    const out: McpToolDefinition[] = [];
+    for (const tool of base) {
+      if (tool.name === "manage_service") {
+        // `manage_service` with `action: "status"` is read-only and allowed for any
+        // non-app-locked pass even when host admin is off. Narrow its schema when
+        // mutating service actions aren't allowed.
+        if (isAppLocked) continue;
+        if (!canMutate || !hostAdminEnabled) {
+          const props = (tool.inputSchema.properties ?? {}) as Record<string, Record<string, unknown>>;
+          out.push({
+            ...tool,
+            description:
+              "Check the status of an allowlisted system service (read-only; restart/reload require host administration and a mutating pass).",
+            inputSchema: {
+              ...tool.inputSchema,
+              properties: {
+                ...props,
+                action: {
+                  ...(props.action ?? { type: "string" }),
+                  enum: ["status"],
+                },
+              },
+            },
+          });
+        } else {
+          out.push(tool);
+        }
+        continue;
+      }
+      if (!canMutate && !isReadOnlyTool(tool.name) && tool.name !== "list_servers" && tool.name !== "find_room") {
+        continue;
+      }
+      if (isHostAdminAction(tool.name) && (!hostAdminEnabled || isAppLocked)) {
+        continue;
+      }
+      if (isAppLocked && tool.name === "list_services") {
+        continue;
+      }
+      out.push(tool);
+    }
+    return out;
   }
 
   /** Extra start-up guidance, or null for a pass that only covers the main server. */

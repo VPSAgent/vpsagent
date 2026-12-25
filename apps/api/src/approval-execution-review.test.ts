@@ -433,6 +433,7 @@ describe("Fix 1: exact owner approval review & SHA-256 execution binding", () =>
         status: "running",
         cpuLimit: "0.5",
         memoryLimitMb: 256,
+        companions: [],
       });
 
       const { rawToken } = store.createMcpToken({

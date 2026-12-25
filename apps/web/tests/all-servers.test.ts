@@ -42,6 +42,7 @@ const alerts = (o: Partial<NotificationSettings> = {}): NotificationSettings => 
   notifyOnApproval: true,
   notifyOnAppDown: true,
   notifyOnDeployFailure: true,
+  notifyOnTaskFailure: true,
   lastSentAt: null,
   lastError: null,
   ...o,

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { AppRecord, InspectResult } from "../src/api.ts";
+import type { AppRecord, InspectResult } from "../src/api/types.ts";
 import {
   applyInspectStatusToApps,
   formatSafetyCheckHealth,
@@ -14,13 +14,18 @@ function makeApp(overrides: Partial<AppRecord> = {}): AppRecord {
     image: "nginx:alpine",
     gitRepoUrl: null,
     gitBranch: null,
-    dockerfilePath: null,
+    dockerfilePath: "Dockerfile",
     domain: null,
+    folderPath: "/var/lib/vpsagent/apps/dual-check",
     internalPort: 8080,
     status: "running",
     cpuLimit: "0.5",
     memoryLimitMb: 256,
     companions: [],
+    lastCommitSha: null,
+    detectedRuntime: null,
+    envExampleKeys: [],
+    gitCredentialId: null,
     createdAt: "2026-01-01T00:00:00Z",
     updatedAt: "2026-01-01T00:00:00Z",
     ...overrides,

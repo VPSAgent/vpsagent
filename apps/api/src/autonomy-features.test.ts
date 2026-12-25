@@ -452,7 +452,7 @@ describe("Autonomy & reliability features (1, 5, 6)", () => {
             finishedAt: null,
           },
           completed: false,
-        } as Awaited<ReturnType<typeof h.executor.startDeployApp>>;
+        } as unknown as Awaited<ReturnType<typeof h.executor.startDeployApp>>;
       });
 
       const deployRes = await h.app.request("https://vps.example.com/mcp", {

@@ -6,7 +6,8 @@
   "main": "./dist/index.js",
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "bundle": "node scripts/bundle.mjs",
+    "typecheck": "tsc -p tsconfig.test.json",
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
