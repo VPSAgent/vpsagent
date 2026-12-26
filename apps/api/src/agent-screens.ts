@@ -297,7 +297,8 @@ class ScreenViewer {
   private write(kind: typeof SCREEN_DATA | typeof SCREEN_NOTE, content: Buffer | string): void {
     const { stream, ws } = this;
     if (!stream || stream.destroyed || content.length === 0) return;
-    if (!stream.write(encodeScreenMessage(kind, content))) {
+    // A paused socket still hands over what it already read, so wait for "drain" only once.
+    if (!stream.write(encodeScreenMessage(kind, content)) && !ws.isPaused) {
       ws.pause();
       stream.once("drain", () => ws.resume());
     }

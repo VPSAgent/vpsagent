@@ -37,6 +37,8 @@ await esbuild.build({
   target: "node24",
   format: "esm",
   legalComments: "none",
+  // CommonJS packages such as ws load Node's own modules with require, which ES modules do not have.
+  banner: { js: 'import { createRequire as nodeRequire } from "node:module"; const require = nodeRequire(import.meta.url);' },
   outfile,
 });
 
