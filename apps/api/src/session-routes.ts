@@ -311,7 +311,12 @@ export function registerSessionRoutes(
 
   app.post("/api/auth/logout", (c) => {
     const isSecure = getRequestProtocol(c, trustProxy) === "https";
-    sessions.signOut(c);
+    try {
+      sessions.signOut(c);
+    } catch (err) {
+      console.error("[vpsagent-api] Sign-out could not be saved:", err);
+      return c.json({ error: "Could not sign you out. Try again in a moment." }, 500);
+    }
     c.header("Set-Cookie", sessions.buildClearSessionCookie(isSecure));
     return c.json({ ok: true });
   });

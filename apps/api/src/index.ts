@@ -105,6 +105,7 @@ function startServerFromEnv(): void {
   const {
     app,
     sessions,
+    signInAlerts,
     executor,
     mcpSessions,
     assetCache,
@@ -202,6 +203,7 @@ function startServerFromEnv(): void {
       fleetService,
       shared: {
         sessions,
+        signInAlerts,
         executor,
         mcpSessions,
         assetCache,

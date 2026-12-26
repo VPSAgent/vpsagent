@@ -18,9 +18,11 @@ const DISABLE_2FA_CMD =
 interface TwoFactorPanelProps {
   onMessage?: (msg: string) => void;
   onError?: (err: string) => void;
+  /** Called before a form is sent again, so that an old error does not stay on the screen. */
+  onRetry?: () => void;
 }
 
-export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
+export function TwoFactorPanel({ onMessage, onError, onRetry }: TwoFactorPanelProps) {
   const api = useMainApi();
   const [status, setStatus] = useState<TwoFactorStatus | null>(null);
   const [loading, setLoading] = useState(true);
@@ -59,6 +61,7 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
 
   const handleStartSetup = async (e: React.FormEvent) => {
     e.preventDefault();
+    onRetry?.();
     setBusy(true);
     try {
       const res = await api.startTwoFactorSetup(currentPassword);

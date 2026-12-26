@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { RegistryStore, generateTotpCode } from "@vpsagent/shared";
 import { SessionManager } from "./auth.js";
 import {
@@ -17,6 +17,7 @@ const CHROME = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chr
 const cleanups: Array<() => void> = [];
 afterEach(() => {
   for (const close of cleanups.splice(0).reverse()) close();
+  vi.restoreAllMocks();
 });
 
 async function start() {
@@ -85,6 +86,26 @@ describe("signing out", () => {
     }
   });
 
+  it("does not claim to have signed you out when that could not be saved", async () => {
+    const { node } = await start();
+    const cookie = cookieOf(await signIn(node));
+    const broken = () => {
+      throw new Error("disk I/O error");
+    };
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    for (const step of ["isSignedOutSession", "addSignedOutSession"] as const) {
+      const spy = vi.spyOn(node.store, step).mockImplementation(broken);
+      const res = await node.call("POST", "/api/auth/logout", {}, { cookie });
+      expect(res.status).toBe(500);
+      expect(res.headers.get("set-cookie")).toBeNull();
+      // Nobody gets in while it is unknown who signed out.
+      if (step === "isSignedOutSession") expect(await statusWith(node, cookie)).toBe(401);
+      spy.mockRestore();
+    }
+    expect((await node.call("POST", "/api/auth/logout", {}, { cookie })).status).toBe(200);
+    expect(await statusWith(node, cookie)).toBe(401);
+  });
+
   it("forgets a signed-out sign-in once it would have expired", async () => {
     const { node } = await start();
     node.store.addSignedOutSession("old", Date.now() - 1);
@@ -141,6 +162,34 @@ describe("sign-in alerts", () => {
     expect(sent[0].event).toBe("sign_in_failed");
     expect(sent[0].message).toContain("5 failed attempts");
     expect(JSON.stringify(sent)).not.toContain("wrong-password");
+  });
+
+  it("work right after they are switched on, whatever happened before", async () => {
+    const { node, sent } = await start();
+    const fail = async () => {
+      for (let i = 1; i <= 5; i++) await signIn(node, "wrong-password", `203.0.113.${i}`);
+    };
+    node.store.updateNotificationSettings({ notifyOnSignIn: false });
+    await fail();
+    expect(sent).toHaveLength(0);
+    node.store.updateNotificationSettings({ notifyOnSignIn: true });
+    await fail();
+    await waitFor(() => sent.length === 1);
+  });
+
+  it("count the public address and the SSH tunnel together", async () => {
+    const { node, sent } = await start();
+    for (let i = 0; i < 3; i++) await signIn(node, "wrong-password");
+    for (let i = 0; i < 2; i++) {
+      const res = await node.local.request("http://127.0.0.1:3002/api/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json", host: "127.0.0.1:3002" },
+        body: JSON.stringify({ passphrase: "wrong-password" }),
+      });
+      expect(res.status).toBe(401);
+    }
+    await waitFor(() => sent.length === 1);
+    expect(sent[0].event).toBe("sign_in_failed");
   });
 
   it("say that the password is known when only the code is wrong", async () => {

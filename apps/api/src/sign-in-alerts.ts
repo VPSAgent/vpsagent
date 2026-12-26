@@ -76,9 +76,9 @@ export class SignInAlerts {
         body: `${recent.length} failed attempts in the last ${FAILURE_WINDOW_MS / 60_000} minutes, the latest from ${describeAddress(address)}. ${advice}`,
       })
       .catch((): NotificationResult => ({ ok: false }))
-      .then(({ ok, isMuted }) => {
-        // It did not arrive, so the next series may try again.
-        if (!ok && !isMuted) this.quietUntil[step] = 0;
+      .then(({ ok }) => {
+        // Nothing arrived, also when these alerts are off, so the next series may try again.
+        if (!ok) this.quietUntil[step] = 0;
       });
   }
 }
