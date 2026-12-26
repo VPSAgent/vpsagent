@@ -98,12 +98,16 @@ COPY templates/t3-code/chromium.sh /usr/local/bin/chromium
 RUN chmod 0755 /usr/local/bin/t3-code-entrypoint /usr/local/bin/t3-code-server /usr/local/bin/t3 \
       /usr/local/bin/t3-screens /usr/local/bin/chromium
 
-# Tells agents what this machine has. Claude Code reads the first file, Codex the second (the
-# lowest-ranked one, so anything the user or T3 sets themselves wins).
+# Tells agents what this machine has. Claude Code reads the first file, and Codex the second (the
+# lowest-ranked one, so anything the user or T3 sets themselves wins). Antigravity has no file
+# outside the home folder, so entrypoint.sh copies the third one there. It ignores rules without
+# this header.
 COPY templates/t3-code/agent-notes.md /etc/claude-code/CLAUDE.md
 RUN mkdir -p /etc/codex \
  && jq -Rrs '"developer_instructions = " + tojson' /etc/claude-code/CLAUDE.md > /etc/codex/config.toml \
- && chmod 0644 /etc/claude-code/CLAUDE.md /etc/codex/config.toml
+ && { printf '%s\n' '---' 'trigger: always_on' 'description: What this machine has' '---' ''; \
+      cat /etc/claude-code/CLAUDE.md; } > /etc/vpsagent-antigravity-rule.md \
+ && chmod 0644 /etc/claude-code/CLAUDE.md /etc/codex/config.toml /etc/vpsagent-antigravity-rule.md
 
 # Tools agents install later (npm -g, pnpm, pip --user, uv tool) land in the kept home folder.
 ENV HOME=/home/dev \

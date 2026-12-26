@@ -149,6 +149,7 @@ class EntrypointTests(unittest.TestCase):
 
     def start(self, screens: str) -> str:
         script = (TEMPLATE / "entrypoint.sh").read_text().replace("/home/dev", f"{self.root}/home")
+        script = script.replace("/etc/vpsagent-antigravity-rule.md", f"{self.root}/rule.md")
         script = script.replace("$(t3-screens setup)", f"$({sys.executable} {SCREENS} setup)")
         env = {**os.environ, "HOME": f"{self.root}/home", "T3_SCREENS": screens,
                "T3_SCREENS_FOLDER": f"{self.root}/screens"}
@@ -179,6 +180,16 @@ class EntrypointTests(unittest.TestCase):
         self.settings.write_text(json.dumps(mine))
         self.start("1")
         self.assertEqual(self.read(), mine)
+
+    def test_the_antigravity_note_follows_the_image_and_leaves_other_rules_alone(self):
+        rules = self.root / "home/.gemini/config/rules"
+        self.assertIn("Could not add the note", self.start("0"))  # and T3 still starts
+        (rules / "mine.md").write_text("mine")
+        for version in ("old", "new"):
+            (self.root / "rule.md").write_text(version)
+            self.start("0")
+            self.assertEqual((rules / "vpsagent.md").read_text(), version)
+        self.assertEqual((rules / "mine.md").read_text(), "mine")
 
     def test_a_broken_settings_file_is_left_alone_and_t3_still_starts(self):
         self.settings.parent.mkdir(parents=True)

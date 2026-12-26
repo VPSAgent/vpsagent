@@ -1,7 +1,8 @@
 #!/bin/sh
 # VPSAgent T3 Code template: first-boot setup, then start the T3 Code server.
 # Runs as the non-root "dev" user. /home/dev and /workspace are kept on disk by
-# VPSAgent, so everything here only fills in what is missing and never overwrites.
+# VPSAgent, so everything here only fills in what is missing and never overwrites. The one
+# exception is our own note for Antigravity, which has to match the image.
 set -eu
 
 HOME_DIR="${HOME:-/home/dev}"
@@ -25,6 +26,13 @@ if [ ! -e "$SETTINGS_FILE" ]; then
   printf '%s\n' '{' '  "linkedEnvironmentsEnabled": true' '}' > "$SETTINGS_FILE.tmp"
   mv "$SETTINGS_FILE.tmp" "$SETTINGS_FILE"
   umask 022
+fi
+
+# Claude Code and Codex read the note about this machine from /etc. Antigravity only looks here.
+RULES_DIR="$HOME_DIR/.gemini/config/rules"
+if ! { mkdir -p "$RULES_DIR" &&
+  cp --remove-destination /etc/vpsagent-antigravity-rule.md "$RULES_DIR/vpsagent.md"; }; then
+  echo "[vpsagent] Could not add the note about this machine for Antigravity." >&2
 fi
 
 # Private agent screens: give them to every agent through T3's own list of tools. Only once, so

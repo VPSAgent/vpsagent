@@ -129,6 +129,7 @@ Good to know:
 
 An agent in the T3 app can open its own screen, with a mouse and a keyboard, to use apps with a window. Each agent session gets a separate one at its first use. It closes when the session ends, when the agent closes it, or after 30 minutes without use. No other agent types or clicks on it.
 
+- **Every agent gets them:** T3 Code hands them to Claude, Codex, Antigravity and the other agents you use there.
 - **How many at once** depends on the app's memory limit: none up to 5 GB, 1 at 6 GB, 2 at 8 GB, 4 at 12 GB or more. The variable `T3_SCREENS` sets another number, from `0` (off) to `8`. A change counts from the next start.
 - **Nothing is opened to the network.** Screens need no extra rights, no port and no root.
 - **They are not a wall between agents.** All agents in one T3 app are the same user and share its files and sign-ins. For work that must stay apart, deploy a second T3 app.
