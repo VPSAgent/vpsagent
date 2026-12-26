@@ -79,6 +79,18 @@ flowchart TB
     Bridge -->|Writes route files| Caddy
 ```
 
+### Watching Agent Screens
+
+The private screens of agents in a T3 Code app can show and do anything the agent can. So [watching and using them](03-dashboard-guide.md#agent-screens) is only for the signed-in owner, never for an AI pass.
+
+- **No open port.** A screen is a private socket file inside the app's container. The picture takes this way: your browser → the dashboard's HTTPS address → `vpsagent-core` → Runtime Bridge → one fixed program inside the app's own container.
+- **Watch only is enforced on the server.** `vpsagent-core` reads every message from the browser and throws away mouse and keyboard input until you take control. A changed web page cannot get around that. The clipboard and changes of the screen size never pass, and anything unknown ends the connection.
+- **The right screen, or none.** Each screen has a random id that is never used again. When an agent's session ends, its id leads nowhere, also if the next agent gets the same place.
+- **It ends with your access.** Your sign-in is checked again every 10 seconds. Signing out, changing the password, deleting the app or disconnecting a managed server ends open views.
+- **Other websites cannot use your sign-in.** The connection is refused unless it comes from the dashboard's own page over HTTPS.
+- **Taking and giving back control** is noted in the activity list. What you type is not.
+- **Managed servers** still accept no connections. The main server asks over the signed relay, and the managed server calls back with a ticket that works once. It enforces watch only itself. The picture is protected by HTTPS on this way, but not signed piece by piece.
+
 ---
 
 ## 3. "Locked Apartment" Container Isolation

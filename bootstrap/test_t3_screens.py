@@ -14,6 +14,7 @@ import queue
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -420,6 +421,179 @@ class RealScreenTests(ScreensCase):
             return (process / "cmdline").read_text(errors="replace")
         except OSError:
             return ""
+
+
+class Viewer:
+    """`t3-screens view ID`, used like VPSAgent does it, with a small VNC client on top."""
+
+    def __init__(self, folder: str, screen: str) -> None:
+        self.program = subprocess.Popen(
+            [sys.executable, str(SCREENS), "view", screen], env={**os.environ, "T3_SCREENS_FOLDER": folder},
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.notes: queue.Queue = queue.Queue()
+        self.picture: queue.Queue = queue.Queue()
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
+
+    def read(self) -> None:
+        out = self.program.stdout
+        while len(head := out.read(5)) == 5:
+            kind, length = struct.unpack(">BI", head)
+            content = out.read(length)
+            self.picture.put(content) if kind == 0 else self.notes.put(json.loads(content))
+
+    def send(self, content: bytes, kind: int = 0) -> None:
+        self.program.stdin.write(struct.pack(">BI", kind, len(content)) + content)
+        self.program.stdin.flush()
+
+    def ask(self, request: bytes) -> dict:
+        self.send(request, kind=1)
+        return self.notes.get(timeout=15)
+
+    def start_vnc(self) -> None:
+        for answer in (b"RFB 003.008\n", b"\1", b"\1"):
+            self.picture.get(timeout=5)
+            self.send(answer)
+        self.picture.get(timeout=5)
+
+    def key(self, code: int, *downs: bool) -> None:
+        for down in downs or (True, False):
+            self.send(struct.pack(">BBHI", 4, down, 0, code))
+
+    def end(self) -> int:
+        with contextlib.suppress(OSError):
+            self.program.stdin.close()
+        code = self.program.wait(timeout=10)
+        self.reader.join(timeout=5)
+        self.program.stdout.close()
+        return code
+
+
+@unittest.skipUnless(CAN_RUN, "needs the programs of the T3 Code image")
+class ViewerTests(ScreensCase):
+    def listed(self) -> dict:
+        out = subprocess.run([sys.executable, str(SCREENS), "list"], capture_output=True, text=True, timeout=20,
+                             env={**os.environ, "T3_SCREENS_FOLDER": self.folder})
+        self.assertEqual((out.returncode, out.stderr), (0, ""))
+        return json.loads(out.stdout)
+
+    def viewer(self, screen: str) -> Viewer:
+        viewer = Viewer(self.folder, screen)
+        self.addCleanup(viewer.end)
+        return viewer
+
+    def agent_that_types(self) -> Agent:
+        path = Path(self.folder, "page.html")
+        path.write_text("""<title>loading</title><textarea autofocus style="width:600px;height:200px"
+            oninput="document.title=JSON.stringify(value)"></textarea>
+            <script>onload=()=>setTimeout(()=>document.title='start',200)</script>""")
+        agent = self.agent()
+        agent.do("open_url", url=f"file://{path}")
+        agent.wait_for_window("start")
+        return agent
+
+    def test_lists_open_screens_and_never_uses_an_id_again(self):
+        self.assertEqual(self.listed(), {"version": 1, "limit": 2, "screens": []})
+        one, two = self.agent(), self.agent()
+        one.do("screen_info")
+        two.do("screen_info")
+        first, second = self.listed()["screens"]
+        self.assertEqual((first["screen"], second["screen"], first["folder"]), (1, 2, os.getcwd()))
+        self.assertRegex(first["id"], r"^[A-Za-z0-9_-]{22}$")
+        self.assertAlmostEqual(first["startedAt"], time.time(), delta=60)
+        self.assertFalse(first["controlled"])
+
+        watching = self.viewer(first["id"])
+        self.assertEqual(watching.notes.get(timeout=5), {"type": "open"})
+        self.assertTrue(watching.picture.get(timeout=5).startswith(b"RFB 003.008"))
+        one.do("close_screen")
+        self.assertEqual(watching.notes.get(timeout=5), {"type": "closed"})
+        self.assertEqual(watching.program.wait(timeout=5), 0)
+        # The next session gets the same number, but the old id does not lead to it.
+        one.do("screen_info")
+        self.assertEqual([s["screen"] for s in self.listed()["screens"]], [1, 2])
+        self.assertNotIn(first["id"], [s["id"] for s in self.listed()["screens"]])
+        for wrong in (first["id"], "1", "", "../1", "A" * 22):
+            late = self.viewer(wrong)
+            self.assertEqual(late.notes.get(timeout=5), {"type": "closed"}, wrong)
+            self.assertTrue(late.picture.empty())
+
+    def test_a_killed_host_is_not_listed_and_cannot_be_viewed(self):
+        agent = self.agent()
+        agent.do("screen_info")
+        screen = self.listed()["screens"][0]["id"]
+        hosts = [int(pid) for pid in filter(str.isdigit, os.listdir("/proc"))
+                 if RealScreenTests.parent(pid) == agent.server.pid]
+        self.assertEqual(len(hosts), 1)
+        watching = self.viewer(screen)
+        self.assertEqual(watching.notes.get(timeout=5), {"type": "open"})
+        os.kill(hosts[0], signal.SIGKILL)
+        self.assertEqual(watching.notes.get(timeout=5), {"type": "closed"})
+        self.assertTrue(Path(self.folder, "1/session.json").exists())  # it could not clean up
+        self.assertEqual(self.listed()["screens"], [])
+        self.assertEqual(self.viewer(screen).notes.get(timeout=5), {"type": "closed"})
+
+    def test_the_agent_keeps_its_hands_off_while_the_user_has_control(self):
+        agent = self.agent_that_types()
+        screen = self.listed()["screens"][0]["id"]
+        user, other = self.viewer(screen), self.viewer(screen)
+        for viewer in (user, other):
+            self.assertEqual(viewer.notes.get(timeout=5), {"type": "open"})
+        user.start_vnc()
+        self.assertEqual(user.ask(b"take"), {"type": "control", "on": True})
+        self.assertEqual(other.ask(b"take"), {"type": "control", "on": False, "problem": "in_use"})
+        self.assertTrue(self.listed()["screens"][0]["controlled"])
+        for name, arguments in (("click", {"x": 5, "y": 5}), ("move", {"x": 5, "y": 5}), ("scroll", {"x": 5, "y": 5}),
+                                ("drag", {"x1": 5, "y1": 5, "x2": 9, "y2": 9}), ("type_text", {"text": "agent"}),
+                                ("key", {"keys": "F5"}), ("launch", {"command": "true"}),
+                                ("open_url", {"url": "about:blank"}), ("close_screen", {})):
+            result = agent.call(name, **arguments)
+            self.assertTrue(result.get("isError"), name)
+            self.assertIn("Your user is using the mouse and keyboard", result["content"][0]["text"])
+        self.assertFalse(agent.call("screenshot").get("isError"))
+        user.key(ord("h"))
+        user.key(ord("i"))
+        agent.wait_for_window('"hi"')
+        # Caps Lock was on at the user's side. The agent must not type in the wrong case later.
+        user.key(ord("Q"))
+        agent.wait_for_window('"hiQ"')
+        self.assertEqual(user.ask(b"give back"), {"type": "control", "on": False})
+        agent.do("type_text", text="done")
+        agent.do("key", keys="x")
+        agent.wait_for_window('"hiQdonex"')
+        self.assertEqual(other.ask(b"take"), {"type": "control", "on": True})
+
+    def test_control_ends_with_the_viewer_however_it_ends(self):
+        agent = self.agent()
+        agent.do("screen_info")
+        screen = self.listed()["screens"][0]["id"]
+        for how in ("input ends", "killed"):
+            with self.subTest(how=how):
+                user = self.viewer(screen)
+                self.assertEqual(user.notes.get(timeout=5), {"type": "open"})
+                self.assertEqual(user.ask(b"take"), {"type": "control", "on": True})
+                self.assertTrue(agent.call("click", x=5, y=5)["isError"])
+                if how == "killed":
+                    user.program.kill()
+                user.end()
+                agent.do("click", x=5, y=5)
+
+    def test_control_starts_only_after_the_agents_current_action(self):
+        agent = self.agent_that_types()
+        user = self.viewer(self.listed()["screens"][0]["id"])
+        self.assertEqual(user.notes.get(timeout=5), {"type": "open"})
+        answers: list[dict] = []
+        typing = threading.Thread(target=lambda: answers.append(agent.call("type_text", text="a" * 400)))
+        typing.start()
+        agent_is_busy = lambda: not load_screens().lock_free(f"{self.folder}/1/input.lock")
+        deadline = time.monotonic() + 5
+        while not agent_is_busy() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(user.ask(b"take"), {"type": "control", "on": True})
+        self.assertFalse(agent_is_busy())
+        typing.join(timeout=10)
+        self.assertTrue(answers[0].get("isError"), answers)
+        self.assertRegex(answers[0]["content"][0]["text"], r"Only the first \d+ characters were typed")
 
 
 if __name__ == "__main__":

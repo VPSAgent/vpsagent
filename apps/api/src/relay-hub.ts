@@ -55,6 +55,7 @@ const BODY_LIMITS: Record<RelayOp, number> = {
   relay_poll: 1024,
   relay_respond: RELAY_MAX_RESPONSE_BYTES,
   relay_event: 16 * 1024,
+  relay_screen: 256,
 };
 
 type WithoutEnvelope<T> = T extends unknown ? Omit<T, "id" | "timeoutMs"> : never;
@@ -157,6 +158,7 @@ export class RelayHub {
   private readonly limiter = new SlidingWindowRateLimiter();
   private readonly eventListeners = new Set<(serverId: string, event: RelayEvent) => void>();
   private alertHandler: (serverId: string, alert: RelayAlert) => Promise<boolean> = async () => false;
+  private screenHandler: (serverId: string, ticket: string) => boolean = () => false;
   private readonly changeListeners = new Set<(serverId: string) => void>();
   /** Bodies being received, by server. */
   private readonly uploads = new Map<string, Set<Upload>>();
@@ -183,6 +185,11 @@ export class RelayHub {
   /** Decides about alerts from managed servers. Resolves to false when it was not passed on. */
   onAlert(handler: (serverId: string, alert: RelayAlert) => Promise<boolean>): void {
     this.alertHandler = handler;
+  }
+
+  /** Decides whether a managed server was asked for a screen with this ticket. */
+  onScreen(handler: (serverId: string, ticket: string) => boolean): void {
+    this.screenHandler = handler;
   }
 
   /** Every event from a managed server. Its text is untrusted. */
@@ -301,6 +308,11 @@ export class RelayHub {
     let answer = "{}";
     if (op === "relay_poll") answer = await this.poll(session, ingress.signal);
     else if (op === "relay_respond") this.respond(session, body);
+    else if (op === "relay_screen") {
+      if (!this.screenHandler(session.serverId, body.toString("latin1"))) {
+        fail(new FleetServiceError(403, "screen_not_expected", "Nobody asked for this screen."));
+      }
+    }
     else answer = await this.receiveEvent(session, body);
     return this.sign(hub, envelope, session.id, answer);
   }

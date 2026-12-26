@@ -27,6 +27,7 @@ const loadAutoDeploy = () => import("./sections/AutoDeploySection");
 const loadBackupDownload = () => import("./sections/BackupDownloadSection");
 const loadPreviews = () => import("../components/AppPreviewsPanel");
 const loadPairing = () => import("../components/T3PairingPanel");
+const loadScreens = () => import("./sections/ScreensSection");
 const loadFirstSteps = () => import("./sections/FirstStepsSection");
 const loadLogs = () => import("./sections/LogsSection");
 const loadTasks = () => import("./sections/TasksSection");
@@ -43,6 +44,7 @@ const BackupDownloadSection = lazy(() =>
   loadBackupDownload().then((m) => ({ default: m.BackupDownloadSection })),
 );
 const AppPreviewsPanel = lazy(() => loadPreviews().then((m) => ({ default: m.AppPreviewsPanel })));
+const ScreensSection = lazy(() => loadScreens().then((m) => ({ default: m.ScreensSection })));
 const T3PairingPanel = lazy(() => loadPairing().then((m) => ({ default: m.T3PairingPanel })));
 const FirstStepsSection = lazy(() =>
   loadFirstSteps().then((m) => ({ default: m.FirstStepsSection })),
@@ -120,7 +122,8 @@ export function AppDetail({
   if (app.sourceType === "git" && !app.previewOfSlug) {
     sections.push(["previews", "Previews"]);
   }
-  if (app.runtimeOptions?.template === "t3-code") sections.push(["pairing", "Pairing"]);
+  const hasScreens = app.runtimeOptions?.template === "t3-code";
+  if (hasScreens) sections.push(["screens", "Screens"], ["pairing", "Pairing"]);
   sections.push(
     ["logs", "Logs"],
     ["tasks", "Tasks"],
@@ -159,7 +162,7 @@ export function AppDetail({
     if (data.loading) return sectionFallback;
     if (
       !reachable &&
-      (!data.loaded || section === "previews" || section === "pairing" || section === "tasks")
+      (!data.loaded || ["previews", "screens", "pairing", "tasks"].includes(section))
     ) {
       return (
         <p className="text-[13px] text-muted">
@@ -192,6 +195,14 @@ export function AppDetail({
             onMessage={showMessage}
             onError={showError}
           />
+        );
+      case "screens":
+        return hasScreens ? (
+          <ScreensSection app={app} />
+        ) : (
+          <p className="text-[14px] text-muted">
+            Only T3 Code apps have agent screens. Choose another page above.
+          </p>
         );
       case "pairing":
         return (

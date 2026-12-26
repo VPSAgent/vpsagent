@@ -32,6 +32,7 @@ const PUBLIC_ROUTES = [
   "POST /api/fleet/ingress/relay-poll",
   "POST /api/fleet/ingress/relay-respond",
   "POST /api/fleet/ingress/relay-event",
+  "GET /api/fleet/ingress/relay-screen",
 ].sort();
 
 const REFUSED = { error: "Authentication required." };

@@ -4,6 +4,7 @@ import {
   readFirstSteps,
   readShelf,
 } from "../apps/ready-made.ts";
+import { readAgentScreens } from "../apps/screens.ts";
 import { createSend, downloadBackupArchive, type Send } from "./http.ts";
 import type {
   AddressCheck,
@@ -112,6 +113,8 @@ const serverCalls = (send: Send, remote: boolean) => ({
       method: "POST",
       body: JSON.stringify({ ttlMinutes }),
     }),
+  listAgentScreens: async (slug: string) =>
+    readAgentScreens(await send<unknown>(`/api/apps/${encodeURIComponent(slug)}/screens`)),
   listReadyMadeApps: async (signal?: AbortSignal) =>
     readShelf(await send<unknown>("/api/apps/_ready-made", signal ? { signal } : {})),
   /** Also updates one: launch it again with the same short name. */

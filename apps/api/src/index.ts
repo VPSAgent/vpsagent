@@ -9,6 +9,7 @@ import {
 } from "@vpsagent/shared";
 import { createVpsAgentApp } from "./app.js";
 import { closeServers } from "./shutdown.js";
+import { handleWebSocketUpgrades, webSocketServerOptions } from "./web-sockets.js";
 
 export * from "./admission-controller.js";
 export * from "./app.js";
@@ -118,6 +119,8 @@ function startServerFromEnv(): void {
     relayClient,
     serverDirectory,
     passSync,
+    screenViewers,
+    screenRelay,
     managedAlerts,
     generatedClaimToken,
   } = createVpsAgentApp({
@@ -169,9 +172,11 @@ function startServerFromEnv(): void {
     );
   }
 
-  const servers = [serve({ fetch: app.fetch, port }, (info) => {
+  const serverOptions = webSocketServerOptions;
+  const servers = [serve({ fetch: app.fetch, port, serverOptions }, (info) => {
     console.log(`[vpsagent-api] Primary server listening on :${info.port}`);
   })];
+  handleWebSocketUpgrades(servers[0]!, app);
 
   // 2. Dedicated loopback-only local setup listener (published ONLY on host 127.0.0.1:3002)
   // Shares sessions, deploy locks, MCP session store, and static cache to avoid duplicate RAM.
@@ -204,20 +209,28 @@ function startServerFromEnv(): void {
         relayClient,
         serverDirectory,
         passSync,
+        screenViewers,
+        screenRelay,
       },
     });
-    servers.push(
-      serve({ fetch: localApp.fetch, port: localSetupPort }, (info) => {
+    const localServer = serve(
+      { fetch: localApp.fetch, port: localSetupPort, serverOptions },
+      (info) => {
         console.log(
           `[vpsagent-api] Local-only SSH-tunnel setup listener on :${info.port}`,
         );
-      }),
+      },
     );
+    handleWebSocketUpgrades(localServer, localApp);
+    servers.push(localServer);
   }
 
   // Release waiting relay polls at once so managed servers reconnect without a long wait,
   // stop background timers, give running requests a moment to answer, and close SQLite cleanly.
   const shutdown = () => {
+    // First, while the bridge still answers, so that no key or mouse button stays down.
+    screenViewers.close();
+    screenRelay.close();
     executor.tasks.runner.stop();
     relayClient.stop();
     relayHub.close();

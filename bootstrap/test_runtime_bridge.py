@@ -8030,6 +8030,161 @@ class TestCaddyAppNetworkReconnect(unittest.TestCase):
 
 
 
+class TestAgentScreenBridgeOperations(unittest.TestCase):
+    """Watching the private screens of agents in a T3 Code app, through a fake `docker exec`."""
+
+    ID = "abcdefghijklmnopqrstu-"
+    PROGRAM = """import json, os, sys, time
+args = sys.argv[1:]
+here = os.path.dirname(__file__)
+with open(os.path.join(here, "calls"), "a") as f:
+    f.write(json.dumps(args) + "\\n")
+if args[0] == "inspect":
+    try:
+        print(open(os.path.join(here, args[-1])).read())
+    except OSError:
+        sys.exit(1)
+elif args[-1] == "list":
+    print(open(os.path.join(here, "list")).read(), end="")
+    sys.exit(int(open(os.path.join(here, "code")).read()))
+else:
+    out = sys.stdout.buffer
+    out.write(b"hello")
+    out.flush()
+    while data := sys.stdin.buffer.read1(100):
+        if data == b"stop":
+            sys.exit(0)
+        out.write(data.upper())
+        out.flush()
+    open(os.path.join(here, "ended"), "w").close()
+"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="vpsagent-screens-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        for slug in ("t3", "off", "foreign", "gone"):
+            os.makedirs(os.path.join(self.tmp, "apps", slug))
+        self.write("docker.py", self.PROGRAM)
+        self.write("docker", f'#!/bin/sh\nexec "{sys.executable}" "{self.tmp}/docker.py" "$@"\n')
+        os.chmod(os.path.join(self.tmp, "docker"), 0o755)
+        self.write("code", "0")
+        for slug, running, project in (("t3", True, "vpsagent-t3"), ("off", False, "vpsagent-off"),
+                                       ("foreign", True, "someone-else")):
+            self.write(f"vpsagent-app-{slug}", json.dumps([{
+                "Id": f"id-{slug}", "State": {"Running": running},
+                "Config": {"Labels": {"com.docker.compose.project": project}}}]))
+        self.service = rb.RuntimeService(
+            apps_root=os.path.join(self.tmp, "apps"),
+            caddy_apps_dir=os.path.join(self.tmp, "caddy"),
+            caddy_container="vpsagent-caddy",
+            docker_bin=os.path.join(self.tmp, "docker"),
+            runtime_token="secret-token-for-unit-test-1234",
+        )
+        path = os.path.join(self.tmp, "bridge.sock")
+        self.server = rb.ThreadingUnixHttpServer(path, rb.make_handler(self.service))
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def write(self, name: str, content: str) -> None:
+        Path(self.tmp, name).write_text(content, encoding="utf-8")
+
+    def execs(self) -> list[list[str]]:
+        try:
+            lines = Path(self.tmp, "calls").read_text().splitlines()
+        except OSError:
+            return []
+        return [args for args in map(json.loads, lines) if args[0] == "exec"]
+
+    def ask(self, path: str, token: str = "secret-token-for-unit-test-1234", **body: object) -> socket.socket:
+        client = socket.socket(socket.AF_UNIX)
+        self.addCleanup(client.close)
+        client.settimeout(10)
+        client.connect(os.path.join(self.tmp, "bridge.sock"))
+        content = json.dumps(body).encode()
+        client.sendall(
+            f"POST {path} HTTP/1.1\r\nHost: x\r\nX-VPSAgent-Runtime-Token: {token}\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(content)}\r\n\r\n".encode() + content
+        )
+        return client
+
+    def answer(self, path: str, **body: object) -> tuple[int, str]:
+        client = self.ask(path, **body)
+        client.shutdown(socket.SHUT_WR)
+        text = b""
+        while chunk := client.recv(65536):
+            text += chunk
+        return int(text.split()[1]), text.partition(b"\r\n\r\n")[2].decode()
+
+    def wait_until(self, check: Any) -> None:
+        deadline = time.monotonic() + 8
+        while not check() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(check())
+
+    def open_viewer(self) -> socket.socket:
+        client = self.ask("/v1/apps/t3-screen-stream", slug="t3", screenId=self.ID)
+        start = b""
+        while not start.endswith(b"\r\n\r\nhello"):
+            chunk = client.recv(4096)
+            self.assertTrue(chunk, start)
+            start += chunk
+        self.assertTrue(start.startswith(b"HTTP/1.1 101 "), start)
+        return client
+
+    def test_lists_screens_with_a_fixed_command_in_the_apps_own_container(self) -> None:
+        found = [{"id": self.ID, "window": "token=abcdefghijklmnop"}]
+        self.write("list", json.dumps({"version": 1, "limit": 2, "screens": found}))
+        self.assertEqual(self.service.t3_screens({"slug": "t3"}),
+                         {"supported": True, "limit": 2, "screens": found})
+        self.assertEqual(self.execs(), [["exec", "id-t3", "/usr/bin/python3", "-I",
+                                         "/usr/local/bin/t3-screens", "list"]])
+
+    def test_says_when_the_image_is_too_old_and_when_the_answer_is_broken(self) -> None:
+        self.write("list", "")
+        for code in ("0", "2", "126", "127"):
+            self.write("code", code)
+            self.assertEqual(self.service.t3_screens({"slug": "t3"}),
+                             {"supported": False, "limit": 0, "screens": []})
+        for code, output in (("0", "{oops"), ("0", "[]"), ("0", '{"screens": 1}'), ("1", '{"screens": []}')):
+            self.write("code", code)
+            self.write("list", output)
+            with self.assertRaises(rb.BridgeRequestError) as error:
+                self.service.t3_screens({"slug": "t3"})
+            self.assertEqual(error.exception.status_code, 502)
+
+    def test_passes_everything_both_ways_and_stops_the_program_with_the_connection(self) -> None:
+        client = self.open_viewer()
+        self.assertEqual(self.execs(), [["exec", "-i", "id-t3", "/usr/bin/python3", "-I",
+                                         "/usr/local/bin/t3-screens", "view", self.ID]])
+        client.sendall(b"abc")
+        self.assertEqual(client.recv(100), b"ABC")
+        client.close()
+        self.wait_until(lambda: Path(self.tmp, "ended").exists())
+        # And the other way round: the connection ends with the program.
+        client = self.open_viewer()
+        client.sendall(b"stop")
+        self.assertEqual(client.recv(100), b"")
+
+    def test_refuses_wrong_ids_apps_and_tokens_without_starting_anything(self) -> None:
+        stream = "/v1/apps/t3-screen-stream"
+        for bad in ("", "1", "../../etc/passwd/aaaaaa", "-" * 21, "a" * 23, "a" * 21 + "\n", None, 5, ["a"]):
+            self.assertEqual(self.answer(stream, slug="t3", screenId=bad)[0], 400, bad)
+        for path in (stream, "/v1/apps/t3-screens"):
+            for slug, status in (("../t3", 400), ("nope", 404), ("off", 409), ("foreign", 409), ("gone", 409)):
+                self.assertEqual(self.answer(path, slug=slug, screenId=self.ID)[0], status, slug)
+            self.assertIn(self.answer(path, token="wrong", slug="t3", screenId=self.ID)[0], (401, 403))
+        self.assertEqual(self.execs(), [])
+
+    def test_limits_viewers_and_frees_their_places(self) -> None:
+        clients = [self.open_viewer() for _ in range(rb.MAX_SCREEN_VIEWERS)]
+        self.assertEqual(self.answer("/v1/apps/t3-screen-stream", slug="t3", screenId=self.ID)[0], 423)
+        for client in clients:
+            client.close()
+        free = lambda: self.service._screen_slots._value == rb.MAX_SCREEN_VIEWERS
+        self.wait_until(free)
+
+
 class TestT3PairingBridgeOperation(unittest.TestCase):
     """The dedicated owner-only `t3_pair` op must return a usable (unredacted) link,
     while generic exec output stays redacted."""

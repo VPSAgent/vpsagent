@@ -358,6 +358,34 @@ export const Link2 = createIcon(
   </>,
 );
 
+export const Monitor = createIcon(
+  <>
+    <rect x="2" y="3" width="20" height="14" rx="2" />
+    <path d="M8 21h8" />
+    <path d="M12 17v4" />
+  </>,
+);
+
+export const MousePointer = createIcon(<path d="M4 4l7 17 2.5-7.5L21 11Z" />);
+
+export const Keyboard = createIcon(
+  <>
+    <rect x="2" y="5" width="20" height="14" rx="2" />
+    <path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M18 13h.01M9 15h6" />
+  </>,
+);
+
+export const Maximize = createIcon(
+  <path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3" />,
+);
+
+export const ZoomIn = createIcon(
+  <>
+    <circle cx="11" cy="11" r="7" />
+    <path d="m21 21-4.3-4.3M11 8v6M8 11h6" />
+  </>,
+);
+
 export const X = createIcon(
   <>
     <path d="M18 6 6 18" />

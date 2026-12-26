@@ -26,6 +26,7 @@ import {
   validateHttpBaseUrl,
   validateTailscaleAuthKey,
 } from "./safety.js";
+import { type AgentScreenBridge, HttpAgentScreenBridge } from "./agent-screens.js";
 import { type BigBackupBridge, HttpBigBackupBridge } from "./big-backups.js";
 import type { RegistryStore } from "./store.js";
 import { TASK_LIMITS } from "./tasks.js";
@@ -307,6 +308,7 @@ const DEFAULT_MAX_BACKUP_BYTES = 100 * 1024 * 1024;
 const SAFE_RETRY_ROUTES: ReadonlySet<string> = new Set([
   "/v1/apps/statuses",
   "/v1/apps/logs",
+  "/v1/apps/t3-screens",
   "/v1/apps/logs/since",
   "/v1/apps/inspect",
   "/v1/apps/addresses/check",
@@ -1024,6 +1026,8 @@ export interface RuntimeBridge {
   }): Promise<RuntimeStreamedBinaryDownloadResult>;
   /** Backups and restores without a size-bound archive. Ask `health()` whether the host has them. */
   bigBackups?: BigBackupBridge;
+  /** Watching and using agent screens. Owner-only: never call this for an AI pass. */
+  agentScreens?: AgentScreenBridge;
 }
 
 export class RuntimeBridgeError extends Error {
@@ -1092,6 +1096,14 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
   private readonly httpsAgent: https.Agent;
   readonly bigBackups: BigBackupBridge = new HttpBigBackupBridge((path, headers) =>
     this.openRequest(path, headers),
+  );
+  readonly agentScreens: AgentScreenBridge = new HttpAgentScreenBridge(
+    (slug) =>
+      this.requestJson("POST", "/v1/apps/t3-screens", { slug }, SHORT_TIMEOUT_MS).catch(
+        explainOutdatedBridge("you can watch agent screens"),
+      ),
+    (path, headers) => this.openRequest(path, headers),
+    (status, message) => new RuntimeBridgeError(status, message),
   );
 
   constructor(options: HttpRuntimeBridgeClientOptions) {

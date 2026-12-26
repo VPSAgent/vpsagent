@@ -3759,6 +3759,14 @@ T3_PAIR_BASE_DIR = "/home/dev/.t3"
 T3_PAIR_MAX_TTL_MINUTES = 60
 T3_PAIR_TIMEOUT_S = 60
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# Agent screens of the T3 Code template (templates/t3-code/screens.py). Always this fixed program
+# from the image, and without anything from the kept home folder that agents can change.
+T3_SCREENS_ARGV = ("/usr/bin/python3", "-I", "/usr/local/bin/t3-screens")
+T3_SCREENS_TIMEOUT_S = 15
+# The same number is in apps/api/src/agent-screens.ts.
+MAX_SCREEN_VIEWERS = 8
+_T3_SCREEN_ID_RE = re.compile(r"[A-Za-z0-9_-]{22}")
+
 _T3_PAIR_URL_RE = re.compile(r"Pairing URL:\s*(https?://\S+)", re.IGNORECASE)
 _T3_PAIR_FRAGMENT_URL_RE = re.compile(r"(https?://\S*/pair#token=\S+)", re.IGNORECASE)
 _T3_PAIR_TOKEN_LINE_RE = re.compile(r"^\s*Token:\s*(\S+)\s*$", re.IGNORECASE | re.MULTILINE)
@@ -8662,6 +8670,7 @@ class RuntimeService:
         self._heavy_jobs_lock = threading.Lock()
         self._active_heavy_jobs: dict[tuple[str, str | None], int] = {}
         self._task_slots = threading.BoundedSemaphore(MAX_TASKS_AT_ONCE)
+        self._screen_slots = threading.BoundedSemaphore(MAX_SCREEN_VIEWERS)
         self.big_backups = BigBackups(self)
         # Quick questions to this host and its Docker.
         self._io_pool = ThreadPoolExecutor(
@@ -14031,6 +14040,91 @@ class RuntimeService:
             "expiresAt": expires_at,
         }
 
+    def _running_app_container(self, slug: str) -> str:
+        """The id of the app's own container. Needs no lock, because nothing is changed: a screen
+        stays visible while a new version is being built, and ends with its container."""
+        resolve_scoped_app_dir(self.apps_root, slug)
+        state = self._app_container_state(slug)
+        if state is None or not state["running"]:
+            raise BridgeRequestError(409, f'App "{slug}" is not running.')
+        return state["id"]
+
+    def t3_screens(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Owner-only: the agent screens that are open in a T3 Code app."""
+        slug = validate_slug(payload.get("slug"))
+        rc, stdout, _stderr, cut = self._run_cmd_bounded(
+            [self.docker_bin, "exec", self._running_app_container(slug), *T3_SCREENS_ARGV, "list"],
+            label="Agent screens",
+            timeout=T3_SCREENS_TIMEOUT_S,
+            max_bytes=65536,
+            redact=False,
+        )
+        # An image from before live viewing has no such program, or one that says nothing here.
+        if rc in (126, 127) or not stdout.strip():
+            return {"supported": False, "limit": 0, "screens": []}
+        try:
+            found = json.loads(stdout)
+        except ValueError:
+            found = None
+        if rc != 0 or cut or not isinstance(found, dict) or not isinstance(found.get("screens"), list):
+            raise BridgeRequestError(502, f'The agent screens of "{slug}" could not be read.')
+        return {"supported": True, "limit": found.get("limit"), "screens": found["screens"]}
+
+    @contextmanager
+    def t3_screen_viewer(self, payload: dict[str, Any]) -> Iterator[subprocess.Popen[bytes]]:
+        """
+        Owner-only: a running `t3-screens view <id>` in the app's container, for one viewer. It
+        talks to the screen through a private socket file, so no port is opened anywhere. The
+        Control API decides which mouse and keyboard messages get this far.
+        """
+        slug = validate_slug(payload.get("slug"))
+        screen_id = payload.get("screenId")
+        if not isinstance(screen_id, str) or not _T3_SCREEN_ID_RE.fullmatch(screen_id):
+            raise BridgeRequestError(400, "Field 'screenId' is invalid.")
+        if not self._screen_slots.acquire(blocking=False):
+            raise BridgeRequestError(423, "Too many screens are being watched on this server.")
+        try:
+            try:
+                proc = subprocess.Popen(
+                    [
+                        self.docker_bin,
+                        "exec",
+                        "-i",
+                        self._running_app_container(slug),
+                        *T3_SCREENS_ARGV,
+                        "view",
+                        screen_id,
+                    ],
+                    shell=False,
+                    env=_sanitized_subprocess_env(),
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except FileNotFoundError as exc:
+                raise BridgeRequestError(503, "Docker CLI binary not found.") from exc
+            try:
+                yield proc
+            finally:
+                # The end of its input makes the program in the container stop by itself. Its
+                # output is closed last, because that waits for a thread that still reads it.
+                try:
+                    proc.stdin.close()  # type: ignore[union-attr]
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        proc.kill()
+                    proc.wait(timeout=5)
+                proc.stdout.close()  # type: ignore[union-attr]
+        finally:
+            self._screen_slots.release()
+
     def _require_host_admin(self, action_label: str) -> None:
         if not self.enable_host_admin:
             raise BridgeRequestError(
@@ -18021,6 +18115,41 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                 raise BridgeRequestError(400, "Invalid restore request.")
             self._send_json(200, service.big_backups.receive(details, length, self.rfile.read))
 
+        def _stream_screen(self) -> None:
+            """Becomes a plain two-way connection to one screen, until one side closes it."""
+            with service.t3_screen_viewer(self._read_json_body()) as viewer:
+                self.close_connection = self.is_streaming = True
+                self.connection.settimeout(None)
+                self.connection.sendall(
+                    b"HTTP/1.1 101 Switching Protocols\r\n"
+                    b"Connection: Upgrade\r\nUpgrade: vpsagent-screen\r\n\r\n"
+                )
+
+                def _show() -> None:
+                    try:
+                        while chunk := viewer.stdout.read1(65536):  # type: ignore[union-attr]
+                            self.connection.sendall(chunk)
+                    except (OSError, ValueError):
+                        pass
+                    try:
+                        self.connection.shutdown(socket.SHUT_RDWR)  # ends the loop below
+                    except OSError:
+                        pass
+
+                shower = threading.Thread(target=_show, daemon=True)
+                shower.start()
+                try:
+                    while chunk := self.rfile.read1(65536):
+                        viewer.stdin.write(chunk)  # type: ignore[union-attr]
+                        viewer.stdin.flush()  # type: ignore[union-attr]
+                except OSError:
+                    pass
+                try:
+                    viewer.stdin.close()  # type: ignore[union-attr]
+                except OSError:
+                    pass
+                shower.join(timeout=3)
+
         def _require_auth(self) -> bool:
             expected = service.runtime_token
             if not expected:
@@ -18141,6 +18270,9 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                 if self.path == "/v1/apps/restore-stream":
                     self._receive_restore()
                     return
+                if self.path == "/v1/apps/t3-screen-stream":
+                    self._stream_screen()
+                    return
                 payload = self._read_json_body()
                 if self.path == "/v1/apps/lifecycle":
                     self._send_json(200, service.lifecycle(payload))
@@ -18211,6 +18343,8 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, service.exec_task(payload))
                 elif self.path == "/v1/apps/t3-pair":
                     self._send_json(200, service.t3_pair(payload))
+                elif self.path == "/v1/apps/t3-screens":
+                    self._send_json(200, service.t3_screens(payload))
                 elif self.path == "/v1/host/exec":
                     self._send_json(200, service.host_exec(payload))
                 elif self.path == "/v1/host/files/list":
