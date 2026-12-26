@@ -22,7 +22,7 @@
 
 | Stage | Theme | Items |
 | :--- | :--- | :--- |
-| **Now** | Lock in what is built | 1 to 6 |
+| **Now** | Lock in what is built | 1 to 6, and 27 |
 | **Next** | Be dependable on a bad day | 7 to 16 |
 | **Later** | Do more | 17 to 26 |
 
@@ -68,6 +68,10 @@ We built a lot in four weeks. Before adding more, make sure nothing already buil
 - [ ] **6. Small truth fixes.** *(Small.)* The AI doorway now reports its real version. The installer and a few other places still say "v2" and "4-tab". There are about 20 finished branches still on GitHub, and test files named after old pull request numbers.
   - **Why:** Small untruths add up to doubt, and they confuse the AIs that read them.
   - **Done when:** All of the above are corrected or removed.
+
+- [ ] **27. Make "Sign out" really sign you out.** *(Small. Do this before the next release.)*
+  - **Why:** Signing out removes the sign-in from your browser, but a copy of it that someone else has keeps working for up to 7 days. With live agent screens, that copy could also watch and use those screens. Until this is done, **Sign out all devices** does cancel every sign-in.
+  - **Done when:** After you sign out, that sign-in is refused everywhere in the dashboard, also after VPSAgent restarts. Your other devices stay signed in. A test proves it.
 
 ---
 
@@ -125,7 +129,7 @@ Ideas, roughly in the order people are likely to need them. Pick by demand. None
 - [ ] **18. Everyday app conveniences.** Scheduled tasks, logs that stream live, updates without a blip of downtime, and a password in front of an app.
 - [ ] **19. A small shelf of ready-made apps** beyond T3 Code. Only ones that fit the existing apartment: one app plus an optional Postgres or Redis.
 - [ ] **20. Several servers, next steps.**
-  - Test adding, updating, restarting and disconnecting on two real servers, once with a real domain and once with real Tailscale. So far this is only covered by automatic tests on one machine. **Do this before the next release.**
+  - Test adding, updating, restarting and disconnecting on two real servers, once with a real domain and once with real Tailscale. So far this is only covered by automatic tests on one machine. **Do this before the next release.** Include the agent screens: watch one, take control and give it back, on a real phone and on a managed server.
   - Download backups of managed servers from the main dashboard. Today only recovery points work there.
   - Change the main server's web address without adding every server again, and replace a lost main server more easily.
   - Later, move an app from one server to another.
@@ -176,6 +180,7 @@ Only if growing the number of users is a goal (see the questions below): screens
 - **4.** `_chown_tree_no_follow` in `bootstrap/runtime-bridge.py`. See "Known limit" in [pull request #34](https://github.com/VPSAgent/vpsagent/pull/34).
 - **5.** `apps/api/src/mcp-tools.ts` defines 43 tools in `MCP_TOOLS` plus `list_servers` and `find_room` for passes that cover other servers. `mcp-docs.test.ts` compares them with `docs/05-mcp-reference.md`. No such test exists for the dashboard guide. Worth adding after testing it: steps for connecting from the Claude apps as a custom connector with an API key.
 - **6.** "VPSAgent v2" or "4-Tab" appears on about a dozen lines under `bootstrap/`, `apps/`, `packages/` and `templates/`. Tests named after pull requests: `fleet-pr3`, `fleet-pr4`, `admission-pr5` and `release-alpha2`.
+- **27.** `SessionManager` in `apps/api/src/auth.ts`. `signOut` remembers the token in memory only, and only `isStillSignedIn` (open screen views) looks at it. `verifySessionToken` does not. Tokens issued since [pull request #52](https://github.com/VPSAgent/vpsagent/pull/52) carry a random `id`, so storing the signed-out ids in the database until they expire is enough. Older tokens have none.
 - **7.** `MAX_ARCHIVE_BYTES` (100 MB) in `apps/api/src/scheduled-backups.ts`; `MAX_BACKUP_ARCHIVE_BYTES` (100 MB) and `MAX_BACKUP_STAGING_BYTES` (200 MB) in `runtime-bridge.py`. `apps/api/src/s3-client.ts` uploads with a single `PutObject`, so large backups need multipart upload.
 - **8.** `BackupScheduler.runAllAppsBackup` only loops over apps. `recovery_points` rows live only in the local SQLite file and `s3-client.ts` has no list call, so a fresh server cannot find old backups. The server backup (`create_core_backup`) is download-only, and its `RESTORE.txt` lists the contents but no steps. `.env` is excluded on purpose, so the recovery sheet must cover `VPSAGENT_ENCRYPTION_SECRET`.
 - **9.** See the "Rollout" note in [pull request #35](https://github.com/VPSAgent/vpsagent/pull/35).
