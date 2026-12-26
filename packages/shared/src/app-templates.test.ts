@@ -261,7 +261,14 @@ describe("t3-code template definition", () => {
     // The first start must not depend on a download, or it misses the readiness check.
     expect(dockerfile).toContain("T3CODE_HOME=/opt/t3-code t3 --version");
     expect(server).toContain("IMAGE_VERSIONS_DIR=/opt/t3-code/runtime/versions");
-    for (const script of ["entrypoint.sh", "server.sh", "t3.sh"]) {
+    for (const script of [
+      "entrypoint.sh",
+      "server.sh",
+      "t3.sh",
+      "screens.py",
+      "chromium.sh",
+      "agent-notes.md",
+    ]) {
       expect(dockerfile).toContain(`COPY templates/t3-code/${script} `);
       expect(ignore).toContain(`!templates/t3-code/${script}`);
       expect(fs.readFileSync(path.join(TEMPLATE_DIR, script), "utf8")).not.toContain("\r\n");

@@ -3,3 +3,6 @@
 !templates/t3-code/entrypoint.sh
 !templates/t3-code/server.sh
 !templates/t3-code/t3.sh
+!templates/t3-code/screens.py
+!templates/t3-code/chromium.sh
+!templates/t3-code/agent-notes.md

@@ -12,7 +12,8 @@ VPSAgent builds this folder's `Dockerfile` with its normal Git build pipeline (i
 
 | | |
 |---|---|
-| Image | Ubuntu 24.04, Node 24, pnpm, Python 3 + uv, gh, git, ripgrep, jq, tmux, build tools, all headless-Chrome libraries and fonts |
+| Image | Ubuntu 24.04, Node 24, pnpm, Python 3 + uv, gh, git, ripgrep, jq, tmux, ffmpeg, ImageMagick, SQLite, build tools, Chromium and fonts |
+| Agent screens | each agent can open its own private screen, with mouse and keyboard, if the app has 6 GB of memory or more ([details](../../docs/05-mcp-reference.md#private-agent-screens)) |
 | User | non-root `dev` (uid/gid 1000) |
 | Kept folders | `/home/dev` (settings, sign-ins, tools T3 downloads) and `/workspace` (your projects) survive restarts and rebuilds |
 | Limits | 2 CPUs, 4 GB RAM, 2048 processes, 512 MB shared memory (for headless Chrome) |

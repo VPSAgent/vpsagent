@@ -27,4 +27,20 @@ if [ ! -e "$SETTINGS_FILE" ]; then
   umask 022
 fi
 
+# Private agent screens: give them to every agent through T3's own list of tools. Only once, so
+# they stay away if the owner removes them there. Never stop T3 from starting because of this.
+screens="$(t3-screens setup)" || screens=0
+SCREENS_ADDED="$T3_BASE_DIR/vpsagent-screens-added"
+if [ "$screens" -gt 0 ] && [ ! -e "$SCREENS_ADDED" ]; then
+  if (umask 077 && jq '.mcpServers.screen //= {"command": "/usr/local/bin/t3-screens"}' \
+    "$SETTINGS_FILE" > "$SETTINGS_FILE.tmp") && [ -s "$SETTINGS_FILE.tmp" ]; then
+    mv "$SETTINGS_FILE.tmp" "$SETTINGS_FILE"
+    : > "$SCREENS_ADDED"
+  else
+    rm -f "$SETTINGS_FILE.tmp"
+    echo "[vpsagent] Could not add the agent screens to T3's settings." >&2
+  fi
+fi
+echo "[vpsagent] Agent screens that can be open at once: $screens"
+
 exec "$@"

@@ -1,0 +1,311 @@
+"""Tests for the private agent screens of the T3 Code template (templates/t3-code).
+
+The real-screen tests need the programs of the T3 Code image and are skipped without them.
+.github/workflows/t3-code.yml runs them inside that image, with T3_SCREENS_REQUIRED=1.
+"""
+
+import base64
+import contextlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import queue
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+TEMPLATE = Path(__file__).resolve().parent.parent / "templates/t3-code"
+SCREENS = TEMPLATE / "screens.py"
+REQUIRED = os.environ.get("T3_SCREENS_REQUIRED") == "1"
+CAN_RUN = REQUIRED or all(map(shutil.which, ("Xtigervnc", "openbox", "xdotool", "xprop", "import", "chromium")))
+GIB = 1024**3
+
+
+def load_screens():
+    loader = importlib.machinery.SourceFileLoader("t3_screens", str(SCREENS))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("t3_screens", loader))
+    loader.exec_module(module)
+    return module
+
+
+class Agent:
+    """An MCP client with its own server, like one agent session in T3 Code."""
+
+    def __init__(self, folder: str) -> None:
+        self.server = subprocess.Popen(
+            [sys.executable, str(SCREENS)], env={**os.environ, "T3_SCREENS_FOLDER": folder},
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.replies: queue.Queue = queue.Queue()
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
+        self.last = 0
+
+    def read(self) -> None:
+        for line in self.server.stdout:
+            self.replies.put(json.loads(line))
+
+    def ask(self, method: str, **params: object) -> dict:
+        self.last += 1
+        self.server.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.last, "method": method, "params": params}) + "\n")
+        self.server.stdin.flush()
+        reply = self.replies.get(timeout=40)
+        assert reply["id"] == self.last, reply
+        return reply
+
+    def call(self, name: str, **arguments: object) -> dict:
+        return self.ask("tools/call", name=name, arguments=arguments)["result"]
+
+    def do(self, name: str, **arguments: object) -> str:
+        result = self.call(name, **arguments)
+        if result.get("isError"):
+            raise AssertionError(result["content"][0]["text"])
+        return result["content"][0].get("text", "")
+
+    def wait_for_window(self, title: str) -> str:
+        deadline = time.monotonic() + 60  # the first browser start reads 400 MB, which is slow on a hard disk
+        while time.monotonic() < deadline:
+            if title in (rows := self.do("windows")):
+                return rows
+            time.sleep(0.2)
+        raise AssertionError(f"no window named {title!r}: {rows}")
+
+    def end(self, sig: int | None = None) -> None:
+        if sig:
+            self.server.send_signal(sig)
+        with contextlib.suppress(OSError):
+            self.server.stdin.close()
+        self.server.wait(timeout=15)
+        self.reader.join(timeout=5)
+        self.server.stdout.close()
+
+
+class ScreensCase(unittest.TestCase):
+    limit = 2
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory(prefix="scr-", dir="/tmp")  # X sockets need a short path
+        self.addCleanup(temporary.cleanup)
+        self.folder = f"{temporary.name}/s"
+        os.mkdir(self.folder, 0o700)
+        Path(self.folder, "limit").write_text(str(self.limit))
+
+    def agent(self) -> Agent:
+        agent = Agent(self.folder)
+        self.addCleanup(agent.end)
+        return agent
+
+
+class LimitTests(unittest.TestCase):
+    def test_small_servers_get_no_screens_unless_the_owner_asks(self):
+        choose = load_screens().choose_limit
+        self.assertEqual([choose("", gb * GIB) for gb in (1, 2, 4, 5, 6, 8, 12, 64)], [0, 0, 0, 0, 1, 2, 4, 4])
+        self.assertEqual(choose("1", 2 * GIB), 1)
+        self.assertEqual(choose("0", 64 * GIB), 0)
+        self.assertEqual(choose("99", 64 * GIB), 8)
+        for typo in ("auto", "-1", "2.5"):
+            self.assertEqual(choose(typo, 12 * GIB), 4)
+
+
+class ProtocolTests(ScreensCase):
+    def test_lists_tools_with_schemas(self):
+        agent = self.agent()
+        self.assertIn("private screen", agent.ask("initialize", protocolVersion="2025-06-18")["result"]["instructions"])
+        tools = {t["name"]: t["inputSchema"] for t in agent.ask("tools/list")["result"]["tools"]}
+        self.assertEqual(tools["click"]["required"], ["x", "y"])
+        self.assertEqual(tools["wait"]["properties"]["seconds"], {"type": "number"})
+        self.assertEqual(agent.ask("resources/list")["error"]["code"], -32601)
+        self.assertTrue(agent.call("nope")["isError"])
+
+    def test_no_tools_when_screens_are_off(self):
+        Path(self.folder, "limit").write_text("0")
+        agent = self.agent()
+        self.assertIn("turned off", agent.ask("initialize")["result"]["instructions"])
+        self.assertEqual(agent.ask("tools/list")["result"]["tools"], [])
+        self.assertIn("turned off", agent.call("screen_info")["content"][0]["text"])
+
+    def test_refuses_a_folder_that_others_can_open(self):
+        os.chmod(self.folder, 0o755)
+        env = {**os.environ, "T3_SCREENS_FOLDER": self.folder}
+        out = subprocess.run([sys.executable, str(SCREENS), "setup"], env=env, capture_output=True, text=True)
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("not a private folder", out.stderr)
+
+
+@unittest.skipUnless(REQUIRED or shutil.which("jq"), "needs jq")
+class EntrypointTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.settings = self.root / "home/.t3/userdata/settings.json"
+
+    def start(self, screens: str) -> str:
+        script = (TEMPLATE / "entrypoint.sh").read_text().replace("/home/dev", f"{self.root}/home")
+        script = script.replace("$(t3-screens setup)", f"$({sys.executable} {SCREENS} setup)")
+        env = {**os.environ, "HOME": f"{self.root}/home", "T3_SCREENS": screens,
+               "T3_SCREENS_FOLDER": f"{self.root}/screens"}
+        out = subprocess.run(["sh", "-c", script, "entrypoint", "echo", "T3 started"], env=env,
+                             capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("T3 started", out.stdout)
+        return out.stdout + out.stderr
+
+    def read(self) -> dict:
+        return json.loads(self.settings.read_text())
+
+    def test_first_boot_adds_the_screens_and_keeps_linked_environments_on(self):
+        self.start("2")
+        self.assertEqual(self.read(), {"linkedEnvironmentsEnabled": True,
+                                       "mcpServers": {"screen": {"command": "/usr/local/bin/t3-screens"}}})
+        self.assertEqual(stat.S_IMODE(self.settings.stat().st_mode), 0o600)
+
+    def test_existing_settings_are_kept_and_a_removed_tool_stays_away(self):
+        self.settings.parent.mkdir(parents=True)
+        mine = {"theme": "dark", "mcpServers": {"mine": {"command": "x"}}}
+        self.settings.write_text(json.dumps(mine))
+        self.start("0")
+        self.assertEqual(self.read(), mine)
+        self.start("1")
+        self.assertEqual(self.read()["theme"], "dark")
+        self.assertEqual(sorted(self.read()["mcpServers"]), ["mine", "screen"])
+        self.settings.write_text(json.dumps(mine))
+        self.start("1")
+        self.assertEqual(self.read(), mine)
+
+    def test_a_broken_settings_file_is_left_alone_and_t3_still_starts(self):
+        self.settings.parent.mkdir(parents=True)
+        for broken in ("{oops", "", '{"mcpServers": "?"}'):
+            self.settings.write_text(broken)
+            self.assertIn("Could not add", self.start("1"))
+            self.assertEqual(self.settings.read_text(), broken)
+            self.assertEqual([p.name for p in self.settings.parent.iterdir()], ["settings.json"])
+
+
+@unittest.skipUnless(CAN_RUN, "needs the programs of the T3 Code image")
+class RealScreenTests(ScreensCase):
+    def page(self, body: str) -> str:
+        path = Path(self.folder, "page.html")
+        path.write_text(f"<meta charset=utf-8><title>start</title><body style='margin:0'>{body}")
+        return f"file://{path}"
+
+    def processes(self) -> list[str]:
+        """Everything that still uses this test's folder, apart from the MCP servers."""
+        out = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout
+        return [line for line in out.splitlines() if f"{self.folder}/" in line]
+
+    def assert_all_gone(self) -> None:
+        deadline = time.monotonic() + 8
+        while (left := self.processes() or list(Path(self.folder).glob("[0-9]"))) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(left, [])
+
+    def test_two_agents_type_and_click_on_their_own_screens(self):
+        url = self.page("<textarea autofocus style='width:600px;height:200px' "
+                        "oninput='document.title=JSON.stringify(value)'></textarea>")
+        one, two = self.agent(), self.agent()
+        for agent in (one, two):
+            agent.do("open_url", url=url)
+        for agent in (one, two):
+            agent.wait_for_window("start")
+        text = "¿Qué tal, señor? ñ € ü\nSecond line: ~#{}[]\\ 100%"
+        one.do("click", x=300, y=300)
+        one.do("type_text", text=text)
+        one.wait_for_window(json.dumps(text, ensure_ascii=False))
+        self.assertIn("start", two.do("windows"))
+        one.do("key", keys="ctrl+a BackSpace a")
+        one.wait_for_window('"a"')
+        picture = base64.b64decode(one.call("screenshot")["content"][0]["data"])
+        self.assertEqual(picture[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual((int.from_bytes(picture[16:20]), int.from_bytes(picture[20:24])), (1280, 800))
+        self.assertIn("No such key name", one.call("key", keys="cmd+a")["content"][0]["text"])
+
+    def test_function_keys_mouse_wheel_and_drag_reach_the_page(self):
+        url = self.page("<div style='height:9000px'></div><script>let s=new Set,show=n=>{s.add(n);document.title="
+                        "[...s].sort().join()};onkeydown=e=>{e.preventDefault();show(e.key+(e.altKey?'+alt':''))};"
+                        "onscroll=()=>show('scrolled');onmousedown=e=>x=e.clientX;"
+                        "onmouseup=e=>show(e.clientX-x>200?'dragged':'clicked');ondblclick=()=>show('double')</script>")
+        agent = self.agent()
+        agent.do("open_url", url=url)
+        agent.wait_for_window("start")
+        agent.do("click", x=400, y=400, count=2)
+        agent.do("drag", x1=300, y1=400, x2=700, y2=420)
+        agent.do("scroll", x=400, y=400)
+        agent.do("key", keys="F5 F2")
+        agent.wait_for_window("F2,F5,clicked,double,dragged,scrolled")
+
+    def test_limit_and_reuse(self):
+        one, two, three = self.agent(), self.agent(), self.agent()
+        self.assertIn("Private screen 1", one.do("screen_info"))
+        self.assertIn("Private screen 2", two.do("screen_info"))
+        self.assertIn("All 2 screens are in use", three.call("screen_info")["content"][0]["text"])
+        self.assertEqual(one.do("close_screen"), "closed")
+        self.assertIn("Private screen 1", three.do("screen_info"))
+
+    def test_nothing_is_left_after_any_kind_of_end(self):
+        for sig in (None, signal.SIGTERM, signal.SIGKILL):
+            with self.subTest(sig=sig):
+                agent = self.agent()
+                agent.do("open_url", url="about:blank")
+                # Goes to the background twice, ignores a polite stop and restarts its child.
+                agent.do("launch", command="setsid -f bash -c \"trap '' TERM HUP; "
+                                           f"while :; do sleep 1; : {self.folder}/loop; done\"")
+                agent.wait_for_window("about:blank")
+                self.assertTrue(any("/loop" in p for p in self.processes()))
+                agent.end(sig)
+                self.assert_all_gone()
+
+    def test_a_killed_host_takes_its_screen_along_and_the_agent_gets_a_new_one(self):
+        agent = self.agent()
+        agent.do("screen_info")
+        hosts = [pid for pid in filter(str.isdigit, os.listdir("/proc"))
+                 if self.parent(pid) == agent.server.pid]
+        self.assertEqual(len(hosts), 1)
+        os.kill(int(hosts[0]), signal.SIGKILL)
+        deadline = time.monotonic() + 5
+        while self.processes() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(self.processes(), [])
+        self.assertIn("This is a new, empty one", agent.do("screen_info"))
+
+    @staticmethod
+    def parent(pid: str) -> int:
+        try:
+            return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        except OSError:
+            return 0
+
+    def test_a_screen_needs_its_own_key_and_opens_no_port(self):
+        agent = self.agent()
+        info = agent.do("screen_info")
+        env = dict(word.split("=", 1) for word in info.split() if word.startswith(("DISPLAY=", "XAUTHORITY=")))
+        ask = lambda extra: subprocess.run(["xprop", "-root"], env={**os.environ, **extra}, capture_output=True, timeout=10)
+        self.assertEqual(ask(env).returncode, 0)
+        self.assertNotEqual(ask({**env, "XAUTHORITY": "/dev/null"}).returncode, 0)
+        self.assertEqual(stat.S_IMODE(os.stat(Path(env["XAUTHORITY"]).parent).st_mode), 0o700)
+        server = next(p for p in Path("/proc").glob("[0-9]*")
+                      if self.command(p).startswith("Xtigervnc") and self.folder in self.command(p)
+                      or f"-auth\0{env['XAUTHORITY']}" in self.command(p))
+        sockets = {os.readlink(f) for f in (server / "fd").iterdir() if f.is_symlink()}
+        for table in ("tcp", "tcp6"):
+            with contextlib.suppress(OSError):
+                for row in Path(f"/proc/net/{table}").read_text().splitlines()[1:]:
+                    self.assertNotIn(f"socket:[{row.split()[9]}]", sockets)
+
+    @staticmethod
+    def command(process: Path) -> str:
+        try:
+            return (process / "cmdline").read_text(errors="replace")
+        except OSError:
+            return ""
+
+
+if __name__ == "__main__":
+    unittest.main()
