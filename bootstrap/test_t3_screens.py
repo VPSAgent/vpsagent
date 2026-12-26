@@ -134,6 +134,7 @@ class ProtocolTests(ScreensCase):
         for name, arguments, reason in (
                 ("click", {"x": -5, "y": 10}, "not on the screen"), ("click", {"x": "--sync", "y": 1}, "invalid literal"),
                 ("drag", {"x1": 1, "y1": 1, "x2": 1280, "y2": 1}, "not on the screen"), ("key", {"keys": " "}, "no keys"),
+                ("type_text", {"text": None}, "missing 1 required"),
                 ("record", {"file": "/tmp/video.txt"}, "must end with .mp4"),
                 ("screenshot", {"file": str(SCREENS)}, "must end with .png"), ("stop_recording", {}, "Nothing is being")):
             result = agent.call(name, **arguments)
@@ -283,6 +284,18 @@ class RealScreenTests(ScreensCase):
         agent.do("wait", seconds=2)
         self.assertIn(f"]({video})", agent.do("stop_recording"))
         self.assertGreater(self.seconds(video), 1.5)
+        self.assertEqual(len(agent.call("screenshot", file=None)["content"]), 1)
+        # A video that broke off is not called saved, and a failed start does not bring back an old one.
+        agent.do("record", file=f"{self.folder}/broken.mp4")
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            if self.command(Path("/proc", pid)).endswith("/broken.mp4\0"):
+                os.kill(int(pid), signal.SIGKILL)
+        self.assertIn("broke off", agent.call("stop_recording")["content"][0]["text"])
+        agent.do("record", file=f"{self.folder}/short.mp4", seconds=1)
+        agent.do("wait", seconds=2)
+        os.mkdir(f"{self.folder}/locked", 0o500)
+        self.assertIn("did not start", agent.call("record", file=f"{self.folder}/locked/f.mp4")["content"][0]["text"])
+        self.assertIn("Nothing is being", agent.call("stop_recording")["content"][0]["text"])
         # A video that is still running is completed when the screen closes, and nothing keeps running.
         agent.do("record", file=f"{self.folder}/d.mp4")
         agent.do("wait", seconds=1)

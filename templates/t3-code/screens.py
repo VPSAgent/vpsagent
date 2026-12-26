@@ -332,6 +332,8 @@ class Screen:
             env = self.env()
             if self.recording and self.recording[0].poll() is None:
                 raise RuntimeError(f"Already recording to {self.recording[1]}. Call stop_recording first.")
+            self.recording = None
+            os.makedirs(os.path.dirname(path), exist_ok=True)
             log = f"{self.info['home']}/recording.log"
             with open(log, "wb") as out:
                 # If we are killed, this ends by itself, because its screen goes away.
@@ -346,11 +348,11 @@ class Screen:
                         raise RuntimeError(f"The recording did not start.\n{f.read()[-1500:]}")
             self.recording = video, path
 
-    def stop_recording(self) -> str:
-        """Finishes the video and returns its path, or "" if there is none."""
+    def stop_recording(self) -> tuple[str, bool]:
+        """Finishes the video. Returns its path, or "" if there is none, and whether it is complete."""
         with self.lock:
             if not self.recording:
-                return ""
+                return "", False
             (video, path), self.recording = self.recording, None
             if video.poll() is None:
                 video.send_signal(signal.SIGINT)  # ffmpeg then completes the file
@@ -359,7 +361,7 @@ class Screen:
             except subprocess.TimeoutExpired:
                 video.kill()
                 video.wait()
-            return path
+            return path, video.returncode in (0, 255)  # 255: stopped by us, after it completed the file
 
     def close(self) -> None:
         with self.lock:
@@ -441,13 +443,12 @@ def screen_info() -> str:
 
 
 def new_file(file: str, ending: str) -> str:
-    """The full path for a new file. Its folder is made if needed. Never replaces a file."""
+    """The full path for a new file. Never replaces a file."""
     path = os.path.abspath(os.path.expanduser(file))
     if not path.endswith(ending):
         raise ValueError(f"the file name must end with {ending}")
     if os.path.lexists(path):
         raise ValueError(f"{path} exists already, choose another name")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
     return path
 
 
@@ -459,6 +460,7 @@ def screenshot(file: str = ""):
     path = new_file(file, ".png") if file else ""
     picture = run("import", "-window", "root", "png:-")
     if path:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "xb") as f:
             f.write(picture)
     image = {"type": "image", "mimeType": "image/png", "data": base64.b64encode(picture).decode()}
@@ -570,11 +572,13 @@ def record(file: str, seconds: int = 120) -> str:
 @tool
 def stop_recording() -> str:
     """Finish the video that `record` started."""
-    path = screen.stop_recording()
+    path, complete = screen.stop_recording()
     if not path:
         raise RuntimeError("Nothing is being recorded.")
-    if not os.path.isfile(path) or not os.path.getsize(path):
-        raise RuntimeError("The recording failed. There is no video.")
+    if not complete:
+        with contextlib.suppress(OSError), open(f"{screen.info['home']}/recording.log", errors="replace") as f:
+            raise RuntimeError(f"The recording broke off, so {path} does not play.\n{f.read()[-1500:]}")
+        raise RuntimeError(f"The recording broke off, so {path} does not play.")
     return screen.told(f"Saved. To show it: ![recording]({path})")
 
 
@@ -610,9 +614,9 @@ def call(rid: object, params: dict) -> None:
     try:
         fn = TOOLS[params["name"]][0]
         kinds = {p.name: p.annotation for p in inspect.signature(fn).parameters.values()}
-        # Agents send "5" or 5.0 for 5 now and then.
+        # Agents send "5" or 5.0 for 5 now and then, and null for what they leave out.
         given = {name: kinds[name](value) if kinds.get(name) in (int, float, str) else value
-                 for name, value in (params.get("arguments") or {}).items()}
+                 for name, value in (params.get("arguments") or {}).items() if value is not None}
         result = fn(**given)
         content = result if isinstance(result, list) else [{"type": "text", "text": result}]
         send({"id": rid, "result": {"content": content}})
