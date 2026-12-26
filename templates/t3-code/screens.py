@@ -585,12 +585,22 @@ class Screen:
     def close_when_idle(self) -> None:
         while True:
             time.sleep(30)
-            with self.lock:
-                if self.host and user_has_control(self.info["home"]):
-                    self.used = time.monotonic()
-                if self.host and time.monotonic() - self.used > IDLE_SECONDS:
-                    self.close()
-                    self.lost = True
+            self.close_if_idle()
+
+    def close_if_idle(self) -> None:
+        with self.lock:
+            if not self.host:
+                return
+            if user_has_control(self.info["home"]):
+                self.used = time.monotonic()
+            if time.monotonic() - self.used <= IDLE_SECONDS:
+                return
+            host, env = self.host, {"XAUTHORITY": self.info["auth"]}
+        # An error means that the user has just taken control, or that the screen is already gone.
+        with contextlib.suppress(RuntimeError, OSError), agents_turn(env), self.lock:
+            if self.host is host and time.monotonic() - self.used > IDLE_SECONDS:
+                self.close()
+                self.lost = True
 
     def told(self, text: str = "ok") -> str:
         """A tool's reply, plus a note if the agent's old screen is gone."""
@@ -842,17 +852,24 @@ def wait(seconds: float = 1.0) -> str:
 @tool
 def close_screen() -> str:
     """Close this session's screen and everything on it. Do this when you are done."""
-    video = ""
-    # A screen whose host is gone has no user to wait for, only things to clean up.
-    with agents_turn(screen.env()) if screen.is_open() else contextlib.nullcontext():
+    def close() -> str:
+        video = ""
         if screen.recording:
             try:
                 video = "\n" + stop_recording()
             except RuntimeError as error:
                 video = f"\n{error}"
         screen.close()
-    screen.lost = False  # the agent knows
-    return "closed" + video
+        screen.lost = False  # the agent knows
+        return "closed" + video
+
+    with screen.lock:
+        if not screen.is_open():
+            return close()  # nobody can use it any more, so there are only things to clean up
+        host, env = screen.host, screen.env()
+    with agents_turn(env), screen.lock:
+        # Another call of the agent can have opened a new screen since. That one stays.
+        return close() if screen.host is host else "closed"
 
 
 # ------------------------------------------------------------------ MCP over stdio

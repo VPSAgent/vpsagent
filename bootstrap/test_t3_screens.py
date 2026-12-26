@@ -22,6 +22,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TEMPLATE = Path(__file__).resolve().parent.parent / "templates/t3-code"
 SCREENS = TEMPLATE / "screens.py"
@@ -303,7 +304,7 @@ class RealScreenTests(ScreensCase):
         # A video that broke off is not called saved, and a failed start does not bring back an old one.
         agent.do("record", file=f"{self.folder}/broken.mp4")
         for pid in filter(str.isdigit, os.listdir("/proc")):
-            if self.command(Path("/proc", pid)).endswith("/broken.mp4\0"):
+            if self.command(Path("/proc", pid)).endswith(f"{self.folder}/broken.mp4\0"):
                 os.kill(int(pid), signal.SIGKILL)
         self.assertIn("broke off", agent.call("stop_recording")["content"][0]["text"])
         agent.do("record", file=f"{self.folder}/short.mp4", seconds=1)
@@ -597,7 +598,10 @@ class ViewerTests(ScreensCase):
             closing.start()
             time.sleep(0.5)
             user.send(b"take", kind=1)
-            time.sleep(0.5)
+            deadline = time.monotonic() + 7
+            while screens.lock_free(f"{self.folder}/1/control.lock") and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(screens.lock_free(f"{self.folder}/1/control.lock"))
             self.assertEqual(answers, [])
         self.assertEqual(user.notes.get(timeout=5), {"type": "control", "on": True})
         closing.join(timeout=10)
@@ -605,6 +609,34 @@ class ViewerTests(ScreensCase):
         self.assertEqual(user.ask(b"give back"), {"type": "control", "on": False})
         self.assertEqual(agent.do("close_screen"), "closed")
         self.assertEqual(agent.do("close_screen"), "closed")
+
+    def test_an_unused_screen_closes_but_not_under_a_user(self):
+        screens = load_screens()
+        with mock.patch.object(screens, "FOLDER", self.folder), mock.patch.object(screens, "IDLE_SECONDS", 0), \
+                mock.patch.dict(os.environ, T3_SCREENS_FOLDER=self.folder):
+            self.addCleanup(screens.screen.close)
+            screens.screen.env()
+            user = self.viewer(self.listed()["screens"][0]["id"])
+            self.assertEqual(user.notes.get(timeout=5), {"type": "open"})
+            # The user takes control after the first look at it, while closing waits for its turn.
+            with open(f"{self.folder}/1/input.lock", "a") as other_action:
+                screens.fcntl.flock(other_action, screens.fcntl.LOCK_EX)
+                time.sleep(0.01)
+                closing = threading.Thread(target=screens.screen.close_if_idle)
+                closing.start()
+                time.sleep(0.3)
+                user.send(b"take", kind=1)
+                deadline = time.monotonic() + 7
+                while screens.lock_free(f"{self.folder}/1/control.lock") and time.monotonic() < deadline:
+                    time.sleep(0.02)
+            closing.join(timeout=10)
+            self.assertEqual(user.notes.get(timeout=5), {"type": "control", "on": True})
+            self.assertTrue(screens.screen.is_open())
+            self.assertEqual(user.ask(b"give back"), {"type": "control", "on": False})
+            screens.screen.used -= 1
+            screens.screen.close_if_idle()
+            self.assertFalse(screens.screen.is_open())
+            self.assertEqual(user.notes.get(timeout=5), {"type": "closed"})
 
     def test_a_screen_that_hangs_delays_neither_the_list_nor_the_end_of_a_viewer(self):
         agent = self.agent()

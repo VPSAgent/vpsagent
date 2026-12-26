@@ -277,7 +277,13 @@ describe("watching and using agent screens", () => {
     page.ws.send(key(1));
     await waitFor(() => page.ws.bufferedAmount === 0);
     await new Promise((resolve) => setTimeout(resolve, 50));
+    screen.confirmLater = [];
     screen.views[0]!.stream.push(encodeScreenMessage(1, '{"type":"control","on":true}'));
+    await waitFor(() => screen.confirmLater!.length === 1);
+    page.giveBack(); // Impatient, but the app has still not confirmed it.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(page.notices).toEqual([]);
+    screen.confirmLater[0]!();
     await page.next({ type: "control", on: false });
     expect(screen.views[0]!.notes).toEqual(["take", "give back"]);
     expect(screen.input).toEqual(HELLO);

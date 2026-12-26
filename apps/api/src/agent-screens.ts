@@ -366,7 +366,9 @@ class ScreenViewer {
     }
     if (!this.wantsControl) {
       // Given back while the agent was still finishing.
+      const confirmed = this.confirmation();
       this.write(SCREEN_NOTE, "give back");
+      await confirmed;
       return this.tell({ type: "control", on: false });
     }
     this.filter.startControl();
@@ -400,7 +402,7 @@ class ScreenViewer {
       const confirmed = this.confirmation(); // Listens before the question is sent.
       this.releaseControl(reason === "idle" ? "not used for a while" : reason === "taken_over" ? "taken over in another window" : null);
       await confirmed;
-    }
+    } else if (this.givenBack.length > 0) return; // Already on its way, and reported when it is done.
     this.tell({ type: "control", on: false, ...(reason ? { reason } : {}) });
   }
 
