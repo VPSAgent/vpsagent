@@ -423,6 +423,12 @@ class RealScreenTests(ScreensCase):
             return ""
 
 
+def command_line(pid: str) -> bytes:
+    with contextlib.suppress(OSError):
+        return Path(f"/proc/{pid}/cmdline").read_bytes()
+    return b""
+
+
 class Viewer:
     """`t3-screens view ID`, used like VPSAgent does it, with a small VNC client on top."""
 
@@ -577,6 +583,53 @@ class ViewerTests(ScreensCase):
                     user.program.kill()
                 user.end()
                 agent.do("click", x=5, y=5)
+
+    def test_a_screen_does_not_close_under_a_user_who_just_got_control(self):
+        agent = self.agent()
+        agent.do("screen_info")
+        user = self.viewer(self.listed()["screens"][0]["id"])
+        self.assertEqual(user.notes.get(timeout=5), {"type": "open"})
+        screens = load_screens()
+        with open(f"{self.folder}/1/input.lock", "a") as other_action:  # so that closing has to wait
+            screens.fcntl.flock(other_action, screens.fcntl.LOCK_EX)
+            answers: list[dict] = []
+            closing = threading.Thread(target=lambda: answers.append(agent.call("close_screen")))
+            closing.start()
+            time.sleep(0.5)
+            user.send(b"take", kind=1)
+            time.sleep(0.5)
+            self.assertEqual(answers, [])
+        self.assertEqual(user.notes.get(timeout=5), {"type": "control", "on": True})
+        closing.join(timeout=10)
+        self.assertIn("Your user is using", answers[0]["content"][0]["text"])
+        self.assertEqual(user.ask(b"give back"), {"type": "control", "on": False})
+        self.assertEqual(agent.do("close_screen"), "closed")
+        self.assertEqual(agent.do("close_screen"), "closed")
+
+    def test_a_screen_that_hangs_delays_neither_the_list_nor_the_end_of_a_viewer(self):
+        agent = self.agent()
+        agent.do("screen_info")
+        user = self.viewer(self.listed()["screens"][0]["id"])
+        user.start_vnc()
+        self.assertEqual(user.notes.get(timeout=5), {"type": "open"})
+        self.assertEqual(user.ask(b"take"), {"type": "control", "on": True})
+        servers = [int(pid) for pid in filter(str.isdigit, os.listdir("/proc"))
+                   if f"{self.folder}/1/vnc.sock".encode() in command_line(pid)]
+        self.assertEqual(len(servers), 1)
+        os.kill(servers[0], signal.SIGSTOP)
+        try:
+            self.assertEqual(self.listed()["screens"][0]["window"], "")
+            threading.Thread(target=self.flood, args=(user,), daemon=True).start()
+            self.assertEqual(user.program.wait(timeout=20), 0)
+            self.assertFalse(self.listed()["screens"][0]["controlled"])
+        finally:
+            os.kill(servers[0], signal.SIGCONT)
+
+    @staticmethod
+    def flood(user: Viewer) -> None:
+        with contextlib.suppress(OSError, ValueError):
+            while True:
+                user.send(b"\5\0\0\5\0\5" * 10_000)
 
     def test_control_starts_only_after_the_agents_current_action(self):
         agent = self.agent_that_types()

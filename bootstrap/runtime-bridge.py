@@ -3765,6 +3765,8 @@ T3_SCREENS_ARGV = ("/usr/bin/python3", "-I", "/usr/local/bin/t3-screens")
 T3_SCREENS_TIMEOUT_S = 15
 # The same number is in apps/api/src/agent-screens.ts.
 MAX_SCREEN_VIEWERS = 8
+# A program in the app that takes no input for this long is stuck, and its viewer has to go.
+SCREEN_INPUT_TIMEOUT_S = 10
 _T3_SCREEN_ID_RE = re.compile(r"[A-Za-z0-9_-]{22}")
 
 _T3_PAIR_URL_RE = re.compile(r"Pairing URL:\s*(https?://\S+)", re.IGNORECASE)
@@ -18136,12 +18138,22 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                     except OSError:
                         pass
 
+                def _pass_on(chunk: bytes) -> None:
+                    # A plain write could wait forever, and then nobody would notice that the
+                    # viewer has left. A pipe that is ready takes 4096 bytes without waiting.
+                    pipe = viewer.stdin.fileno()  # type: ignore[union-attr]
+                    ready = select.poll()
+                    ready.register(pipe, select.POLLOUT)
+                    while chunk:
+                        if not ready.poll(SCREEN_INPUT_TIMEOUT_S * 1000):
+                            raise TimeoutError("The screen takes no input.")
+                        chunk = chunk[os.write(pipe, chunk[:4096]):]
+
                 shower = threading.Thread(target=_show, daemon=True)
                 shower.start()
                 try:
                     while chunk := self.rfile.read1(65536):
-                        viewer.stdin.write(chunk)  # type: ignore[union-attr]
-                        viewer.stdin.flush()  # type: ignore[union-attr]
+                        _pass_on(chunk)
                 except OSError:
                     pass
                 try:

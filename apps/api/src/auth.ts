@@ -14,6 +14,8 @@ interface SessionPayload {
   iat: number;
   exp: number;
   ver?: number;
+  /** Tells sign-ins of the same second apart, because signing out ends only one of them. */
+  id: string;
 }
 
 interface TwoFactorChallengePayload {
@@ -346,6 +348,7 @@ export class SessionManager {
       iat: nowSec,
       exp: nowSec + SESSION_TTL_SECONDS,
       ver: versionOverride ?? this.store.getSessionVersion(),
+      id: crypto.randomBytes(9).toString("base64url"),
     };
     const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString(
       "base64url",

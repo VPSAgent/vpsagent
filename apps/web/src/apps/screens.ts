@@ -28,6 +28,9 @@ export type ScreenNotice =
   | { type: "control"; on: false; problem?: ControlProblem; reason?: "idle" | "taken_over" }
   | { type: "end"; reason: EndReason; message: string };
 
+/** The same as in packages/shared/src/agent-screens.ts. A date far beyond it cannot be shown. */
+const LATEST_START = 32_503_680_000;
+
 type Fields = Record<string, unknown>;
 const isText = (value: unknown, max: number): value is string =>
   typeof value === "string" && value.length <= max;
@@ -40,7 +43,9 @@ function isScreen(value: unknown): value is AgentScreen {
     isText(screen["id"], 64) &&
     /^[A-Za-z0-9_-]+$/.test(screen["id"]) &&
     Number.isInteger(screen["screen"]) &&
-    typeof screen["startedAt"] === "number" &&
+    Number.isInteger(screen["startedAt"]) &&
+    (screen["startedAt"] as number) >= 0 &&
+    (screen["startedAt"] as number) <= LATEST_START &&
     isText(screen["folder"], 300) &&
     isText(screen["window"], 200) &&
     typeof screen["controlled"] === "boolean"

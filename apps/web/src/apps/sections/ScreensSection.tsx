@@ -65,10 +65,8 @@ function Screens({ app }: { app: AppRecord }) {
   const screens = data?.screens;
   const isChosenOpen = screens?.some(({ id }) => id === chosen?.id) ?? false;
   useEffect(() => {
-    if (!screens) return;
-    // One that closed stays chosen while there are others: never switch to another agent unasked.
-    if (screens.length === 0) setChosen(null);
-    else setChosen((now) => now ?? screens[0]!);
+    // One that closed stays chosen: never switch to another agent unasked.
+    setChosen((now) => now ?? screens?.[0] ?? null);
   }, [screens]);
 
   if (isStopped) {

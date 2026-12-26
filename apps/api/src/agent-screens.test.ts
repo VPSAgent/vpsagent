@@ -32,6 +32,8 @@ class FakeScreen {
   controlledBy: Duplex | null = null;
   /** What "take" is answered with. Null: not at all. */
   refusal: string | null | undefined;
+  /** The program in the app has not confirmed "give back" yet. */
+  confirmLater: Array<() => void> | null = null;
 
   readonly bridge = {
     list: async () => ({ supported: true, limit: 2, screens: [] }),
@@ -58,7 +60,9 @@ class FakeScreen {
             view.notes.push(content.toString());
             if (content.toString() === "give back") {
               if (this.controlledBy === stream) this.controlledBy = null;
-              answer({ type: "control", on: false });
+              const confirm = () => answer({ type: "control", on: false });
+              if (this.confirmLater) this.confirmLater.push(confirm);
+              else confirm();
             } else if (this.refusal) answer({ type: "control", on: false, problem: this.refusal });
             else if (this.refusal === undefined) {
               const isFree = this.controlledBy === null || this.controlledBy === stream;
@@ -279,6 +283,23 @@ describe("watching and using agent screens", () => {
     expect(screen.input).toEqual(HELLO);
   });
 
+  it("says that the agent has control only when the app confirms it, and forgets a cancelled takeover", async () => {
+    const { screen, open } = await start();
+    const one = await open(live()).start();
+    const two = await open(live()).start();
+    one.take();
+    await one.next({ on: true });
+    screen.confirmLater = [];
+    two.take(true);
+    await waitFor(() => screen.confirmLater!.length === 1);
+    two.giveBack();
+    await two.next({ on: false });
+    expect(one.notices).toEqual([]);
+    screen.confirmLater[0]!();
+    await one.next({ on: false, reason: "taken_over" });
+    expect(screen.views[1]!.notes).toEqual([]);
+  });
+
   it("gives back control that nobody uses, and control of a page that is gone", async () => {
     const { node, screen, open } = await start({ agentScreens: { idleControlMs: 80 } });
     const page = await open(live()).start();
@@ -316,6 +337,17 @@ describe("watching and using agent screens", () => {
     await waitFor(() => refused.closed);
     expect(refused.status).toBe(401);
     await waitFor(() => screen.views.every(({ ended }) => ended));
+  });
+
+  it("keeps two sign-ins of the same second apart", async () => {
+    const { node, open } = await start();
+    const cookie = `vpsagent_session=${node.sessions.createSessionToken()}`;
+    const other = await open(live(), { cookie }).start();
+    const own = await open(live()).start();
+    await node.call("POST", "/api/auth/logout", {});
+    await own.next({ type: "end", reason: "no_access" });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(other.closed).toBe(false);
   });
 
   it("ends a view whose app is deleted", async () => {
@@ -411,6 +443,19 @@ describe("agent screens of a managed server", () => {
     const page = await open(path).start();
     await main.call("POST", "/api/auth/logout", {});
     await page.next({ type: "end", reason: "no_access" });
+    await waitFor(() => screen.views[0]!.ended);
+  });
+
+  it("lets go of a call back whose answer got lost", async () => {
+    const { main, open, path, screen } = await startBoth();
+    const send = main.relayHub.send.bind(main.relayHub);
+    main.relayHub.send = async (...args) => {
+      const outcome = await send(...args);
+      if (args[1].kind !== "http" || !args[1].path.endsWith("/call-back")) return outcome;
+      await waitFor(() => screen.views.length === 1);
+      return { kind: "unknown" };
+    };
+    await open(path).next({ type: "end", reason: "lost" });
     await waitFor(() => screen.views[0]!.ended);
   });
 

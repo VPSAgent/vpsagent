@@ -8054,6 +8054,8 @@ else:
     while data := sys.stdin.buffer.read1(100):
         if data == b"stop":
             sys.exit(0)
+        if data == b"hang":
+            time.sleep(60)
         out.write(data.upper())
         out.flush()
     open(os.path.join(here, "ended"), "w").close()
@@ -8183,6 +8185,17 @@ else:
             client.close()
         free = lambda: self.service._screen_slots._value == rb.MAX_SCREEN_VIEWERS
         self.wait_until(free)
+
+    def test_a_program_that_hangs_does_not_keep_its_place(self) -> None:
+        with unittest.mock.patch.object(rb, "SCREEN_INPUT_TIMEOUT_S", 0.3):
+            client = self.open_viewer()
+            client.sendall(b"hang")
+            time.sleep(0.2)
+            client.settimeout(0.2)
+            with self.assertRaises(OSError):  # more than all the buffers on the way hold
+                client.sendall(b"x" * 8_000_000)
+            client.close()
+            self.wait_until(lambda: self.service._screen_slots._value == rb.MAX_SCREEN_VIEWERS)
 
 
 class TestT3PairingBridgeOperation(unittest.TestCase):

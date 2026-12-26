@@ -320,21 +320,24 @@ def read_session(n: int) -> dict | None:
     return None
 
 
-def active_window(session: dict, n: int) -> str:
+def active_window(session: dict, n: int, timeout: float) -> str:
     env = {**os.environ, "DISPLAY": session["display"], "XAUTHORITY": f"{FOLDER}/{n}/auth"}
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         out = subprocess.run(["/usr/bin/xdotool", "getactivewindow", "getwindowname"], env=env,
-                             stdin=subprocess.DEVNULL, capture_output=True, timeout=2)
+                             stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
         return out.stdout.decode(errors="replace").strip()[:200] if out.returncode == 0 else ""
     return ""
 
 
 def list_screens() -> None:
     screens = []
+    # VPSAgent waits 15 seconds for the list. Screens that hang only lose their window's title.
+    deadline = time.monotonic() + 5
     for n in range(1, MAX_SCREENS + 1):
         if session := read_session(n):
+            patience = max(0.2, min(2, deadline - time.monotonic()))
             screens.append({"id": session["id"], "screen": n, "startedAt": session["startedAt"],
-                            "folder": session["folder"][-300:], "window": active_window(session, n),
+                            "folder": session["folder"][-300:], "window": active_window(session, n, patience),
                             "controlled": not lock_free(f"{FOLDER}/{n}/control.lock")})
     print(json.dumps({"version": 1, "limit": limit(), "screens": screens}))
 
@@ -348,6 +351,9 @@ def connect_to(wanted: str) -> tuple[int, socket.socket] | None:
         connection = socket.socket(socket.AF_UNIX)
         with contextlib.suppress(OSError):
             connection.connect(f"{FOLDER}/{n}/vnc.sock")
+            # For sending only. Without a limit, a screen that hangs would keep us, and control, forever.
+            # It can count twice, because the first part of a message may still fit.
+            connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("ll", 5, 0))
             # The screen may have closed, and another one opened here, since we looked. IDs are
             # never used again, so if it is still the same one, the connection is to that screen.
             if (now := read_session(n)) and now["id"] == session["id"]:
@@ -431,8 +437,12 @@ def view(wanted: str) -> None:
             return
         content = inbox.read(length)
         if kind == SCREEN_DATA:
-            with contextlib.suppress(OSError):  # the screen closed; show() reports that
+            try:
                 connection.sendall(content)
+            except BlockingIOError:  # the time limit: only a part arrived, so nothing after it would fit
+                return
+            except OSError:  # the screen closed; show() reports that
+                pass
         elif content == b"take":
             problem = control.take()
             note(type="control", on=not problem, **({"problem": problem} if problem else {}))
@@ -504,6 +514,10 @@ class Screen:
                     self.close()
                     raise
             return {**os.environ, "DISPLAY": self.info["display"], "XAUTHORITY": self.info["auth"]}
+
+    def is_open(self) -> bool:
+        with self.lock:
+            return self.host is not None and self.host.poll() is None
 
     def start(self, command: typing.Callable[[str], list[str]]) -> str:
         """Starts a program on the screen and returns the path of its output.
@@ -595,12 +609,6 @@ HANDS_OFF = ("Your user is using the mouse and keyboard of this screen right now
              "Use `wait` and try again. When it works, take a screenshot first: things may have changed.")
 
 
-def leave_alone_while_in_use() -> None:
-    with screen.lock:
-        if screen.host and user_has_control(screen.info["home"]):
-            raise RuntimeError(HANDS_OFF.format("nothing was done"))
-
-
 screen = Screen()
 input_lock = threading.Lock()  # two inputs at once would mix, for example a click during a drag
 
@@ -620,16 +628,24 @@ def run(*args: str, timeout: float = 30, env: dict[str, str] | None = None) -> b
 CLEAN = "--clearmodifiers"
 
 
-def use_input(*args: str, timeout: float = 30, env: dict[str, str] | None = None) -> None:
-    """Runs one xdotool command, unless the user has the mouse and keyboard."""
-    env = env or screen.env()
+@contextlib.contextmanager
+def agents_turn(env: dict[str, str]) -> typing.Iterator[None]:
+    """For everything that uses or changes the screen: not while the user has control, and the user
+    gets control only when it is done. Do not hold screen.lock when you call this."""
     home = os.path.dirname(env["XAUTHORITY"])
     # Hold this first and look second. The user's side does it the other way round, so either we
-    # see that they have control, or they wait until this command is done.
+    # see that they have control, or they wait.
     with open(f"{home}/input.lock", "a") as busy:
         fcntl.flock(busy, fcntl.LOCK_EX)
         if user_has_control(home):
             raise RuntimeError(HANDS_OFF.format("nothing was done"))
+        yield
+
+
+def use_input(*args: str, timeout: float = 30, env: dict[str, str] | None = None) -> None:
+    """Runs one xdotool command, unless the user has the mouse and keyboard."""
+    env = env or screen.env()
+    with agents_turn(env):
         run("xdotool", *args, timeout=timeout, env=env)
 
 
@@ -778,17 +794,18 @@ def windows() -> str:
 @tool
 def open_url(url: str) -> str:
     """Open a web page in Chromium on this screen. Its sign-ins and history go when the screen closes."""
-    leave_alone_while_in_use()
-    # "--" keeps an address from being read as an option.
-    log = screen.start(lambda home: ["chromium", f"--user-data-dir={home}/chromium", "--start-maximized", "--", url])
+    with agents_turn(screen.env()):
+        # "--" keeps an address from being read as an option.
+        log = screen.start(lambda home: ["chromium", f"--user-data-dir={home}/chromium", "--start-maximized", "--", url])
     return screen.told(f"Opened. The first start can take 30 seconds on a slow disk. Take a screenshot when `windows` lists it. Browser output: {log}")
 
 
 @tool
 def launch(command: str) -> str:
     """Start an app on this screen with a shell command, in your working directory. Does not wait for it."""
-    leave_alone_while_in_use()
-    return screen.told(f"Started. Its output: {screen.start(lambda _: ['bash', '-lc', command])}")
+    with agents_turn(screen.env()):
+        log = screen.start(lambda _: ["bash", "-lc", command])
+    return screen.told(f"Started. Its output: {log}")
 
 
 @tool
@@ -825,14 +842,15 @@ def wait(seconds: float = 1.0) -> str:
 @tool
 def close_screen() -> str:
     """Close this session's screen and everything on it. Do this when you are done."""
-    leave_alone_while_in_use()
     video = ""
-    if screen.recording:
-        try:
-            video = "\n" + stop_recording()
-        except RuntimeError as error:
-            video = f"\n{error}"
-    screen.close()
+    # A screen whose host is gone has no user to wait for, only things to clean up.
+    with agents_turn(screen.env()) if screen.is_open() else contextlib.nullcontext():
+        if screen.recording:
+            try:
+                video = "\n" + stop_recording()
+            except RuntimeError as error:
+                video = f"\n{error}"
+        screen.close()
     screen.lost = False  # the agent knows
     return "closed" + video
 

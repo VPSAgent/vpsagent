@@ -189,6 +189,8 @@ class ScreenViewer {
   /** Set while the program in the app has not answered "take" yet. */
   private asking: ((problem: string | null) => void) | null = null;
   private wantsControl = false;
+  /** Counts the requests for control, so that a cancelled one does not go on after a new one. */
+  private request = 0;
   private givenBack: Array<() => void> = [];
   private idleTimer: NodeJS.Timeout | null = null;
   private readonly finished: Promise<void>;
@@ -336,7 +338,7 @@ class ScreenViewer {
     if (data.length > MAX_VIEWER_TEXT_BYTES) throw new Error("Request is too long.");
     const request = JSON.parse(data.toString("utf8")) as { type?: unknown; force?: unknown };
     if (request.type === "take") void this.takeControl(request.force === true);
-    else if (request.type === "give_back") this.giveBack();
+    else if (request.type === "give_back") void this.giveBack();
     else throw new Error("Unknown request.");
   }
 
@@ -349,8 +351,9 @@ class ScreenViewer {
     const other = this.hooks.othersInControl();
     if (other && !force) return this.tell({ type: "control", on: false, problem: "in_use" });
     this.wantsControl = true;
-    await other?.handOver();
-    if (this.ended) return;
+    const request = ++this.request;
+    await other?.giveBack("taken_over");
+    if (this.ended || !this.wantsControl || request !== this.request) return;
     const problem = await this.ask();
     if (this.ended) return;
     if (problem !== null) {
@@ -389,10 +392,15 @@ class ScreenViewer {
     });
   }
 
-  private giveBack(reason?: "idle" | "taken_over"): void {
+  /** Resolves when the agent can use the screen again, which the program in the app confirms. */
+  private async giveBack(reason?: "idle" | "taken_over"): Promise<void> {
     this.wantsControl = false;
     if (this.asking) return; // takeControl() gives it back as soon as it gets it.
-    this.releaseControl(reason === "idle" ? "not used for a while" : reason === "taken_over" ? "taken over in another window" : null);
+    if (this.filter.hasControl) {
+      const confirmed = this.confirmation(); // Listens before the question is sent.
+      this.releaseControl(reason === "idle" ? "not used for a while" : reason === "taken_over" ? "taken over in another window" : null);
+      await confirmed;
+    }
     this.tell({ type: "control", on: false, ...(reason ? { reason } : {}) });
   }
 
@@ -406,8 +414,7 @@ class ScreenViewer {
     this.hooks.onControl(false, reason);
   }
 
-  /** Another window of the owner takes over. Resolves when the screen is free. */
-  private handOver(): Promise<void> {
+  private confirmation(): Promise<void> {
     if (this.ended) return Promise.resolve();
     return new Promise((resolve) => {
       const timer = setTimeout(() => this.end("lost", "The app did not answer in time."), 3_000);
@@ -415,7 +422,6 @@ class ScreenViewer {
         clearTimeout(timer);
         resolve();
       });
-      this.giveBack("taken_over");
     });
   }
 
@@ -423,7 +429,7 @@ class ScreenViewer {
     if (!this.filter.hasControl) return;
     if (this.idleTimer) this.idleTimer.refresh();
     else {
-      this.idleTimer = setTimeout(() => this.giveBack("idle"), this.hooks.idleControlMs);
+      this.idleTimer = setTimeout(() => void this.giveBack("idle"), this.hooks.idleControlMs);
       this.idleTimer.unref();
     }
   }

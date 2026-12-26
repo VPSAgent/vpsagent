@@ -39,7 +39,7 @@ describe("agent screens", () => {
   });
 
   it("leaves out screens it cannot use and refuses an answer it cannot read", () => {
-    const broken = [null, 5, { ...screen, id: "../x" }, { ...screen, window: 5 }];
+    const broken = [null, 5, { ...screen, id: "../x" }, { ...screen, window: 5 }, { ...screen, startedAt: 1e308 }];
     assert.deepEqual(readAgentScreens({ supported: true, limit: 2, screens: [...broken, screen] }), {
       supported: true,
       limit: 2,

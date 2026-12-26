@@ -84,8 +84,9 @@ export class ScreenRelay {
     if (!checkAccess()) return;
 
     const ticket = crypto.randomBytes(32).toString("base64url");
+    const arrived = this.expect(ticket, serverId);
+    let isJoined = false;
     try {
-      const arrived = this.expect(ticket, serverId);
       const outcome = await this.hub.send(
         serverId,
         {
@@ -96,19 +97,22 @@ export class ScreenRelay {
           ownerConfirmed: false,
         },
         TICKET_MS,
+        () => browser.readyState === browser.OPEN && checkAccess(),
       );
       const problem = explain(outcome);
       if (problem) return endSocket(browser, problem.isTemporary ? "lost" : "failed", problem.message);
       const server = await arrived;
       if (!server || browser.readyState !== browser.OPEN) {
-        server?.terminate();
         return endSocket(browser, "lost", "The other server did not answer in time.");
       }
       joinSockets(browser, server, MAX_VIEWER_TEXT_BYTES);
+      isJoined = true;
       browser.resume();
       server.resume();
     } finally {
       this.tickets.delete(ticket);
+      // It can arrive although the answer got lost. Left open, it would keep a place on that server.
+      if (!isJoined) void arrived.then((server) => server?.terminate());
     }
   }
 
