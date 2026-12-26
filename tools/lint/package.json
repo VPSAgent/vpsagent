@@ -1,6 +1,6 @@
 {
   "name": "@vpsagent/lint",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
   "description": "Code checker, kept apart so that building the server image does not install it",
   "scripts": {
