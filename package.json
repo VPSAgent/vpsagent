@@ -1,7 +1,7 @@
 {
   "name": "vpsagent",
   "private": true,
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Lean, agent-native VPS control plane and Remote MCP Gateway",
   "packageManager": "pnpm@10.0.0",
   "engines": {
