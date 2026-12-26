@@ -23,8 +23,8 @@ RUN apt-get update \
       python3 python3-pip python3-venv \
       ripgrep jq tmux less nano vim-tiny unzip zip xz-utils procps lsof file tree \
       build-essential pkg-config \
-      ffmpeg imagemagick sqlite3 fd-find shellcheck rsync bind9-dnsutils bc \
-      tigervnc-standalone-server openbox xdotool x11-utils xterm \
+      ffmpeg imagemagick sqlite3 fd-find shellcheck rsync bind9-dnsutils \
+      tigervnc-standalone-server openbox xdotool x11-utils \
       libglib2.0-0t64 libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 \
       libatspi2.0-0t64 libcups2t64 libdbus-1-3 libdrm2 libexpat1 \
       libx11-6 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxrandr2 \

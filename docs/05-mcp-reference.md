@@ -130,12 +130,13 @@ Good to know:
 An agent in the T3 app can open its own screen, with a mouse and a keyboard, to use apps with a window. Each agent session gets a separate one at its first use. It closes when the session ends, when the agent closes it, or after 30 minutes without use. No other agent types or clicks on it.
 
 - **Every agent gets them:** T3 Code hands them to Claude, Codex, Antigravity and the other agents you use there.
-- **How many at once** depends on the app's memory limit: none up to 5 GB, 1 at 6 GB, 2 at 8 GB, 4 at 12 GB or more. The variable `T3_SCREENS` sets another number, from `0` (off) to `8`. A change counts from the next start.
+- **How many at once** depends on the app's memory limit: none up to 5 GB, 1 at 6 GB, 2 at 8 GB, 3 at 10 GB, 4 at 12 GB or more. The variable `T3_SCREENS` sets another number, from `0` (off) to `8`. A change counts from the next start.
 - **Nothing is opened to the network.** Screens need no extra rights, no port and no root.
 - **They are not a wall between agents.** All agents in one T3 app are the same user and share its files and sign-ins. For work that must stay apart, deploy a second T3 app.
-- **You cannot watch them live yet.** Ask the agent for a screenshot.
+- **You cannot watch them live yet.** Ask the agent to show you a screenshot or to record a video of what it does. It saves the file in the app and shows it in the T3 Code chat.
 - **To remove them,** delete the tool `screen` in T3 Code's settings for this server. It does not come back.
 - **Existing T3 apps** get the screens and new tools with `rebuild_app`. This restarts T3, so let running agents finish first.
+- **If you go back** with `rollback_app` to an image from before the screens, two things stay behind: the tool `screen` in T3 Code's settings, which then cannot start, and the note `/home/dev/.gemini/config/rules/vpsagent.md`, which tells Antigravity about tools that are gone. Delete both. Deleted from the settings, `screen` does not come back by itself later.
 
 On a T3 app you may still set `name`, `gitBranch`, `cpuLimit`, `memoryLimitMb`, `pidsLimit`, `shmSizeMb`, `domain`/`noDomain` and `envVars`. The repository, Dockerfile, port, user and kept folders are fixed by the template.
 

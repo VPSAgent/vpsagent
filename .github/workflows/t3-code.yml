@@ -56,6 +56,7 @@ jobs:
           docker exec t3 jq -e .mcpServers.screen /home/dev/.t3/userdata/settings.json
           docker exec t3 python3 -c 'import tomllib; print(tomllib.load(open("/etc/codex/config.toml", "rb"))["developer_instructions"])'
           docker exec t3 head -n 5 /home/dev/.gemini/config/rules/vpsagent.md | tee /dev/stderr | grep -Fx 'trigger: always_on'
+          docker rm -f t3
 
       - name: Use the agent screens
         run: |

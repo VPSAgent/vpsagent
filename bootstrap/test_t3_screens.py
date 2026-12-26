@@ -25,7 +25,8 @@ from pathlib import Path
 TEMPLATE = Path(__file__).resolve().parent.parent / "templates/t3-code"
 SCREENS = TEMPLATE / "screens.py"
 REQUIRED = os.environ.get("T3_SCREENS_REQUIRED") == "1"
-CAN_RUN = REQUIRED or all(map(shutil.which, ("Xtigervnc", "openbox", "xdotool", "xprop", "import", "chromium")))
+PROGRAMS = ("Xtigervnc", "openbox", "xdotool", "xprop", "import", "ffmpeg", "ffprobe", "chromium")
+CAN_RUN = REQUIRED or all(map(shutil.which, PROGRAMS))
 GIB = 1024**3
 
 
@@ -106,7 +107,8 @@ class ScreensCase(unittest.TestCase):
 class LimitTests(unittest.TestCase):
     def test_small_servers_get_no_screens_unless_the_owner_asks(self):
         choose = load_screens().choose_limit
-        self.assertEqual([choose("", gb * GIB) for gb in (1, 2, 4, 5, 6, 8, 12, 64)], [0, 0, 0, 0, 1, 2, 4, 4])
+        self.assertEqual([choose("", gb * GIB) for gb in (1, 2, 4, 5, 5.8, 7, 7.7, 11, 12, 64)],
+                         [0, 0, 0, 0, 1, 1, 2, 3, 4, 4])
         self.assertEqual(choose("1", 2 * GIB), 1)
         self.assertEqual(choose("0", 64 * GIB), 0)
         self.assertEqual(choose("99", 64 * GIB), 8)
@@ -120,9 +122,24 @@ class ProtocolTests(ScreensCase):
         self.assertIn("private screen", agent.ask("initialize", protocolVersion="2025-06-18")["result"]["instructions"])
         tools = {t["name"]: t["inputSchema"] for t in agent.ask("tools/list")["result"]["tools"]}
         self.assertEqual(tools["click"]["required"], ["x", "y"])
+        self.assertEqual(tools["click"]["properties"]["button"], {"type": "string", "enum": ["left", "middle", "right"]})
         self.assertEqual(tools["wait"]["properties"]["seconds"], {"type": "number"})
         self.assertEqual(agent.ask("resources/list")["error"]["code"], -32601)
         self.assertTrue(agent.call("nope")["isError"])
+        agent.server.stdin.write("[]\nnull\n{oops\n")
+        self.assertEqual(agent.ask("ping")["result"], {})
+
+    def test_wrong_input_is_refused_before_a_screen_opens(self):
+        agent = self.agent()
+        for name, arguments, reason in (
+                ("click", {"x": -5, "y": 10}, "not on the screen"), ("click", {"x": "--sync", "y": 1}, "invalid literal"),
+                ("drag", {"x1": 1, "y1": 1, "x2": 1280, "y2": 1}, "not on the screen"), ("key", {"keys": " "}, "no keys"),
+                ("record", {"file": "/tmp/video.txt"}, "must end with .mp4"),
+                ("screenshot", {"file": str(SCREENS)}, "must end with .png"), ("stop_recording", {}, "Nothing is being")):
+            result = agent.call(name, **arguments)
+            self.assertTrue(result.get("isError"), result)
+            self.assertIn(reason, result["content"][0]["text"])
+        self.assertEqual(os.listdir(self.folder), ["limit"])
 
     def test_no_tools_when_screens_are_off(self):
         Path(self.folder, "limit").write_text("0")
@@ -204,7 +221,9 @@ class EntrypointTests(unittest.TestCase):
 class RealScreenTests(ScreensCase):
     def page(self, body: str) -> str:
         path = Path(self.folder, "page.html")
-        path.write_text(f"<meta charset=utf-8><title>start</title><body style='margin:0'>{body}")
+        # The title changes once the page is drawn: the browser drops clicks that come before that.
+        path.write_text(f"<meta charset=utf-8><title>loading</title><body style='margin:0'>{body}<script>onload=()=>"
+                        "requestAnimationFrame(()=>setTimeout(()=>document.title='start',100))</script>")
         return f"file://{path}"
 
     def processes(self) -> list[str]:
@@ -227,7 +246,7 @@ class RealScreenTests(ScreensCase):
         for agent in (one, two):
             agent.wait_for_window("start")
         text = "¿Qué tal, señor? ñ € ü\nSecond line: ~#{}[]\\ 100%"
-        one.do("click", x=300, y=300)
+        one.do("click", x="300", y=220.0)  # some agents send numbers like this
         one.do("type_text", text=text)
         one.wait_for_window(json.dumps(text, ensure_ascii=False))
         self.assertIn("start", two.do("windows"))
@@ -236,7 +255,8 @@ class RealScreenTests(ScreensCase):
         picture = base64.b64decode(one.call("screenshot")["content"][0]["data"])
         self.assertEqual(picture[:8], b"\x89PNG\r\n\x1a\n")
         self.assertEqual((int.from_bytes(picture[16:20]), int.from_bytes(picture[20:24])), (1280, 800))
-        self.assertIn("No such key name", one.call("key", keys="cmd+a")["content"][0]["text"])
+        for wrong in ("cmd+a", "exec true", "sleep 1"):  # the last two are also xdotool commands
+            self.assertIn("No such key name", one.call("key", keys=wrong)["content"][0]["text"])
 
     def test_function_keys_mouse_wheel_and_drag_reach_the_page(self):
         url = self.page("<div style='height:9000px'></div><script>let s=new Set,show=n=>{s.add(n);document.title="
@@ -251,6 +271,55 @@ class RealScreenTests(ScreensCase):
         agent.do("scroll", x=400, y=400)
         agent.do("key", keys="F5 F2")
         agent.wait_for_window("F2,F5,clicked,double,dragged,scrolled")
+
+    def test_saves_a_picture_and_a_video_to_show_the_user(self):
+        agent = self.agent()
+        picture, video = f"{self.folder}/new/a.png", f"{self.folder}/new/b.mp4"
+        self.assertIn(f"]({picture})", agent.call("screenshot", file=picture)["content"][1]["text"])
+        self.assertEqual(Path(picture).read_bytes()[:4], b"\x89PNG")
+        self.assertIn("exists already", agent.call("screenshot", file=picture)["content"][0]["text"])
+        agent.do("record", file=video)
+        self.assertIn("Already recording", agent.call("record", file=f"{self.folder}/c.mp4")["content"][0]["text"])
+        agent.do("wait", seconds=2)
+        self.assertIn(f"]({video})", agent.do("stop_recording"))
+        self.assertGreater(self.seconds(video), 1.5)
+        # A video that is still running is completed when the screen closes, and nothing keeps running.
+        agent.do("record", file=f"{self.folder}/d.mp4")
+        agent.do("wait", seconds=1)
+        agent.do("close_screen")
+        self.assertGreater(self.seconds(f"{self.folder}/d.mp4"), 0.5)
+        agent.do("record", file=f"{self.folder}/e.mp4")
+        agent.end(signal.SIGKILL)
+        self.assert_all_gone()
+
+    def seconds(self, video: str) -> float:
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", video],
+                             capture_output=True, text=True)
+        self.assertEqual((out.returncode, out.stderr), (0, ""))
+        return float(out.stdout)
+
+    def test_a_bad_command_does_not_close_the_screen(self):
+        agent = self.agent()
+        self.assertIn("Private screen 1", agent.do("screen_info"))
+        self.assertIn("null byte", agent.call("launch", command="echo \0")["content"][0]["text"])
+        agent.do("launch", command=f"echo '{{home}}' > {self.folder}/said")
+        deadline = time.monotonic() + 10
+        while not Path(self.folder, "said").exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(Path(self.folder, "said").read_text(), "{home}\n")
+        self.assertNotIn("new, empty one", agent.do("screen_info"))
+
+    def test_write_protected_leftovers_do_not_block_the_next_screen(self):
+        left = Path(self.folder, "1/cache/deep")
+        left.mkdir(parents=True)
+        (left / "file").write_text("x")
+        os.chmod(left, 0o500)
+        os.chmod(left.parent, 0o500)
+        agent = self.agent()
+        self.assertIn("Private screen 1", agent.do("screen_info"))
+        self.assertFalse(left.parent.exists())
+        agent.do("close_screen")
+        self.assertNotIn("new, empty one", agent.do("screen_info"))  # it closed the old one itself
 
     def test_limit_and_reuse(self):
         one, two, three = self.agent(), self.agent(), self.agent()
