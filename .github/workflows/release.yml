@@ -183,6 +183,9 @@ jobs:
         run: |
           set -euo pipefail
           IMAGE="ghcr.io/${REPO_OWNER,,}/vpsagent-core"
+          # The default builder cannot push by digest. One builder for both builds also
+          # means the pushed image reuses the layers that were just tested.
+          docker buildx create --name vpsagent-release --driver docker-container --use
           docker buildx build \
             --file bootstrap/Dockerfile \
             --target runtime \
@@ -256,6 +259,9 @@ jobs:
         run: |
           set -euo pipefail
           IMAGE="ghcr.io/${REPO_OWNER,,}/vpsagent-core"
+          # The default builder cannot push by digest. One builder for both builds also
+          # means the pushed image reuses the layers that were just tested.
+          docker buildx create --name vpsagent-release --driver docker-container --use
           docker buildx build \
             --file bootstrap/Dockerfile \
             --target runtime \
