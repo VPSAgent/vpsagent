@@ -15,6 +15,7 @@ const UpdateNotificationsBodySchema = z.object({
   notifyOnAppDown: z.boolean().optional(),
   notifyOnDeployFailure: z.boolean().optional(),
   notifyOnTaskFailure: z.boolean().optional(),
+  notifyOnSignIn: z.boolean().optional(),
 });
 
 export interface NotificationRoutesDeps {
@@ -133,6 +134,9 @@ export function registerNotificationRoutes(
           : {}),
         ...(body.notifyOnTaskFailure !== undefined
           ? { notifyOnTaskFailure: body.notifyOnTaskFailure }
+          : {}),
+        ...(body.notifyOnSignIn !== undefined
+          ? { notifyOnSignIn: body.notifyOnSignIn }
           : {}),
       });
       store.recordAudit({

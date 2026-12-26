@@ -313,6 +313,12 @@ With one server, all settings are in one list. With several, they are split in t
 
 **Restart server** only works when host administration is switched on for that server over SSH.
 
+### Signing In and Out
+
+- **Sign out** ends the sign-in of this browser for good, also for a copy of it. Your other devices stay signed in.
+- **Sign out all devices** under **Account** ends every sign-in at once.
+- **Two-step login (2FA)** is under **Account**. Click **Turn on**, enter your password, scan the QR code with an authenticator app and type its 6-digit code. Then save the recovery codes: each lets you in once if you lose your phone.
+
 ### Changing the Address of the Main Server
 
 Managed servers remember the address they joined with. If you change or remove it under **Network** (your domain or the Tailscale address), they lose contact. The page tells you how many servers this affects and asks you to confirm.
@@ -328,8 +334,9 @@ You set up alerts once, on the main server. They cover all managed servers and s
 - a managed server has been out of reach for about 5 minutes, or is back
 - a new version of an app fails, or a backup fails
 - a scheduled task starts to fail, or works again
+- someone signs in to the dashboard, or keeps entering a wrong password or code
 
-If one server sends more than 30 alerts in 10 minutes, the rest are held back and you get one message about it. A scheduled task that keeps failing sends one alert, not one for every run. Click **Send test alert** after setting it up. Watch-only servers do not send their alerts here.
+If one server sends more than 30 alerts in 10 minutes, the rest are held back and you get one message about it. A scheduled task that keeps failing sends one alert, not one for every run. Wrong passwords send one alert after 5 tries in 15 minutes, and wrong codes after 3. After such an alert you hear nothing more about that kind of mistake for an hour. Click **Send test alert** after setting it up. Watch-only servers do not send their alerts here.
 
 ---
 

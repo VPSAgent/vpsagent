@@ -57,6 +57,7 @@ const toForm = (s: NotificationSettings) => ({
   notifyOnAppDown: s.notifyOnAppDown,
   notifyOnDeployFailure: s.notifyOnDeployFailure,
   notifyOnTaskFailure: s.notifyOnTaskFailure,
+  notifyOnSignIn: s.notifyOnSignIn,
 });
 
 function AlertsForm({
@@ -102,6 +103,7 @@ function AlertsForm({
         notifyOnAppDown: form.notifyOnAppDown,
         notifyOnDeployFailure: form.notifyOnDeployFailure,
         notifyOnTaskFailure: form.notifyOnTaskFailure,
+        notifyOnSignIn: form.notifyOnSignIn,
         ...(channel === "telegram"
           ? {
               ...(token ? { telegramBotToken: token } : {}),
@@ -140,7 +142,7 @@ function AlertsForm({
       <div>
         <h2 className="section-title">Alerts</h2>
         <p className="mt-1 text-[14px] text-muted">
-          Get a message when your AI asks for approval, an app goes down or a build fails.
+          Get a message when your AI asks for approval, an app goes down, a build fails or someone signs in.
           {several && " Alerts from all your servers arrive here."}
         </p>
       </div>
@@ -242,6 +244,11 @@ function AlertsForm({
             label="A scheduled task starts to fail, or works again"
             checked={form.notifyOnTaskFailure}
             onChange={(notifyOnTaskFailure) => change({ notifyOnTaskFailure })}
+          />
+          <Choice
+            label="Someone signs in to the dashboard, or keeps failing to"
+            checked={form.notifyOnSignIn}
+            onChange={(notifyOnSignIn) => change({ notifyOnSignIn })}
           />
         </fieldset>
       )}

@@ -69,6 +69,7 @@ import { ScreenRelay } from "./screen-relay.js";
 import { registerScreenRoutes } from "./screen-routes.js";
 import { ServerDirectory } from "./server-directory.js";
 import { registerSessionRoutes } from "./session-routes.js";
+import { SignInAlerts } from "./sign-in-alerts.js";
 import { registerSetupRoutes } from "./setup-routes.js";
 import { registerStaticDashboard } from "./static-dashboard.js";
 import { registerTailscaleRoutes } from "./tailscale-routes.js";
@@ -123,6 +124,7 @@ export interface VpsAgentAppOptions {
   /** Optional shared instances when running both primary and local-setup listeners in one process. */
   shared?: {
     sessions?: SessionManager | undefined;
+    signInAlerts?: SignInAlerts | undefined;
     executor?: AppExecutor | undefined;
     mcpSessions?: McpSessionStore | undefined;
     assetCache?: Map<string, CachedStaticAsset> | undefined;
@@ -214,6 +216,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   screenRelay: ScreenRelay;
   /** Null for a second listener that shares the first one's relay. */
   managedAlerts: ManagedServerAlerts | null;
+  signInAlerts: SignInAlerts;
   generatedClaimToken: string | null;
 } {
   const { store, bridge } = options;
@@ -250,6 +253,8 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         send: (alert) => relayClient.sendAlert(alert),
       },
     });
+
+  const signInAlerts = options.shared?.signInAlerts ?? new SignInAlerts({ notifier });
 
   const healthAlerter =
     options.healthAlerter ??
@@ -646,6 +651,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   registerSessionRoutes(app, {
     store,
     sessions,
+    signInAlerts,
     fleetService,
     options,
     transportOptions,
@@ -966,6 +972,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   return {
     app,
     sessions,
+    signInAlerts,
     executor,
     mcpSessions,
     assetCache,

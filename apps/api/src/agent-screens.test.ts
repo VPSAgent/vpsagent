@@ -336,9 +336,7 @@ describe("watching and using agent screens", () => {
     await signedOut.next({ type: "end", reason: "no_access" });
     await waitFor(() => signedOut.closed);
 
-    // The cookie itself stays valid until it expires, but not for screens.
-    await open(live()).next({ type: "end", reason: "no_access" });
-    node.store.bumpSessionVersion();
+    // A copy of the cookie is refused from now on.
     const refused = open(live());
     await waitFor(() => refused.closed);
     expect(refused.status).toBe(401);

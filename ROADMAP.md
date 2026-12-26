@@ -22,7 +22,7 @@
 
 | Stage | Theme | Items |
 | :--- | :--- | :--- |
-| **Now** | Lock in what is built | 1 to 6, and 27 |
+| **Now** | Lock in what is built | 1 to 6 (27 is done) |
 | **Next** | Be dependable on a bad day | 7 to 16 |
 | **Later** | Do more | 17 to 26 |
 
@@ -69,8 +69,8 @@ We built a lot in four weeks. Before adding more, make sure nothing already buil
   - **Why:** Small untruths add up to doubt, and they confuse the AIs that read them.
   - **Done when:** All of the above are corrected or removed.
 
-- [ ] **27. Make "Sign out" really sign you out.** *(Small. Do this before the next release.)*
-  - **Why:** Signing out removes the sign-in from your browser, but a copy of it that someone else has keeps working for up to 7 days. With live agent screens, that copy could also watch and use those screens. Until this is done, **Sign out all devices** does cancel every sign-in.
+- [x] **27. Make "Sign out" really sign you out.** *(Small. Do this before the next release.)*
+  - **Why:** Signing out removed the sign-in from your browser, but a copy of it that someone else had kept working for up to 7 days. With live agent screens, that copy could also watch and use those screens.
   - **Done when:** After you sign out, that sign-in is refused everywhere in the dashboard, also after VPSAgent restarts. Your other devices stay signed in. A test proves it.
 
 ---
@@ -108,7 +108,7 @@ The theme: when something goes wrong (a dead server, a bad update, a full disk) 
   - **Done when:** The robot also tests a one-click update and putting a backup back, and a release waits for it. The robot also tries Debian on ARM, and restarts ARM servers. Today it only installs on Ubuntu on ARM, and the rest was tried by hand. After that, decide about the Red Hat family (Rocky Linux, AlmaLinux, Fedora). It needs its own work, because its firewall and its built-in guard (SELinux) work differently.
 
 - [ ] **14. Early-warning alerts.** *(Medium.)*
-  - **Why:** Alerts today cover an AI waiting for approval, an app going down or recovering, a failed launch, a failed backup, and another of your servers going quiet. Nothing warns you before trouble: a disk filling up, a server short on memory for a long time, an `https://` certificate that failed to renew, an update waiting, Ubuntu needing a restart for security fixes, failed sign-in attempts, or a server blocked because it was copied (Home shows that, but no message is sent).
+  - **Why:** Alerts today cover an AI waiting for approval, an app going down or recovering, a failed launch, a failed backup, sign-ins and repeated wrong passwords, and another of your servers going quiet. Nothing warns you before trouble: a disk filling up, a server short on memory for a long time, an `https://` certificate that failed to renew, an update waiting, Ubuntu needing a restart for security fixes, or a server blocked because it was copied (Home shows that, but no message is sent).
   - **Done when:** Each warning has its own on/off switch, says what to do in plain English, and does not repeat itself.
 
 - [ ] **15. A lighter toolbox for your AI.** *(Small.)*
@@ -180,7 +180,7 @@ Only if growing the number of users is a goal (see the questions below): screens
 - **4.** `_chown_tree_no_follow` in `bootstrap/runtime-bridge.py`. See "Known limit" in [pull request #34](https://github.com/VPSAgent/vpsagent/pull/34).
 - **5.** `apps/api/src/mcp-tools.ts` defines 43 tools in `MCP_TOOLS` plus `list_servers` and `find_room` for passes that cover other servers. `mcp-docs.test.ts` compares them with `docs/05-mcp-reference.md`. No such test exists for the dashboard guide. Worth adding after testing it: steps for connecting from the Claude apps as a custom connector with an API key.
 - **6.** "VPSAgent v2" or "4-Tab" appears on about a dozen lines under `bootstrap/`, `apps/`, `packages/` and `templates/`. Tests named after pull requests: `fleet-pr3`, `fleet-pr4`, `admission-pr5` and `release-alpha2`.
-- **27.** `SessionManager` in `apps/api/src/auth.ts`. `signOut` remembers the token in memory only, and only `isStillSignedIn` (open screen views) looks at it. `verifySessionToken` does not. Tokens issued since [pull request #52](https://github.com/VPSAgent/vpsagent/pull/52) carry a random `id`, so storing the signed-out ids in the database until they expire is enough. Older tokens have none.
+- **27.** `SessionManager.signOut` in `apps/api/src/auth.ts` stores a hash of the token in the `signed_out_sessions` table until it would have expired, and `verifySessionToken` refuses it.
 - **7.** `MAX_ARCHIVE_BYTES` (100 MB) in `apps/api/src/scheduled-backups.ts`; `MAX_BACKUP_ARCHIVE_BYTES` (100 MB) and `MAX_BACKUP_STAGING_BYTES` (200 MB) in `runtime-bridge.py`. `apps/api/src/s3-client.ts` uploads with a single `PutObject`, so large backups need multipart upload.
 - **8.** `BackupScheduler.runAllAppsBackup` only loops over apps. `recovery_points` rows live only in the local SQLite file and `s3-client.ts` has no list call, so a fresh server cannot find old backups. The server backup (`create_core_backup`) is download-only, and its `RESTORE.txt` lists the contents but no steps. `.env` is excluded on purpose, so the recovery sheet must cover `VPSAGENT_ENCRYPTION_SECRET`.
 - **9.** See the "Rollout" note in [pull request #35](https://github.com/VPSAgent/vpsagent/pull/35).
@@ -188,7 +188,7 @@ Only if growing the number of users is a goal (see the questions below): screens
 - **11.** `RegistryStore.migrate()` in `packages/shared/src/store.ts` uses `CREATE TABLE IF NOT EXISTS` plus ad-hoc table rebuilds and has no schema version. The update worker snapshots Compose and Caddy files, not `registry.db`.
 - **12.** `mcp-gateway.ts` accepts `2025-11-25`, `2025-06-18` and `2025-03-26`. Revision `2026-07-28` removes the `initialize` handshake and `Mcp-Session-Id`, adds a required `server/discover` call and a required `resultType` on results, requires `Mcp-Method` / `Mcp-Name` headers, and adds `ttlMs` / `cacheScope` to list results.
 - **13.** `require_supported_os` in `install.sh`, `scripts/fresh-servers/`, `.github/workflows/fresh-servers.yml` (virtual servers on x86, GitHub's `*-arm` runners directly on arm64). Debian 13 and Ubuntu 26.04 mount `/tmp` as tmpfs, so the bridge uses `/var/lib/vpsagent/.bridge-tmp` there and empties it at every start (`keep_temp_files_on_disk`). An owner's own `TMPDIR` is used as it is and never emptied. Red Hat family: `dnf`, `firewalld` instead of `ufw`, and SELinux labels for the bind mounts and `runtime.sock` in `docker-compose.core.yml` and in every app's Compose file.
-- **14.** `NotificationMessageEvent.kind` in `apps/api/src/notifications.ts`: `approval`, `app_down`, `app_recovered`, `self_healing`, `deploy_failed`, `backup_failed`, `server_offline`, `server_back`, `alerts_held_back`. `ManagedServerAlerts` (`managed-alerts.ts`) skips quarantined servers. The bridge never reads `/var/run/reboot-required`.
+- **14.** `NotificationMessageEvent.kind` in `apps/api/src/notifications.ts`: `approval`, `app_down`, `app_recovered`, `self_healing`, `deploy_failed`, `backup_failed`, `sign_in`, `sign_in_failed`, `server_offline`, `server_back`, `alerts_held_back`. `ManagedServerAlerts` (`managed-alerts.ts`) skips quarantined servers. The bridge never reads `/var/run/reboot-required`.
 - **15.** `tools/list` returns all of `MCP_TOOLS` to every pass (plus two tools and a `server` option, about 34 KB in total, for passes that cover several servers). That is about 28 KB of compact JSON, and 21 of the 43 tools are marked read-only. Keep the order stable, which the `2026-07-28` revision also asks for.
 - **16.** Line counts: `bootstrap/runtime-bridge.py` 13,524; `packages/shared/src/store.ts` 4,470; `apps/api/src/app.ts` 4,318; `executor.ts` 4,303; `packages/shared/src/runtime-bridge.ts` 2,770; `fleet-service.ts` 2,318. No ESLint, Prettier, Biome or Ruff config exists. The bridge is installed as one file, `/var/lib/vpsagent/runtime-bridge.py`, which owner commands call directly; keep that entry point.
 - **17.** Auto-detection lives in `runtime-bridge.py` (Node.js with npm, pnpm or yarn; Python; static). Image launches have no private-registry sign-in.

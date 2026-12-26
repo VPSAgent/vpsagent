@@ -1,8 +1,10 @@
+import { useState } from "react";
 import { Logo } from "../brand/Logo";
 import { ChevronRight, Link2, LogOut, Plus, X, type IconComponent } from "../components/Icons";
 import { Modal } from "../components/Modal";
 import { useJoinRequests, useMainServerLink } from "../data/AllServersProvider";
 import { useSession } from "../data/SessionProvider";
+import { errorMessage } from "../errors";
 import {
   ALL_SERVERS,
   MAIN_SERVER_ID,
@@ -239,6 +241,7 @@ function FootEntry({
 
 function SidebarFoot(props: NavigationProps) {
   const { session, keys, signOut } = useSession();
+  const [signOutError, setSignOutError] = useState<string | null>(null);
   const { several, route, server, summary, onNavigate } = props;
   const { link: record } = useMainServerLink();
   const adding = useJoinRequests().requests.some(
@@ -320,13 +323,23 @@ function SidebarFoot(props: NavigationProps) {
         </span>
         <button
           type="button"
-          onClick={() => void signOut()}
+          onClick={() => {
+            setSignOutError(null);
+            signOut().catch((err: unknown) =>
+              setSignOutError(errorMessage(err, "Could not sign you out. Try again in a moment.")),
+            );
+          }}
           className="btn-press inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-[7px] px-2 text-[13px] text-muted hover:bg-surface-2 hover:text-fg max-lg:min-h-[44px] cursor-pointer"
         >
           <LogOut className="h-3.5 w-3.5" />
           Sign out
         </button>
       </div>
+      {signOutError && (
+        <p role="alert" className="px-3 text-[13px] text-bad">
+          {signOutError}
+        </p>
+      )}
     </div>
   );
 }

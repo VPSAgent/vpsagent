@@ -267,6 +267,9 @@ const isHandled = ({ ok, isMuted }: NotificationResult) => ok || isMuted === tru
 function alertLink(serverId: string, { kind, slug }: RelayAlert): string {
   if (kind === "approval") return "/#approvals";
   if (kind === "backup_failed") return `/${serverPageHash(serverId, "settings/backups")}`;
+  if (kind === "sign_in" || kind === "sign_in_failed") {
+    return `/${serverPageHash(serverId, "overview")}`;
+  }
   if (!slug) return `/${serverPageHash(serverId, "apps")}`;
   const section =
     kind === "deploy_failed"

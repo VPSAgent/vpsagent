@@ -48,6 +48,8 @@ export interface NotificationMessageEvent {
     | "backup_failed"
     | "task_failed"
     | "task_recovered"
+    | "sign_in"
+    | "sign_in_failed"
     | "server_offline"
     | "server_back"
     | "server_blocked"
@@ -336,6 +338,12 @@ export class NotificationService {
         !cfg.notifyOnTaskFailure
       ) {
         return muted("Scheduled task alerts are disabled.");
+      }
+      if (
+        (event.kind === "sign_in" || event.kind === "sign_in_failed") &&
+        !cfg.notifyOnSignIn
+      ) {
+        return muted("Sign-in alerts are disabled.");
       }
       if (
         event.kind === "backup_failed" &&

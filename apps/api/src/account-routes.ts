@@ -12,11 +12,16 @@ import type { Context, Hono } from "hono";
 import { z } from "zod";
 import {
   assertSecureTransport,
+  getClientKey,
   getRequestProtocol,
   type SessionManager,
   type TransportContextOptions,
 } from "./auth.js";
 import { handleError } from "./route-helpers.js";
+
+const StartTwoFactorSetupInputSchema = z.object({
+  currentPassword: z.string().min(1).max(256),
+});
 
 const ConfirmTwoFactorSetupInputSchema = z.object({
   code: z.string().trim().min(1).max(32),
@@ -187,6 +192,26 @@ export function registerAccountRoutes(
           { error: "Two-factor authentication is already enabled." },
           409,
         );
+      }
+      // Otherwise whoever finds an open browser could add their own phone and lock the owner out.
+      const body = StartTwoFactorSetupInputSchema.parse(await c.req.json());
+      const clientKey = getClientKey(c, transportOptions);
+      if (!sessions.tryAcquireLoginSlot(clientKey)) {
+        return c.json(
+          { error: "Too many wrong passwords. Please wait 5 minutes." },
+          429,
+        );
+      }
+      try {
+        if (!(await store.verifyAdminPassphraseAsync(body.currentPassword))) {
+          sessions.recordLoginFailure(clientKey);
+          return c.json({ error: "Current password is incorrect." }, 401);
+        }
+      } finally {
+        sessions.releaseLoginSlot(clientKey);
+      }
+      if (!sessions.isAuthenticatedRequest(c)) {
+        return c.json({ error: "Authentication required." }, 401);
       }
       const secret = generateTotpSecret(20);
       store.beginTwoFactorSetup(secret);

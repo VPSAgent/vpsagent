@@ -151,6 +151,7 @@ export function AccountPane({ setError, setNotice }: PaneProps) {
           setNotice(null);
           setError(err);
         }}
+        onRetry={() => setError(null)}
       />
 
       <section className="surface-panel p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4">

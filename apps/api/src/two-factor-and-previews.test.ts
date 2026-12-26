@@ -135,7 +135,7 @@ describe("Two-Factor Authentication (2FA) & Temporary Preview Links", () => {
       // 2. Start 2FA setup
       const startRes = await app.request(
         "https://vps.example.com/api/auth/2fa/setup/start",
-        { method: "POST", headers: httpsHeaders(cookie), body: "{}" },
+        { method: "POST", headers: httpsHeaders(cookie), body: JSON.stringify({ currentPassword: "owner-password-2026" }) },
       );
       expect(startRes.status).toBe(200);
       const startBody = (await startRes.json()) as {
