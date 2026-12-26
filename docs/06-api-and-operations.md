@@ -275,6 +275,8 @@ All `/api/*` endpoints require an authenticated dashboard session cookie, except
 | | `GET /api/apps/:slug/backup-jobs/:jobId`, `POST .../cancel` | Poll live progress or cancel a running backup, check, or restore (before swap) |
 | | `DELETE /api/apps/:slug/recovery-points/:id` | Remove the stored point and its local record |
 | | `GET /api/apps/:slug/logs` | Read redacted container logs. With `since=start`, and then `since=<cursor>` from the last answer, it returns only new lines, plus `cursor`, `skipped` (lines are missing), `restartAt` (how many of the lines are from before a restart) and `state`. An answer without `cursor` comes from an older server. At most 3 of these requests at once and 120 a minute per server; above that `429` |
+| | `GET /api/apps/:slug/screens` | T3 Code apps: the open [agent screens](03-dashboard-guide.md#agent-screens) (`id`, `folder`, `window`, `startedAt`, `controlled`), how many are allowed (`limit`), and whether the app can show them (`supported`) |
+| | `GET /api/apps/:slug/screens/:id/live` | WebSocket: one agent screen, watch only until control is taken. Owner sign-in, HTTPS and the dashboard's own `Origin` are required. For a managed server: `/api/servers/:serverId/apps/:slug/screens/:id/live` |
 | | `GET` / `POST /api/apps/:slug/tasks` | List the scheduled tasks of an app, or add one |
 | | `POST /api/apps/:slug/tasks/check` | Say in plain words when a schedule runs next. Saves nothing |
 | | `PATCH` / `DELETE /api/apps/:slug/tasks/:id` | Change a task (send the `revision` you saw; 409 if it changed since) or delete it |
@@ -397,6 +399,16 @@ You get one alert when a task starts to fail and one when it works again, not on
 - The **server backup** and the manual shell backup contain all tasks and their history, because they are in `registry.db`. Commands are encrypted with `VPSAGENT_ENCRYPTION_SECRET`, so without that key they cannot be read.
 - **App backups** and **recovery points** do not contain tasks. Restoring one leaves the app's current tasks as they are.
 - If you restore a server backup on a second server while the first is still running, both run the same tasks. Turn them off on one of the two.
+
+### Watching Agent Screens After an Update
+
+[Live agent screens](03-dashboard-guide.md#agent-screens) need three new parts. Do these steps in this order:
+
+1. **Update VPSAgent** on the main server under **Settings → Updates**. This also installs the new Runtime Bridge.
+2. **Update each managed server** that runs a T3 Code app.
+3. **Rebuild each T3 Code app once.** This restarts T3 Code and closes open screens, so let running agents finish first.
+
+Nothing has to be opened in a firewall: the picture uses the dashboard's normal HTTPS address. If you put your own proxy in front of VPSAgent, it must pass on WebSockets. Until all steps are done, everything else works as before, and the **Screens** page says what is missing.
 
 ### Several Servers and Updates
 

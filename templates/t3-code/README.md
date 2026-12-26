@@ -13,7 +13,7 @@ VPSAgent builds this folder's `Dockerfile` with its normal Git build pipeline (i
 | | |
 |---|---|
 | Image | Ubuntu 24.04, Node 24, pnpm, Python 3 + uv, gh, git, ripgrep, jq, tmux, ffmpeg, ImageMagick, SQLite, build tools, Chromium and fonts |
-| Agent screens | each agent can open its own private screen, with mouse and keyboard, if the app has 6 GB of memory or more ([details](../../docs/05-mcp-reference.md#private-agent-screens)) |
+| Agent screens | each agent can open its own private screen, with mouse and keyboard, if the app has 6 GB of memory or more. You can [watch it live and take over](../../docs/03-dashboard-guide.md#agent-screens) in the dashboard ([details](../../docs/05-mcp-reference.md#private-agent-screens)) |
 | User | non-root `dev` (uid/gid 1000) |
 | Kept folders | `/home/dev` (settings, sign-ins, tools T3 downloads) and `/workspace` (your projects) survive restarts and rebuilds |
 | Limits | 2 CPUs, 4 GB RAM, 2048 processes, 512 MB shared memory (for headless Chrome) |
@@ -39,6 +39,7 @@ Update VPSAgent first and make sure the new Runtime Bridge is running. Older bri
 
 ## Good to know
 
+- To watch agent screens live in an app from an older version, update VPSAgent and then run `rebuild_app` once. It restarts T3, so let running agents finish first.
 - If the T3 app says this server "needs a manual update", it was deployed with an older version of this template. Run `rebuild_app` once, and later updates work from the app.
 - Backups include the home folder (it can contain sign-ins, so keep the archive private) but **not** `/workspace`. Keep your projects in Git.
 - Chrome's own sandbox is turned off because Locked Apartment containers drop the permissions it needs. The container is the security boundary.

@@ -14,6 +14,8 @@ interface SessionPayload {
   iat: number;
   exp: number;
   ver?: number;
+  /** Tells sign-ins of the same second apart, because signing out ends only one of them. */
+  id: string;
 }
 
 interface TwoFactorChallengePayload {
@@ -279,6 +281,8 @@ export class SessionManager {
   private readonly envClaimTokenHash: string | null;
   private readonly loginFailures = new Map<string, number[]>();
   private readonly inFlightLogins = new Map<string, number>();
+  /** Signed-out cookies, until they expire by themselves. */
+  private readonly signedOut = new Map<string, number>();
 
   constructor(options: {
     store: RegistryStore;
@@ -344,6 +348,7 @@ export class SessionManager {
       iat: nowSec,
       exp: nowSec + SESSION_TTL_SECONDS,
       ver: versionOverride ?? this.store.getSessionVersion(),
+      id: crypto.randomBytes(9).toString("base64url"),
     };
     const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString(
       "base64url",
@@ -447,6 +452,24 @@ export class SessionManager {
     }
     const cookies = parseCookies(c.req.header("cookie"));
     return this.verifySessionToken(cookies[SESSION_COOKIE_NAME]);
+  }
+
+  /** Ends long connections that were opened with this sign-in. See `isStillSignedIn`. */
+  signOut(c: Context): void {
+    const now = Date.now();
+    for (const [token, endsAt] of this.signedOut) {
+      if (endsAt < now) this.signedOut.delete(token);
+    }
+    const token = parseCookies(c.req.header("cookie"))[SESSION_COOKIE_NAME];
+    if (token && this.verifySessionToken(token)) {
+      this.signedOut.set(token, now + SESSION_TTL_SECONDS * 1000);
+    }
+  }
+
+  /** For a connection that stays open: signing out must end it, and only its cookie is known. */
+  isStillSignedIn(c: Context): boolean {
+    const token = parseCookies(c.req.header("cookie"))[SESSION_COOKIE_NAME];
+    return this.isAuthenticatedRequest(c) && !this.signedOut.has(token ?? "");
   }
 
   buildSetSessionCookie(token: string, isSecure: boolean): string {

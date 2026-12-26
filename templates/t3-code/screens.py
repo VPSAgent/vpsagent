@@ -4,11 +4,18 @@
   t3-screens         MCP server: gives one agent session its own screen, mouse and keyboard
   t3-screens setup   runs when the container starts: decides how many screens may be open
   t3-screens host    internal: owns one screen and everything that runs on it
+  t3-screens list    lists the open screens, for the VPSAgent dashboard
+  t3-screens view ID connects one viewer in the dashboard to the screen of one session
 
 Each agent session starts its own MCP server, and that server starts a "host" for its screen
 at the first use. The host ends when the pipe to its server closes, however the server ended,
 and stops everything on the screen. So nothing is left behind and no service has to run.
 This needs no root, no capabilities and no open port.
+
+Every screen has a random ID that is never used again. A viewer asks for that ID and not for a
+screen number, so it can never end up on the screen of the next session with the same number.
+VPSAgent decides what a viewer may do: it passes on mouse and keyboard only while the owner has
+control. During that time the agent's own mouse and keyboard tools answer with an error.
 
 The mouse, keyboard and window tools come from t3os (https://github.com/pingdotgg/t3os).
 
@@ -181,6 +188,28 @@ def stop_leftovers(home: str) -> None:
                 os.kill(int(pid), signal.SIGKILL)
 
 
+def lock_free(path: str) -> bool:
+    """Whether nobody holds the exclusive lock on this file."""
+    with contextlib.suppress(OSError), open(path) as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+    return True
+
+
+def publish(home: str, **details: object) -> int:
+    """Lets viewers find this screen. The lock on the returned open file lasts as long as we do,
+    so a file that a killed host left behind never looks like an open screen."""
+    for name in ("control.lock", "input.lock"):
+        os.close(os.open(f"{home}/{name}", os.O_WRONLY | os.O_CREAT, 0o600))
+    fd = os.open(f"{home}/session.new", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    os.write(fd, json.dumps({"id": secrets.token_urlsafe(16), **details}).encode())
+    os.rename(f"{home}/session.new", f"{home}/session.json")
+    return fd
+
+
 def remove(folder: str) -> None:
     """Deletes a folder, even if an app left write-protected folders in it."""
     if os.path.isdir(folder):
@@ -227,7 +256,10 @@ def host() -> None:
         server = start(["Xtigervnc", "-displayfd", str(tell), "-geometry", SIZE, "-depth", "24",
                         "-auth", env["XAUTHORITY"], "-nolisten", "tcp", "-rfbport", "-1",
                         "-rfbunixpath", f"{home}/vnc.sock", "-rfbunixmode", "0600",
-                        "-SecurityTypes", "None", "-AlwaysShared"], "screen.log", pass_fds=(tell,))
+                        "-SecurityTypes", "None", "-AlwaysShared",
+                        # Agents count on the size. And all viewers look like one computer here, so
+                        # a few broken connections would lock out the next ones.
+                        "-AcceptSetDesktopSize=0", "-UseBlacklist=0"], "screen.log", pass_fds=(tell,))
         os.close(tell)
         signal.signal(signal.SIGCHLD, reap)
         reap()
@@ -241,6 +273,10 @@ def host() -> None:
             number += chunk
         env["DISPLAY"] = f":{int(number)}"
         start(["openbox"], "windows.log")
+        folder = ""
+        with contextlib.suppress(OSError):  # the folder can be gone
+            folder = os.getcwd()
+        publish(home, startedAt=int(time.time()), folder=folder, display=env["DISPLAY"])
         say(screen=n, home=home, display=env["DISPLAY"], auth=env["XAUTHORITY"])
         pending = b""
         apps = 0
@@ -261,8 +297,158 @@ def host() -> None:
                 except (OSError, ValueError) as error:  # ValueError: a NUL character
                     say(error=str(error))
     finally:
+        with contextlib.suppress(OSError):
+            os.unlink(f"{home}/session.json")  # first, so that no new viewer comes in
         stop_everything()
         remove(home)
+
+
+# ------------------------------------------------------------------ viewers in the dashboard
+
+# Messages between VPSAgent and `view`, both ways: kind (1 byte), length (4 bytes), content.
+SCREEN_DATA, NOTE = 0, 1
+MAX_MESSAGE = 1024 * 1024
+
+
+def read_session(n: int) -> dict | None:
+    """What the host of screen n published, or None if that screen is not open."""
+    path = f"{FOLDER}/{n}/session.json"
+    if lock_free(path):
+        return None
+    with contextlib.suppress(OSError, ValueError), open(path) as f:
+        return json.load(f)
+    return None
+
+
+def active_window(session: dict, n: int, timeout: float) -> str:
+    env = {**os.environ, "DISPLAY": session["display"], "XAUTHORITY": f"{FOLDER}/{n}/auth"}
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        out = subprocess.run(["/usr/bin/xdotool", "getactivewindow", "getwindowname"], env=env,
+                             stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+        return out.stdout.decode(errors="replace").strip()[:200] if out.returncode == 0 else ""
+    return ""
+
+
+def list_screens() -> None:
+    screens = []
+    # VPSAgent waits 15 seconds for the list. Screens that hang only lose their window's title.
+    deadline = time.monotonic() + 5
+    for n in range(1, MAX_SCREENS + 1):
+        if session := read_session(n):
+            patience = max(0.2, min(2, deadline - time.monotonic()))
+            screens.append({"id": session["id"], "screen": n, "startedAt": session["startedAt"],
+                            "folder": session["folder"][-300:], "window": active_window(session, n, patience),
+                            "controlled": not lock_free(f"{FOLDER}/{n}/control.lock")})
+    print(json.dumps({"version": 1, "limit": limit(), "screens": screens}))
+
+
+def connect_to(wanted: str) -> tuple[int, socket.socket] | None:
+    """The number of the screen with this ID and a connection to it."""
+    for n in range(1, MAX_SCREENS + 1):
+        session = read_session(n)
+        if not session or not secrets.compare_digest(session["id"].encode(), wanted.encode()):
+            continue
+        connection = socket.socket(socket.AF_UNIX)
+        with contextlib.suppress(OSError):
+            connection.connect(f"{FOLDER}/{n}/vnc.sock")
+            # For sending only. Without a limit, a screen that hangs would keep us, and control, forever.
+            # It can count twice, because the first part of a message may still fit.
+            connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("ll", 5, 0))
+            # The screen may have closed, and another one opened here, since we looked. IDs are
+            # never used again, so if it is still the same one, the connection is to that screen.
+            if (now := read_session(n)) and now["id"] == session["id"]:
+                return n, connection
+        connection.close()
+    return None
+
+
+class Control:
+    """The owner's turn at mouse and keyboard. The kernel ends it if this process ends in any way."""
+
+    def __init__(self, home: str) -> None:
+        self.home = home
+        self.turn: typing.TextIO | None = None
+
+    def take(self) -> str:
+        """Returns "" or the reason why it did not work."""
+        if self.turn:
+            return ""
+        try:
+            turn = open(f"{self.home}/control.lock", "a")
+        except OSError:
+            return "closed"
+        deadline = time.monotonic() + 0.5  # lock_free() also holds the lock, but only for a moment
+        while True:
+            try:
+                fcntl.flock(turn, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    turn.close()
+                    return "in_use"
+                time.sleep(0.01)
+        # From here on the agent starts nothing new. Let it finish the click or the word it is at.
+        deadline = time.monotonic() + 8
+        while not lock_free(f"{self.home}/input.lock"):
+            if time.monotonic() > deadline:
+                turn.close()
+                return "agent_busy"
+            time.sleep(0.02)
+        self.turn = turn
+        return ""
+
+    def give_back(self) -> None:
+        if self.turn:
+            self.turn.close()
+            self.turn = None
+
+
+def view(wanted: str) -> None:
+    """Passes everything between VPSAgent (stdin and stdout) and the screen, until one of them ends."""
+    out, inbox = sys.stdout.buffer, sys.stdin.buffer
+    writing = threading.Lock()
+
+    def tell(kind: int, content: bytes) -> None:
+        with writing:
+            out.write(struct.pack(">BI", kind, len(content)) + content)
+            out.flush()
+
+    def note(**content: object) -> None:
+        tell(NOTE, json.dumps(content).encode())
+
+    if not (found := connect_to(wanted)):
+        note(type="closed")
+        return
+    n, connection = found
+    note(type="open")
+
+    def show() -> None:
+        with contextlib.suppress(OSError):
+            while data := connection.recv(65536):
+                tell(SCREEN_DATA, data)
+            note(type="closed")
+        os._exit(0)  # the main thread may be waiting for input
+
+    threading.Thread(target=show, daemon=True).start()
+    control = Control(f"{FOLDER}/{n}")
+    while len(head := inbox.read(5)) == 5:
+        kind, length = struct.unpack(">BI", head)
+        if length > MAX_MESSAGE:
+            return
+        content = inbox.read(length)
+        if kind == SCREEN_DATA:
+            try:
+                connection.sendall(content)
+            except BlockingIOError:  # the time limit: only a part arrived, so nothing after it would fit
+                return
+            except OSError:  # the screen closed; show() reports that
+                pass
+        elif content == b"take":
+            problem = control.take()
+            note(type="control", on=not problem, **({"problem": problem} if problem else {}))
+        elif content == b"give back":
+            control.give_back()
+            note(type="control", on=False)
 
 
 # ------------------------------------------------------------------ this session's screen
@@ -272,7 +458,10 @@ It starts at the first use. No other agent sees or uses it.
 Use it for apps with a window, or when you must see and click like a person. For normal web page
 tests and screenshots, a headless browser is faster and needs less memory.
 Start apps with `launch` or `open_url`, not from your shell. They stop when the screen closes.
-Your user cannot see the screen, so never ask them to do something there or for a password to type.
+Your user can watch the screen in the VPSAgent dashboard (the app's Screens page) and can take over the
+mouse and keyboard there. If something needs them, such as a sign-in, ask them to do that, and never ask
+for a password in the chat. While they have control, your mouse, keyboard and start tools give an error:
+wait until they are done, and take a screenshot before you go on, because the screen may look different.
 To show them what you see, save a file with `screenshot`, or a video with `record` and `stop_recording`.
 Then put it in your reply as ![what it shows](/absolute/path). Videos work the same way.
 Few screens can be open at once, so call `close_screen` when you are done.
@@ -325,6 +514,10 @@ class Screen:
                     self.close()
                     raise
             return {**os.environ, "DISPLAY": self.info["display"], "XAUTHORITY": self.info["auth"]}
+
+    def is_open(self) -> bool:
+        with self.lock:
+            return self.host is not None and self.host.poll() is None
 
     def start(self, command: typing.Callable[[str], list[str]]) -> str:
         """Starts a program on the screen and returns the path of its output.
@@ -393,6 +586,8 @@ class Screen:
         while True:
             time.sleep(30)
             with self.lock:
+                if self.host and user_has_control(self.info["home"]):
+                    self.used = time.monotonic()
                 if self.host and time.monotonic() - self.used > IDLE_SECONDS:
                     self.close()
                     self.lost = True
@@ -404,6 +599,14 @@ class Screen:
                 self.lost = False
                 text += "\nYour old screen was closed. This is a new, empty one. Start your apps again."
         return text
+
+
+def user_has_control(home: str) -> bool:
+    return not lock_free(f"{home}/control.lock")
+
+
+HANDS_OFF = ("Your user is using the mouse and keyboard of this screen right now, so {}. Do not work around it. "
+             "Use `wait` and try again. When it works, take a screenshot first: things may have changed.")
 
 
 screen = Screen()
@@ -419,6 +622,31 @@ def run(*args: str, timeout: float = 30, env: dict[str, str] | None = None) -> b
     if args[0] == "xdotool" and b"No such key name" in out.stderr:
         raise RuntimeError("\n".join(dict.fromkeys(out.stderr.decode(errors="replace").splitlines())))
     return out.stdout
+
+
+# Without this, the agent types in the wrong case after its user left Caps Lock on.
+CLEAN = "--clearmodifiers"
+
+
+@contextlib.contextmanager
+def agents_turn(env: dict[str, str]) -> typing.Iterator[None]:
+    """For everything that uses or changes the screen: not while the user has control, and the user
+    gets control only when it is done. Do not hold screen.lock when you call this."""
+    home = os.path.dirname(env["XAUTHORITY"])
+    # Hold this first and look second. The user's side does it the other way round, so either we
+    # see that they have control, or they wait.
+    with open(f"{home}/input.lock", "a") as busy:
+        fcntl.flock(busy, fcntl.LOCK_EX)
+        if user_has_control(home):
+            raise RuntimeError(HANDS_OFF.format("nothing was done"))
+        yield
+
+
+def use_input(*args: str, timeout: float = 30, env: dict[str, str] | None = None) -> None:
+    """Runs one xdotool command, unless the user has the mouse and keyboard."""
+    env = env or screen.env()
+    with agents_turn(env):
+        run("xdotool", *args, timeout=timeout, env=env)
 
 
 # ------------------------------------------------------------------ tools
@@ -486,7 +714,7 @@ def check_place(x: int, y: int) -> None:
 def mouse(x: int, y: int, *then: str) -> str:
     check_place(x, y)
     with input_lock:
-        run("xdotool", "mousemove", str(x), str(y), *then)
+        use_input("mousemove", str(x), str(y), *then)
     return screen.told()
 
 
@@ -523,11 +751,19 @@ def type_text(text: str) -> str:
     """Type text into the window that has the focus. A line break presses Return."""
     with input_lock:
         env = screen.env()  # once, so that the text never continues on a new screen
-        for i, line in enumerate(text.split("\n")):
-            if i:
-                run("xdotool", "key", "Return", env=env)
-            if line:
-                run("xdotool", "type", "--delay", "12", "--", line, timeout=30 + len(line) / 20, env=env)
+        done = 0
+        # In short pieces, so that a user who takes over does not have to wait for all of it.
+        for piece in re.findall(r"\n|[^\n]{1,80}", text):
+            try:
+                if piece == "\n":
+                    use_input("key", CLEAN, "Return", env=env)
+                else:
+                    use_input("type", CLEAN, "--delay", "12", "--", piece, timeout=30 + len(piece) / 20, env=env)
+            except RuntimeError as error:
+                if done:
+                    raise RuntimeError(f"Only the first {done} characters were typed. {error}") from error
+                raise
+            done += len(piece)
     return screen.told()
 
 
@@ -538,7 +774,7 @@ def key(keys: str) -> str:
         raise ValueError("no keys given")
     with input_lock:
         # The "+" changes nothing for a key. Without it, xdotool runs words such as "sleep" as its own commands.
-        run("xdotool", "key", "--", *(f"+{k}" for k in keys.split()))
+        use_input("key", CLEAN, "--", *(f"+{k}" for k in keys.split()))
     return screen.told()
 
 
@@ -558,15 +794,18 @@ def windows() -> str:
 @tool
 def open_url(url: str) -> str:
     """Open a web page in Chromium on this screen. Its sign-ins and history go when the screen closes."""
-    # "--" keeps an address from being read as an option.
-    log = screen.start(lambda home: ["chromium", f"--user-data-dir={home}/chromium", "--start-maximized", "--", url])
+    with agents_turn(screen.env()):
+        # "--" keeps an address from being read as an option.
+        log = screen.start(lambda home: ["chromium", f"--user-data-dir={home}/chromium", "--start-maximized", "--", url])
     return screen.told(f"Opened. The first start can take 30 seconds on a slow disk. Take a screenshot when `windows` lists it. Browser output: {log}")
 
 
 @tool
 def launch(command: str) -> str:
     """Start an app on this screen with a shell command, in your working directory. Does not wait for it."""
-    return screen.told(f"Started. Its output: {screen.start(lambda _: ['bash', '-lc', command])}")
+    with agents_turn(screen.env()):
+        log = screen.start(lambda _: ["bash", "-lc", command])
+    return screen.told(f"Started. Its output: {log}")
 
 
 @tool
@@ -604,12 +843,14 @@ def wait(seconds: float = 1.0) -> str:
 def close_screen() -> str:
     """Close this session's screen and everything on it. Do this when you are done."""
     video = ""
-    if screen.recording:
-        try:
-            video = "\n" + stop_recording()
-        except RuntimeError as error:
-            video = f"\n{error}"
-    screen.close()
+    # A screen whose host is gone has no user to wait for, only things to clean up.
+    with agents_turn(screen.env()) if screen.is_open() else contextlib.nullcontext():
+        if screen.recording:
+            try:
+                video = "\n" + stop_recording()
+            except RuntimeError as error:
+                video = f"\n{error}"
+        screen.close()
     screen.lost = False  # the agent knows
     return "closed" + video
 
@@ -675,4 +916,7 @@ def serve() -> None:
 
 
 if __name__ == "__main__":
-    {"setup": setup, "host": host}.get(" ".join(sys.argv[1:]), serve)()
+    if sys.argv[1:2] == ["view"] and len(sys.argv) == 3:
+        view(sys.argv[2])
+    else:
+        {"setup": setup, "host": host, "list": list_screens}.get(" ".join(sys.argv[1:]), serve)()
