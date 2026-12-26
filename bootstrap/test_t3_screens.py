@@ -209,11 +209,23 @@ class EntrypointTests(unittest.TestCase):
             self.assertEqual((rules / "vpsagent.md").read_text(), version)
         self.assertEqual((rules / "mine.md").read_text(), "mine")
 
+    @unittest.skipIf(os.getuid() == 0, "root ignores write protection")
+    def test_t3_starts_even_if_the_marker_or_the_settings_cannot_be_written(self):
+        for locked in (".t3", ".t3/userdata"):
+            with self.subTest(locked=locked):
+                self.settings.parent.mkdir(parents=True, exist_ok=True)
+                self.settings.write_text("{}")
+                folder = self.root / "home" / locked
+                folder.chmod(0o500)
+                self.addCleanup(folder.chmod, 0o700)
+                self.assertIn("Could not finish adding", self.start("1"))
+                folder.chmod(0o700)
+
     def test_a_broken_settings_file_is_left_alone_and_t3_still_starts(self):
         self.settings.parent.mkdir(parents=True)
         for broken in ("{oops", "", '{"mcpServers": "?"}'):
             self.settings.write_text(broken)
-            self.assertIn("Could not add", self.start("1"))
+            self.assertIn("Could not finish adding", self.start("1"))
             self.assertEqual(self.settings.read_text(), broken)
             self.assertEqual([p.name for p in self.settings.parent.iterdir()], ["settings.json"])
 
@@ -227,10 +239,12 @@ class RealScreenTests(ScreensCase):
                         "requestAnimationFrame(()=>setTimeout(()=>document.title='start',100))</script>")
         return f"file://{path}"
 
-    def processes(self) -> list[str]:
-        """Everything that still uses this test's folder, apart from the MCP servers."""
+    def processes(self, loop: bool | None = None) -> list[str]:
+        """Everything that still uses this test's folder, apart from the MCP servers.
+        loop: only the endless background app (True), or all but that (False)."""
         out = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout
-        return [line for line in out.splitlines() if f"{self.folder}/" in line]
+        return [line for line in out.splitlines()
+                if f"{self.folder}/" in line and loop in (None, f"{self.folder}/loop" in line)]
 
     def assert_all_gone(self) -> None:
         deadline = time.monotonic() + 8
@@ -292,14 +306,16 @@ class RealScreenTests(ScreensCase):
                 os.kill(int(pid), signal.SIGKILL)
         self.assertIn("broke off", agent.call("stop_recording")["content"][0]["text"])
         agent.do("record", file=f"{self.folder}/short.mp4", seconds=1)
-        agent.do("wait", seconds=2)
+        deadline = time.monotonic() + 20
+        while any("/short.mp4" in p for p in self.processes()) and time.monotonic() < deadline:
+            time.sleep(0.1)
         os.mkdir(f"{self.folder}/locked", 0o500)
         self.assertIn("did not start", agent.call("record", file=f"{self.folder}/locked/f.mp4")["content"][0]["text"])
         self.assertIn("Nothing is being", agent.call("stop_recording")["content"][0]["text"])
         # A video that is still running is completed when the screen closes, and nothing keeps running.
         agent.do("record", file=f"{self.folder}/d.mp4")
         agent.do("wait", seconds=1)
-        agent.do("close_screen")
+        self.assertIn(f"]({self.folder}/d.mp4)", agent.do("close_screen"))
         self.assertGreater(self.seconds(f"{self.folder}/d.mp4"), 0.5)
         agent.do("record", file=f"{self.folder}/e.mp4")
         agent.end(signal.SIGKILL)
@@ -357,16 +373,22 @@ class RealScreenTests(ScreensCase):
 
     def test_a_killed_host_takes_its_screen_along_and_the_agent_gets_a_new_one(self):
         agent = self.agent()
-        agent.do("screen_info")
+        agent.do("launch", command=f"setsid -f bash -c 'while :; do sleep 1; : {self.folder}/loop; done'")
+        deadline = time.monotonic() + 10
+        while not self.processes(loop=True) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertNotEqual(self.processes(loop=True), [])
         hosts = [pid for pid in filter(str.isdigit, os.listdir("/proc"))
                  if self.parent(pid) == agent.server.pid]
         self.assertEqual(len(hosts), 1)
         os.kill(int(hosts[0]), signal.SIGKILL)
         deadline = time.monotonic() + 5
-        while self.processes() and time.monotonic() < deadline:
+        while self.processes(loop=False) and time.monotonic() < deadline:
             time.sleep(0.1)
-        self.assertEqual(self.processes(), [])
+        self.assertEqual(self.processes(loop=False), [])
+        # An app in the background can outlive a killed host, but not the start of the next screen.
         self.assertIn("This is a new, empty one", agent.do("screen_info"))
+        self.assertEqual(self.processes(loop=True), [])
 
     @staticmethod
     def parent(pid: str) -> int:

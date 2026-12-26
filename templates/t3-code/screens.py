@@ -173,6 +173,14 @@ def stop_everything() -> None:
         time.sleep(0.05)
 
 
+def stop_leftovers(home: str) -> None:
+    """Stops the background apps of an earlier host that was killed and could not do it itself."""
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        with contextlib.suppress(OSError), open(f"/proc/{pid}/environ", "rb") as f:
+            if f"T3_SCREEN_HOME={home}".encode() in f.read().split(b"\0"):
+                os.kill(int(pid), signal.SIGKILL)
+
+
 def remove(folder: str) -> None:
     """Deletes a folder, even if an app left write-protected folders in it."""
     if os.path.isdir(folder):
@@ -192,9 +200,10 @@ def host() -> None:
         return
     n = slot[0]
     home = f"{FOLDER}/{n}"
-    remove(home)  # we hold the slot, so its last owner is gone
+    stop_leftovers(home)  # we hold the slot, so its last owner is gone
+    remove(home)
     os.mkdir(home, 0o700)
-    env = {**os.environ, "XAUTHORITY": f"{home}/auth"}
+    env = {**os.environ, "XAUTHORITY": f"{home}/auth", "T3_SCREEN_HOME": home}
     env.pop("WAYLAND_DISPLAY", None)
     server = 0
     ended = False
@@ -317,13 +326,14 @@ class Screen:
                     raise
             return {**os.environ, "DISPLAY": self.info["display"], "XAUTHORITY": self.info["auth"]}
 
-    def start(self, argv: list[str]) -> str:
-        """Starts a program on the screen and returns the path of its output."""
+    def start(self, command: typing.Callable[[str], list[str]]) -> str:
+        """Starts a program on the screen and returns the path of its output.
+        command gets the screen's own folder and returns the program with its arguments."""
         with self.lock:
             self.env()
             assert self.host and self.host.stdin
             with contextlib.suppress(BrokenPipeError):  # then answer() finds that the host is gone
-                self.host.stdin.write(json.dumps({"argv": argv, "cwd": os.getcwd()}) + "\n")
+                self.host.stdin.write(json.dumps({"argv": command(self.info["home"]), "cwd": os.getcwd()}) + "\n")
                 self.host.stdin.flush()
             return self.answer()["log"]
 
@@ -400,9 +410,9 @@ screen = Screen()
 input_lock = threading.Lock()  # two inputs at once would mix, for example a click during a drag
 
 
-def run(*args: str, timeout: float = 30) -> bytes:
+def run(*args: str, timeout: float = 30, env: dict[str, str] | None = None) -> bytes:
     """Runs a command on this session's screen and returns its output."""
-    out = subprocess.run(args, env=screen.env(), stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+    out = subprocess.run(args, env=env or screen.env(), stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
     if out.returncode != 0:
         raise RuntimeError(out.stderr.decode(errors="replace").strip() or f"{args[0]} failed")
     # xdotool exits with 0 when it skips a key that it does not know.
@@ -512,11 +522,12 @@ def scroll(x: int, y: int, direction: typing.Literal["up", "down", "left", "righ
 def type_text(text: str) -> str:
     """Type text into the window that has the focus. A line break presses Return."""
     with input_lock:
+        env = screen.env()  # once, so that the text never continues on a new screen
         for i, line in enumerate(text.split("\n")):
             if i:
-                run("xdotool", "key", "Return")
+                run("xdotool", "key", "Return", env=env)
             if line:
-                run("xdotool", "type", "--delay", "12", "--", line, timeout=30 + len(line) / 20)
+                run("xdotool", "type", "--delay", "12", "--", line, timeout=30 + len(line) / 20, env=env)
     return screen.told()
 
 
@@ -548,15 +559,14 @@ def windows() -> str:
 def open_url(url: str) -> str:
     """Open a web page in Chromium on this screen. Its sign-ins and history go when the screen closes."""
     # "--" keeps an address from being read as an option.
-    screen.env()
-    log = screen.start(["chromium", f"--user-data-dir={screen.info['home']}/chromium", "--start-maximized", "--", url])
+    log = screen.start(lambda home: ["chromium", f"--user-data-dir={home}/chromium", "--start-maximized", "--", url])
     return screen.told(f"Opened. The first start can take 30 seconds on a slow disk. Take a screenshot when `windows` lists it. Browser output: {log}")
 
 
 @tool
 def launch(command: str) -> str:
     """Start an app on this screen with a shell command, in your working directory. Does not wait for it."""
-    return screen.told(f"Started. Its output: {screen.start(['bash', '-lc', command])}")
+    return screen.told(f"Started. Its output: {screen.start(lambda _: ['bash', '-lc', command])}")
 
 
 @tool
@@ -593,9 +603,15 @@ def wait(seconds: float = 1.0) -> str:
 @tool
 def close_screen() -> str:
     """Close this session's screen and everything on it. Do this when you are done."""
+    video = ""
+    if screen.recording:
+        try:
+            video = "\n" + stop_recording()
+        except RuntimeError as error:
+            video = f"\n{error}"
     screen.close()
     screen.lost = False  # the agent knows
-    return "closed"
+    return "closed" + video
 
 
 # ------------------------------------------------------------------ MCP over stdio

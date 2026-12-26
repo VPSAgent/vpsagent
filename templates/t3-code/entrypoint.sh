@@ -41,12 +41,12 @@ screens="$(t3-screens setup)" || screens=0
 SCREENS_ADDED="$T3_BASE_DIR/vpsagent-screens-added"
 if [ "$screens" -gt 0 ] && [ ! -e "$SCREENS_ADDED" ]; then
   if (umask 077 && jq '.mcpServers.screen //= {"command": "/usr/local/bin/t3-screens"}' \
-    "$SETTINGS_FILE" > "$SETTINGS_FILE.tmp") && [ -s "$SETTINGS_FILE.tmp" ]; then
-    mv "$SETTINGS_FILE.tmp" "$SETTINGS_FILE"
-    : > "$SCREENS_ADDED"
+    "$SETTINGS_FILE" > "$SETTINGS_FILE.tmp") && [ -s "$SETTINGS_FILE.tmp" ] &&
+    mv "$SETTINGS_FILE.tmp" "$SETTINGS_FILE" && touch "$SCREENS_ADDED"; then
+    echo "[vpsagent] Added the agent screens to T3's settings."
   else
     rm -f "$SETTINGS_FILE.tmp"
-    echo "[vpsagent] Could not add the agent screens to T3's settings." >&2
+    echo "[vpsagent] Could not finish adding the agent screens to T3's settings." >&2
   fi
 fi
 echo "[vpsagent] Agent screens that can be open at once: $screens"
