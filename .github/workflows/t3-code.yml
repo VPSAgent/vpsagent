@@ -1,0 +1,65 @@
+# Builds the T3 Code image and tries it with the same limits as on a VPSAgent server: T3 has to
+# start, and agents have to be able to use their private screens.
+#
+# It downloads T3 Code, Ubuntu packages and a browser, so a hiccup there can turn it red. That is
+# why it is separate from ci.yml and not part of what a release waits for.
+name: T3 Code image
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/t3-code.yml
+      - templates/t3-code/**
+      - bootstrap/test_t3_screens.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A new push to a pull request cancels the older run.
+  group: t3-code-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  image:
+    name: Build and use (${{ matrix.chip }})
+    runs-on: ${{ matrix.chip == 'ARM' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        chip: ["Intel/AMD", "ARM"]
+    env:
+      LIMITS: >-
+        --cap-drop ALL --security-opt no-new-privileges:true --user 1000:1000
+        --pids-limit 2048 --memory 6g --shm-size 512m
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the image
+        run: docker build -f templates/t3-code/Dockerfile -t t3-code-check .
+
+      - name: Start T3 and wait for it
+        run: |
+          docker run -d --name t3 ${LIMITS} t3-code-check
+          for _ in $(seq 60); do
+            docker exec t3 curl -fsS -o /dev/null http://127.0.0.1:3773/ && break
+            sleep 2
+          done
+          docker logs t3
+          docker exec t3 curl -fsS -o /dev/null http://127.0.0.1:3773/
+          docker logs t3 2>&1 | grep -F "Agent screens that can be open at once: 1"
+          docker exec t3 jq -e .mcpServers.screen /home/dev/.t3/userdata/settings.json
+          docker exec t3 python3 -c 'import tomllib; print(tomllib.load(open("/etc/codex/config.toml", "rb"))["developer_instructions"])'
+          docker exec t3 head -n 5 /home/dev/.gemini/config/rules/vpsagent.md | tee /dev/stderr | grep -Fx 'trigger: always_on'
+          docker rm -f t3
+
+      - name: Use the agent screens
+        run: |
+          docker run --rm --init ${LIMITS} -e T3_SCREENS_REQUIRED=1 -e PYTHONDONTWRITEBYTECODE=1 \
+            -v "${PWD}:/repo:ro" --entrypoint python3 t3-code-check \
+            -m unittest discover -s /repo/bootstrap -p test_t3_screens.py -v

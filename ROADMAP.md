@@ -37,7 +37,7 @@
 - [x] **Protecting you.** Two-step login (2FA), passwords locked when saved and scrubbed from logs, instant alerts (Discord, Slack, Telegram or any web address you choose), and encrypted daily backups to your own storage with one-click restore.
 - [x] **Staying current and private.** One-click updates with a download check, and private access through Tailscale with no domain name needed.
 - [x] **One dashboard for all your servers.** Add a server with one command. After that, one dashboard, one approvals list, one AI connection and one place for alerts cover all of them. You can launch an app on any server. The honest trade-off: whoever controls the main server controls the apps on all of them. ([Design and safety rules](docs/07-multi-vps-design.md))
-- [x] **T3 Code in one call.** A full T3 Code server as a ready-made app, updated from inside the T3 app.
+- [x] **T3 Code in one call.** A full T3 Code server as a ready-made app, updated from inside the T3 app. Agents there have more tools, and on servers with enough memory each can open its own private screen. *(Screens and extra tools: not in a release yet.)*
 
 ---
 

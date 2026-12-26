@@ -77,7 +77,7 @@ A template is a finished recipe for `deploy_app`, with the same Locked Apartment
 
 | Template | What it runs | Defaults |
 | :--- | :--- | :--- |
-| `t3-code` | A full [T3 Code](https://github.com/pingdotgg/t3code) server: Ubuntu 24.04, Node 24, pnpm, Python + uv, gh, git, ripgrep, jq, tmux, build tools, headless-Chrome libraries and fonts. Runs as non-root `dev` (uid 1000). | Private (no domain), 2 CPUs, 4 GB RAM, `pidsLimit` 2048, `shmSizeMb` 512, kept `/home/dev` and `/workspace` folders, 10-minute build window |
+| `t3-code` | A full [T3 Code](https://github.com/pingdotgg/t3code) server: Ubuntu 24.04, Node 24, pnpm, Python + uv, gh, git, ripgrep, jq, tmux, ffmpeg, ImageMagick, SQLite, build tools, Chromium and fonts. Agents can open [private screens](#private-agent-screens) if the app has 6 GB of memory or more. Runs as non-root `dev` (uid 1000). | Private (no domain), 2 CPUs, 4 GB RAM, `pidsLimit` 2048, `shmSizeMb` 512, kept `/home/dev` and `/workspace` folders, 10-minute build window |
 | `uptime-kuma` | [Uptime Kuma](https://uptime.kuma.pet) 2.5.13 (MIT): watches websites and apps, and warns when one goes down. | Private until the owner connects a web address, 0.5 CPU, 512 MB RAM, port 3001, user 1000 |
 | `vaultwarden` | [Vaultwarden](https://github.com/dani-garcia/vaultwarden) 1.38.0 (AGPL-3.0): a password manager for the Bitwarden apps. Sign-up is off except for people the owner invites. | 0.5 CPU, 256 MB RAM, port 8080, user 1000 |
 | `miniflux` | [Miniflux](https://miniflux.app) 2.3.6 (Apache-2.0): a news reader for RSS and Atom feeds. | 0.5 CPU, 256 MB RAM, port 8080, user 65534, plus Postgres 16 (256 MB) |
@@ -124,6 +124,19 @@ Good to know:
 - **Failed changes roll back.** If a deploy that changes the user or kept folders fails, the previous settings and compose file are put back.
 - **Backups.** The app backup includes the kept home folder (`data/`, which can contain sign-ins: keep the archive private) but **not** `/workspace`. Keep projects in Git or copy them separately.
 - **Browser sandbox.** The template turns off Chrome's own sandbox (`T3CODE_SERVER_BROWSER_SANDBOX=0`) because Locked Apartment containers drop the kernel capabilities it needs. The container itself is the security boundary.
+
+##### Private agent screens
+
+An agent in the T3 app can open its own screen, with a mouse and a keyboard, to use apps with a window. Each agent session gets a separate one at its first use. It closes when the session ends, when the agent closes it, or after 30 minutes without use. No other agent types or clicks on it.
+
+- **Every agent gets them:** T3 Code hands them to Claude, Codex, Antigravity and the other agents you use there.
+- **How many at once** depends on the app's memory limit: none up to 5 GB, 1 at 6 GB, 2 at 8 GB, 3 at 10 GB, 4 at 12 GB or more. The variable `T3_SCREENS` sets another number, from `0` (off) to `8`. A change counts from the next start.
+- **Nothing is opened to the network.** Screens need no extra rights, no port and no root.
+- **They are not a wall between agents.** All agents in one T3 app are the same user and share its files and sign-ins. For work that must stay apart, deploy a second T3 app.
+- **You cannot watch them live yet.** Ask the agent to show you a screenshot or to record a video of what it does. It saves the file in the app and shows it in the T3 Code chat.
+- **To remove them,** delete the tool `screen` in T3 Code's settings for this server. It does not come back.
+- **Existing T3 apps** get the screens and new tools with `rebuild_app`. This restarts T3, so let running agents finish first.
+- **If you go back** with `rollback_app` to an image from before the screens, two things stay behind: the tool `screen` in T3 Code's settings, which then cannot start, and the note `/home/dev/.gemini/config/rules/vpsagent.md`, which tells Antigravity about tools that are gone. Delete both. Deleted from the settings, `screen` does not come back by itself later.
 
 On a T3 app you may still set `name`, `gitBranch`, `cpuLimit`, `memoryLimitMb`, `pidsLimit`, `shmSizeMb`, `domain`/`noDomain` and `envVars`. The repository, Dockerfile, port, user and kept folders are fixed by the template.
 

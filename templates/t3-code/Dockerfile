@@ -15,19 +15,22 @@ ENV LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
     TZ=Etc/UTC
 
-# Base tools, build toolchain, and every system library + font that T3's bundled
-# headless Chrome (chrome-headless-shell) needs.
+# Base tools, build toolchain, the programs behind the private agent screens (screens.py),
+# and every system library + font that Chrome needs. Agents cannot install system packages.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates curl wget gnupg git git-lfs openssh-client \
       python3 python3-pip python3-venv \
       ripgrep jq tmux less nano vim-tiny unzip zip xz-utils procps lsof file tree \
       build-essential pkg-config \
+      ffmpeg imagemagick sqlite3 fd-find shellcheck rsync bind9-dnsutils \
+      tigervnc-standalone-server openbox xdotool x11-utils \
       libglib2.0-0t64 libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 \
       libatspi2.0-0t64 libcups2t64 libdbus-1-3 libdrm2 libexpat1 \
       libx11-6 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxrandr2 \
       libxcb1 libxkbcommon0 libgbm1 libasound2t64 libpango-1.0-0 libcairo2 \
       fontconfig fonts-liberation fonts-dejavu-core fonts-noto-color-emoji \
+ && ln -s /usr/bin/fdfind /usr/local/bin/fd \
  && rm -rf /var/lib/apt/lists/*
 
 # Node.js 24 (NodeSource) and the GitHub CLI (official apt repository).
@@ -77,11 +80,34 @@ RUN T3_RESOLVED="$(node -e 'process.stdout.write(String(require("/tmp/t3-release
 RUN T3CODE_HOME=/opt/t3-code t3 --version \
  && chmod -R a+rX /opt/t3-code
 
+# The browser for agent screens. Playwright's build, because it exists for Intel/AMD and ARM
+# (Ubuntu has only a snap). Below the T3 release check, so each new T3 version also renews it.
+# In its own folder, so projects that use Playwright still download the version they need.
+RUN PLAYWRIGHT_BROWSERS_PATH=/opt/chromium npx --yes playwright@latest install --no-shell chromium \
+ && ln -s "$(find /opt/chromium -type f -name chrome | head -n 1)" /opt/chromium/chrome \
+ && chmod -R a+rX /opt/chromium \
+ && /opt/chromium/chrome --version \
+ && rm -rf /root/.npm
+
 # (plain COPY + chmod so it also builds on hosts without BuildKit)
 COPY templates/t3-code/entrypoint.sh /usr/local/bin/t3-code-entrypoint
 COPY templates/t3-code/server.sh /usr/local/bin/t3-code-server
 COPY templates/t3-code/t3.sh /usr/local/bin/t3
-RUN chmod 0755 /usr/local/bin/t3-code-entrypoint /usr/local/bin/t3-code-server /usr/local/bin/t3
+COPY templates/t3-code/screens.py /usr/local/bin/t3-screens
+COPY templates/t3-code/chromium.sh /usr/local/bin/chromium
+RUN chmod 0755 /usr/local/bin/t3-code-entrypoint /usr/local/bin/t3-code-server /usr/local/bin/t3 \
+      /usr/local/bin/t3-screens /usr/local/bin/chromium
+
+# Tells agents what this machine has. Claude Code reads the first file, and Codex the second (the
+# lowest-ranked one, so anything the user or T3 sets themselves wins). Antigravity has no file
+# outside the home folder, so entrypoint.sh copies the third one there. It ignores rules without
+# this header.
+COPY templates/t3-code/agent-notes.md /etc/claude-code/CLAUDE.md
+RUN mkdir -p /etc/codex \
+ && jq -Rrs '"developer_instructions = " + tojson' /etc/claude-code/CLAUDE.md > /etc/codex/config.toml \
+ && { printf '%s\n' '---' 'trigger: always_on' 'description: What this machine has' '---' ''; \
+      cat /etc/claude-code/CLAUDE.md; } > /etc/vpsagent-antigravity-rule.md \
+ && chmod 0644 /etc/claude-code/CLAUDE.md /etc/codex/config.toml /etc/vpsagent-antigravity-rule.md
 
 # Tools agents install later (npm -g, pnpm, pip --user, uv tool) land in the kept home folder.
 ENV HOME=/home/dev \

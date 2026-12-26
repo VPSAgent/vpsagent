@@ -105,7 +105,7 @@ export const T3_CODE_TEMPLATE: AppTemplateDefinition = {
   name: "T3 Code",
   summary: "A workplace for AI coding agents.",
   description:
-    "A full T3 Code server (Ubuntu 24.04, Node 24, pnpm, Python + uv, gh, git, ripgrep, jq, tmux, build tools and headless Chrome libraries) running as non-root user 'dev' with a kept home folder and a /workspace folder.",
+    "A full T3 Code server (Ubuntu 24.04, Node 24, pnpm, Python + uv, gh, git, ripgrep, jq, tmux, ffmpeg, ImageMagick, SQLite, build tools and Chromium) running as non-root user 'dev' with a kept home folder and a /workspace folder. With 6 GB of memory or more, agents can also open private screens to use apps with a window.",
   homepage: "https://t3.codes",
   licence: "MIT",
   source: {
@@ -145,6 +145,7 @@ export const T3_CODE_TEMPLATE: AppTemplateDefinition = {
     "2. Pairing (optional, for devices not signed in to that T3 account): pairing links contain a one-time credential, so never mint them with exec_in_app (VPSAgent redacts them anyway). Send the owner the pairingDashboardUrl from this response; they click \"Create pairing link\" there.",
     "3. For keys such as GH_TOKEN or provider API keys, call request_app_env and share the returned dashboard link. Never ask for secrets in chat.",
     "4. Files in /home/dev (settings, downloaded tools, sign-ins) and /workspace (projects) are kept across restarts and rebuilds. To update T3 Code, the owner clicks Update in their T3 Code app, or you call rebuild_app (which reports the installed T3 version).",
+    "5. Private agent screens (optional): the default 4 GB is too little, so they start switched off. With memoryLimitMb 6144 or more they switch on by themselves (1 screen at 6 GB, 2 at 8 GB, up to 4). The owner can set the variable T3_SCREENS to a number from 0 (off) to 8 instead.",
   ],
 };
 
