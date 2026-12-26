@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   type FleetMemberLinkRecord,
+  RELAY_HEADER,
   RELAY_MAX_BATCH_BYTES,
   RELAY_MAX_CONCURRENT_AI_REQUESTS,
   RELAY_MAX_CONCURRENT_REQUESTS,
@@ -9,10 +10,12 @@ import {
   RELAY_NO_SESSION,
   RELAY_POLL_HOLD_MS,
   RELAY_PROTOCOL_VERSION,
+  RELAY_SCREEN_TICKET_HEADER,
   RELAY_SMALL_BODY_BYTES,
   type RelayAlert,
   RelayAlertAnswerSchema,
   type RelayEvent,
+  type RelayHubEnvelope,
   type RelayMemberEnvelope,
   type RelayOp,
   type RelayOpenBody,
@@ -29,6 +32,7 @@ import {
   signRelayMemberHeader,
   verifyRelayHub,
 } from "@vpsagent/shared";
+import type { WebSocket } from "ws";
 import type { FleetService, FleetSigningIdentity } from "./fleet-service.js";
 import { type RelayResult, passInactive, relayJson, responseTooLarge } from "./relay-executor.js";
 
@@ -44,6 +48,32 @@ const ALERT_RETRY_DELAYS_MS = [1_000, 3_000, 8_000, 15_000];
 const REOPEN_GUARD_MS = 10_000;
 /** The main server no longer accepts this link. Only its answer to a report says why. */
 const LINK_REFUSED = new Set(["link_inactive", "generation_mismatch"]);
+
+const SCREEN_TIMEOUT_MS = 10_000;
+
+/** The main server's envelope, or null when it did not sign exactly this answer to this message. */
+function checkHubAnswer(
+  link: FleetMemberLinkRecord,
+  sent: RelayMemberEnvelope,
+  header: string | undefined,
+  body: string,
+): RelayHubEnvelope | null {
+  const answer = decodeRelayHubHeader(header);
+  if (
+    !answer ||
+    answer.envelope.hubServerId !== link.hubServerId ||
+    answer.envelope.memberServerId !== sent.memberServerId ||
+    answer.envelope.pairingGeneration !== link.pairingGeneration ||
+    answer.envelope.op !== sent.op ||
+    (sent.op !== "relay_open" && answer.envelope.sessionId !== sent.sessionId) ||
+    answer.envelope.requestDigest !== relayEnvelopeDigest(sent) ||
+    answer.envelope.bodyDigest !== sha256Base64Url(body) ||
+    !verifyRelayHub(answer.envelope, answer.signature, link.hubPublicKey)
+  ) {
+    return null;
+  }
+  return answer.envelope;
+}
 
 class RelayCallError extends Error {
   constructor(
@@ -97,8 +127,16 @@ export class RelayClient {
       describe: () => Promise<RelayOpenBody>;
       execute: (request: RelayRequest) => Promise<RelayResult>;
       alertRetryDelaysMs?: readonly number[] | undefined;
+      /** The main server lost its access, or gets it back only after a new start. */
+      onStop?: (() => void) | undefined;
     },
   ) {}
+
+  /** Names the current pairing with a main server. Null when none may control this server. */
+  currentLink(): string | null {
+    const link = this.options.fleet.getManagedIdentity()?.link;
+    return link ? `${link.hubServerId}:${link.pairingGeneration}` : null;
+  }
 
   /** Starts or stops to match the link: runs only while it is active and managed. */
   sync(): void {
@@ -114,6 +152,7 @@ export class RelayClient {
     this.changed.clear();
     if (this.changeTimer) clearTimeout(this.changeTimer);
     this.changeTimer = null;
+    this.options.onStop?.();
   }
 
   notifyChanged(what: StoreChange): void {
@@ -404,24 +443,15 @@ export class RelayClient {
   }
 
   private async exchange(
-    { link, key }: { link: FleetMemberLinkRecord; key: FleetSigningIdentity },
+    identity: { link: FleetMemberLinkRecord; key: FleetSigningIdentity },
     sessionId: string,
     op: RelayOp,
     body: string,
     timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<{ sessionId: string; body: string }> {
-    const envelope: RelayMemberEnvelope = {
-      v: RELAY_PROTOCOL_VERSION,
-      hubServerId: link.hubServerId,
-      memberServerId: key.serverId,
-      pairingGeneration: link.pairingGeneration,
-      sessionId,
-      op,
-      nonce: generateRandomNonce(18),
-      issuedAtMs: this.options.fleet.nowMs(),
-      bodyDigest: sha256Base64Url(body),
-    };
+    const { link, key } = identity;
+    const envelope = this.createEnvelope(identity, sessionId, op, body);
     const res = await this.options.fleet.postToHub(link, {
       path: `/api/fleet/ingress/${op.replace("_", "-")}`,
       body,
@@ -446,20 +476,49 @@ export class RelayClient {
         (res.retryAfterSeconds ?? 0) * 1_000,
       );
     }
-    const answer = decodeRelayHubHeader(res.relayHeader);
-    if (
-      !answer ||
-      answer.envelope.hubServerId !== link.hubServerId ||
-      answer.envelope.memberServerId !== key.serverId ||
-      answer.envelope.pairingGeneration !== link.pairingGeneration ||
-      answer.envelope.op !== op ||
-      (op !== "relay_open" && answer.envelope.sessionId !== sessionId) ||
-      answer.envelope.requestDigest !== relayEnvelopeDigest(envelope) ||
-      answer.envelope.bodyDigest !== sha256Base64Url(res.bodyText) ||
-      !verifyRelayHub(answer.envelope, answer.signature, link.hubPublicKey)
-    ) {
-      throw new RelayCallError("invalid_hub_answer", false);
+    const answer = checkHubAnswer(link, envelope, res.relayHeader, res.bodyText);
+    if (!answer) throw new RelayCallError("invalid_hub_answer", false);
+    return { sessionId: answer.sessionId, body: res.bodyText };
+  }
+
+  /** Opens the connection for one agent screen that the main server asked for. */
+  async openScreen(ticket: string): Promise<WebSocket> {
+    const identity = this.options.fleet.getManagedIdentity();
+    const { sessionId } = this;
+    if (!identity || !sessionId) throw new Error("This server is not connected to its main server.");
+    const { link, key } = identity;
+    const envelope = this.createEnvelope(identity, sessionId, "relay_screen", ticket);
+    const { socket, relayHeader } = await this.options.fleet.openHubSocket(link, {
+      path: "/api/fleet/ingress/relay-screen",
+      headers: {
+        [RELAY_HEADER]: signRelayMemberHeader(envelope, key.privateKeyB64),
+        [RELAY_SCREEN_TICKET_HEADER]: ticket,
+      },
+      timeoutMs: SCREEN_TIMEOUT_MS,
+    });
+    if (!checkHubAnswer(link, envelope, relayHeader, "{}")) {
+      socket.terminate();
+      throw new Error("The main server did not prove who it is.");
     }
-    return { sessionId: answer.envelope.sessionId, body: res.bodyText };
+    return socket;
+  }
+
+  private createEnvelope(
+    { link, key }: { link: FleetMemberLinkRecord; key: FleetSigningIdentity },
+    sessionId: string,
+    op: RelayOp,
+    body: string,
+  ): RelayMemberEnvelope {
+    return {
+      v: RELAY_PROTOCOL_VERSION,
+      hubServerId: link.hubServerId,
+      memberServerId: key.serverId,
+      pairingGeneration: link.pairingGeneration,
+      sessionId,
+      op,
+      nonce: generateRandomNonce(18),
+      issuedAtMs: this.options.fleet.nowMs(),
+      bodyDigest: sha256Base64Url(body),
+    };
   }
 }

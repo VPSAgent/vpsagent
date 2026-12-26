@@ -138,7 +138,7 @@ After the 2-step setup in the dashboard, create a **Visitor Pass** (`vpsmcp_...`
 
 ### One-call T3 Code server
 
-Ask your agent to run `deploy_app({ "template": "t3-code", "slug": "t3" })`. VPSAgent builds a full [T3 Code](https://github.com/pingdotgg/t3code) server (Node 24, pnpm, Python + uv, gh, ffmpeg, build tools, Chromium) as a private, non-root app with kept `/home/dev` and `/workspace` folders. With 6 GB of memory or more, each agent can also open its own private screen to use apps with a window. The agent then turns on T3 Connect (you approve it from your signed-in T3 app). For other devices, you create a one-time pairing link yourself in the dashboard's **Pairing** tab. Update VPSAgent (including the Runtime Bridge) before your first T3 deploy. See **[Built-in templates](docs/05-mcp-reference.md#built-in-templates)**.
+Ask your agent to run `deploy_app({ "template": "t3-code", "slug": "t3" })`. VPSAgent builds a full [T3 Code](https://github.com/pingdotgg/t3code) server (Node 24, pnpm, Python + uv, gh, ffmpeg, build tools, Chromium) as a private, non-root app with kept `/home/dev` and `/workspace` folders. With 6 GB of memory or more, each agent can also open its own private screen to use apps with a window, and you can watch it live or take over in the dashboard. The agent then turns on T3 Connect (you approve it from your signed-in T3 app). For other devices, you create a one-time pairing link yourself in the dashboard's **Pairing** tab. Update VPSAgent (including the Runtime Bridge) before your first T3 deploy. See **[Built-in templates](docs/05-mcp-reference.md#built-in-templates)**.
 
 ---
 
@@ -182,4 +182,4 @@ VPSAgent is the secure server & MCP layer that *external* AI agents connect to. 
 
 - Contributions are welcome! Please read **[CONTRIBUTING.md](CONTRIBUTING.md)** before opening a pull request.
 - Found a security issue? Please report it privately per **[SECURITY.md](SECURITY.md)**.
-- Licensed under **[GNU Affero General Public License v3.0](LICENSE)**.
+- Licensed under **[GNU Affero General Public License v3.0](LICENSE)**. The dashboard shows agent screens with [noVNC](https://github.com/novnc/noVNC) 1.7, unchanged, under the [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/).

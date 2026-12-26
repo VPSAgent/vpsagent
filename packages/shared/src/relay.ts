@@ -192,6 +192,8 @@ export const RelayOpSchema = z.enum([
   "relay_poll",
   "relay_respond",
   "relay_event",
+  // Asks to become a WebSocket for one agent screen. Its body is the ticket, sent as a header.
+  "relay_screen",
 ]);
 export type RelayOp = z.infer<typeof RelayOpSchema>;
 
@@ -200,6 +202,9 @@ export type RelayOp = z.infer<typeof RelayOpSchema>;
  * message before reading its body, and large bodies are not escaped twice.
  */
 export const RELAY_HEADER = "x-vpsagent-relay";
+/** One-time ticket with which a member answers the hub's request to show an agent screen. */
+export const RELAY_SCREEN_TICKET_HEADER = "x-vpsagent-screen-ticket";
+export const RELAY_SCREEN_TICKET = /^[A-Za-z0-9_-]{43}$/;
 /** `sessionId` used by `relay_open`, which has no session yet. */
 export const RELAY_NO_SESSION = "none";
 

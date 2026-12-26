@@ -68,6 +68,7 @@ import {
 import {
   type FleetHttpTransport,
   FleetServiceError,
+  type HubSocketRequest,
   pinnedHttpsFleetTransport,
 } from "./fleet-transport.js";
 import { SlidingWindowRateLimiter } from "./rate-limiter.js";
@@ -259,6 +260,20 @@ export class FleetService {
     >,
   ): ReturnType<FleetHttpTransport["postJson"]> {
     return this.transport.postJson({
+      ...request,
+      origin: link.hubOrigin,
+      allowPrivateEndpoint: link.allowPrivateEndpoint,
+      ...(this.lookupFn ? { lookupFn: this.lookupFn } : {}),
+    });
+  }
+
+  /** A WebSocket to the main server, with the same checks of its address as `postToHub`. */
+  openHubSocket(
+    link: FleetMemberLinkRecord,
+    request: Pick<HubSocketRequest, "path" | "headers" | "timeoutMs">,
+  ): ReturnType<NonNullable<FleetHttpTransport["openSocket"]>> {
+    if (!this.transport.openSocket) return Promise.reject(new Error("Not supported here."));
+    return this.transport.openSocket({
       ...request,
       origin: link.hubOrigin,
       allowPrivateEndpoint: link.allowPrivateEndpoint,

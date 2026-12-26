@@ -102,6 +102,7 @@ At the top: **Start / Stop**, **Restart**, **Rebuild**, **Go back a version** (w
 | **First steps** | Only for ready-made apps: what to do after the launch, the first password, and updates. |
 | **Versions** | Follow a build step by step and read earlier build logs. |
 | **Previews** | Try out a branch of a GitHub app at a temporary address. It deletes itself after the time you choose. |
+| **Screens** | Only for T3 Code apps: [watch your agents work](#agent-screens) on their private screens, or use mouse and keyboard yourself. |
 | **Pairing** | Only for T3 Code apps: create a one-time link to connect a device. |
 | **Logs** | Watch what the app writes, [as it happens](#live-logs). Passwords and tokens are removed. |
 | **Tasks** | Run a command inside the app at set times. See [Scheduled tasks](#scheduled-tasks). |
@@ -125,6 +126,34 @@ Under **Logs**, new messages appear by themselves while the page is open. The li
 Scroll up to read older messages; the list then stays where it is until you click **Jump to newest**. **Find in these messages** shows only the lines with a certain text, and **Copy** copies the lines you see.
 
 The page keeps the newest 1,000 lines. If an app writes too many at once, a line in the list says that some are missing. Nothing is loaded while another browser tab is in front or another section is open.
+
+#### Agent Screens
+
+Agents in a T3 Code app can open [private screens](05-mcp-reference.md#private-agent-screens) to use apps with a window. Under **Screens** you see them live, also on a phone and also for apps on managed servers.
+
+1. **Choose a screen.** There is one button for each agent session with an open screen. It shows the project, the window in front and since when it is open. The first one opens by itself.
+2. **Watch.** This is how every screen opens. You cannot click or type by accident, and the agent does not notice you.
+3. **Take control** when you want to do something yourself, such as signing in to a website. If the agent is in the middle of a click or a word, it finishes that first. While you have control, the frame is orange and the agent cannot click, type or start apps.
+4. **Give back control** when you are done. Then tell the agent in the chat that it can go on.
+
+Good to know:
+
+- **Control comes back by itself** if you close the page, lose the connection, or do nothing for 5 minutes. After a lost connection the page connects again, but only to watch. Anything you still held down is let go.
+- **One window has control at a time.** If you have it open somewhere else, the page asks whether to **take over here**.
+- **Zoom** shows the screen at its real size; drag it to move around. **Bigger** fills the whole window.
+- **On a phone,** tap to click, and use **Keyboard** to type. Drag two fingers to scroll. **Esc**, **Tab** and **Enter** have their own buttons.
+- **Paste copied text** types the text you copied, up to 5,000 characters. The two clipboards are not connected.
+- **The agent still sees the screen** while you have control, and it can take pictures of it. Passwords shown as dots stay dots. Other agents in the same T3 app run as the same user, so only sign in to things that all of them may use.
+- **Without a mouse,** Ctrl+Alt+G gives back control.
+- **If a screen closes,** the page says so and waits for you to choose. It never switches to another agent by itself.
+- There is no sound. Up to 8 views can be open per server.
+- In [streamer mode](#streamer-mode) screens are hidden.
+
+What the page can tell you:
+
+- **No agent is using a screen:** one appears as soon as an agent uses its screen.
+- **Agent screens are turned off:** the app needs at least 6 GB of memory, or the variable `T3_SCREENS`.
+- **Rebuild this app once to see its screens** or **Update VPSAgent on it first:** see [what an update needs](06-api-and-operations.md#watching-agent-screens-after-an-update).
 
 #### Several Addresses for One App
 
@@ -310,6 +339,7 @@ For showing your dashboard in a stream, video or screenshot. Turn it on at the b
 
 - Names of servers, apps, projects and keys, and web, email and IP addresses, are replaced with made-up ones. They stay the same until you turn the mode on again.
 - Numbers, logs, commands, codes and unknown words become dots. Charts and bars show made-up lines.
+- [Agent screens](#agent-screens) are hidden, because they can show anything.
 - Text fields show dots, but keep and save the real value. **Copy** buttons copy the real text.
 - Links to your own addresses do not open, and you cannot approve AI requests or confirm the code of a new server: you could not read what you agree to.
 

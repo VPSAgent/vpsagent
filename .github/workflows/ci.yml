@@ -60,6 +60,27 @@ jobs:
       - name: Build single-file API runtime bundle
         run: pnpm --filter @vpsagent/api bundle
 
+      - name: Start the bundle and wait for a healthy answer
+        run: |
+          set -euo pipefail
+          # Copied away from node_modules, like in the image. A package can work in the tests and
+          # still stop the bundle from starting.
+          dir="$(mktemp -d)"
+          cp apps/api/dist/server.mjs "${dir}/"
+          cd "${dir}"
+          VPSAGENT_DB_PATH="${dir}/registry.db" VPSAGENT_APPS_ROOT="${dir}/apps" \
+            VPSAGENT_RUNTIME_SOCKET="${dir}/missing.sock" \
+            VPSAGENT_SESSION_SECRET="$(openssl rand -hex 32)" PORT=13001 node server.mjs &
+          server=$!
+          trap 'kill "${server}" 2>/dev/null || true' EXIT
+          for _ in {1..30}; do
+            if curl -fsS http://127.0.0.1:13001/api/health; then exit 0; fi
+            kill -0 "${server}" || break
+            sleep 1
+          done
+          echo "The bundled server did not start." >&2
+          exit 1
+
   bridge-tests:
     name: Runtime Bridge and installer tests (Python)
     runs-on: ubuntu-latest

@@ -15,6 +15,7 @@ import { bodyLimit } from "hono/body-limit";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { z } from "zod";
 import { registerAccountRoutes } from "./account-routes.js";
+import { type AgentScreensOptions, AgentScreenViewers } from "./agent-screens.js";
 import { AdmissionController } from "./admission-controller.js";
 import { registerAiPassRoutes } from "./ai-pass-routes.js";
 import { registerAppAccessRoutes } from "./app-access-routes.js";
@@ -54,7 +55,7 @@ import { RelayClient } from "./relay-client.js";
 import { createRelayExecutor } from "./relay-executor.js";
 import { RelayHub } from "./relay-hub.js";
 import { currentAuditNote, getRelayPrincipal } from "./relay-principal.js";
-import { registerRelayRoutes } from "./relay-routes.js";
+import { createManagedCheck, registerRelayRoutes } from "./relay-routes.js";
 import {
   type CachedStaticAsset,
   gzipAsync,
@@ -64,6 +65,8 @@ import {
 } from "./route-helpers.js";
 import type { S3CompatibleClient } from "./s3-client.js";
 import { BackupScheduler } from "./scheduled-backups.js";
+import { ScreenRelay } from "./screen-relay.js";
+import { registerScreenRoutes } from "./screen-routes.js";
 import { ServerDirectory } from "./server-directory.js";
 import { registerSessionRoutes } from "./session-routes.js";
 import { registerSetupRoutes } from "./setup-routes.js";
@@ -115,6 +118,7 @@ export interface VpsAgentAppOptions {
   /** Waits between attempts to hand an alert to the main server. */
   alertRetryDelaysMs?: readonly number[] | undefined;
   s3Client?: S3CompatibleClient | undefined;
+  agentScreens?: AgentScreensOptions | undefined;
   executor?: AppExecutor | undefined;
   /** Optional shared instances when running both primary and local-setup listeners in one process. */
   shared?: {
@@ -126,6 +130,8 @@ export interface VpsAgentAppOptions {
     relayClient?: RelayClient | undefined;
     serverDirectory?: ServerDirectory | undefined;
     passSync?: PassSync | undefined;
+    screenViewers?: AgentScreenViewers | undefined;
+    screenRelay?: ScreenRelay | undefined;
   } | undefined;
 }
 
@@ -204,6 +210,8 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   relayClient: RelayClient;
   serverDirectory: ServerDirectory;
   passSync: PassSync;
+  screenViewers: AgentScreenViewers;
+  screenRelay: ScreenRelay;
   /** Null for a second listener that shares the first one's relay. */
   managedAlerts: ManagedServerAlerts | null;
   generatedClaimToken: string | null;
@@ -350,6 +358,14 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         offlineAfterMs: options.serverOfflineAlertMs,
         offlineRetryMs: options.serverOfflineAlertRetryMs,
       });
+  const screenViewers =
+    options.shared?.screenViewers ?? new AgentScreenViewers(store, bridge, options.agentScreens);
+  const createScreenRelay = () => {
+    const relay = new ScreenRelay(store, relayHub, options.agentScreens?.checkAccessMs);
+    fleetService.onMemberChanged(() => relay.checkAccess());
+    return relay;
+  };
+  const screenRelay = options.shared?.screenRelay ?? createScreenRelay();
   const appAccess = new AppAccess(store, bridge, options.publicIp);
   const mcpContext = createMcpContext({
     store,
@@ -375,6 +391,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       }),
       execute: createRelayExecutor(app.fetch, createMirroredPassHooks(store, runMcpTool)),
       alertRetryDelaysMs: options.alertRetryDelaysMs,
+      onStop: () => screenViewers.checkAccess(),
     });
     store.onDataChanged((what) => client.notifyChanged(what));
     store.setAuditNote(currentAuditNote);
@@ -864,6 +881,19 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     listLocalApps: getCoalescedAppStatuses,
     listLocalApprovals: () => listOwnerApprovals(store),
   });
+  // Before the relay routes, which would pass on everything below /api/servers/ as it is.
+  registerScreenRoutes(app, {
+    store,
+    sessions,
+    viewers: screenViewers,
+    relay: screenRelay,
+    relayHub,
+    relayClient,
+    transportOptions,
+    blockOtherSites: (c) => assertSameOriginRequest(c, { requireJsonContentType: false }),
+    refuseUnmanaged: createManagedCheck(store),
+    handleFleetError,
+  });
   registerRelayRoutes(app, {
     store,
     hub: relayHub,
@@ -950,6 +980,8 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     relayClient,
     serverDirectory,
     passSync,
+    screenViewers,
+    screenRelay,
     managedAlerts,
     generatedClaimToken,
   };

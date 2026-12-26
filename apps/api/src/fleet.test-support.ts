@@ -2,8 +2,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { RELAY_HEADER, RegistryStore, type RuntimeBridge } from "@vpsagent/shared";
+import { type ServerType, serve } from "@hono/node-server";
 import { type VpsAgentAppOptions, createVpsAgentApp } from "./app.js";
-import type { FleetHttpTransport } from "./fleet-transport.js";
+import { type FleetHttpTransport, openWebSocket } from "./fleet-transport.js";
+import { handleWebSocketUpgrades, webSocketServerOptions } from "./web-sockets.js";
 
 type App = ReturnType<typeof createVpsAgentApp>["app"];
 type WireMessage = Parameters<FleetHttpTransport["postJson"]>[0];
@@ -45,6 +47,35 @@ export function createInProcessHubTransport(
   };
 }
 
+/** Real connections to a node, as they come from Caddy. WebSockets need this. */
+export async function listen(node: TestNode): Promise<{ port: number; close: () => void }> {
+  let server: ServerType;
+  const port = await new Promise<number>((resolve) => {
+    server = serve(
+      { fetch: node.app.fetch, port: 0, hostname: "127.0.0.1", serverOptions: webSocketServerOptions },
+      (info) => resolve(info.port),
+    );
+    handleWebSocketUpgrades(server, node.app);
+  });
+  return { port, close: () => void server.close() };
+}
+
+/** Adds WebSockets to the transport: they need the main server to `listen`. */
+export function withSockets(transport: FleetHttpTransport, port: () => number): FleetHttpTransport {
+  return {
+    ...transport,
+    openSocket: (request) =>
+      openWebSocket(`ws://127.0.0.1:${port()}${request.path}`, {
+        headers: {
+          ...request.headers,
+          host: new URL(request.origin).host,
+          "x-forwarded-proto": "https",
+        },
+        handshakeTimeout: request.timeoutMs,
+      }),
+  };
+}
+
 export const CLAIM_TOKEN = "test-claim-token-for-the-installer";
 
 export interface TestNode extends ReturnType<typeof createVpsAgentApp> {
@@ -57,6 +88,8 @@ export interface TestNode extends ReturnType<typeof createVpsAgentApp> {
     body?: unknown,
     headers?: Record<string, string>,
   ) => Promise<{ status: number; body: any; headers: Headers }>;
+  /** The owner's sign-in. */
+  cookie: string;
   /** Same calls through the loopback-only listener. */
   local: App;
   close: () => void;
@@ -146,8 +179,11 @@ export async function createNode(options: {
     domain,
     passphrase,
     call,
+    cookie,
     local,
     close: () => {
+      node.screenViewers.close();
+      node.screenRelay.close();
       node.relayClient.stop();
       node.relayHub.close();
       node.managedAlerts?.stop();

@@ -49,6 +49,7 @@ export interface RelayRouteDeps {
 
 export function registerRelayRoutes(app: Hono, deps: RelayRouteDeps): void {
   const { store, hub, directory } = deps;
+  const refuseUnmanaged = createManagedCheck(store);
   const logFollowGate = new LogFollowGate();
 
   for (const op of ["relay_open", "relay_poll", "relay_respond", "relay_event"] as RelayOp[]) {
@@ -241,8 +242,13 @@ export function registerRelayRoutes(app: Hono, deps: RelayRouteDeps): void {
     directory.invalidate(serverId);
     return toResponse(c, outcome, false);
   });
+}
 
-  function refuseUnmanaged(c: Context, serverId: string): Response | null {
+/** Refuses requests for servers that are unknown here or that this main server may not control. */
+export function createManagedCheck(
+  store: RegistryStore,
+): (c: Context, serverId: string) => Response | null {
+  return (c, serverId) => {
     const member = FleetServerIdSchema.safeParse(serverId).success
       ? store.fleet.getMemberAuth(serverId)
       : null;
@@ -260,7 +266,7 @@ export function registerRelayRoutes(app: Hono, deps: RelayRouteDeps): void {
       );
     }
     return null;
-  }
+  };
 }
 
 const CredentialErrorSchema = z.object({ error: z.string().max(1_000) });

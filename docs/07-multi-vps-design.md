@@ -146,6 +146,15 @@ Disconnect them on the main server first if it still lists them.
 - Live logs are not a stream. The page asks again and again what is new since a
   cursor. The main server passes on at most 3 of these questions at once and 120
   a minute per server, so open log pages leave room for everything else.
+- Agent screens do not fit into question and answer, so they get their own
+  connection. The hub creates a random ticket (32 bytes, 20 s, one use, bound to
+  the member) and sends `POST /api/apps/:slug/screens/:id/call-back` over the
+  relay. The member opens a WebSocket to `/api/fleet/ingress/relay-screen` with
+  a signed envelope (op `relay_screen`, body = the ticket) and checks the hub's
+  signed answer. The hub then only joins it to the owner's browser; the member
+  filters input and gives control. After the signed start, frames are protected
+  by TLS only. At most 12 of these views are open on a main server, and 8 per
+  managed server. They end when the owner signs out or the link ends.
 - The list of valid passes (`sync-passes`) ignores these limits and is applied
   the moment it arrives. AI calls still waiting for a pass that is not listed
   are answered with `pass_inactive`. The hub repeats the list until the server
@@ -167,6 +176,7 @@ header or cookie). A default-deny list of method + path decides what is allowed.
 | Route | Use |
 | --- | --- |
 | `ANY /api/servers/:serverId/<rest>` | Owner only. Runs `/api/<rest>` on that managed server |
+| `GET /api/servers/:serverId/apps/:slug/screens/:id/live` | Owner only, WebSocket. An agent's screen on that server |
 | `GET /api/fleet/servers` | All servers with connection state and capacity |
 | `GET /api/fleet/apps` | Apps on all servers |
 | `GET /api/fleet/approvals` | One approvals list for all servers |

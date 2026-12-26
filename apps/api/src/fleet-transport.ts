@@ -4,6 +4,8 @@ import {
   RELAY_HEADER,
   resolveAndValidateFleetOrigin,
 } from "@vpsagent/shared";
+import { type ClientOptions, WebSocket } from "ws";
+import { MAX_SOCKET_MESSAGE_BYTES, keepAlive } from "./web-sockets.js";
 
 export class FleetServiceError extends Error {
   readonly statusCode: number;
@@ -26,7 +28,21 @@ export class FleetServiceError extends Error {
   }
 }
 
+export interface HubSocketRequest {
+  origin: string;
+  path: string;
+  headers: Record<string, string>;
+  timeoutMs: number;
+  allowPrivateEndpoint?: boolean;
+  lookupFn?: HostLookupFn;
+}
+
 export interface FleetHttpTransport {
+  /** Opens a WebSocket. `relayHeader` is what the main server signed. */
+  openSocket?(
+    params: HubSocketRequest,
+  ): Promise<{ socket: WebSocket; relayHeader: string | undefined }>;
+
   postJson(params: {
     origin: string;
     path: string;
@@ -89,6 +105,53 @@ async function resolveOriginCached(params: {
   return resolved;
 }
 
+/** Always leads to the address that was checked, whatever DNS says by then. */
+function lookupPinned(pinned: { address: string; family: number }) {
+  return (
+    _host: string,
+    options: unknown,
+    cb: (
+      err: NodeJS.ErrnoException | null,
+      address: string | Array<{ address: string; family: number }>,
+      family?: number,
+    ) => void,
+  ) => {
+    const wantsAll =
+      typeof options === "object" && options !== null && (options as { all?: boolean }).all;
+    if (wantsAll) cb(null, [{ address: pinned.address, family: pinned.family }]);
+    else cb(null, pinned.address, pinned.family);
+  };
+}
+
+/** Resolves when the socket is open. It is paused, so that no early message is missed. */
+export function openWebSocket(
+  url: string,
+  options: ClientOptions,
+): Promise<{ socket: WebSocket; relayHeader: string | undefined }> {
+  return new Promise((resolve, reject) => {
+    const socket = new WebSocket(url, {
+      ...options,
+      followRedirects: false,
+      perMessageDeflate: false,
+      maxPayload: MAX_SOCKET_MESSAGE_BYTES,
+    });
+    let relayHeader: string | undefined;
+    socket.on("error", (err) => {
+      socket.terminate();
+      reject(err);
+    });
+    socket.once("upgrade", (res) => {
+      const header = res.headers[RELAY_HEADER];
+      if (typeof header === "string") relayHeader = header;
+    });
+    socket.once("open", () => {
+      socket.pause();
+      keepAlive(socket);
+      resolve({ socket, relayHeader });
+    });
+  });
+}
+
 /**
  * Default IP-pinned HTTPS transport: validates origin + DNS records via
  * `resolveAndValidateFleetOrigin`, pins the validated IP on the TLS socket while
@@ -96,30 +159,23 @@ async function resolveOriginCached(params: {
  * response size and time.
  */
 export const pinnedHttpsFleetTransport: FleetHttpTransport = {
+  async openSocket(params) {
+    const resolved = await resolveOriginCached(params);
+    const options: ClientOptions & { lookup: ReturnType<typeof lookupPinned> } = {
+      headers: { ...params.headers, "user-agent": "VPSAgent-Fleet/1" },
+      handshakeTimeout: params.timeoutMs,
+      // Not in the types of `ws`, which hands it on to the TLS connection.
+      lookup: lookupPinned(resolved.addresses[0]!),
+      rejectUnauthorized: true,
+    };
+    return openWebSocket(`wss://${new URL(params.origin).host}${params.path}`, options);
+  },
+
   async postJson(params) {
     const resolved = await resolveOriginCached(params);
     const pinned = resolved.addresses[0]!;
     const bodyBuf = Buffer.from(params.body, "utf8");
-    const pinnedLookup = (
-      _host: string,
-      _opts: unknown,
-      cb: (
-        err: NodeJS.ErrnoException | null,
-        address: string | Array<{ address: string; family: number }>,
-        family?: number,
-      ) => void,
-    ) => {
-      if (
-        typeof _opts === "object" &&
-        _opts !== null &&
-        "all" in _opts &&
-        (_opts as { all?: boolean }).all
-      ) {
-        cb(null, [{ address: pinned.address, family: pinned.family }]);
-      } else {
-        cb(null, pinned.address, pinned.family);
-      }
-    };
+    const pinnedLookup = lookupPinned(pinned);
 
     return new Promise((resolve, reject) => {
       const req = https.request(

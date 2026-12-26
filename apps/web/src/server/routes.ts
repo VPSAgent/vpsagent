@@ -29,6 +29,7 @@ export const APP_SECTIONS = [
   "start",
   "deployments",
   "previews",
+  "screens",
   "pairing",
   "logs",
   "tasks",

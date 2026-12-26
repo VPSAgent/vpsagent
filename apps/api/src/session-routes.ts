@@ -300,6 +300,7 @@ export function registerSessionRoutes(
 
   app.post("/api/auth/logout", (c) => {
     const isSecure = getRequestProtocol(c, trustProxy) === "https";
+    sessions.signOut(c);
     c.header("Set-Cookie", sessions.buildClearSessionCookie(isSecure));
     return c.json({ ok: true });
   });
