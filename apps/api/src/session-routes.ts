@@ -12,6 +12,7 @@ import {
 } from "./auth.js";
 import type { FleetService } from "./fleet-service.js";
 import { handleError } from "./route-helpers.js";
+import type { SignInAlerts } from "./sign-in-alerts.js";
 
 const ClaimInputSchema = z.object({
   claimToken: z.string().min(1),
@@ -33,6 +34,7 @@ const VerifyTwoFactorLoginInputSchema = z.object({
 export interface SessionRoutesDeps {
   store: RegistryStore;
   sessions: SessionManager;
+  signInAlerts: SignInAlerts;
   fleetService: FleetService;
   options: Pick<VpsAgentAppOptions, "publicIp">;
   transportOptions: TransportContextOptions;
@@ -46,6 +48,7 @@ export function registerSessionRoutes(
   {
     store,
     sessions,
+    signInAlerts,
     fleetService,
     options,
     transportOptions,
@@ -169,6 +172,7 @@ export function registerSessionRoutes(
       const sessionVersionBefore = store.getSessionVersion();
       if (!(await store.verifyAdminPassphraseAsync(body.passphrase))) {
         sessions.recordLoginFailure(clientKey);
+        signInAlerts.failed("password", clientKey);
         return c.json({ error: "Incorrect password." }, 401);
       }
       if (store.getSessionVersion() !== sessionVersionBefore) {
@@ -192,6 +196,7 @@ export function registerSessionRoutes(
         "Set-Cookie",
         sessions.buildSetSessionCookie(token, transport.isHttps),
       );
+      signInAlerts.signedIn(c, clientKey);
       return c.json({ ok: true, setup: store.getSetupState() });
     } catch (err) {
       const { status, error } = handleError(err);
@@ -255,6 +260,7 @@ export function registerSessionRoutes(
       });
       if (!check.valid) {
         sessions.recordLoginFailure(clientKey);
+        signInAlerts.failed("code", clientKey);
         store.recordAudit({
           actor: "user",
           action: "auth.2fa_failed",
@@ -284,6 +290,11 @@ export function registerSessionRoutes(
           riskLevel: "high",
         });
       }
+      signInAlerts.signedIn(
+        c,
+        clientKey,
+        check.usedRecoveryCode ? check.recoveryCodesRemaining : undefined,
+      );
       return c.json({
         ok: true,
         setup: store.getSetupState(),

@@ -69,6 +69,7 @@ import { ScreenRelay } from "./screen-relay.js";
 import { registerScreenRoutes } from "./screen-routes.js";
 import { ServerDirectory } from "./server-directory.js";
 import { registerSessionRoutes } from "./session-routes.js";
+import { SignInAlerts } from "./sign-in-alerts.js";
 import { registerSetupRoutes } from "./setup-routes.js";
 import { registerStaticDashboard } from "./static-dashboard.js";
 import { registerTailscaleRoutes } from "./tailscale-routes.js";
@@ -646,6 +647,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
   registerSessionRoutes(app, {
     store,
     sessions,
+    signInAlerts: new SignInAlerts({ notifier }),
     fleetService,
     options,
     transportOptions,

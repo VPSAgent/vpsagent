@@ -35,8 +35,8 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
     null,
   );
 
-  // Disable / regenerate forms
-  const [mode, setMode] = useState<"idle" | "disable" | "regenerate">("idle");
+  // Forms that ask for the password first
+  const [mode, setMode] = useState<"idle" | "setup" | "disable" | "regenerate">("idle");
   const [currentPassword, setCurrentPassword] = useState("");
   const [verifyCode, setVerifyCode] = useState("");
   const { copiedId, copy: copyText } = useCopy();
@@ -57,11 +57,14 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- once, when the panel opens
   }, []);
 
-  const handleStartSetup = async () => {
+  const handleStartSetup = async (e: React.FormEvent) => {
+    e.preventDefault();
     setBusy(true);
     try {
-      const res = await api.startTwoFactorSetup();
+      const res = await api.startTwoFactorSetup(currentPassword);
       setSetupData(res);
+      setMode("idle");
+      setCurrentPassword("");
       setConfirmCode("");
       setFreshRecoveryCodes(null);
     } catch (err) {
@@ -169,14 +172,16 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
           </p>
         </div>
 
-        {!loading && status && !status.enabled && !setupData && (
+        {!loading && status && !status.enabled && !setupData && mode === "idle" && (
           <button
             type="button"
             disabled={busy}
-            onClick={() => void handleStartSetup()}
+            onClick={() => {
+              setMode("setup");
+              setCurrentPassword("");
+            }}
             className={buttonPrimary}
           >
-            {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
             Turn on
           </button>
         )}
@@ -347,16 +352,20 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
       {mode !== "idle" && (
         <form
           onSubmit={(e) =>
-            void (mode === "disable"
-              ? handleDisable(e)
-              : handleRegenerateCodes(e))
+            void (mode === "setup"
+              ? handleStartSetup(e)
+              : mode === "disable"
+                ? handleDisable(e)
+                : handleRegenerateCodes(e))
           }
           className="rounded-lg border border-line bg-canvas p-4 space-y-3"
         >
           <p className="text-[13px] font-medium text-fg">
-            {mode === "disable"
-              ? "Enter your password and a 6-digit code (or a recovery code) to turn it off"
-              : "Enter your password and the 6-digit code from your app to get new recovery codes"}
+            {mode === "setup"
+              ? "Enter your password to start"
+              : mode === "disable"
+                ? "Enter your password and a 6-digit code (or a recovery code) to turn it off"
+                : "Enter your password and the 6-digit code from your app to get new recovery codes"}
           </p>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
@@ -365,43 +374,53 @@ export function TwoFactorPanel({ onMessage, onError }: TwoFactorPanelProps) {
               </label>
               <input id="twofactor-current-password"
                 type="password"
+                autoComplete="current-password"
                 value={currentPassword}
                 onChange={(e) => setCurrentPassword(e.target.value)}
                 required
                 className="field-input w-full rounded-lg px-3 py-2 text-sm"
               />
             </div>
-            <div>
-              <label htmlFor="twofactor-verify-code" className="block text-[13px] font-medium text-muted mb-1">
-                {mode === "disable"
-                  ? "6-digit code or recovery code"
-                  : "6-digit code from your app"}
-              </label>
-              <input id="twofactor-verify-code"
-                type="text"
-                autoComplete="one-time-code"
-                value={verifyCode}
-                onChange={(e) => setVerifyCode(e.target.value)}
-                placeholder={
-                  mode === "disable" ? "123456 or ABCD-EFGH" : "123456"
-                }
-                required
-                className="field-input w-full rounded-lg px-3 py-2 text-sm font-mono"
-              />
-            </div>
+            {mode !== "setup" && (
+              <div>
+                <label htmlFor="twofactor-verify-code" className="block text-[13px] font-medium text-muted mb-1">
+                  {mode === "disable"
+                    ? "6-digit code or recovery code"
+                    : "6-digit code from your app"}
+                </label>
+                <input id="twofactor-verify-code"
+                  type="text"
+                  autoComplete="one-time-code"
+                  value={verifyCode}
+                  onChange={(e) => setVerifyCode(e.target.value)}
+                  placeholder={
+                    mode === "disable" ? "123456 or ABCD-EFGH" : "123456"
+                  }
+                  required
+                  className="field-input w-full rounded-lg px-3 py-2 text-sm font-mono"
+                />
+              </div>
+            )}
           </div>
           <div className="flex items-center justify-end gap-2">
             <button
               type="button"
               disabled={busy}
-              onClick={() => setMode("idle")}
+              onClick={() => {
+                setMode("idle");
+                setCurrentPassword("");
+              }}
               className={buttonSecondary}
             >
               Cancel
             </button>
             <button type="submit" disabled={busy} className={buttonPrimary}>
               {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
-              {mode === "disable" ? "Turn off" : "Get new codes"}
+              {mode === "setup"
+                ? "Continue"
+                : mode === "disable"
+                  ? "Turn off"
+                  : "Get new codes"}
             </button>
           </div>
         </form>

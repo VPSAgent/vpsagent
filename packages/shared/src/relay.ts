@@ -163,6 +163,8 @@ export const RelayEventSchema = z.discriminatedUnion("type", [
         "backup_failed",
         "task_failed",
         "task_recovered",
+        "sign_in",
+        "sign_in_failed",
       ]),
       title: z.string().max(200),
       message: z.string().max(2000),

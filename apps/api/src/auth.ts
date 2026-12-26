@@ -281,8 +281,6 @@ export class SessionManager {
   private readonly envClaimTokenHash: string | null;
   private readonly loginFailures = new Map<string, number[]>();
   private readonly inFlightLogins = new Map<string, number>();
-  /** Signed-out cookies, until they expire by themselves. */
-  private readonly signedOut = new Map<string, number>();
 
   constructor(options: {
     store: RegistryStore;
@@ -383,10 +381,9 @@ export class SessionManager {
         return false;
       }
       const currentVer = this.store.getSessionVersion();
-      if (parsed.ver === currentVer) {
-        return true;
-      }
-      return parsed.ver === undefined && currentVer === 1;
+      const isCurrent =
+        parsed.ver === currentVer || (parsed.ver === undefined && currentVer === 1);
+      return isCurrent && !this.store.isSignedOutSession(sha256Hex(token));
     } catch {
       return false;
     }
@@ -454,22 +451,12 @@ export class SessionManager {
     return this.verifySessionToken(cookies[SESSION_COOKIE_NAME]);
   }
 
-  /** Ends long connections that were opened with this sign-in. See `isStillSignedIn`. */
+  /** Refuses this sign-in from now on, also a copy of its cookie. Other sign-ins stay. */
   signOut(c: Context): void {
-    const now = Date.now();
-    for (const [token, endsAt] of this.signedOut) {
-      if (endsAt < now) this.signedOut.delete(token);
-    }
     const token = parseCookies(c.req.header("cookie"))[SESSION_COOKIE_NAME];
     if (token && this.verifySessionToken(token)) {
-      this.signedOut.set(token, now + SESSION_TTL_SECONDS * 1000);
+      this.store.addSignedOutSession(sha256Hex(token), Date.now() + SESSION_TTL_SECONDS * 1000);
     }
-  }
-
-  /** For a connection that stays open: signing out must end it, and only its cookie is known. */
-  isStillSignedIn(c: Context): boolean {
-    const token = parseCookies(c.req.header("cookie"))[SESSION_COOKIE_NAME];
-    return this.isAuthenticatedRequest(c) && !this.signedOut.has(token ?? "");
   }
 
   buildSetSessionCookie(token: string, isSecure: boolean): string {

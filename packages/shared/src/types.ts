@@ -581,6 +581,7 @@ export const NotificationSettingsSchema = z.object({
   notifyOnAppDown: z.boolean().default(true),
   notifyOnDeployFailure: z.boolean().default(true),
   notifyOnTaskFailure: z.boolean().default(true),
+  notifyOnSignIn: z.boolean().default(true),
   lastSentAt: z.string().nullable().default(null),
   lastError: z.string().nullable().default(null),
 });
@@ -596,4 +597,5 @@ export interface NotificationRuntimeConfig {
   notifyOnAppDown: boolean;
   notifyOnDeployFailure: boolean;
   notifyOnTaskFailure: boolean;
+  notifyOnSignIn: boolean;
 }

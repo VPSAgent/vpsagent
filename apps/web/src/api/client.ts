@@ -345,6 +345,7 @@ const serverCalls = (send: Send, remote: boolean) => ({
     notifyOnAppDown?: boolean;
     notifyOnDeployFailure?: boolean;
     notifyOnTaskFailure?: boolean;
+    notifyOnSignIn?: boolean;
   }) =>
     send<{ settings: NotificationSettings }>("/api/notifications", {
       method: "PUT",
@@ -745,10 +746,10 @@ const mainOnlyCalls = (send: Send) => ({
     }),
   getTwoFactorStatus: () =>
     send<{ status: TwoFactorStatus }>("/api/auth/2fa/status"),
-  startTwoFactorSetup: () =>
+  startTwoFactorSetup: (currentPassword: string) =>
     send<TwoFactorSetupStartResponse>("/api/auth/2fa/setup/start", {
       method: "POST",
-      body: JSON.stringify({}),
+      body: JSON.stringify({ currentPassword }),
     }),
   confirmTwoFactorSetup: (code: string) =>
     send<{

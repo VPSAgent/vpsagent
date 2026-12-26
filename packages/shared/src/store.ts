@@ -722,6 +722,11 @@ export class RegistryStore {
         username TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS signed_out_sessions (
+        token_hash TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+      );
     `);
     this.backups.migrate();
     ensureColumn(this.db, "apps", "probe_http", "INTEGER NOT NULL DEFAULT 1");
@@ -3486,6 +3491,23 @@ export class RegistryStore {
     return nextVersion;
   }
 
+  /** Remembers a signed-out sign-in until it would have expired by itself. Times in ms. */
+  addSignedOutSession(tokenHash: string, expiresAt: number): void {
+    this.withDurableSync(() => {
+      this.stmt("DELETE FROM signed_out_sessions WHERE expires_at < ?").run(Date.now());
+      this.stmt(
+        "INSERT OR REPLACE INTO signed_out_sessions (token_hash, expires_at) VALUES (?, ?)",
+      ).run(tokenHash, expiresAt);
+    });
+  }
+
+  isSignedOutSession(tokenHash: string): boolean {
+    return (
+      this.stmt("SELECT 1 FROM signed_out_sessions WHERE token_hash = ?").get(tokenHash) !==
+      undefined
+    );
+  }
+
   // ---------------------------------------------------------------------------
   // Two-Factor Authentication (TOTP + One-Time Recovery Codes)
   // ---------------------------------------------------------------------------
@@ -3788,6 +3810,7 @@ export class RegistryStore {
     notifyOnAppDown: boolean;
     notifyOnDeployFailure: boolean;
     notifyOnTaskFailure: boolean;
+    notifyOnSignIn: boolean;
     lastSentAt: string | null;
     lastError: string | null;
   } {
@@ -3805,6 +3828,7 @@ export class RegistryStore {
         notifyOnAppDown: true,
         notifyOnDeployFailure: true,
         notifyOnTaskFailure: true,
+        notifyOnSignIn: true,
         lastSentAt: null,
         lastError: null,
       };
@@ -3836,6 +3860,8 @@ export class RegistryStore {
         typeof raw.notifyOnTaskFailure === "boolean"
           ? raw.notifyOnTaskFailure
           : true,
+      notifyOnSignIn:
+        typeof raw.notifyOnSignIn === "boolean" ? raw.notifyOnSignIn : true,
       lastSentAt: typeof raw.lastSentAt === "string" ? raw.lastSentAt : null,
       lastError: typeof raw.lastError === "string" ? raw.lastError : null,
     };
@@ -3883,6 +3909,7 @@ export class RegistryStore {
       notifyOnAppDown: stored.notifyOnAppDown,
       notifyOnDeployFailure: stored.notifyOnDeployFailure,
       notifyOnTaskFailure: stored.notifyOnTaskFailure,
+      notifyOnSignIn: stored.notifyOnSignIn,
       lastSentAt: stored.lastSentAt,
       lastError: stored.lastError,
     });
@@ -3905,6 +3932,7 @@ export class RegistryStore {
       notifyOnAppDown: stored.notifyOnAppDown,
       notifyOnDeployFailure: stored.notifyOnDeployFailure,
       notifyOnTaskFailure: stored.notifyOnTaskFailure,
+      notifyOnSignIn: stored.notifyOnSignIn,
     };
   }
 
@@ -3918,6 +3946,7 @@ export class RegistryStore {
     notifyOnAppDown?: boolean;
     notifyOnDeployFailure?: boolean;
     notifyOnTaskFailure?: boolean;
+    notifyOnSignIn?: boolean;
   }): NotificationSettings {
     const current = this.readStoredNotificationSettings();
     const nextChannel = input.channel ?? current.channel;
@@ -3969,6 +3998,7 @@ export class RegistryStore {
         input.notifyOnDeployFailure ?? current.notifyOnDeployFailure,
       notifyOnTaskFailure:
         input.notifyOnTaskFailure ?? current.notifyOnTaskFailure,
+      notifyOnSignIn: input.notifyOnSignIn ?? current.notifyOnSignIn,
       lastSentAt: current.lastSentAt,
       lastError: null,
     });

@@ -90,7 +90,7 @@ export function registerScreenRoutes(app: Hono, deps: ScreenRouteDeps): void {
         void viewers.show(socket, {
           slug,
           screenId,
-          hasAccess: () => sessions.isStillSignedIn(c),
+          hasAccess: () => sessions.isAuthenticatedRequest(c),
         });
       });
     } catch (err) {
@@ -106,7 +106,7 @@ export function registerScreenRoutes(app: Hono, deps: ScreenRouteDeps): void {
         serverId: c.req.param("serverId"),
         slug: validateAppSlug(c.req.param("slug")),
         screenId: validateAgentScreenId(c.req.param("screenId")),
-        hasAccess: () => sessions.isStillSignedIn(c),
+        hasAccess: () => sessions.isAuthenticatedRequest(c),
       };
       return acceptWebSocket(c, (socket) => void relay.show(socket, visit));
     } catch (err) {
