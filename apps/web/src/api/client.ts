@@ -298,6 +298,8 @@ const serverCalls = (send: Send, remote: boolean) => ({
       dockerfilePath?: string;
       gitCredentialId?: string | null;
       companions?: CompanionService[];
+      /** null switches sleeping off. */
+      sleepAfterHours?: number | null;
     },
   ) =>
     send<{ app: AppRecord; needsRebuild: boolean; needsStart?: boolean }>(

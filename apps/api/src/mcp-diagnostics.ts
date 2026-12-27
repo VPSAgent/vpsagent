@@ -1,5 +1,6 @@
 import {
   analyzePerformanceInsights,
+  isAsleep,
   type RegistryStore,
   type RuntimeBridge,
 } from "@vpsagent/shared";
@@ -66,8 +67,9 @@ export async function diagnoseServer(store: RegistryStore, bridge: RuntimeBridge
       suggestion: "Retry diagnose with a specific app slug to check it directly.",
     });
   }
+  const asleep = new Set(store.listApps().filter(isAsleep).map((app) => app.slug));
   for (const state of ["error", "stopped"] as const) {
-    const affected = slugs.filter((slug) => statuses?.[slug] === state);
+    const affected = slugs.filter((slug) => statuses?.[slug] === state && !asleep.has(slug));
     if (!affected.length) continue;
     findings.push({
       code: `app-${state}`, severity: state === "error" ? "high" : "info",
@@ -106,6 +108,18 @@ export async function diagnoseApp(store: RegistryStore, bridge: RuntimeBridge, s
       reason: `The latest deployment is still in progress (${latest.status}).`,
       suggestion: "Wait for the deployment to finish, then check health again.",
     });
+  }
+  if (isAsleep(app)) {
+    return report(slug, [
+      ...findings,
+      {
+        code: "app-asleep",
+        severity: "info",
+        reason: "The app is asleep because nobody visited it for a while.",
+        suggestion:
+          "That is fine. The next visit to its web address wakes it if the server has enough free memory. Use start_app to wake it now.",
+      },
+    ]);
   }
   const [inspect, perf] = await Promise.all([
     bridge.inspectWorkload(slug, {

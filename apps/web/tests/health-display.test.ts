@@ -219,3 +219,21 @@ describe("Dashboard Safety Check & Apps card sync", () => {
     assert.equal(monitoringDisabled.liveHttpProbe.tone, "neutral");
   });
 });
+
+describe("an app that sleeps", () => {
+  const sleep = {
+    afterHours: 6,
+    asleepSince: "2026-12-27T10:00:00Z",
+    lastVisitAt: null,
+    wakesLastDay: 0,
+    cannotSleepBecause: null,
+  };
+  const asleep = makeApp({ status: "stopped", sleep });
+
+  it("is not shown as broken because its parts are switched off", () => {
+    const apps = [asleep];
+    assert.equal(applyInspectStatusToApps(apps, makeInspect({ status: "error" })), apps);
+    const [awake] = applyInspectStatusToApps(apps, makeInspect({ status: "running" }));
+    assert.equal(awake?.status, "running");
+  });
+});

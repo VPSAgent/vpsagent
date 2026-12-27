@@ -105,7 +105,7 @@ const SHARED_PARTS = new RegExp(
   "/src/(?:" +
     [
       "(?:env-utils|format)",
-      "apps/addresses",
+      "apps/(?:addresses|asleep)",
       "components/(?:AppIcon|AppStatus|CopyBox|FilterBar|LoadFailed|ServerTag|Tabs|TextField|UnreadableNotice|useCopy|useMessages)",
       "all/(?:AppRows|app-rows)",
       "servers/(?:useLinkStatus|useOwnerCheck)",

@@ -9,6 +9,7 @@ import { z } from "zod";
 import type { AdmissionController } from "./admission-controller.js";
 import { assertSecureTransport, type TransportContextOptions } from "./auth.js";
 import { createSafeStreamedBackupResponse, handleError } from "./route-helpers.js";
+import type { AppExecutor } from "./executor.js";
 import type { BackupScheduler } from "./scheduled-backups.js";
 
 const SystemBackupBodySchema = z.object({
@@ -23,6 +24,7 @@ export interface BackupRoutesDeps {
   store: RegistryStore;
   transportOptions: TransportContextOptions;
   backupScheduler: BackupScheduler;
+  executor: AppExecutor;
 }
 
 /** Server backups, backup storage and recovery points. */
@@ -36,6 +38,7 @@ export function registerBackupRoutes(
     store,
     transportOptions,
     backupScheduler,
+    executor,
   }: BackupRoutesDeps,
 ): void {
   app.post("/api/system/backup", async (c) => {
@@ -98,6 +101,12 @@ export function registerBackupRoutes(
           501,
         );
       }
+      const startDatabases = includeAppData
+        ? store
+            .listApps()
+            .filter((record) => executor.needsDatabaseForBackup(record))
+            .map((record) => record.slug)
+        : [];
       if (admissionController.isEnforced()) {
         const acquired = await admissionController.acquireAdmission({
           slug: null,
@@ -130,6 +139,7 @@ export function registerBackupRoutes(
       const streamed = bridge.downloadCoreBackupStream
         ? await bridge.downloadCoreBackupStream({
             includeAppData,
+            startDatabases,
             signal: reqSignal,
           })
         : null;
@@ -155,7 +165,7 @@ export function registerBackupRoutes(
         }
         return response;
       }
-      const bak = await bridge.downloadCoreBackup!({ includeAppData });
+      const bak = await bridge.downloadCoreBackup!({ includeAppData, startDatabases });
       store.recordAudit({
         actor: "user",
         action: "system.backup_downloaded",

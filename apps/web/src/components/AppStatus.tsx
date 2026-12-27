@@ -1,8 +1,9 @@
 import { memo } from "react";
 import type { AppRecord } from "../api";
+import { isAsleep } from "../apps/asleep";
 
 const STATUS: Record<
-  AppRecord["status"],
+  AppRecord["status"] | "asleep",
   { label: string; textClass: string; dotClass: string }
 > = {
   running: {
@@ -25,6 +26,11 @@ const STATUS: Record<
     textClass: "text-muted",
     dotClass: "bg-muted",
   },
+  asleep: {
+    label: "Asleep",
+    textClass: "text-fg-2",
+    dotClass: "border-[1.5px] border-cpu",
+  },
   error: {
     label: "Error",
     textClass: "text-bad font-medium",
@@ -33,13 +39,14 @@ const STATUS: Record<
 };
 
 export const AppStatus = memo(function AppStatus({
-  status,
+  app,
 }: {
-  status: AppRecord["status"];
+  app: Pick<AppRecord, "status" | "sleep">;
 }) {
-  const s = STATUS[status] ?? STATUS.stopped;
+  const s = STATUS[isAsleep(app) ? "asleep" : app.status] ?? STATUS.stopped;
   return (
     <span
+      title={isAsleep(app) ? "No visitors for a while. The next visit wakes it." : undefined}
       className={`inline-flex items-center gap-[7px] text-[13px] whitespace-nowrap ${s.textClass}`}
     >
       <span

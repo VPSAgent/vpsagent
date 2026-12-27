@@ -10,10 +10,11 @@ import { formatRelativeTime } from "../format";
 import { formatRoute } from "../server/routes";
 import { useServerScope } from "../server/ServerScope";
 import { appAddresses } from "./addresses";
+import { isAsleep } from "./asleep";
 
 export interface AppFilter {
   query: string;
-  status: "All" | "Running" | "Stopped" | "Error";
+  status: "All" | "Running" | "Asleep" | "Stopped" | "Error";
 }
 
 export function AppList({
@@ -30,7 +31,8 @@ export function AppList({
   const filteredApps = useMemo(() => {
     const needle = filter.query.trim().toLowerCase();
     return apps.filter((app) => {
-      if (filter.status !== "All" && app.status !== filter.status.toLowerCase()) {
+      const state = isAsleep(app) ? "asleep" : app.status;
+      if (filter.status !== "All" && state !== filter.status.toLowerCase()) {
         return false;
       }
       if (!needle) return true;
@@ -56,6 +58,7 @@ export function AppList({
           options={[
             ["All", "Any state"],
             ["Running", "Running"],
+            ["Asleep", "Asleep"],
             ["Stopped", "Stopped"],
             ["Error", "With a problem"],
           ]}
@@ -117,7 +120,7 @@ export function AppList({
                   </span>
                 </span>
 
-                <AppStatus status={app.status} />
+                <AppStatus app={app} />
 
                 <span className="hidden md:block truncate text-[13px] text-fg-2">
                   {app.detectedRuntime ??

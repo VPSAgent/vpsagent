@@ -667,7 +667,7 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "update_app_settings",
     description:
-      "Update an existing app's display name, CPU/RAM limits, internal port, health check path, Git branch, Dockerfile path, Docker image, or Postgres/Redis companion databases without losing data or secrets.",
+      "Update an existing app's display name, CPU/RAM limits, internal port, health check path, Git branch, Dockerfile path, Docker image, or Postgres/Redis companion databases without losing data or secrets. Can also let the app sleep while nobody visits it (sleepAfterHours).",
     inputSchema: {
       type: "object",
       properties: {
@@ -693,6 +693,12 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
           minimum: 16,
           maximum: 1024,
           description: "Shared memory in MB (null resets to Docker's default).",
+        },
+        sleepAfterHours: {
+          type: ["integer", "null"],
+          enum: [1, 6, 24, 72, 168, null],
+          description:
+            "Stop the app after this many hours without visitors and wake it on the next visit (null: never sleep). Not for apps that work without visitors, such as bots, email senders or monitors.",
         },
         companions: {
           type: "array",

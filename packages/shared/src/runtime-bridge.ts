@@ -80,6 +80,8 @@ export const RuntimeRouteCaddyResultSchema = z.object({
   /** Missing in the answer of a Runtime Bridge that only knows the main address. */
   extraDomains: ExtraDomainsSchema.optional(),
   routed: z.boolean(),
+  /** Missing in the answer of a Runtime Bridge that does not know sleeping apps. */
+  wakesOnVisit: z.boolean().optional(),
   /** True when the bridge knows that these addresses ask for a password. */
   passwordProtected: z.boolean().optional(),
   passwordUser: z.string().max(64).nullable().optional(),
@@ -87,6 +89,27 @@ export const RuntimeRouteCaddyResultSchema = z.object({
 export type RuntimeRouteCaddyResult = z.infer<
   typeof RuntimeRouteCaddyResultSchema
 >;
+
+export const RuntimeAppVisitsSchema = z.object({
+  visits: z.record(
+    z.string(),
+    z.object({
+      /** When the newest visit that worked ended, in seconds since 1970. */
+      lastVisitAt: z.number().nullable(),
+      /**
+       * Set when there is no such visit in the notes and older notes are gone: visits before
+       * this moment are unknown. In seconds since 1970.
+       */
+      notesSince: z.number().nullable(),
+      /** Requests and live connections that are open right now. */
+      openRequests: z.number().int().nonnegative(),
+      /** Whether Caddy would wake the app right now. */
+      wakesOnVisit: z.boolean(),
+    }),
+  ),
+});
+/** An app whose notes could not be read is missing. That never means "no visitors". */
+export type RuntimeAppVisits = z.infer<typeof RuntimeAppVisitsSchema>["visits"];
 
 export const RuntimeAppPasswordResultSchema = z.object({
   slug: z.string(),
@@ -926,7 +949,11 @@ export interface RuntimeBridge {
     extraDomains?: readonly ExtraDomain[];
     internalPort: number;
     requirePassword?: boolean;
+    /** Notes visits and wakes the app when it sleeps. */
+    wakeOnVisit?: boolean;
   }): Promise<RuntimeRouteCaddyResult>;
+  /** Only for apps that are routed with `wakeOnVisit`. */
+  getAppVisits?(slugs: string[]): Promise<RuntimeAppVisits>;
   /** Never log the input: "set" carries the password itself. */
   appPassword?(input: RuntimeAppPasswordInput): Promise<RuntimeAppPasswordResult>;
   /** Checks the addresses that are saved on the host for this app. */
@@ -995,14 +1022,21 @@ export interface RuntimeBridge {
     input?: RuntimeTailscaleConnectInput,
   ): Promise<RuntimeTailscaleConnectResult>;
   rollbackApp?(slug: string): Promise<RuntimeRollbackResult>;
-  downloadAppBackup?(slug: string): Promise<RuntimeBinaryDownloadResult>;
+  /** `startDatabase`: starts only the database for a moment if it is stopped, to copy it. */
+  downloadAppBackup?(
+    slug: string,
+    options?: { startDatabase?: boolean | undefined },
+  ): Promise<RuntimeBinaryDownloadResult>;
   downloadCoreBackup?(options?: {
     includeAppData?: boolean | undefined;
+    /** Apps whose database is started for a moment if it is stopped, one after the other. */
+    startDatabases?: string[] | undefined;
   }): Promise<RuntimeBinaryDownloadResult>;
   /** Streaming variants (same 100 MB cap); keep RAM flat instead of buffering the archive. */
   downloadAppBackupStream?(
     slug: string,
     options?: {
+      startDatabase?: boolean | undefined;
       idleTimeoutMs?: number | undefined;
       signal?: AbortSignal | undefined;
     },
@@ -1021,6 +1055,7 @@ export interface RuntimeBridge {
   }): Promise<{ restored: true }>;
   downloadCoreBackupStream?(options?: {
     includeAppData?: boolean | undefined;
+    startDatabases?: string[] | undefined;
     idleTimeoutMs?: number | undefined;
     signal?: AbortSignal | undefined;
   }): Promise<RuntimeStreamedBinaryDownloadResult>;
@@ -1074,6 +1109,8 @@ const SHORT_TIMEOUT_MS = 30_000;
 const APP_PASSWORD_TIMEOUT_MS = 120_000;
 /** The bridge stops after 20 seconds, and may first wait as long for another check. */
 const ADDRESS_CHECK_TIMEOUT_MS = 60_000;
+/** The longest the bridge may take to start a sleeping app's database and stop it again. */
+const BACKUP_DATABASE_START_MS = 180_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_STATUS_BATCH = 100;
 
@@ -1420,6 +1457,7 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
     extraDomains?: readonly ExtraDomain[];
     internalPort: number;
     requirePassword?: boolean;
+    wakeOnVisit?: boolean;
   }): Promise<RuntimeRouteCaddyResult> {
     const safeSlug = validateAppSlug(input.slug);
     const safeDomain = input.domain ? validateDomain(input.domain) : null;
@@ -1440,6 +1478,7 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
         domain: safeDomain,
         extraDomains: safeExtras,
         internalPort: safePort,
+        ...(input.wakeOnVisit ? { wakeOnVisit: true } : {}),
       },
       this.defaultTimeoutMs,
     );
@@ -1453,7 +1492,28 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
         "The host Runtime Bridge needs a one-time update before an app can have several web addresses.",
       );
     }
+    if (input.wakeOnVisit && result.routed && !result.wakesOnVisit) {
+      throw new RuntimeBridgeError(
+        501,
+        "The host Runtime Bridge needs a one-time update before apps can sleep.",
+      );
+    }
     return result;
+  }
+
+  async getAppVisits(slugs: string[]): Promise<RuntimeAppVisits> {
+    const unique = [...new Set(slugs.map((slug) => validateAppSlug(slug)))];
+    const merged: RuntimeAppVisits = {};
+    for (let i = 0; i < unique.length; i += MAX_STATUS_BATCH) {
+      const raw = await this.requestJson(
+        "POST",
+        "/v1/apps/visits",
+        { slugs: unique.slice(i, i + MAX_STATUS_BATCH) },
+        SHORT_TIMEOUT_MS,
+      ).catch(explainOutdatedBridge("apps can sleep"));
+      Object.assign(merged, RuntimeAppVisitsSchema.parse(raw).visits);
+    }
+    return merged;
   }
 
   async appPassword(input: RuntimeAppPasswordInput): Promise<RuntimeAppPasswordResult> {
@@ -2129,30 +2189,38 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
     return RuntimeRollbackResultSchema.parse(raw);
   }
 
-  async downloadAppBackup(slug: string): Promise<RuntimeBinaryDownloadResult> {
+  async downloadAppBackup(
+    slug: string,
+    options?: { startDatabase?: boolean | undefined },
+  ): Promise<RuntimeBinaryDownloadResult> {
     const safeSlug = validateAppSlug(slug);
     return this.requestBinary(
       "POST",
       "/v1/apps/backup",
-      { slug: safeSlug },
-      180_000,
+      { slug: safeSlug, ...(options?.startDatabase ? { startDatabase: true } : {}) },
+      180_000 + (options?.startDatabase ? BACKUP_DATABASE_START_MS : 0),
     );
   }
 
   async downloadCoreBackup(options?: {
     includeAppData?: boolean | undefined;
+    startDatabases?: string[] | undefined;
   }): Promise<RuntimeBinaryDownloadResult> {
     return this.requestBinary(
       "POST",
       "/v1/core/backup",
-      { includeAppData: Boolean(options?.includeAppData) },
-      240_000,
+      {
+        includeAppData: Boolean(options?.includeAppData),
+        ...(options?.startDatabases?.length ? { startDatabases: options.startDatabases } : {}),
+      },
+      240_000 + (options?.startDatabases?.length ?? 0) * BACKUP_DATABASE_START_MS,
     );
   }
 
   async downloadAppBackupStream(
     slug: string,
     options?: {
+      startDatabase?: boolean | undefined;
       idleTimeoutMs?: number | undefined;
       signal?: AbortSignal | undefined;
     },
@@ -2161,8 +2229,8 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
     return this.requestBinaryStream(
       "POST",
       "/v1/apps/backup",
-      { slug: safeSlug },
-      180_000,
+      { slug: safeSlug, ...(options?.startDatabase ? { startDatabase: true } : {}) },
+      180_000 + (options?.startDatabase ? BACKUP_DATABASE_START_MS : 0),
       undefined,
       options?.idleTimeoutMs,
       options?.signal,
@@ -2209,14 +2277,18 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
 
   async downloadCoreBackupStream(options?: {
     includeAppData?: boolean | undefined;
+    startDatabases?: string[] | undefined;
     idleTimeoutMs?: number | undefined;
     signal?: AbortSignal | undefined;
   }): Promise<RuntimeStreamedBinaryDownloadResult> {
     return this.requestBinaryStream(
       "POST",
       "/v1/core/backup",
-      { includeAppData: Boolean(options?.includeAppData) },
-      240_000,
+      {
+        includeAppData: Boolean(options?.includeAppData),
+        ...(options?.startDatabases?.length ? { startDatabases: options.startDatabases } : {}),
+      },
+      240_000 + (options?.startDatabases?.length ?? 0) * BACKUP_DATABASE_START_MS,
       undefined,
       options?.idleTimeoutMs,
       options?.signal,
@@ -2694,7 +2766,13 @@ export async function syncAppStatuses(
     const updates: Array<{ slug: string; status: AppStatus }> = [];
     for (const app of existingApps) {
       if (!isSyncEligible(app)) continue;
-      const live = liveStatuses[app.slug];
+      const answer = liveStatuses[app.slug];
+      // Many programs end with an error code when they are told to stop.
+      const asleepSince = app.sleep?.asleepSince;
+      const live = asleepSince && answer === "error" ? "stopped" : answer;
+      // The answer is older than a start, stop or nap that finished in the meantime.
+      const current = store.getApp(app.slug);
+      if (current?.status !== app.status || current.sleep?.asleepSince !== asleepSince) continue;
       if (live && live !== app.status) {
         updates.push({ slug: app.slug, status: live });
       }

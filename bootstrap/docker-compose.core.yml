@@ -48,6 +48,7 @@ services:
     # Loopback-only host ports (NEVER exposed on public interfaces):
     # - 127.0.0.1:3001 -> proxy-aware server (trustProxy=true) for host-side Tailscale Serve HTTPS
     # - 127.0.0.1:3002 -> local-only setup listener for SSH-tunneled first-time setup
+    # Port 3004 (the wake door for sleeping apps) is only for Caddy and must stay unpublished.
     ports:
       - "127.0.0.1:3001:3001"
       - "127.0.0.1:3002:3002"

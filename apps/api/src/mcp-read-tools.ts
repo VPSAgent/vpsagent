@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  isAsleep,
   type RegistryStore,
   type RuntimeBridge,
   RuntimeBridgeError,
@@ -24,6 +25,7 @@ import {
   isRepoBoundToAllowedApp,
   passExpiresAtMs,
   toolArguments,
+  withSleepStatus,
 } from "./mcp-context.js";
 import { diagnoseApp, diagnoseServer } from "./mcp-diagnostics.js";
 import {
@@ -163,6 +165,7 @@ export function createReadTools(context: McpContext): McpToolHandler {
           apps: {
             totalVisible: visibleApps.length,
             running: visibleApps.filter((a) => a.status === "running").length,
+            asleep: visibleApps.filter(isAsleep).length,
           },
         });
         break;
@@ -366,7 +369,7 @@ export function createReadTools(context: McpContext): McpToolHandler {
 
       case "list_apps": {
         const apps = await listVisibleApps(token);
-        callResult = toolOk({ apps });
+        callResult = toolOk({ apps: apps.map(withSleepStatus) });
         break;
       }
 
@@ -522,7 +525,7 @@ export function createReadTools(context: McpContext): McpToolHandler {
           ? await context.confirmLiveAppPassword(app)
           : { app: null, unconfirmed: false };
         callResult = toolOk({
-          app: confirmed.app,
+          app: confirmed.app && withSleepStatus(confirmed.app),
           ...(confirmed.unconfirmed
             ? {
                 passwordProtectionUnconfirmed: true,

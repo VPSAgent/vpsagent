@@ -32,12 +32,20 @@ export async function routeApp(
   bridge: RuntimeBridge,
   route: AppRoute,
 ): Promise<void> {
-  const { slug } = route;
+  const { slug, domain, extraDomains, internalPort } = route;
   const { appPasswords } = store;
-  if (route.domain === null) {
-    await bridge.routeCaddy(route);
+  if (domain === null) {
+    await bridge.routeCaddy({ slug, domain, extraDomains, internalPort });
     return;
   }
+  const isSleepy = store.sleeping.get(slug)?.afterHours != null;
+  const address = {
+    slug,
+    domain,
+    extraDomains,
+    internalPort,
+    ...(isSleepy ? { wakeOnVisit: true } : {}),
+  };
 
   const parentSlug = store.getApp(slug)?.previewOfSlug ?? null;
   if (parentSlug) {
@@ -60,12 +68,12 @@ export async function routeApp(
   }
 
   if (appPasswords.getUser(slug) === null) {
-    const result = await bridge.routeCaddy(route);
+    const result = await bridge.routeCaddy(address);
     // The host remembers a password that this database does not know, for example an older one.
     if (result.passwordProtected) appPasswords.setUser(slug, result.passwordUser ?? "visitor");
     return;
   }
-  const result = await bridge.routeCaddy({ ...route, requirePassword: true });
+  const result = await bridge.routeCaddy({ ...address, requirePassword: true });
   if (result.passwordProtected === true) return;
   await bridge.routeCaddy({ slug, domain: null, internalPort: route.internalPort });
   throw new RuntimeBridgeError(

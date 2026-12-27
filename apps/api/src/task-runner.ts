@@ -1,4 +1,5 @@
 import {
+  type AppRecord,
   type AppTask,
   type AppTaskRun,
   type RegistryStore,
@@ -8,6 +9,7 @@ import {
   TASK_LIMITS,
   type TaskRunResult,
   type TaskRunTrigger,
+  isAsleep,
   nextRun,
   redactSecrets,
   scrubSecretValuesFromText,
@@ -26,6 +28,8 @@ const CLOCK_STEP_MS = 30_000;
 const STOP_MARGIN_MS = 15_000;
 /** When the whole server shuts down, apps stop just before VPSAgent is told to. */
 const SHUTDOWN_GRACE_MS = 3_000;
+/** For a run that first wakes its app: 1 minute to wait, 3 to start and 1 to answer, plus some. */
+const WAKE_MARGIN_MS = 6 * 60_000;
 const MAX_DETAIL_CHARS = 400;
 
 export interface TaskRunnerOptions {
@@ -34,6 +38,8 @@ export interface TaskRunnerOptions {
   changes: AppChangeLog;
   /** True while a build, restart, backup or other change of the app is going on. */
   isAppBusy: (slug: string) => boolean;
+  /** Wakes a sleeping app. Resolves with why that did not work, or null. */
+  wakeApp?: ((slug: string) => Promise<string | null>) | undefined;
   notifier?: Pick<NotificationService, "sendMessage"> | undefined;
   now?: (() => number) | undefined;
   sleep?: ((ms: number) => Promise<void>) | undefined;
@@ -211,7 +217,7 @@ export class TaskRunner {
     if (this.store.tasks.isStillGoing(id, now)) {
       return skip("The run before it was still going, or may have been.");
     }
-    if (app.status === "stopped") return skip("The app was stopped.");
+    if (app.status === "stopped" && !this.canWake(app)) return skip("The app was stopped.");
     if (this.options.isAppBusy(task.slug)) {
       this.waiting.set(id, "the app was being updated or backed up");
       return;
@@ -232,6 +238,10 @@ export class TaskRunner {
     });
   }
 
+  private canWake(app: AppRecord): boolean {
+    return isAsleep(app) && this.options.wakeApp !== undefined;
+  }
+
   /** Starts a task by hand. The run goes on after this returns. */
   runNow(task: AppTask): { run: AppTaskRun; finished: Promise<AppTaskRun | null> } {
     const now = this.now();
@@ -245,7 +255,8 @@ export class TaskRunner {
         `The task "${safeName}" is still running, or may be. Wait until it is done.`,
       );
     }
-    if (this.store.getApp(task.slug)?.status === "stopped") {
+    const app = this.store.getApp(task.slug);
+    if (app?.status === "stopped" && !this.canWake(app)) {
       throw new RuntimeBridgeError(
         409,
         `The app "${task.slug}" is stopped. Start it first: a task runs inside its app.`,
@@ -273,7 +284,12 @@ export class TaskRunner {
     onNotStarted: ((reason: string) => void) | null,
   ): { run: AppTaskRun; finished: Promise<AppTaskRun | null> } {
     const startedAt = this.now();
-    const mayRunUntil = startedAt + task.timeoutSeconds * 1000 + STOP_MARGIN_MS;
+    const app = this.store.getApp(task.slug);
+    const mayRunUntil =
+      startedAt +
+      task.timeoutSeconds * 1000 +
+      STOP_MARGIN_MS +
+      (app?.sleep?.asleepSince ? WAKE_MARGIN_MS : 0);
     const run = this.store.tasks.startRun(task.id, trigger, startedAt, mayRunUntil);
     this.running.set(trigger, (this.running.get(trigger) ?? 0) + 1);
 
@@ -320,6 +336,15 @@ export class TaskRunner {
     startedAt: number,
     mayRunUntil: number,
   ): Promise<Outcome | null> {
+    const app = this.store.getApp(task.slug);
+    // Also while it is only falling asleep.
+    if (app?.sleep?.asleepSince && this.options.wakeApp) {
+      const problem = await this.options.wakeApp(task.slug);
+      if (this.isStopped) return null;
+      if (problem) {
+        return { status: "not_started", reason: "the app was asleep and could not be woken" };
+      }
+    }
     const secretsBefore = this.store.getAppSecretValuesForScrubbing(task.slug);
     const changesBefore = this.options.changes.mark(task.slug);
     let result: RuntimeTaskResult;

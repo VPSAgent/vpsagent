@@ -221,6 +221,20 @@ You can ask visitors for a user name and a password before they see anything of 
 - A service in front of your server, such as Cloudflare, can still show pages it saved before you turned the password on. Empty its cache once.
 - VPSAgent versions from before this feature do not know the password. If you go back to one, remove the app's address first.
 
+### Sleeping Apps
+
+An app that [sleeps when nobody visits](03-dashboard-guide.md#sleeping-apps) can be started by a visit from the internet. This is how that stays small and safe:
+
+- **A visit can wake that one app and nothing else.** Caddy, the web server in front of all apps, asks VPSAgent's "wake door" on port 3004. The app's name is fixed in Caddy's own settings, so a visitor cannot choose it. The door only knows this one question. It is not published on the server, and apps cannot reach it because they are on other networks.
+- **Only a sleeping app wakes.** An app that you stopped, that crashed or that is being built stays as it is.
+- **The password comes first.** Without the right [password for visitors](#a-password-on-an-app) nothing wakes. The password and cookies are not sent to the wake door.
+- **Many visits cause one start.** At most 50 requests per app and 200 in all wait at the same time. After a failed start VPSAgent waits a minute before the next try.
+- **Enough memory comes first.** VPSAgent remembers how much the app used and checks that this much is free.
+- **Little is written down.** For apps that may sleep, Caddy notes the time, size, duration and result of each request. It does not note the page, the visitor's address, cookies or user name. The notes stay in Caddy's own storage (at most about 2 MB per app) and are deleted with the app.
+- **No Docker access.** Starting and stopping goes through the host Runtime Bridge, as always.
+
+Overload protection keeps room for the largest sleeping app only, not for all of them. That is what makes more apps fit. The price: if many wake at once, some may have to wait for free memory.
+
 ### Checking Web Addresses
 
 The dashboard says for each address of an app whether visitors get through. The server looks the name up and opens the address over HTTPS, like a visitor. Then it looks for a random mark that only its own web server adds for this app. So a parked domain does not count as working, even with a valid certificate, and a site behind Cloudflare does. When the server cannot tell, it says so.

@@ -14,6 +14,7 @@ import { ActionGate, useServerScope } from "../server/ServerScope";
 import { useServers } from "../server/ServersProvider";
 import type { WebhookSecret } from "./sections/AutoDeploySection";
 import { DeploymentsSection } from "./sections/DeploymentsSection";
+import { isAsleep } from "./asleep";
 import { isReadyMade, shortImage } from "./ready-made";
 import type { SectionProps } from "./types";
 import type { AppAction, AppActions } from "./useAppActions";
@@ -23,6 +24,7 @@ import { formatFullTime } from "../format";
 // Only the versions are needed at once; every other section is loaded when it is opened.
 const loadRecovery = () => import("../components/AppRecoveryPanel");
 const loadSettings = () => import("./sections/SettingsSection");
+const loadSleep = () => import("./sections/SleepSection");
 const loadAutoDeploy = () => import("./sections/AutoDeploySection");
 const loadBackupDownload = () => import("./sections/BackupDownloadSection");
 const loadPreviews = () => import("../components/AppPreviewsPanel");
@@ -37,6 +39,7 @@ const loadHealth = () => import("./sections/HealthSection");
 
 const AppRecoveryPanel = lazy(() => loadRecovery().then((m) => ({ default: m.AppRecoveryPanel })));
 const SettingsSection = lazy(() => loadSettings().then((m) => ({ default: m.SettingsSection })));
+const SleepSection = lazy(() => loadSleep().then((m) => ({ default: m.SleepSection })));
 const AutoDeploySection = lazy(() =>
   loadAutoDeploy().then((m) => ({ default: m.AutoDeploySection })),
 );
@@ -96,6 +99,7 @@ export function AppDetail({
   const data = useAppSection({ slug: app.slug, section, onInspectSync, setError });
   const [webhookSecret, setWebhookSecret] = useState<WebhookSecret | null>(null);
   const isBusy = actions.busySlug === app.slug;
+  const asleep = isAsleep(app);
 
   // Update the list whenever the followed deployment reaches another step.
   const { refreshDeployments, invalidate } = data;
@@ -246,6 +250,7 @@ export function AppDetail({
               onRebuild={rebuild}
               {...common}
             />
+            <SleepSection app={app} {...common} />
             {app.sourceType === "git" && (
               <AutoDeploySection
                 app={app}
@@ -302,7 +307,7 @@ export function AppDetail({
               <h2 className="text-[24px] font-medium tracking-[-0.035em] text-fg leading-tight">
                 {app.name}
               </h2>
-              <AppStatus status={app.status} />
+              <AppStatus app={app} />
             </div>
             <p className="mt-1 text-[13px] text-muted truncate">
               <span>
@@ -336,11 +341,22 @@ export function AppDetail({
               <RefreshCw className="h-3.5 w-3.5" />
               Restart
             </button>
-            {app.status === "running" ? (
+            {asleep && (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => act("start")}
+                className={buttonSecondary}
+              >
+                Wake up
+              </button>
+            )}
+            {app.status === "running" || asleep ? (
               <button
                 type="button"
                 disabled={isBusy}
                 onClick={() => act("stop")}
+                title={asleep ? "Stop it for good: visits no longer wake it" : undefined}
                 className={buttonSecondary}
               >
                 Stop

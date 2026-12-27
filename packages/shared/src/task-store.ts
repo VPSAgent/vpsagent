@@ -265,6 +265,12 @@ export class TaskStore {
   }
 
   delete(id: string): boolean {
+    // Deleting a task does not end its run, so the app may not fall asleep before that is over.
+    this.stmt(
+      `UPDATE app_sleep SET active_at = MAX(active_at, (
+         SELECT COALESCE(MAX(r.may_run_until), 0) FROM app_task_runs r WHERE r.task_id = ?1
+       )) WHERE slug = (SELECT slug FROM app_tasks WHERE id = ?1)`,
+    ).run(id);
     return (
       Number(this.stmt("DELETE FROM app_tasks WHERE id = ?").run(id).changes) > 0
     );
@@ -339,6 +345,19 @@ export class TaskStore {
         `SELECT 1 FROM app_task_runs
          WHERE task_id = ? AND (status = 'running' OR may_run_until > ?) LIMIT 1`,
       ).get(taskId, now),
+    );
+  }
+
+  /** Whether a run may be going inside the app, or an enabled task is due before `until`. */
+  keepsAppAwake(slug: string, now: number, until: number): boolean {
+    return Boolean(
+      this.stmt(
+        `SELECT 1 FROM app_tasks t WHERE t.slug = ?1 AND (
+           (t.enabled = 1 AND t.next_run_at <= ?3)
+           OR EXISTS (SELECT 1 FROM app_task_runs r WHERE r.task_id = t.id
+                      AND (r.status = 'running' OR r.may_run_until > ?2))
+         ) LIMIT 1`,
+      ).get(slug, now, until),
     );
   }
 

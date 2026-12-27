@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  isAsleep,
   type Actor,
   type AppRecord,
   type AppRuntimeOptions,
@@ -72,6 +73,7 @@ import { listGithubReposForToken } from "./github.js";
 import type { NotificationService } from "./notifications.js";
 import { previousRuntimeOf, startWaitSeconds } from "./project-kinds.js";
 import { restartUnhealthyApp } from "./self-healing.js";
+import { SleepingApps, type WakeCause } from "./sleeping-apps.js";
 import { RestartRecovery } from "./restart-recovery.js";
 import {
   addTemplateSettings,
@@ -330,6 +332,8 @@ export const UpdateAppSettingsInputSchema = z.object({
   pidsLimit: z.number().int().nullable().optional(),
   /** Shared memory in MB (16-1024); null resets to Docker's default. */
   shmSizeMb: z.number().int().nullable().optional(),
+  /** Hours without visitors before the app falls asleep; null means never. */
+  sleepAfterHours: z.number().int().nullable().optional(),
 });
 export type UpdateAppSettingsInput = z.input<typeof UpdateAppSettingsInputSchema>;
 
@@ -485,6 +489,7 @@ export class AppBusyError extends RuntimeBridgeError {
 export class AppExecutor {
   readonly restartRecovery: RestartRecovery;
   readonly tasks: AppTasks;
+  readonly sleeping: SleepingApps;
   private readonly appChanges = new AppChangeLog();
   private readonly store: RegistryStore;
   private readonly bridge: RuntimeBridge;
@@ -524,11 +529,21 @@ export class AppExecutor {
     this.githubApiBaseUrl = options.githubApiBaseUrl;
     this.githubFetchFn = options.githubFetchFn;
     this.notifier = options.notifier;
+    this.sleeping = new SleepingApps({
+      store: options.store,
+      bridge: options.bridge,
+      notifier: options.notifier,
+      runExclusive: (slug, work) => this.withSlugLock(slug, work),
+      isBusy: (slug) =>
+        this.activeSlugs.has(slug) || this.isBackupActiveForApp?.(slug) === true,
+      readinessPollIntervalMs: options.readinessPollIntervalMs,
+    });
     this.tasks = new AppTasks({
       store: options.store,
       bridge: options.bridge,
       changes: this.appChanges,
       isAppBusy: (slug) => this.activeSlugs.has(slug),
+      wakeApp: (slug) => this.wakeForWork(slug, "task"),
       notifier: options.notifier,
     });
     this.admissionController = options.admissionController;
@@ -1397,6 +1412,7 @@ export class AppExecutor {
           existing && !options?.preAcquiredAdmissionHoldId
             ? computeUpdateDeltaRequirements(existing, resolvedRuntime, {
                 overlapDuringUpdate: false,
+                otherApps: this.store.listApps().filter((app) => app.slug !== slug),
               })
             : {
                 additionalCpuMcpu: resolvedRuntime.totalCpuMcpu,
@@ -2666,10 +2682,33 @@ export class AppExecutor {
     options?: { ownerApproved?: boolean },
   ): Promise<{ app: AppRecord; needsRebuild: boolean; needsStart: boolean }> {
     const slug = validateAppSlug(slugRaw);
-    const input = UpdateAppSettingsInputSchema.parse(rawInput);
+    const { sleepAfterHours, ...input } = UpdateAppSettingsInputSchema.parse(rawInput);
     const existing = this.store.getApp(slug);
     if (!existing) {
       throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
+    }
+
+    if (sleepAfterHours !== undefined) {
+      this.sleeping.assertAllowed(existing, sleepAfterHours);
+      // The other fields first: when they are refused, sleeping must not have changed either.
+      const hasMore = Object.values(input).some((value) => value !== undefined);
+      const rest = hasMore
+        ? await this.updateAppSettings(slug, input, actor, actorTokenId, options)
+        : { needsRebuild: false, needsStart: false };
+      const app = await this.sleeping.setAfterHours(slug, sleepAfterHours);
+      if (sleepAfterHours !== (existing.sleep?.afterHours ?? null)) {
+        this.store.recordAudit({
+          actor,
+          actorTokenId: actorTokenId ?? null,
+          action: "update_app_settings",
+          targetSlug: slug,
+          summary: sleepAfterHours
+            ? `"${slug}" now falls asleep after ${sleepAfterHours} hour(s) without visitors`
+            : `"${slug}" no longer falls asleep`,
+          riskLevel: "low",
+        });
+      }
+      return { ...rest, app };
     }
 
     return this.withSlugLock(slug, async () => {
@@ -2994,7 +3033,10 @@ export class AppExecutor {
           nextDockerfilePath !== current.dockerfilePath ||
           nextGitCredentialId !== current.gitCredentialId);
       const needsStart =
-        !hasRunningContainer && (runtimeSpecChanged || probeChanged);
+        !hasRunningContainer &&
+        // Waking uses the new settings.
+        !isAsleep(current) &&
+        (runtimeSpecChanged || probeChanged);
 
       this.store.recordAudit({
         actor,
@@ -3341,6 +3383,8 @@ export class AppExecutor {
         throw err;
       }
       const updated = this.store.updateAppDomain(slug, safeDomain, extraDomains)!;
+      // Nobody could visit it before, so its time without visitors begins now.
+      if (safeDomain && !current.domain) this.store.sleeping.noteActive(slug);
       this.store.recordAudit({
         actor,
         actorTokenId: actorTokenId ?? null,
@@ -3365,6 +3409,32 @@ export class AppExecutor {
     );
   }
 
+  /** Wakes the app if it sleeps or is falling asleep. Resolves with why that did not work, or null. */
+  async wakeForWork(slug: string, cause: WakeCause): Promise<string | null> {
+    const result = await this.sleeping.wake(slug, cause);
+    return result.state === "failed" || result.state === "no_memory" ? result.reason : null;
+  }
+
+  /**
+   * Whether a downloaded backup must start the app's database for a moment. Also after a failed
+   * wake-up, but never for an app that somebody stopped.
+   */
+  needsDatabaseForBackup(app: AppRecord): boolean {
+    return (
+      app.sleep?.afterHours != null &&
+      (app.status !== "stopped" || isAsleep(app)) &&
+      app.companions.some((companion) => companion.type === "postgres")
+    );
+  }
+
+  /** Only a running Postgres can be copied. Files of a sleeping app are copied as they are. */
+  async wakeForBackup(slug: string): Promise<void> {
+    const app = this.store.getApp(slug);
+    if (!app?.companions.some((companion) => companion.type === "postgres")) return;
+    const problem = await this.wakeForWork(slug, "backup");
+    if (problem) throw new RuntimeBridgeError(409, `The backup needs the app's database. ${problem}`);
+  }
+
   async runExclusiveForApp<T>(slug: string, fn: () => Promise<T>): Promise<T> {
     return this.withSlugLock(slug, fn, "backup");
   }
@@ -3381,6 +3451,21 @@ export class AppExecutor {
       throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
     }
 
+    if (action !== "stop" && isAsleep(existing)) {
+      // The same way a visit wakes it, with the check for enough free memory.
+      const problem = await this.wakeForWork(slug, "owner");
+      if (problem) throw new RuntimeBridgeError(409, problem);
+      this.store.recordAudit({
+        actor,
+        actorTokenId: actorTokenId ?? null,
+        action: `${action}_app`,
+        targetSlug: slug,
+        summary: `Woke "${slug}" up`,
+        riskLevel: "low",
+      });
+      return this.store.getApp(slug)!;
+    }
+
     return this.withSlugLock(slug, async () => {
       if (action === "stop") {
         this.onIntentionalStop?.(slug);
@@ -3388,6 +3473,8 @@ export class AppExecutor {
         this.onAppStarted?.(slug);
       }
       const res = await this.bridge.lifecycle(slug, action);
+      // Stopped by a person from now on, so that no visit wakes it.
+      if (action === "stop") this.store.sleeping.clearAsleep(slug);
       const updated = this.store.updateAppStatus(slug, res.status)!;
       this.store.recordAudit({
         actor,
@@ -3882,6 +3969,9 @@ export class AppExecutor {
       throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
     }
 
+    const problem = await this.wakeForWork(slug, "command");
+    if (problem) throw new RuntimeBridgeError(409, problem);
+    this.store.sleeping.noteActive(slug);
     const rawResult = await this.bridge.execInApp({
       slug,
       command: input.command,

@@ -1,5 +1,6 @@
 import type {
   AggregatedServerState,
+  AppSleep,
   ApprovalExecutionReview,
   BigBackupSize,
   CompanionService,
@@ -28,6 +29,7 @@ export type {
   AggregatedServerState,
   AppEnvEntry,
   AppEnvRequest,
+  AppSleep,
   ApprovalExecutionReview,
   BackupJob,
   BackupRunRecord,
@@ -379,6 +381,8 @@ export interface AppRecord {
   previousCommitSha?: string | null;
   previousImage?: string | null;
   rollbackAvailable?: boolean;
+  /** Missing when the server's version has no sleeping apps. */
+  sleep?: AppSleep;
   previewOfSlug?: string | null;
   previewBranch?: string | null;
   previewExpiresAt?: string | null;

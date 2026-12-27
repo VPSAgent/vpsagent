@@ -390,6 +390,7 @@ export class BigBackupRunner {
     const originalAppCreatedAt = app.createdAt;
     const { settings, target, encryptionKey, destinationId } = this.opts.getConfiguredTarget();
     const hasPostgres = app.companions.some((c) => c.type === "postgres");
+    await this.opts.executor.wakeForBackup(slug);
 
     // Quick size estimate for progress bar and database restore headroom.
     let databaseBytes = 0;
