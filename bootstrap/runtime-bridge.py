@@ -4443,6 +4443,11 @@ _READ_VISITS_SCRIPT = (
     "exec wget -qO- http://127.0.0.1:2019/reverse_proxy/upstreams"
 )
 
+_REMOVE_VISITS_SCRIPT = (
+    f'rm -f "{VISIT_NOTES_DIR}/$1.log" '
+    f'"{VISIT_NOTES_DIR}/$1"-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*'
+)
+
 
 def _render_app_route(
     slug: str,
@@ -8709,6 +8714,8 @@ class RuntimeService:
         ]
         self._locks_guard = threading.Lock()
         self._slug_locks: dict[str, _SlugLockEntry] = {}
+        # Sleeping apps whose database runs for a moment, only to be copied.
+        self._databases_up_for_backup: set[str] = set()
         self._caddy_lock = threading.Lock()
         self._caddy_passwords_synced = False
         # Next to apps.d, which Caddy's container can read, but not inside it.
@@ -9745,6 +9752,8 @@ class RuntimeService:
                 project_dir,
             ):
                 base = self._compose_cmd_base(slug, project_dir, compose_path)
+                if action != "status":
+                    self._databases_up_for_backup.discard(slug)
                 if action == "start":
                     self._clear_host_health(slug)
                     self._run_docker(
@@ -11150,7 +11159,8 @@ class RuntimeService:
     def app_visits(self, payload: dict[str, Any]) -> dict[str, Any]:
         """
         For apps that may sleep: when the newest visit that worked ended (seconds since 1970,
-        None if there is no note of one), and how many requests or live connections are open.
+        None if there is no note of one), how many requests or live connections are open, and
+        whether the app's route really wakes it. If not, it must not fall asleep.
         """
         raw_slugs = payload.get("slugs")
         if not isinstance(raw_slugs, list) or not 1 <= len(raw_slugs) <= MAX_STATUS_SLUGS:
@@ -11162,7 +11172,8 @@ class RuntimeService:
         )
         notes, _, upstreams_text = proc.stdout.partition("\n==\n")
         visits: dict[str, dict[str, Any]] = {
-            slug: {"lastVisitAt": None, "openRequests": 0} for slug in slugs
+            slug: {"lastVisitAt": None, "openRequests": 0, "wakesOnVisit": self._route_wakes(slug)}
+            for slug in slugs
         }
         try:
             for line in notes.splitlines():
@@ -11178,6 +11189,14 @@ class RuntimeService:
             # "Not known" must never look like "nobody is there".
             raise BridgeRequestError(502, "Caddy's answer about visits could not be read.") from exc
         return {"visits": visits}
+
+    def _route_wakes(self, slug: str) -> bool:
+        try:
+            with open(self._resolve_caddy_route_path(slug), "r", encoding="utf-8") as fh:
+                route = _parse_app_route(slug, fh.read())
+        except (OSError, UnicodeDecodeError):
+            return False
+        return bool(route and route["wakesOnVisit"])
 
     def _app_password_path(self, slug: str) -> str:
         return os.path.join(self.app_passwords_dir, f"{validate_slug(slug)}.json")
@@ -11619,12 +11638,13 @@ class RuntimeService:
                             fh.write(previous_content)
                         os.chmod(route_path, 0o644)
                         raise
-                    if f"{VISIT_NOTES_DIR}/{slug}.log" in previous_content:
-                        self._run_docker(
-                            ["exec", self.caddy_container, "rm", "-f", f"{VISIT_NOTES_DIR}/{slug}.log"],
-                            timeout=15,
-                            check=False,
-                        )
+                # Also when sleeping was switched off before. The capital T of the date keeps this
+                # away from the notes of an app with a longer name.
+                self._run_docker(
+                    ["exec", self.caddy_container, "sh", "-c", _REMOVE_VISITS_SCRIPT, "visits", slug],
+                    timeout=15,
+                    check=False,
+                )
                 # Kept with the app's files, and also when an AI deletes the app: creating
                 # it again must not be a way around the password.
                 if remove_files and payload.get("keepPassword") is not True:
@@ -11825,8 +11845,52 @@ class RuntimeService:
                 return "running"
         return "stopped"
 
+    def _start_database_for_backup(self, slug: str, project_dir: str, compose_path: str) -> None:
+        """Only the database of a sleeping app, not the app. The caller holds the app's lock."""
+        base = self._compose_cmd_base(slug, project_dir, compose_path)
+        self._databases_up_for_backup.add(slug)
+        try:
+            self._run_docker([*base, "up", "-d", "--no-deps", "--no-recreate", "postgres"], timeout=60)
+            give_up_at = time.monotonic() + 45
+            while True:
+                ready = self._run_docker(
+                    [
+                        *base, "exec", "-T", "postgres", "sh", "-c",
+                        # Over TCP, because the first start answers on its socket before it is done.
+                        'pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',
+                    ],
+                    timeout=10,
+                    check=False,
+                )
+                if ready.returncode == 0:
+                    return
+                if time.monotonic() >= give_up_at:
+                    raise BridgeRequestError(502, "It did not get ready in time.")
+                time.sleep(0.5)
+        except (BridgeRequestError, OSError, subprocess.TimeoutExpired) as exc:
+            raise BridgeRequestError(
+                502, f'The database of the sleeping app "{slug}" could not be started for the backup: {exc}'
+            ) from exc
+
+    def _stop_database_after_backup(self, slug: str, project_dir: str, compose_path: str) -> None:
+        try:
+            self._run_docker(
+                [*self._compose_cmd_base(slug, project_dir, compose_path), "stop", "postgres"], timeout=60
+            )
+        except (BridgeRequestError, OSError, subprocess.TimeoutExpired) as exc:
+            # The backup itself is fine. The next start or stop of the app puts this right.
+            sys.stderr.write(f"[vpsagent-runtime] Database of {slug} still runs after its backup: {redact_secrets(str(exc))}\n")
+        else:
+            self._databases_up_for_backup.discard(slug)
+
     def _collect_app_backup_into(
-        self, slug: str, target_dir: str, remaining_budget: list[int], *, recovery: bool = False
+        self,
+        slug: str,
+        target_dir: str,
+        remaining_budget: list[int],
+        *,
+        recovery: bool = False,
+        start_database: bool = False,
     ) -> dict[str, Any]:
         app_dir = resolve_scoped_app_dir(self.apps_root, slug, require_exists=True)
         os.makedirs(target_dir, mode=0o750, exist_ok=True)
@@ -11856,7 +11920,7 @@ class RuntimeService:
                 with self._validated_compose_context(app_dir, slug) as (
                     tmp_compose,
                     project_dir,
-                ):
+                ), ExitStack() as afterwards:
                     with open(tmp_compose, "r", encoding="utf-8") as cfh:
                         rendered_doc = json.load(cfh)
                     services = (
@@ -11869,6 +11933,10 @@ class RuntimeService:
                         pg_state = self._postgres_service_state(
                             slug, project_dir, tmp_compose
                         )
+                        if pg_state == "stopped" and start_database:
+                            afterwards.callback(self._stop_database_after_backup, slug, project_dir, tmp_compose)
+                            self._start_database_for_backup(slug, project_dir, tmp_compose)
+                            pg_state = "running"
                         if pg_state == "running":
                             dump_path = os.path.join(target_dir, "postgres.dump" if recovery else "postgres.sql")
                             base = self._compose_cmd_base(slug, project_dir, tmp_compose)
@@ -12265,7 +12333,9 @@ class RuntimeService:
         self._enter_heavy_job("backup", slug)
         try:
             with self._lock_for(slug):
-                info = self._collect_app_backup_into(slug, staging_dir, budget)
+                info = self._collect_app_backup_into(
+                    slug, staging_dir, budget, start_database=payload.get("startDatabase") is True
+                )
             manifest = {
                 "type": "app-backup",
                 "createdAt": datetime.now(timezone.utc)
@@ -12305,6 +12375,10 @@ class RuntimeService:
 
     def create_core_backup(self, payload: dict[str, Any]) -> tuple[str, str]:
         include_app_data = bool(payload.get("includeAppData", False))
+        start_databases = payload.get("startDatabases") or []
+        if not isinstance(start_databases, list):
+            raise BridgeRequestError(400, "Field 'startDatabases' must be an array.")
+        start_databases = {validate_slug(item) for item in start_databases}
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         archive_stem = f"vpsagent-server-backup-{timestamp}"
         filename = f"{archive_stem}.tar.gz"
@@ -12409,7 +12483,10 @@ class RuntimeService:
                     if include_app_data:
                         with self._lock_for(entry):
                             info = self._collect_app_backup_into(
-                                entry, target_app_dir, budget
+                                entry,
+                                target_app_dir,
+                                budget,
+                                start_database=entry in start_databases,
                             )
                         app_summaries.append(info)
                     else:
@@ -12604,6 +12681,9 @@ class RuntimeService:
                 )
 
         for slug in active_slugs:
+            if slug in self._databases_up_for_backup:
+                # Neither running nor stopped. No answer means "as before".
+                continue
             raw_status = derive_app_status(grouped.get(slug, []))
             out[slug] = self._resolve_overall_status(slug, raw_status)
         return {"statuses": out}

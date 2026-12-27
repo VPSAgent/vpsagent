@@ -97,19 +97,20 @@ function failedDeployment(slug: string): Finding {
 export async function diagnoseApp(store: RegistryStore, bridge: RuntimeBridge, slug: string) {
   const findings: Finding[] = [];
   const app = store.getApp(slug);
+  const [latest] = store.listDeployments({ slug, limit: 1 });
+  if (latest?.status === "failed") findings.push(failedDeployment(slug));
   if (app && isAsleep(app)) {
     return report(slug, [
+      ...findings,
       {
         code: "app-asleep",
         severity: "info",
         reason: "The app is asleep because nobody visited it for a while.",
         suggestion:
-          "Nothing is wrong. It wakes by itself on the next visit to its web address. Use start_app to wake it now.",
+          "That is fine. It wakes by itself on the next visit to its web address. Use start_app to wake it now.",
       },
     ]);
   }
-  const [latest] = store.listDeployments({ slug, limit: 1 });
-  if (latest?.status === "failed") findings.push(failedDeployment(slug));
   if (!app) return findings.length ? report(slug, findings) : null;
 
   const deploying = latest && latest.status !== "failed" && latest.status !== "succeeded";

@@ -235,7 +235,7 @@ How missed runs, clock changes and limits work is in the [operations guide](06-a
 
 An app that nobody visits can be stopped to free its memory. It wakes by itself on the next visit. This way more apps fit on a small server. It is off until you turn it on for an app.
 
-Under **Settings → Sleep when nobody visits**, choose how long nobody may visit before the app falls asleep: 1 hour, 6 hours (suggested), 1 day, 3 days or 7 days. The page also shows the last visit and how often the app woke up in the last 24 hours.
+Under **Settings → Sleep when nobody visits**, choose how long nobody may visit before the app falls asleep: 1 hour, 6 hours (suggested), 1 day, 3 days or 7 days. The page also shows the last visit and how often visitors woke the app in the last 24 hours.
 
 **What visitors notice**
 
@@ -257,7 +257,7 @@ Under **Settings → Sleep when nobody visits**, choose how long nobody may visi
 
 Good to know:
 
-- [Scheduled tasks](#scheduled-tasks) wake the app, run, and let it sleep again. Backups do that too when the app has a database.
+- [Scheduled tasks](#scheduled-tasks) wake the app, run, and let it sleep again. Scheduled backups and recovery points do that too when the app has a database. A downloaded backup only starts the database for a moment.
 - Turning sleep on or off briefly cuts the live connections of all apps on that server, as changing an address does. They normally connect again by themselves. Falling asleep and waking up do not do that.
 - After a restart of the server, sleeping apps stay asleep.
 

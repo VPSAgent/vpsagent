@@ -101,9 +101,12 @@ export function registerBackupRoutes(
           501,
         );
       }
-      if (includeAppData) {
-        for (const app of store.listApps()) await executor.wakeForBackup(app.slug);
-      }
+      const startDatabases = includeAppData
+        ? store
+            .listApps()
+            .filter((record) => executor.needsDatabaseForBackup(record))
+            .map((record) => record.slug)
+        : [];
       if (admissionController.isEnforced()) {
         const acquired = await admissionController.acquireAdmission({
           slug: null,
@@ -136,6 +139,7 @@ export function registerBackupRoutes(
       const streamed = bridge.downloadCoreBackupStream
         ? await bridge.downloadCoreBackupStream({
             includeAppData,
+            startDatabases,
             signal: reqSignal,
           })
         : null;
@@ -161,7 +165,7 @@ export function registerBackupRoutes(
         }
         return response;
       }
-      const bak = await bridge.downloadCoreBackup!({ includeAppData });
+      const bak = await bridge.downloadCoreBackup!({ includeAppData, startDatabases });
       store.recordAudit({
         actor: "user",
         action: "system.backup_downloaded",

@@ -14,6 +14,7 @@ import { createVpsAgentApp } from "./app.js";
 import { OWNER_REQUESTER } from "./app-tasks.js";
 import { createStubBridge } from "./bridge.test-support.js";
 import type { AppExecutor } from "./executor.js";
+import { diagnoseApp } from "./mcp-diagnostics.js";
 
 const START = Date.parse("2026-12-27T10:00:00Z");
 const MINUTE = 60_000;
@@ -34,7 +35,7 @@ let bridge: RuntimeBridge;
 
 function addApp(slug: string, change: Record<string, unknown> = {}) {
   live[slug] = "running";
-  visits[slug] = { lastVisitAt: null, openRequests: 0 };
+  visits[slug] = { lastVisitAt: null, openRequests: 0, wakesOnVisit: true };
   store.upsertApp({
     slug,
     name: slug,
@@ -57,7 +58,7 @@ function addApp(slug: string, change: Record<string, unknown> = {}) {
 const app = (slug = "shop") => store.getApp(slug)!;
 const pass = (ms: number) => vi.setSystemTime(Date.now() + ms);
 const visited = (slug: string, at = Date.now()) => {
-  visits[slug] = { lastVisitAt: at / 1000, openRequests: 0 };
+  visits[slug] = { lastVisitAt: at / 1000, openRequests: 0, wakesOnVisit: true };
 };
 
 /** An app that fell asleep the normal way. */
@@ -161,6 +162,20 @@ describe("choosing when an app sleeps", () => {
     expect(done).toEqual([]);
   });
 
+  it("changes nothing when another field of the same change is refused", async () => {
+    addApp("shop");
+    await expect(
+      executor.updateAppSettings("shop", { sleepAfterHours: 1, gitBranch: "main" }, "user"),
+    ).rejects.toThrow(/only apply to GitHub apps/);
+    expect(app().sleep?.afterHours).toBeNull();
+    await expect(
+      executor.updateAppSettings("shop", { sleepAfterHours: 2, name: "New name" }, "user"),
+    ).rejects.toThrow(/1, 6, 24/);
+    expect(app().name).toBe("shop");
+    const both = await executor.updateAppSettings("shop", { sleepAfterHours: 1, name: "New name" }, "user");
+    expect(both.app).toMatchObject({ name: "New name", sleep: { afterHours: 1 } });
+  });
+
   it("stays off when the server helper is too old or refuses", async () => {
     addApp("shop");
     bridge.routeCaddy = async () => {
@@ -208,7 +223,7 @@ describe("falling asleep", () => {
   it("stays awake while somebody is connected, however long that takes", async () => {
     addApp("chat");
     await executor.updateAppSettings("chat", { sleepAfterHours: 1 }, "user");
-    visits.chat = { lastVisitAt: null, openRequests: 1 };
+    visits.chat = { lastVisitAt: null, openRequests: 1, wakesOnVisit: true };
     for (let i = 0; i < 5; i += 1) {
       pass(HOUR);
       await executor.sleeping.check();
@@ -240,6 +255,63 @@ describe("falling asleep", () => {
     await executor.sleeping.check();
     expect(app().status).toBe("running");
     expect(said).toHaveBeenCalled();
+  });
+
+  it("leaves the app awake while a task started by hand runs, also after the task is deleted", async () => {
+    addApp("shop");
+    await executor.updateAppSettings("shop", { sleepAfterHours: 1 }, "user");
+    let end!: () => void;
+    bridge.execTask = () =>
+      new Promise((resolve) => {
+        end = () => resolve({ exitCode: 0, stdout: "", stderr: "", durationMs: 1, truncated: false, timedOut: false, containerChanged: false });
+      });
+    const { tasks } = executor;
+    const task = tasks.save(
+      tasks.prepareSave("shop", null, {
+        name: "Report",
+        command: "node report.js",
+        schedule: { kind: "daily", time: "08:00" },
+        timeZone: "UTC",
+        timeoutSeconds: 1800,
+      }),
+      OWNER_REQUESTER,
+    );
+    pass(HOUR);
+    let finished: Promise<unknown> = Promise.resolve();
+    // It starts after the round looked at the tasks, but before the app is stopped.
+    bridge.getHostPerformance = async () => {
+      finished = tasks.runner.runNow(task).finished;
+      throw new Error("no numbers");
+    };
+    await executor.sleeping.check();
+    expect(app().status).toBe("running");
+
+    store.tasks.delete(task.id);
+    pass(10 * MINUTE);
+    await executor.sleeping.check();
+    expect(app().status).toBe("running");
+    end();
+    await finished;
+    pass(2 * HOUR);
+    bridge.getHostPerformance = async () => {
+      throw new Error("no numbers");
+    };
+    await executor.sleeping.check();
+    expect(isAsleep(app())).toBe(true);
+  });
+
+  it("repairs a route that would not wake the app, instead of falling asleep", async () => {
+    addApp("shop");
+    // VPSAgent stopped after saving the choice and before telling Caddy.
+    store.sleeping.setAfterHours("shop", 1, Date.now());
+    visits.shop!.wakesOnVisit = false;
+    pass(HOUR);
+    await executor.sleeping.check();
+    expect(app().status).toBe("running");
+    expect(done.at(-1)).toBe("route shop wakes");
+    visits.shop!.wakesOnVisit = true;
+    await executor.sleeping.check();
+    expect(isAsleep(app())).toBe(true);
   });
 
   it("is not an app that went down", async () => {
@@ -308,6 +380,17 @@ describe("waking up", () => {
     expect((await executor.sleeping.wake("shop", "visit")).state).toBe("awake");
   });
 
+  it.each(["start", "restart"] as const)("checks the free memory for the owner's %s too", async (action) => {
+    await asleep();
+    freeMb = 200;
+    await expect(executor.lifecycleApp("shop", action, "user")).rejects.toThrow(/too little free memory/);
+    expect(done).toEqual([]);
+    expect(isAsleep(app())).toBe(true);
+    freeMb = 2000;
+    expect((await executor.lifecycleApp("shop", action, "user")).status).toBe("running");
+    expect(app().sleep?.wakesLastDay).toBe(0);
+  });
+
   it("does not promise the same free memory to two apps", async () => {
     await asleep("shop");
     await asleep("blog");
@@ -374,26 +457,69 @@ describe("VPSAgent's own work in a sleeping app", () => {
     expect(isAsleep(app("crm"))).toBe(true);
   });
 
-  it("wakes it for a downloaded backup, so that its database is never left out", async () => {
+  it("has only its database started for a downloaded backup", async () => {
     await asleep("crm", { companions: [{ type: "postgres" }] });
-    let statusThen: string | undefined;
-    bridge.downloadAppBackupStream = async () => {
-      statusThen = app("crm").status;
-      throw new RuntimeBridgeError(502, "far enough for this test");
+    await asleep("notes");
+    addApp("off", { companions: [{ type: "postgres" }] });
+    await executor.updateAppSettings("off", { sleepAfterHours: 1 }, "user");
+    await executor.lifecycleApp("off", "stop", "user");
+    // Its wake-up failed. The next try must not leave the database out.
+    addApp("broken", { companions: [{ type: "postgres" }] });
+    await executor.updateAppSettings("broken", { sleepAfterHours: 1 }, "user");
+    store.updateAppStatus("broken", "error");
+    done = [];
+
+    const asked: unknown[] = [];
+    bridge.downloadAppBackupStream = async (slug, options) => {
+      asked.push([slug, options?.startDatabase]);
+      throw new RuntimeBridgeError(502, "far enough");
+    };
+    bridge.downloadCoreBackupStream = async (options) => {
+      asked.push(options?.startDatabases?.sort());
+      throw new RuntimeBridgeError(502, "far enough");
     };
     store.updateSetupState({ claimed: true });
-    const response = await built.app.request("https://vps.example.com/api/apps/crm/backup", {
-      method: "POST",
-      headers: {
-        cookie: `vpsagent_session=${built.sessions.createSessionToken()}`,
-        host: "vps.example.com",
-        origin: "https://vps.example.com",
-        "x-forwarded-proto": "https",
-        "content-type": "application/json",
-      },
-      body: "{}",
+    const download = async (url: string, body: object) => {
+      const response = await built.app.request(`https://vps.example.com${url}`, {
+        method: "POST",
+        headers: {
+          cookie: `vpsagent_session=${built.sessions.createSessionToken()}`,
+          host: "vps.example.com",
+          origin: "https://vps.example.com",
+          "x-forwarded-proto": "https",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body),
+      });
+      expect(await response.text()).toContain("far enough");
+    };
+    for (const slug of ["crm", "notes", "off", "broken"]) await download(`/api/apps/${slug}/backup`, {});
+    await download("/api/system/backup", { includeAppData: true });
+    await download("/api/system/backup", {});
+    expect(asked).toEqual([
+      ["crm", true],
+      ["notes", false],
+      ["off", false],
+      ["broken", true],
+      ["broken", "crm"],
+      [],
+    ]);
+    expect(done).toEqual([]);
+    expect(isAsleep(app("crm"))).toBe(true);
+  });
+
+  it("does not hide a failed update from the AI check-up", async () => {
+    await asleep();
+    const deployment = store.createDeployment({
+      slug: "shop",
+      action: "deploy_app",
+      actor: "user",
+      sourceType: "image",
     });
-    expect(await response.text()).toContain("far enough");
-    expect(statusThen).toBe("running");
+    store.updateDeployment(deployment.id, { status: "failed" });
+    const report = await diagnoseApp(store, bridge, "shop");
+    expect(report?.findings.map((finding) => finding.code)).toEqual(
+      expect.arrayContaining(["deployment-failed", "app-asleep"]),
+    );
   });
 });

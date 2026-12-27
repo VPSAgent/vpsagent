@@ -691,9 +691,15 @@ export function sumCommittedWorkloads(
  * updating an existing app in place or with version overlap (e.g. preview promotion).
  */
 export function computeUpdateDeltaRequirements(
-  existingApp: Pick<CommittedWorkloadItem, "cpuLimit" | "memoryLimitMb" | "companions">,
+  existingApp: Pick<CommittedWorkloadItem, "cpuLimit" | "memoryLimitMb" | "companions"> &
+    Partial<Pick<CommittedWorkloadItem, "status" | "sleep">>,
   proposed: ResolvedWorkloadRequirements,
-  options?: { overlapDuringUpdate?: boolean; rollbackImageDiskMb?: number },
+  options?: {
+    overlapDuringUpdate?: boolean;
+    rollbackImageDiskMb?: number;
+    /** All other apps. Needed when a sleeping app starts to run, because it then counts in full. */
+    otherApps?: readonly CommittedWorkloadItem[] | undefined;
+  },
 ): {
   additionalCpuMcpu: number;
   additionalMemoryMb: number;
@@ -706,6 +712,19 @@ export function computeUpdateDeltaRequirements(
     return {
       additionalCpuMcpu: proposed.totalCpuMcpu,
       additionalMemoryMb: proposed.totalMemoryMb,
+      rollbackImageDiskMb,
+    };
+  }
+
+  if (options?.otherApps && existingApp.status === "stopped" && existingApp.sleep?.asleepSince) {
+    const others = sumCommittedWorkloads(options.otherApps);
+    const before = sumCommittedWorkloads([
+      ...options.otherApps,
+      { ...existingApp, status: "stopped" },
+    ]);
+    return {
+      additionalCpuMcpu: Math.max(0, others.cpuMcpu + proposed.totalCpuMcpu - before.cpuMcpu),
+      additionalMemoryMb: Math.max(0, others.memoryMb + proposed.totalMemoryMb - before.memoryMb),
       rollbackImageDiskMb,
     };
   }

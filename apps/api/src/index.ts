@@ -167,7 +167,6 @@ function startServerFromEnv(): void {
   if (process.env.VPSAGENT_BACKUP_SCHEDULER !== "0") {
     backupScheduler.start();
   }
-  executor.sleeping.start();
   executor.tasks.runner.start({ schedule: process.env.VPSAGENT_TASK_SCHEDULER !== "0" });
 
   if (generatedClaimToken) {
@@ -236,6 +235,8 @@ function startServerFromEnv(): void {
   wakeDoor.on("error", (error) => {
     console.error("[vpsagent-api] Sleeping apps cannot be woken by a visit:", error.message);
   });
+  // Without this door nothing may fall asleep.
+  wakeDoor.on("listening", () => executor.sleeping.start());
   wakeDoor.listen(Number.parseInt(process.env.VPSAGENT_WAKE_PORT ?? "3004", 10));
 
   // Release waiting relay polls at once so managed servers reconnect without a long wait,

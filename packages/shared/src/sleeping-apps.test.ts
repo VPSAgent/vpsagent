@@ -1,6 +1,12 @@
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { sumCommittedWorkloads } from "./capacity.js";
-import { type RuntimeBridge, syncAppStatuses } from "./runtime-bridge.js";
+import {
+  computeUpdateDeltaRequirements,
+  resolveWorkloadRequirements,
+  sumCommittedWorkloads,
+} from "./capacity.js";
+import { HttpRuntimeBridgeClient, type RuntimeBridge, syncAppStatuses } from "./runtime-bridge.js";
 import { isAsleep, whyAppCannotSleep } from "./sleeping-apps.js";
 import { RegistryStore } from "./store.js";
 import { TaskDefinitionSchema } from "./tasks.js";
@@ -178,4 +184,52 @@ describe("scheduled tasks", () => {
     store.tasks.startRun(task.id, "schedule", NOW, NOW + 60_000);
     expect(store.tasks.keepsAppAwake("shop", NOW, NOW + 1)).toBe(true);
   });
+
+describe("updating a sleeping app", () => {
+  it("asks for the room it needs next to the other sleeping apps", () => {
+    for (const slug of ["one", "two"]) {
+      addApp(slug, { memoryLimitMb: 512, cpuLimit: "0.5" });
+      nap(slug);
+    }
+    const proposed = resolveWorkloadRequirements({
+      sourceType: "image",
+      cpuLimit: "0.5",
+      memoryLimitMb: 768,
+    });
+    const delta = (otherApps: AppRecord[]) =>
+      computeUpdateDeltaRequirements(app("one"), proposed, { otherApps }).additionalMemoryMb;
+    // 512 counted so far. Afterwards 768 for this one and 512 for the largest that still sleeps.
+    expect(delta([app("two")])).toBe(768);
+    expect(delta([])).toBe(256);
+  });
+});
+
+describe("asking for visits", () => {
+  it("splits a long list, because the bridge takes 100 at once", async () => {
+    const asked: number[] = [];
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        const { slugs } = JSON.parse(body) as { slugs: string[] };
+        asked.push(slugs.length);
+        const seen = { lastVisitAt: null, openRequests: 0, wakesOnVisit: true };
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ visits: Object.fromEntries(slugs.map((slug) => [slug, seen])) }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    const client = new HttpRuntimeBridgeClient({ baseUrl: `http://127.0.0.1:${port}`, runtimeToken: "test-token-1234567890" });
+    try {
+      const slugs = Array.from({ length: 130 }, (_, i) => `app-${i}`);
+      expect(Object.keys(await client.getAppVisits([...slugs, "app-1"]))).toHaveLength(130);
+      expect(asked).toEqual([100, 30]);
+    } finally {
+      client.close();
+      server.closeAllConnections();
+      server.close();
+    }
+  });
+});
 });

@@ -5219,7 +5219,13 @@ if args[:1] == ["compose"]:
         elif proj in st["runningProjects"]:
             print(json.dumps({{"Name": proj, "State": "running", "Health": "healthy", "ExitCode": 0}}))
         sys.exit(0)
+    if "stop" in args:
+        st["runningProjects"] = [name for name in st["runningProjects"] if name != proj]
+        save()
+        sys.exit(0)
     if "exec" in args:
+        if "pg_isready" in args[-1]:
+            sys.exit(0)
         if st.get("failPgDump"):
             sys.stderr.write("pg_dump: simulated connection refused\\n")
             sys.exit(1)
@@ -5482,6 +5488,53 @@ sys.exit(0)
         finally:
             if os.path.exists(tar_path):
                 os.unlink(tar_path)
+
+    def _names_in(self, tar_path: str) -> list[str]:
+        with tarfile.open(tar_path, "r:gz") as tf:
+            names = tf.getnames()
+        os.unlink(tar_path)
+        return names
+
+    def test_backup_of_a_sleeping_app_starts_only_its_database_for_a_moment(self) -> None:
+        for slug in ("nap-app", "off-app"):
+            self._write_minimal_app(slug, with_postgres=True)
+
+        def database_calls() -> list[tuple[str, str]]:
+            found = []
+            for line in Path(self.calls_file).read_text(encoding="utf-8").splitlines():
+                args = json.loads(line)
+                project = next((a for a in args if a.startswith("vpsagent-")), "")
+                for word in ("up", "pg_isready", "pg_dump", "stop"):
+                    if any(a == word or a.startswith(f"{word} ") for a in args):
+                        found.append((project, word))
+                        if word in ("up", "stop"):
+                            self.assertEqual(args[-1], "postgres")
+            Path(self.calls_file).write_text("", encoding="utf-8")
+            return found
+
+        once = [("vpsagent-nap-app", word) for word in ("up", "pg_isready", "pg_dump", "stop")]
+        names = self._names_in(self.svc.create_app_backup({"slug": "nap-app", "startDatabase": True})[0])
+        self.assertTrue(any(n.endswith("/postgres.sql") for n in names))
+        self.assertEqual(database_calls(), once)
+
+        names = self._names_in(
+            self.svc.create_core_backup({"includeAppData": True, "startDatabases": ["nap-app"]})[0]
+        )
+        self.assertTrue(any(n.endswith("/apps/nap-app/postgres.sql") for n in names))
+        self.assertFalse(any(n.endswith("/apps/off-app/postgres.sql") for n in names))
+        self.assertEqual(database_calls(), once)
+        self.assertEqual(self.svc._databases_up_for_backup, set())
+
+        # A copy that fails stops the database again too.
+        st = json.loads(Path(self.state_file).read_text(encoding="utf-8"))
+        Path(self.state_file).write_text(json.dumps({**st, "failPgDump": True}), encoding="utf-8")
+        with self.assertRaises(rb.BridgeRequestError):
+            self.svc.create_app_backup({"slug": "nap-app", "startDatabase": True})
+        self.assertEqual(database_calls(), once)
+
+        # Its state is not guessed meanwhile.
+        self.svc._databases_up_for_backup.add("nap-app")
+        self.assertNotIn("nap-app", self.svc.statuses({"slugs": ["nap-app"]})["statuses"])
 
     def test_backups_exclude_env_secrets_and_symlinks_and_include_dumps(self) -> None:
         self._write_minimal_app("pg-app", with_postgres=True)
@@ -8996,6 +9049,8 @@ class SleepingAppBridgeTests(unittest.TestCase):
         self.assertEqual(text.count("header_up -Authorization"), 3)
 
     def test_reads_visits(self) -> None:
+        self.svc.route_caddy({**self.route, "wakeOnVisit": True})
+        self.svc.route_caddy({"slug": "shop", "domain": "shop.com", "internalPort": 3000})
         self.exec_output = (
             'blog {"ts":1790000000.5,"status":200}\nshop \nchat \n\n==\n'
             + json.dumps(
@@ -9009,9 +9064,9 @@ class SleepingAppBridgeTests(unittest.TestCase):
         self.assertEqual(
             self.svc.app_visits({"slugs": ["blog", "shop", "chat", "blog"]})["visits"],
             {
-                "blog": {"lastVisitAt": 1790000000.5, "openRequests": 0},
-                "shop": {"lastVisitAt": None, "openRequests": 0},
-                "chat": {"lastVisitAt": None, "openRequests": 2},
+                "blog": {"lastVisitAt": 1790000000.5, "openRequests": 0, "wakesOnVisit": True},
+                "shop": {"lastVisitAt": None, "openRequests": 0, "wakesOnVisit": False},
+                "chat": {"lastVisitAt": None, "openRequests": 2, "wakesOnVisit": False},
             },
         )
 
@@ -9056,10 +9111,20 @@ class SleepingAppBridgeTests(unittest.TestCase):
         visits = self.svc.app_visits({"slugs": ["blog", "bad", "none"]})["visits"]
         self.assertEqual({k: v["lastVisitAt"] for k, v in visits.items()}, {"blog": 20.5, "bad": None, "none": None})
 
-    def test_removing_the_app_removes_its_notes(self) -> None:
-        self.svc.route_caddy({**self.route, "wakeOnVisit": True})
+    def test_removing_the_app_removes_its_notes_and_no_others(self) -> None:
+        # Also when it no longer sleeps.
+        self.svc.route_caddy(self.route)
         self.svc.remove_workload({"slug": "blog", "removeFiles": True})
-        self.assertTrue(any("/data/vpsagent-visits/blog.log" in cmd for cmd, _ in self.calls))
+        self.assertTrue(any(cmd[-3:] == [rb._REMOVE_VISITS_SCRIPT, "visits", "blog"] for cmd, _ in self.calls))
+
+        notes = Path(self.tmp) / "visits"
+        notes.mkdir()
+        date = "2026-12-27T10-00-00.000"
+        for name in ("blog.log", f"blog-{date}.log", f"blog-{date}-size.log.gz", "blog-2.log", f"blog-2-{date}.log"):
+            (notes / name).write_text("x")
+        script = rb._REMOVE_VISITS_SCRIPT.replace(rb.VISIT_NOTES_DIR, str(notes))
+        subprocess.run(["sh", "-c", script, "visits", "blog"], check=True)
+        self.assertEqual(sorted(f.name for f in notes.iterdir()), [f"blog-2-{date}.log", "blog-2.log"])
 
 
 class WrongChipTests(unittest.TestCase):

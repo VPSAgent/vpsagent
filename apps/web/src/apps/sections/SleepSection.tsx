@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { AppRecord } from "../../api";
 import { Loader2 } from "../../components/Icons";
 import { buttonPrimary } from "../../components/PageHeader";
@@ -17,7 +17,10 @@ export function SleepSection({
   setNotice,
 }: SectionProps & { app: AppRecord }) {
   const api = useApi();
-  const sleep = app.sleep;
+  // What the server confirmed, until the list of apps shows it too.
+  const [saved, setSaved] = useState<AppRecord["sleep"] | null>(null);
+  useEffect(() => setSaved(null), [app.sleep]);
+  const sleep = saved ?? app.sleep;
   const current = sleep?.afterHours ?? null;
   const [picked, setPicked] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -30,14 +33,15 @@ export function SleepSection({
     setError(null);
     setNotice(null);
     try {
-      await api.updateAppSettings(app.slug, { sleepAfterHours: chosen });
+      const res = await api.updateAppSettings(app.slug, { sleepAfterHours: chosen });
       setNotice(
         chosen === null
           ? `${app.name} no longer sleeps.`
           : `Saved. ${app.name} falls asleep after ${labelOf(chosen)} without visitors.`,
       );
-      await onRefresh();
+      setSaved(res.app.sleep ?? null);
       setPicked(null);
+      await onRefresh();
     } catch (err) {
       setError(errorMessage(err, "Could not change when this app sleeps."));
     } finally {
@@ -71,6 +75,7 @@ export function SleepSection({
                 id="app-sleep-after"
                 value={value}
                 disabled={saving}
+                aria-describedby="app-sleep-warning"
                 onChange={(e) => setPicked(e.target.value)}
                 className="field-input w-full rounded-lg px-3 py-2 text-sm"
               >
@@ -101,13 +106,15 @@ export function SleepSection({
                 : "Not for apps that work without visitors, such as chat bots, email senders or anything on its own clock: that work stops while the app sleeps. Scheduled tasks you add under Tasks still run."}
             </p>
           )}
-          {switches && (
-            <p className="rounded-lg border border-warn-line bg-warn-soft px-4 py-3 text-[13px] text-warn">
-              Saving this briefly cuts live connections (such as chats or terminals) of all apps on
-              this server. They normally reconnect by themselves. Falling asleep and waking up do
-              not do that.
-            </p>
-          )}
+          <div id="app-sleep-warning" role="status">
+            {switches && (
+              <p className="rounded-lg border border-warn-line bg-warn-soft px-4 py-3 text-[13px] text-warn">
+                Saving this briefly cuts live connections (such as chats or terminals) of all apps
+                on this server. They normally reconnect by themselves. Falling asleep and waking up
+                do not do that.
+              </p>
+            )}
+          </div>
 
           {current !== null && (
             <dl className="grid grid-cols-1 sm:grid-cols-3 gap-px overflow-hidden rounded-lg border border-line bg-line">
@@ -126,7 +133,7 @@ export function SleepSection({
                     sleep.lastVisitAt ? formatRelativeTime(sleep.lastVisitAt) : "None seen yet",
                   ],
                   [
-                    "Woke up in the last 24 hours",
+                    "Woken by visitors in the last 24 hours",
                     sleep.wakesLastDay === 1 ? "1 time" : `${sleep.wakesLastDay} times`,
                   ],
                 ] as const

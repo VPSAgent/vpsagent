@@ -82,27 +82,32 @@ export class SleepingApps {
     this.timer = null;
   }
 
+  /** Throws when the app cannot sleep, or not after this time. Changes nothing. */
+  assertAllowed(app: AppRecord, afterHours: number | null): void {
+    if (afterHours === null) return;
+    if (!(SLEEP_AFTER_HOURS as readonly number[]).includes(afterHours)) {
+      throw new RuntimeBridgeError(
+        400,
+        `An app can fall asleep after ${SLEEP_AFTER_HOURS.join(", ")} hours without visitors.`,
+      );
+    }
+    const reason = whyAppCannotSleep(app);
+    if (reason) throw new RuntimeBridgeError(400, reason);
+    if (!this.bridge.getAppVisits) {
+      throw new RuntimeBridgeError(
+        501,
+        "The host Runtime Bridge needs a one-time update before apps can sleep.",
+      );
+    }
+  }
+
   /** `afterHours` null turns sleeping off, and wakes the app if it sleeps. */
   async setAfterHours(slug: string, afterHours: number | null): Promise<AppRecord> {
     const app = this.requireApp(slug);
     const before = app.sleep?.afterHours ?? null;
     if (afterHours === before) return app;
-    if (afterHours !== null) {
-      if (!(SLEEP_AFTER_HOURS as readonly number[]).includes(afterHours)) {
-        throw new RuntimeBridgeError(
-          400,
-          `An app can fall asleep after ${SLEEP_AFTER_HOURS.join(", ")} hours without visitors.`,
-        );
-      }
-      const reason = whyAppCannotSleep(app);
-      if (reason) throw new RuntimeBridgeError(400, reason);
-      if (!this.bridge.getAppVisits) {
-        throw new RuntimeBridgeError(
-          501,
-          "The host Runtime Bridge needs a one-time update before apps can sleep.",
-        );
-      }
-    } else if (isAsleep(app)) {
+    this.assertAllowed(app, afterHours);
+    if (afterHours === null && isAsleep(app)) {
       const woken = await this.wake(slug, "owner");
       if (woken.state === "no_memory" || woken.state === "failed") {
         throw new RuntimeBridgeError(409, `${woken.reason} Sleeping stays on until the app is awake.`);
@@ -145,7 +150,9 @@ export class SleepingApps {
         const seen = visits[slug];
         if (!seen) continue;
         this.noteVisits(slug, seen);
-        if (this.mayFallAsleep(slug)) await this.fallAsleep(slug);
+        if (!this.mayFallAsleep(slug)) continue;
+        if (seen.wakesOnVisit) await this.fallAsleep(slug);
+        else await this.repairRoute(slug);
       }
     } catch (error) {
       console.error("[vpsagent-api] Sleeping apps were not checked:", describe(error));
@@ -175,6 +182,18 @@ export class SleepingApps {
     );
   }
 
+  /** VPSAgent stopped between saving the choice and telling Caddy. No visit could wake the app. */
+  private async repairRoute(slug: string): Promise<void> {
+    try {
+      await this.options.runExclusive(slug, async () => {
+        await routeApp(this.store, this.bridge, this.requireApp(slug));
+      });
+    } catch (error) {
+      if (isBusyError(error)) return;
+      console.error(`[vpsagent-api] App ${slug} stays awake, because no visit could wake it:`, describe(error));
+    }
+  }
+
   private async fallAsleep(slug: string): Promise<void> {
     const memoryMb = await this.memoryUsedBy(slug);
     try {
@@ -183,8 +202,10 @@ export class SleepingApps {
         if (app?.status !== "running" || whyAppCannotSleep(app)) return;
         // Once more, because somebody may have come since the round began.
         const seen = (await this.bridge.getAppVisits!([slug]))[slug];
-        if (!seen) return;
+        if (!seen?.wakesOnVisit) return;
         this.noteVisits(slug, seen);
+        // A task may have started since then too.
+        if (this.store.tasks.keepsAppAwake(slug, this.now(), this.now() + TASK_SOON_MS)) return;
         const row = this.store.sleeping.get(slug);
         if (!row?.afterHours || this.now() - row.activeAt < row.afterHours * HOUR_MS) return;
 

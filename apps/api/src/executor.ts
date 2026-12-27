@@ -1412,6 +1412,7 @@ export class AppExecutor {
           existing && !options?.preAcquiredAdmissionHoldId
             ? computeUpdateDeltaRequirements(existing, resolvedRuntime, {
                 overlapDuringUpdate: false,
+                otherApps: this.store.listApps().filter((app) => app.slug !== slug),
               })
             : {
                 additionalCpuMcpu: resolvedRuntime.totalCpuMcpu,
@@ -2688,6 +2689,12 @@ export class AppExecutor {
     }
 
     if (sleepAfterHours !== undefined) {
+      this.sleeping.assertAllowed(existing, sleepAfterHours);
+      // The other fields first: when they are refused, sleeping must not have changed either.
+      const hasMore = Object.values(input).some((value) => value !== undefined);
+      const rest = hasMore
+        ? await this.updateAppSettings(slug, input, actor, actorTokenId, options)
+        : { needsRebuild: false, needsStart: false };
       const app = await this.sleeping.setAfterHours(slug, sleepAfterHours);
       if (sleepAfterHours !== (existing.sleep?.afterHours ?? null)) {
         this.store.recordAudit({
@@ -2701,9 +2708,7 @@ export class AppExecutor {
           riskLevel: "low",
         });
       }
-      if (Object.values(input).every((value) => value === undefined)) {
-        return { app, needsRebuild: false, needsStart: false };
-      }
+      return { ...rest, app };
     }
 
     return this.withSlugLock(slug, async () => {
@@ -3410,6 +3415,18 @@ export class AppExecutor {
     return result.state === "failed" || result.state === "no_memory" ? result.reason : null;
   }
 
+  /**
+   * Whether a downloaded backup must start the app's database for a moment. Also after a failed
+   * wake-up, but never for an app that somebody stopped.
+   */
+  needsDatabaseForBackup(app: AppRecord): boolean {
+    return (
+      app.sleep?.afterHours != null &&
+      (app.status !== "stopped" || isAsleep(app)) &&
+      app.companions.some((companion) => companion.type === "postgres")
+    );
+  }
+
   /** Only a running Postgres can be copied. Files of a sleeping app are copied as they are. */
   async wakeForBackup(slug: string): Promise<void> {
     const app = this.store.getApp(slug);
@@ -3432,6 +3449,21 @@ export class AppExecutor {
     const existing = this.store.getApp(slug);
     if (!existing) {
       throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
+    }
+
+    if (action !== "stop" && isAsleep(existing)) {
+      // The same way a visit wakes it, with the check for enough free memory.
+      const problem = await this.wakeForWork(slug, "owner");
+      if (problem) throw new RuntimeBridgeError(409, problem);
+      this.store.recordAudit({
+        actor,
+        actorTokenId: actorTokenId ?? null,
+        action: `${action}_app`,
+        targetSlug: slug,
+        summary: `Woke "${slug}" up`,
+        riskLevel: "low",
+      });
+      return this.store.getApp(slug)!;
     }
 
     return this.withSlugLock(slug, async () => {

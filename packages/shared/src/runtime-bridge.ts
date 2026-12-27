@@ -98,6 +98,8 @@ export const RuntimeAppVisitsSchema = z.object({
       lastVisitAt: z.number().nullable(),
       /** Requests and live connections that are open right now. */
       openRequests: z.number().int().nonnegative(),
+      /** Whether Caddy would wake the app right now. */
+      wakesOnVisit: z.boolean(),
     }),
   ),
 });
@@ -1014,14 +1016,21 @@ export interface RuntimeBridge {
     input?: RuntimeTailscaleConnectInput,
   ): Promise<RuntimeTailscaleConnectResult>;
   rollbackApp?(slug: string): Promise<RuntimeRollbackResult>;
-  downloadAppBackup?(slug: string): Promise<RuntimeBinaryDownloadResult>;
+  /** `startDatabase`: starts only the database for a moment if it is stopped, to copy it. */
+  downloadAppBackup?(
+    slug: string,
+    options?: { startDatabase?: boolean | undefined },
+  ): Promise<RuntimeBinaryDownloadResult>;
   downloadCoreBackup?(options?: {
     includeAppData?: boolean | undefined;
+    /** Apps whose database is started for a moment if it is stopped, one after the other. */
+    startDatabases?: string[] | undefined;
   }): Promise<RuntimeBinaryDownloadResult>;
   /** Streaming variants (same 100 MB cap); keep RAM flat instead of buffering the archive. */
   downloadAppBackupStream?(
     slug: string,
     options?: {
+      startDatabase?: boolean | undefined;
       idleTimeoutMs?: number | undefined;
       signal?: AbortSignal | undefined;
     },
@@ -1040,6 +1049,7 @@ export interface RuntimeBridge {
   }): Promise<{ restored: true }>;
   downloadCoreBackupStream?(options?: {
     includeAppData?: boolean | undefined;
+    startDatabases?: string[] | undefined;
     idleTimeoutMs?: number | undefined;
     signal?: AbortSignal | undefined;
   }): Promise<RuntimeStreamedBinaryDownloadResult>;
@@ -1484,13 +1494,18 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
   }
 
   async getAppVisits(slugs: string[]): Promise<RuntimeAppVisits> {
-    const raw = await this.requestJson(
-      "POST",
-      "/v1/apps/visits",
-      { slugs: slugs.map((slug) => validateAppSlug(slug)) },
-      SHORT_TIMEOUT_MS,
-    ).catch(explainOutdatedBridge("apps can sleep"));
-    return RuntimeAppVisitsSchema.parse(raw).visits;
+    const unique = [...new Set(slugs.map((slug) => validateAppSlug(slug)))];
+    const merged: RuntimeAppVisits = {};
+    for (let i = 0; i < unique.length; i += MAX_STATUS_BATCH) {
+      const raw = await this.requestJson(
+        "POST",
+        "/v1/apps/visits",
+        { slugs: unique.slice(i, i + MAX_STATUS_BATCH) },
+        SHORT_TIMEOUT_MS,
+      ).catch(explainOutdatedBridge("apps can sleep"));
+      Object.assign(merged, RuntimeAppVisitsSchema.parse(raw).visits);
+    }
+    return merged;
   }
 
   async appPassword(input: RuntimeAppPasswordInput): Promise<RuntimeAppPasswordResult> {
@@ -2166,30 +2181,38 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
     return RuntimeRollbackResultSchema.parse(raw);
   }
 
-  async downloadAppBackup(slug: string): Promise<RuntimeBinaryDownloadResult> {
+  async downloadAppBackup(
+    slug: string,
+    options?: { startDatabase?: boolean | undefined },
+  ): Promise<RuntimeBinaryDownloadResult> {
     const safeSlug = validateAppSlug(slug);
     return this.requestBinary(
       "POST",
       "/v1/apps/backup",
-      { slug: safeSlug },
+      { slug: safeSlug, ...(options?.startDatabase ? { startDatabase: true } : {}) },
       180_000,
     );
   }
 
   async downloadCoreBackup(options?: {
     includeAppData?: boolean | undefined;
+    startDatabases?: string[] | undefined;
   }): Promise<RuntimeBinaryDownloadResult> {
     return this.requestBinary(
       "POST",
       "/v1/core/backup",
-      { includeAppData: Boolean(options?.includeAppData) },
-      240_000,
+      {
+        includeAppData: Boolean(options?.includeAppData),
+        ...(options?.startDatabases?.length ? { startDatabases: options.startDatabases } : {}),
+      },
+      240_000 + (options?.startDatabases?.length ?? 0) * 60_000,
     );
   }
 
   async downloadAppBackupStream(
     slug: string,
     options?: {
+      startDatabase?: boolean | undefined;
       idleTimeoutMs?: number | undefined;
       signal?: AbortSignal | undefined;
     },
@@ -2198,7 +2221,7 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
     return this.requestBinaryStream(
       "POST",
       "/v1/apps/backup",
-      { slug: safeSlug },
+      { slug: safeSlug, ...(options?.startDatabase ? { startDatabase: true } : {}) },
       180_000,
       undefined,
       options?.idleTimeoutMs,
@@ -2246,14 +2269,18 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
 
   async downloadCoreBackupStream(options?: {
     includeAppData?: boolean | undefined;
+    startDatabases?: string[] | undefined;
     idleTimeoutMs?: number | undefined;
     signal?: AbortSignal | undefined;
   }): Promise<RuntimeStreamedBinaryDownloadResult> {
     return this.requestBinaryStream(
       "POST",
       "/v1/core/backup",
-      { includeAppData: Boolean(options?.includeAppData) },
-      240_000,
+      {
+        includeAppData: Boolean(options?.includeAppData),
+        ...(options?.startDatabases?.length ? { startDatabases: options.startDatabases } : {}),
+      },
+      240_000 + (options?.startDatabases?.length ?? 0) * 60_000,
       undefined,
       options?.idleTimeoutMs,
       options?.signal,

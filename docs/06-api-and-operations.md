@@ -113,7 +113,7 @@ For safety, host-level administration (`run_host_command`, `write_file`, `delete
 
 ### One-Click Dashboard Backups
 
-- **App Backup:** Open an app's **Settings** section and click **Download backup** to get a `.tar.gz` containing its `docker-compose.yml`, `probe.json`, `/app/data` files, and a clean `postgres.sql` dump (when Postgres is running; a [sleeping app](03-dashboard-guide.md#sleeping-apps) with a database is woken for it, also for a server backup with app data). Direct app downloads are capped at **100 MB**; for bigger apps, use **Verified recovery points** below (up to **50 GB** per app).
+- **App Backup:** Open an app's **Settings** section and click **Download backup** to get a `.tar.gz` containing its `docker-compose.yml`, `probe.json`, `/app/data` files, and a clean `postgres.sql` dump (when Postgres is running; a [sleeping app](03-dashboard-guide.md#sleeping-apps) keeps sleeping: only its database is started for a moment, one app after the other in a server backup with app data). Direct app downloads are capped at **100 MB**; for bigger apps, use **Verified recovery points** below (up to **50 GB** per app).
 - **Server Backup:** Open **Settings → Backups** and click **Download backup** to export a consistent SQLite `registry.db` snapshot, Caddy route files, app blueprints, and optionally all app data + Postgres dumps.
 
 **With several servers,** both downloads only work for the main server for now. For apps on managed servers, use the recovery points below. You can set them up, check them and restore them from the main dashboard. To download a file anyway, sign in on that server directly through [emergency access](01-getting-started.md#emergency-access).
