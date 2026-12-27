@@ -5536,6 +5536,12 @@ sys.exit(0)
         self.svc._databases_up_for_backup.add("nap-app")
         self.assertNotIn("nap-app", self.svc.statuses({"slugs": ["nap-app"]})["statuses"])
 
+    def test_a_removed_app_leaves_no_backup_mark_behind(self) -> None:
+        self._write_minimal_app("nap-app", with_postgres=True)
+        self.svc._databases_up_for_backup.add("nap-app")
+        self.svc.remove_workload({"slug": "nap-app", "removeFiles": True})
+        self.assertEqual(self.svc._databases_up_for_backup, set())
+
     def test_a_database_that_only_runs_for_a_backup_is_not_the_app(self) -> None:
         self._write_minimal_app("nap-app", with_postgres=True)
 
@@ -5587,6 +5593,32 @@ sys.exit(0)
 
         # Without a backup, a running database without its app is a half-running app as before.
         self.assertEqual(look()[0], "running")
+
+        # The regular check of all apps leaves it alone too, instead of asking the database.
+        Path(self.apps_root, "nap-app", "probe.json").write_text(
+            json.dumps({"probeHttp": True, "internalPort": 3000, "probePath": "/"}), encoding="utf-8"
+        )
+        listed = [
+            {
+                "Id": "db",
+                "State": "running",
+                "Names": ["/vpsagent-app-nap-app-postgres"],
+                "Labels": {rb.COMPOSE_PROJECT_LABEL: "vpsagent-nap-app"},
+            }
+        ]
+
+        def list_during_backup(*_: Any) -> Any:
+            backup_begins()
+            backup_ends()
+            return listed
+
+        with mock.patch.object(
+            self.svc, "_run_docker", return_value=subprocess.CompletedProcess([], 0, "", "")
+        ), mock.patch.object(self.svc, "_ask_docker_socket", side_effect=list_during_backup) as asked:
+            self.assertEqual(self.svc.run_recurring_health_sweep(), {})
+            asked.assert_called_once()
+        self.assertIsNone(self.svc._get_host_health("nap-app"))
+
         for during in ((backup_begins, backup_ends), (backup_begins,), (), (backup_ends,)):
             with self.subTest(during=[step.__name__ for step in during]):
                 status, inspected = look(*during)

@@ -8089,6 +8089,7 @@ class BigBackups:
             try:
                 svc._run_docker([*base, "stop"], timeout=90)
                 svc._clear_host_health(slug)
+                svc._databases_up_for_backup.discard(slug)
                 self._preserve_excluded_secrets(app_dir, staging, folders, state["services"])
                 for name in folders:
                     if name in state["had"]:
@@ -9002,6 +9003,7 @@ class RuntimeService:
             return results
 
         timeout = min(20.0, self.status_deadline_s)
+        backup_marks = {slug: self._database_backup_mark(slug) for slug in targets}
         try:
             listed = self._ask_docker_socket(
                 lambda docker: docker.list_containers(
@@ -9062,7 +9064,8 @@ class RuntimeService:
         for slug in targets:
             proj = f"vpsagent-{slug}"
             proj_containers = running_by_project.get(proj)
-            if not proj_containers:
+            # A database that only runs to be copied is not the app, which sleeps.
+            if not proj_containers or self._database_was_up_for_backup(slug, backup_marks[slug]):
                 self._clear_host_health(slug)
                 continue
             running_targets.append(slug)
@@ -11713,6 +11716,7 @@ class RuntimeService:
             )
 
             self._clear_host_health(slug)
+            self._databases_up_for_backup.discard(slug)
             return {"ok": True, "slug": slug}
 
     def rollback_app(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -11759,6 +11763,7 @@ class RuntimeService:
                 ) as (compose_path, project_dir):
                     base = self._compose_cmd_base(slug, project_dir, compose_path)
                     self._clear_host_health(slug)
+                    self._databases_up_for_backup.discard(slug)
                     self._run_docker(
                         [*base, "up", "-d", "--remove-orphans"], timeout=180
                     )
@@ -11896,8 +11901,10 @@ class RuntimeService:
     def _start_database_for_backup(self, slug: str, project_dir: str, compose_path: str) -> None:
         """Only the database of a sleeping app, not the app. The caller holds the app's lock."""
         base = self._compose_cmd_base(slug, project_dir, compose_path)
-        self._database_backup_starts[slug] = self._database_backup_starts.get(slug, 0) + 1
+        # In this order, and `_database_backup_mark` reads the other way round: whoever sees the
+        # new count then also sees the flag.
         self._databases_up_for_backup.add(slug)
+        self._database_backup_starts[slug] = self._database_backup_starts.get(slug, 0) + 1
         try:
             self._run_docker([*base, "up", "-d", "--no-deps", "--no-recreate", "postgres"], timeout=60)
             give_up_at = time.monotonic() + 45
@@ -11922,7 +11929,8 @@ class RuntimeService:
             ) from exc
 
     def _database_backup_mark(self, slug: str) -> tuple[bool, int]:
-        return slug in self._databases_up_for_backup, self._database_backup_starts.get(slug, 0)
+        starts = self._database_backup_starts.get(slug, 0)
+        return slug in self._databases_up_for_backup, starts
 
     def _database_was_up_for_backup(self, slug: str, before: tuple[bool, int]) -> bool:
         """Whether Docker's answer since `before` may show a database that only runs to be copied."""
@@ -12337,6 +12345,7 @@ class RuntimeService:
                     status = self._compose_status(slug, project, compose)
                     self._run_docker([*base, "stop"], timeout=90)
                     self._clear_host_health(slug)
+                    self._databases_up_for_backup.discard(slug)
                     installed = False
                     try:
                         if os.path.exists(data):

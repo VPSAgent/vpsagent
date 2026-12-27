@@ -3383,6 +3383,8 @@ export class AppExecutor {
         throw err;
       }
       const updated = this.store.updateAppDomain(slug, safeDomain, extraDomains)!;
+      // Nobody could visit it before, so its time without visitors begins now.
+      if (safeDomain && !current.domain) this.store.sleeping.noteActive(slug);
       this.store.recordAudit({
         actor,
         actorTokenId: actorTokenId ?? null,

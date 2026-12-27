@@ -141,9 +141,10 @@ export class SleepingApps {
       for (const app of sleepy) {
         // Its address or kind changed during the nap, so no visit could wake it any more.
         if (isAsleep(app) && whyAppCannotSleep(app)) await this.wake(app.slug, "owner");
-        // Left by a VPSAgent that stopped halfway. The app never fell asleep.
-        if (app.status === "running" && app.sleep?.asleepSince && !this.options.isBusy(app.slug)) {
-          this.store.sleeping.clearAsleep(app.slug);
+        if (isFallingAsleep(app) && !this.options.isBusy(app.slug)) {
+          await this.options
+            .runExclusive(app.slug, () => this.settleNap(app.slug))
+            .catch((error) => console.error(`[vpsagent-api] Is ${app.slug} asleep?`, describe(error)));
         }
       }
       const awake = sleepy.filter((app) => app.status === "running" && !whyAppCannotSleep(app));
@@ -225,7 +226,7 @@ export class SleepingApps {
         try {
           await this.bridge.lifecycle(slug, "stop");
         } catch (error) {
-          this.store.sleeping.clearAsleep(slug);
+          await this.settleNap(slug).catch(() => {});
           throw error;
         }
         this.store.updateAppStatus(slug, "stopped");
@@ -235,6 +236,18 @@ export class SleepingApps {
       if (isBusyError(error)) return;
       console.error(`[vpsagent-api] App ${slug} did not fall asleep:`, describe(error));
     }
+  }
+
+  /**
+   * For a nap that was written down but not finished, because VPSAgent stopped halfway or the
+   * stop ended with an error. Only Docker knows whether the app still runs. Until it answers,
+   * the mark stays: without it, a stopped app would never wake again.
+   */
+  private async settleNap(slug: string): Promise<void> {
+    const app = this.store.getApp(slug);
+    if (!app || !isFallingAsleep(app)) return;
+    const live = (await this.bridge.getStatuses([slug]))[slug];
+    this.store.updateAppStatus(slug, live === "running" ? "running" : "stopped");
   }
 
   private async memoryUsedBy(slug: string): Promise<number | null> {
@@ -252,8 +265,7 @@ export class SleepingApps {
     const app = this.store.getApp(slug);
     // The nap is written down before the app is stopped. Somebody who comes in between waits
     // until it is stopped, and then wakes it.
-    const isFallingAsleep = app?.status === "running" && Boolean(app.sleep?.asleepSince);
-    if (!app || !(isAsleep(app) || isFallingAsleep)) {
+    if (!app || !(isAsleep(app) || isFallingAsleep(app))) {
       const isJustAwake =
         app?.status === "running" &&
         this.now() - (this.awakeSince.get(slug) ?? 0) < JUST_AWAKE_MS;
@@ -291,6 +303,8 @@ export class SleepingApps {
   }
 
   private async startApp(slug: string, cause: WakeCause): Promise<WakeResult> {
+    // Whoever was putting it to sleep is done by now, or gone.
+    await this.settleNap(slug);
     const app = this.store.getApp(slug);
     if (!app || !isAsleep(app)) return { state: app?.status === "running" ? "awake" : "not_asleep" };
 
@@ -388,6 +402,11 @@ const CAUSES: Record<WakeCause, string> = {
   command: "a command",
   owner: "a change of its settings",
 };
+
+/** Marked as asleep, but not known to be stopped yet. */
+function isFallingAsleep(app: AppRecord): boolean {
+  return app.status === "running" && Boolean(app.sleep?.asleepSince);
+}
 
 function hours(count: number): string {
   if (count % 24 === 0) return count === 24 ? "1 day" : `${count / 24} days`;

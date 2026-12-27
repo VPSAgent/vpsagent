@@ -152,6 +152,20 @@ describe("choosing when an app sleeps", () => {
     expect(done).toContain("route shop wakes");
   });
 
+  it("begins the time again when an app gets an address back", async () => {
+    addApp("shop");
+    await executor.updateAppSettings("shop", { sleepAfterHours: 1 }, "user");
+    await executor.setAppDomain("shop", { domain: null }, "user");
+    pass(5 * HOUR);
+    await executor.setAppDomain("shop", { domain: "new.example.com" }, "user");
+    pass(50 * MINUTE);
+    await executor.sleeping.check();
+    expect(app().status).toBe("running");
+    pass(10 * MINUTE);
+    await executor.sleeping.check();
+    expect(isAsleep(app())).toBe(true);
+  });
+
   it("refuses other times and apps that cannot sleep", async () => {
     addApp("shop");
     addApp("bot", { domain: null });
@@ -421,6 +435,56 @@ describe("waking up", () => {
     expect(app().status).toBe("running");
     expect(app().sleep?.asleepSince).toBeNull();
     expect(done.filter((step) => !step.startsWith("visits"))).toEqual(stopFails ? [] : ["stop shop", "start shop"]);
+  });
+
+  describe("when a nap was written down but never finished", () => {
+    /** VPSAgent stopped after marking the app, before or after Docker stopped it. */
+    async function halfway(docker: AppStatus) {
+      addApp("shop");
+      await executor.updateAppSettings("shop", { sleepAfterHours: 1 }, "user");
+      store.sleeping.markAsleep("shop", null);
+      live.shop = docker;
+      done = [];
+    }
+
+    it.each(["stopped", "error"] as const)("wakes an app that Docker calls %s, before and after a round", async (docker) => {
+      await halfway(docker);
+      expect((await executor.sleeping.wake("shop", "visit")).state).toBe("awake");
+      expect(done).toEqual(["start shop"]);
+
+      await halfway(docker);
+      await executor.sleeping.check();
+      expect(isAsleep(app())).toBe(true);
+      expect((await executor.sleeping.wake("shop", "visit")).state).toBe("awake");
+    });
+
+    it("leaves an app alone that still runs", async () => {
+      await halfway("running");
+      await executor.sleeping.check();
+      expect(app()).toMatchObject({ status: "running", sleep: { asleepSince: null } });
+      await halfway("running");
+      expect((await executor.sleeping.wake("shop", "visit")).state).toBe("awake");
+      expect(done).toEqual([]);
+    });
+
+    it("keeps the mark while Docker cannot say", async () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      await halfway("stopped");
+      const { getStatuses } = bridge;
+      bridge.getStatuses = async () => {
+        throw new Error("no answer");
+      };
+      await executor.sleeping.check();
+      expect(app().sleep?.asleepSince).not.toBeNull();
+      bridge.getStatuses = getStatuses;
+      expect((await executor.sleeping.wake("shop", "visit")).state).toBe("awake");
+    });
+
+    it("counts an app as asleep that stopped although the stop reported an error", async () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      await duringTheStop(() => (live.shop = "stopped"), true);
+      expect(isAsleep(app())).toBe(true);
+    });
   });
 
   it("runs a command only after the app that was falling asleep is awake again", async () => {
