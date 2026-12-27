@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 import { buttonGhost, buttonPrimary, buttonSecondary } from "../components/PageHeader";
 import type { TailscaleStatus } from "../api";
-import { Check, ChevronDown, ChevronUp, Copy, ExternalLink, RefreshCw } from "../components/Icons";
+import { Check, Copy, ExternalLink, RefreshCw } from "../components/Icons";
+import { CopyBox } from "../components/CopyBox";
 import { useCopy } from "../components/useCopy";
 import { useSession } from "../data/SessionProvider";
 import { errorMessage } from "../errors";
 import { useMainApi } from "../server/ServersProvider";
 import { describeTailscaleConflict, TAILSCALE_INSTALL_CMD } from "../tailscale-conflict";
+import { MoreOptions, SettingsCard } from "./SettingsCard";
 import type { PaneProps } from "./types";
 import { useAddressGuard } from "./useAddressGuard";
 
@@ -28,7 +30,6 @@ export function TailscaleSection({
   const [tailscaleLoginUrl, setTailscaleLoginUrl] = useState<string | null>(
     null,
   );
-  const [showTailscaleAuthKey, setShowTailscaleAuthKey] = useState(false);
   const [tailscaleAuthKey, setTailscaleAuthKey] = useState("");
 
   const loadTailscaleStatus = useCallback(async () => {
@@ -67,7 +68,6 @@ export function TailscaleSection({
       setTailscaleLoginUrl(res.loginUrl ?? res.status.loginUrl);
       if (mode === "authkey") {
         setTailscaleAuthKey("");
-        setShowTailscaleAuthKey(false);
       }
       if (res.status.connected) {
         setNotice(
@@ -75,7 +75,7 @@ export function TailscaleSection({
         );
       } else if (res.loginUrl || res.status.loginUrl) {
         setNotice(
-          "Tailscale sign-in link ready. Open it in your browser, approve this server, then click Refresh.",
+          "Tailscale sign-in link ready. Open it in your browser, approve this server, then click “Check again”.",
         );
       }
       await onRefresh();
@@ -117,62 +117,38 @@ export function TailscaleSection({
     ? describeTailscaleConflict(tailscaleStatus)
     : null;
 
-  return (
-    <section className="surface-panel p-5 sm:p-6 space-y-5">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="space-y-1">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <h2 className="section-title">
-              Private access with Tailscale
-            </h2>
-            {tailscaleLoading && !tailscaleStatus ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-fill px-2.5 py-0.5 text-[12px] font-medium text-muted">
-                Checking…
-              </span>
-            ) : tailscaleStatus?.serveEnabled ? (
-              <span className="inline-flex items-center gap-1.5 text-[13px] text-ok">
-                <span className="h-1.5 w-1.5 rounded-full bg-ok" />
-                Private address is on
-              </span>
-            ) : tailscaleStatus?.connected ? (
-              <span className="inline-flex items-center gap-1.5 text-[13px] text-info">
-                <span className="h-1.5 w-1.5 rounded-full bg-info" />
-                Connected
-              </span>
-            ) : tailscaleStatus?.backendState === "needs_login" ||
-              tailscaleStatus?.backendState === "needs_machine_auth" ? (
-              <span className="inline-flex items-center gap-1.5 text-[13px] text-warn">
-                <span className="h-1.5 w-1.5 rounded-full bg-warn" />
-                Sign-in needed
-              </span>
-            ) : tailscaleStatus?.installed ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-fill px-2.5 py-0.5 text-[12px] font-medium text-muted">
-                Stopped
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-fill px-2.5 py-0.5 text-[12px] font-medium text-muted">
-                Not installed
-              </span>
-            )}
-          </div>
-          <p className="text-[13px] text-muted leading-relaxed">
-            Tailscale is a free service that connects your own devices privately. With it, only your devices can open this dashboard, and you do not need to buy a domain.
-          </p>
-        </div>
+  const state = !tailscaleStatus
+    ? tailscaleLoading
+      ? ({ tone: "muted", label: "Checking…" } as const)
+      : null
+    : tailscaleStatus.serveEnabled
+      ? ({ tone: "ok", label: "On" } as const)
+      : tailscaleStatus.connected
+        ? ({ tone: "muted", label: "Off" } as const)
+        : tailscaleStatus.backendState === "needs_login" ||
+            tailscaleStatus.backendState === "needs_machine_auth"
+          ? ({ tone: "warn", label: "Sign-in needed" } as const)
+          : ({ tone: "muted", label: tailscaleStatus.installed ? "Stopped" : "Not set up" } as const);
 
-        <div className="flex flex-wrap items-center gap-2">
+  return (
+    <SettingsCard
+      title="Private address with Tailscale"
+      status={state}
+      description="Tailscale is a free service that connects your own devices privately. Only they can then open this dashboard, and you do not need a domain."
+      action={
+        <>
           <button
             type="button"
             disabled={tailscaleLoading || tailscaleBusy}
             onClick={() =>
               void Promise.all([loadTailscaleStatus(), onRefresh()])
             }
-            className={buttonSecondary}
+            className={buttonGhost}
           >
             <RefreshCw
               className={`h-3.5 w-3.5 ${tailscaleLoading ? "animate-spin" : ""}`}
             />
-            Refresh
+            Check again
           </button>
           {tailscaleBridgeSupported &&
             tailscaleStatus?.connected &&
@@ -183,7 +159,7 @@ export function TailscaleSection({
                 onClick={() => void handleToggleTailscaleServe(false)}
                 className={`${buttonGhost} hover:text-bad`}
               >
-                {tailscaleBusy ? "Updating…" : "Turn off private address"}
+                {tailscaleBusy ? "Updating…" : "Turn off"}
               </button>
             ) : !tailscaleStatus.serveConflict ? (
               <button
@@ -192,7 +168,7 @@ export function TailscaleSection({
                 onClick={() => void handleToggleTailscaleServe(true, false)}
                 className={buttonPrimary}
               >
-                {tailscaleBusy ? "Enabling…" : "Turn on private address"}
+                {tailscaleBusy ? "Turning on…" : "Turn on"}
               </button>
             ) : null)}
           {tailscaleBridgeSupported &&
@@ -207,36 +183,21 @@ export function TailscaleSection({
                 {tailscaleBusy ? "Starting…" : "Sign in to Tailscale"}
               </button>
             )}
-        </div>
-      </div>
-
+        </>
+      }
+    >
       {!tailscaleBridgeSupported ? (
         <p className="text-[13px] text-muted">
           {tailscaleStatus?.detail ||
             "Update VPSAgent on this server first, then Tailscale can be set up here."}
         </p>
       ) : tailscaleStatus && !tailscaleStatus.installed ? (
-        <div className="surface-well rounded-lg p-4 space-y-3 text-[13px]">
-          <p className="text-fg-2">
-            Tailscale is not installed on this server yet. Run this on your server’s command line (SSH), then click <strong className="text-fg">Refresh</strong>:
+        <div className="space-y-3 text-[14px] text-fg-2">
+          <p>
+            To set it up, run this on your server’s command line (SSH). Then click{" "}
+            <strong className="font-medium text-fg">Check again</strong>.
           </p>
-          <div className="flex items-center gap-2">
-            <code className="flex-1 overflow-x-auto rounded-md bg-canvas border border-line px-3 py-2 font-mono text-[12px] text-fg-2">
-              {TAILSCALE_INSTALL_CMD}
-            </code>
-            <button
-              type="button"
-              onClick={() => copy("ts-install-cmd", TAILSCALE_INSTALL_CMD)}
-              className={`${buttonSecondary} shrink-0`}
-            >
-              {copiedId === "ts-install-cmd" ? (
-                <Check className="h-3.5 w-3.5 text-ok" />
-              ) : (
-                <Copy className="h-3.5 w-3.5" />
-              )}
-              {copiedId === "ts-install-cmd" ? "Copied" : "Copy"}
-            </button>
-          </div>
+          <CopyBox text={TAILSCALE_INSTALL_CMD} label="Copy command" />
         </div>
       ) : tailscaleStatus?.installed && !tailscaleStatus.connected ? (
         <div className="space-y-3">
@@ -244,7 +205,7 @@ export function TailscaleSection({
             <div className="rounded-lg border border-line bg-surface-2 p-4 text-[13px] space-y-2.5">
               <p className="font-medium text-ok">
                 Open this Tailscale link to sign in and approve your server,
-                then click Refresh above:
+                then click “Check again” above:
               </p>
               <a
                 href={tailscaleLoginUrl}
@@ -274,26 +235,13 @@ export function TailscaleSection({
           {tailscaleStatus.detail && (
             <p className="text-[13px] text-muted">{tailscaleStatus.detail}</p>
           )}
-          <div>
-            <button
-              type="button"
-              onClick={() => setShowTailscaleAuthKey((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 text-[13px] font-medium text-muted hover:text-fg cursor-pointer"
-            >
-              {showTailscaleAuthKey ? (
-                <ChevronUp className="h-3.5 w-3.5" />
-              ) : (
-                <ChevronDown className="h-3.5 w-3.5" />
-              )}
-              For experts: connect with a Tailscale key instead
-            </button>
-            {showTailscaleAuthKey && (
+          <MoreOptions label="For experts: connect with a Tailscale key">
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
                   void handleTailscaleConnect("authkey");
                 }}
-                className="mt-3 flex flex-wrap items-center gap-2.5"
+                className="flex flex-wrap items-center gap-2.5"
               >
                 <input
                   type="password"
@@ -313,8 +261,7 @@ export function TailscaleSection({
                   {tailscaleBusy ? "Connecting…" : "Connect with key"}
                 </button>
               </form>
-            )}
-          </div>
+          </MoreOptions>
         </div>
       ) : tailscaleStatus?.connected ? (
         <div className="space-y-3.5">
@@ -451,7 +398,7 @@ export function TailscaleSection({
                 Tailscale DNS settings
               </a>
               , then click{" "}
-              <strong className="font-medium">Turn on private address</strong>.
+              <strong className="font-medium">Turn on</strong>.
             </div>
           )}
 
@@ -492,6 +439,6 @@ export function TailscaleSection({
           )}
         </div>
       ) : null}
-    </section>
+    </SettingsCard>
   );
 }

@@ -3,13 +3,12 @@ import {
   Check,
   Copy,
   Loader2,
-  Lock,
-  ShieldCheck,
 } from "./Icons";
 import type { TwoFactorSetupStartResponse, TwoFactorStatus } from "../api";
 import { errorMessage } from "../errors";
 import { useMainApi } from "../server/ServersProvider";
-import { buttonPrimary, buttonSecondary } from "./PageHeader";
+import { SettingsCard } from "../settings/SettingsCard";
+import { buttonGhost, buttonPrimary, buttonSecondary } from "./PageHeader";
 import { useCopy } from "./useCopy";
 
 const DISABLE_2FA_CMD =
@@ -143,38 +142,14 @@ export function TwoFactorPanel({ onMessage, onError, onRetry }: TwoFactorPanelPr
   };
 
   return (
-    <section className="surface-panel p-5 sm:p-6 space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <h2 className="section-title">
-              Second step when signing in (2FA)
-            </h2>
-            {!loading && status && (
-              <span
-                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[12px] font-medium ${
-                  status.enabled
-                    ? "bg-ok-soft text-ok"
-                    : "bg-surface-2 text-muted"
-                }`}
-              >
-                {status.enabled ? (
-                  <>
-                    <ShieldCheck className="h-3 w-3" /> On </>
-                ) : (
-                  <>
-                    <Lock className="h-3 w-3" />
-                    Off
-                  </>
-                )}
-              </span>
-            )}
-          </div>
-          <p className="text-[13px] text-muted mt-1">
-            Besides your password, you then need a 6-digit code from an app on your phone, such as Google Authenticator, Apple Passwords or 1Password. A stolen password alone is not enough any more.
-          </p>
-        </div>
-
+    <SettingsCard
+      title="Two-step login (2FA)"
+      status={
+        status && (status.enabled ? { tone: "ok", label: "On" } : { tone: "warn", label: "Off" })
+      }
+      description="Asks for a 6-digit code from an app on your phone after your password, so a stolen password alone is not enough. Works with Google Authenticator, Apple Passwords, 1Password and others."
+      action={
+        <>
         {!loading && status && !status.enabled && !setupData && mode === "idle" && (
           <button
             type="button"
@@ -211,14 +186,15 @@ export function TwoFactorPanel({ onMessage, onError, onRetry }: TwoFactorPanelPr
                 setCurrentPassword("");
                 setVerifyCode("");
               }}
-              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-bad/40 px-3.5 py-2 text-[13px] font-medium text-bad hover:bg-bad/10 disabled:opacity-50 cursor-pointer"
+              className={`${buttonGhost} hover:text-bad`}
             >
               Turn off
             </button>
           </div>
         )}
-      </div>
-
+        </>
+      }
+    >
       {status?.enabled && (
         <div className="text-[13px] text-muted">
           Recovery codes left:{" "}
@@ -453,6 +429,6 @@ export function TwoFactorPanel({ onMessage, onError, onRetry }: TwoFactorPanelPr
           </div>
         </div>
       )}
-    </section>
+    </SettingsCard>
   );
 }

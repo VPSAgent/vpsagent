@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Logo } from "../brand/Logo";
-import { ChevronRight, Link2, LogOut, Plus, X, type IconComponent } from "../components/Icons";
+import { Link2, LogOut, Plus, X, type IconComponent } from "../components/Icons";
 import { Modal } from "../components/Modal";
 import { useJoinRequests, useMainServerLink } from "../data/AllServersProvider";
 import { useSession } from "../data/SessionProvider";
@@ -15,15 +15,13 @@ import {
 import type { DashboardServer } from "../server/server-list";
 import { MAIN_LINK_STATES, mainLinkKind } from "../servers/main-link";
 import type { Tone } from "../servers/server-facts";
-import { hasWebAddress } from "../servers/web-address";
 import { StreamerSwitch } from "../streamer/StreamerSwitch";
+import { ConnectionDot, connectionLabel } from "./ConnectionDot";
 import { pageInfo } from "./pages";
-import { ServerSwitcher } from "./ServerSwitcher";
 
 /** The few facts about the open server that the navigation shows. */
 export interface ServerSummary {
   serverId: string;
-  hostname: string | null;
   pendingApprovals: number;
   /** Set when an update can be installed. */
   updateLabel: string | null;
@@ -38,6 +36,8 @@ export interface NavigationProps {
   summary: ServerSummary | null;
   /** On all servers together. */
   pendingApprovals: number;
+  /** AI tools can reach the main server. */
+  aiReady: boolean;
   onNavigate?: () => void;
 }
 
@@ -49,20 +49,9 @@ interface NavItem {
   preload: () => Promise<unknown>;
   active: boolean;
   count: number;
-  /** A small mark: an update can be installed. */
-  dot: boolean;
+  /** A small dot, with what it means. */
+  mark?: { tone: "ok" | "warn"; meaning: string } | undefined;
 }
-
-const SERVER_PAGES: PageId[] = ["overview", "monitor", "apps", "activity", "keys"];
-const ALL_PAGES: PageId[] = [
-  "overview",
-  "apps",
-  "approvals",
-  "servers",
-  "access",
-  "activity",
-  "keys",
-];
 
 function navItem(props: NavigationProps, page: PageId, scope: string): NavItem {
   const { route, summary, pendingApprovals } = props;
@@ -75,12 +64,31 @@ function navItem(props: NavigationProps, page: PageId, scope: string): NavItem {
       route.page === page &&
       (route.scope === scope || page === "servers" || page === "access"),
     count: page === "approvals" ? pendingApprovals : 0,
-    dot: page === "keys" && scope !== ALL_SERVERS && Boolean(summary?.updateLabel),
+    mark:
+      page === "keys" && scope !== ALL_SERVERS && summary?.updateLabel
+        ? { tone: "ok", meaning: "An update is available" }
+        : page === "access" && !props.aiReady
+          ? { tone: "warn", meaning: "Needs a web address" }
+          : undefined,
   };
 }
 
+/** Every line of the menu looks like this. */
+const menuRow =
+  "btn-press flex min-h-[38px] w-full items-center gap-3 rounded-[7px] px-3 text-left text-[14px] font-medium max-lg:min-h-[44px]";
+const idleRow = "text-fg-2 hover:bg-surface-2 hover:text-fg";
+
+function MenuIcon({ icon: Icon, active = false }: { icon: IconComponent; active?: boolean }) {
+  return (
+    <Icon
+      className={`h-[18px] w-[18px] shrink-0 ${active ? "text-cpu" : "text-muted"}`}
+      strokeWidth={1.75}
+    />
+  );
+}
+
 function NavLink({ item, onNavigate }: { item: NavItem; onNavigate?: () => void }) {
-  const { label, icon: Icon, preload, active, count, dot, href } = item;
+  const { label, icon, preload, active, count, mark, href } = item;
   return (
     <a
       href={href}
@@ -91,19 +99,17 @@ function NavLink({ item, onNavigate }: { item: NavItem; onNavigate?: () => void 
       onMouseEnter={() => void preload()}
       onFocus={() => void preload()}
       aria-current={active ? "page" : undefined}
-      className={`btn-press flex min-h-[42px] w-full items-center gap-3 rounded-[7px] px-3 text-[14px] font-medium max-lg:min-h-[44px] ${
-        active ? "nav-item-active" : "text-fg-2 hover:bg-surface-2 hover:text-fg"
-      }`}
+      className={`${menuRow} ${active ? "nav-item-active" : idleRow}`}
     >
-      <Icon
-        className={`h-[18px] w-[18px] shrink-0 ${active ? "text-cpu" : "text-muted"}`}
-        strokeWidth={1.75}
-      />
+      <MenuIcon icon={icon} active={active} />
       <span className="truncate">{label}</span>
       {count > 0 && <Count value={count} className="ml-auto" />}
-      {dot && (
-        <span className="ml-auto h-2 w-2 rounded-full bg-cpu">
-          <span className="sr-only">An update is available</span>
+      {mark && (
+        <span
+          title={mark.meaning}
+          className={`ml-auto h-2 w-2 shrink-0 rounded-full ${mark.tone === "ok" ? "bg-cpu" : "bg-warn"}`}
+        >
+          <span className="sr-only">{mark.meaning}</span>
         </span>
       )}
     </a>
@@ -133,8 +139,8 @@ function NavGroup({
   onNavigate?: () => void;
 }) {
   return (
-    <nav aria-label={label} className="grid gap-1">
-      {title && <p className="mb-1.5 ml-3 text-[13px] text-muted">{title}</p>}
+    <nav aria-label={label} className="grid gap-0.5">
+      {title && <p className="mb-1 ml-3 text-[13px] text-muted">{title}</p>}
       {items.map((item) => (
         <NavLink key={item.page} item={item} onNavigate={onNavigate} />
       ))}
@@ -143,7 +149,7 @@ function NavGroup({
 }
 
 function NavSections(props: NavigationProps) {
-  const { several, server, onNavigate } = props;
+  const { several, onNavigate } = props;
   const items = (pages: PageId[], scope: string) =>
     pages.map((page) => navItem(props, page, scope));
 
@@ -165,27 +171,85 @@ function NavSections(props: NavigationProps) {
   }
   return (
     <>
-      <div className="grid gap-3">
-        <ServerSwitcher
-          servers={props.servers}
-          current={server}
-          route={props.route}
-          onNavigate={onNavigate}
-        />
-        <NavGroup
-          label={server ? `Pages for ${server.name}` : "Pages for all servers"}
-          items={server ? items(SERVER_PAGES, server.id) : items(ALL_PAGES, ALL_SERVERS)}
-          onNavigate={onNavigate}
-        />
-      </div>
-      {server && (
-        <NavGroup
-          title="All servers"
-          items={items(["overview", "approvals", "servers", "access"], ALL_SERVERS)}
-          onNavigate={onNavigate}
-        />
-      )}
+      <NavGroup
+        label="Pages for all servers"
+        items={items(["overview", "apps", "approvals", "access"], ALL_SERVERS)}
+        onNavigate={onNavigate}
+      />
+      <ServerList {...props} />
     </>
+  );
+}
+
+/** Every server has its own line. Its pages are tabs on the page that opens. */
+function ServerList({ servers, server: current, route, onNavigate }: NavigationProps) {
+  const managing = route.page === "servers" && !route.serversView;
+  return (
+    <nav aria-label="Servers" className="grid gap-0.5">
+      <div className="mb-1 flex items-center justify-between pl-3 text-[13px]">
+        <p className="text-muted">Servers</p>
+        <a
+          href="#servers"
+          onClick={onNavigate}
+          aria-label="Manage servers"
+          aria-current={managing ? "page" : undefined}
+          className={`btn-press inline-flex min-h-[28px] items-center rounded-[6px] px-3 max-lg:min-h-[44px] ${
+            managing ? "nav-item-active" : idleRow
+          }`}
+        >
+          Manage
+        </a>
+      </div>
+      {servers.map((server) => {
+        const active = server.id === current?.id;
+        const note = connectionLabel(server);
+        return (
+          <a
+            key={server.id}
+            href={formatRoute({ scope: server.id, page: "overview" })}
+            onClick={() => {
+              window.scrollTo({ top: 0 });
+              onNavigate?.();
+            }}
+            aria-current={active ? "page" : undefined}
+            className={`${menuRow} ${note ? "py-1.5" : ""} ${active ? "nav-item-active" : idleRow}`}
+          >
+            <span className="flex w-[18px] shrink-0 justify-center">
+              <ConnectionDot server={server} />
+            </span>
+            <span className="min-w-0">
+              <span className="block truncate">{server.name}</span>
+              {note && (
+                <span
+                  className={`block text-[13px] font-normal ${
+                    server.connection === "offline" ? "text-bad" : "text-muted"
+                  }`}
+                >
+                  {note}
+                </span>
+              )}
+            </span>
+          </a>
+        );
+      })}
+      <AddServerEntry active={route.serversView === "add"} onNavigate={onNavigate} />
+    </nav>
+  );
+}
+
+function AddServerEntry({ active, onNavigate }: { active: boolean; onNavigate?: () => void }) {
+  const adding = useJoinRequests().requests.some(
+    ({ step }) => step === "compare" || step === "command",
+  );
+  return (
+    <MenuEntry
+      href="#add-server"
+      icon={Plus}
+      label="Add server"
+      {...(adding ? { state: { label: "Not finished yet", tone: "warn" } } : {})}
+      active={active}
+      onNavigate={onNavigate}
+    />
   );
 }
 
@@ -196,12 +260,9 @@ const STATE_TEXT: Record<Tone, string> = {
   bad: "text-bad",
 };
 
-const footLink =
-  "btn-press flex items-center gap-3 rounded-[7px] px-3 py-2 text-left leading-[1.45] group";
-
-function FootEntry({
+function MenuEntry({
   href,
-  icon: Icon,
+  icon,
   label,
   state,
   active,
@@ -219,14 +280,9 @@ function FootEntry({
       href={href}
       onClick={onNavigate}
       aria-current={active ? "page" : undefined}
-      className={`btn-press flex min-h-[42px] items-center gap-3 rounded-[7px] px-3 text-[14px] font-medium max-lg:min-h-[44px] ${
-        state ? "py-1.5" : ""
-      } ${active ? "nav-item-active" : "text-fg-2 hover:bg-surface-2 hover:text-fg"}`}
+      className={`${menuRow} ${state ? "py-1.5" : ""} ${active ? "nav-item-active" : idleRow}`}
     >
-      <Icon
-        className={`h-[18px] w-[18px] shrink-0 ${active ? "text-cpu" : "text-muted"}`}
-        strokeWidth={1.75}
-      />
+      <MenuIcon icon={icon} active={active} />
       <span className="min-w-0">
         <span className="block truncate">{label}</span>
         {state && (
@@ -240,87 +296,50 @@ function FootEntry({
 }
 
 function SidebarFoot(props: NavigationProps) {
-  const { session, keys, signOut } = useSession();
+  const { session, signOut } = useSession();
   const [signOutError, setSignOutError] = useState<string | null>(null);
-  const { several, route, server, summary, onNavigate } = props;
+  const { several, route, summary, onNavigate } = props;
   const { link: record } = useMainServerLink();
-  const adding = useJoinRequests().requests.some(
-    ({ step }) => step === "compare" || step === "command",
-  );
   // The sign-in answer already says it when this server is managed.
   const link = record ? mainLinkKind(record) : session.managedBy ? "managed" : null;
-  const aiReady = hasWebAddress(session.setup);
-  const updateScope = several ? server?.id : MAIN_SERVER_ID;
   return (
-    <div className="mt-auto grid gap-3">
-      {summary?.updateLabel && updateScope && (
+    <div className="grid gap-2.5">
+      {!several && summary?.updateLabel && (
         <a
-          href={formatRoute({ scope: updateScope, page: "keys", settings: "updates" })}
+          href={formatRoute({ scope: MAIN_SERVER_ID, page: "keys", settings: "updates" })}
           onClick={onNavigate}
-          className="btn-press block w-full rounded-[9px] border border-ok-line bg-ok-soft px-3 py-2.5 text-left text-[13px] hover:border-ok"
+          className="btn-press block w-full rounded-[9px] border border-ok-line bg-ok-soft px-3 py-2 text-left text-[13px] leading-[1.4] hover:border-ok"
         >
           <span className="block font-medium text-ok">Update available</span>
-          <span className="mt-0.5 block text-fg-2 truncate">
-            {summary.updateLabel} ready to install
-          </span>
+          <span className="block truncate text-fg-2">{summary.updateLabel} ready to install</span>
         </a>
       )}
 
-      {(!several || link) && (
-        <div className="grid gap-1">
-          {link && (
-            <FootEntry
-              href="#join-main-server"
-              icon={Link2}
-              label="Main server connection"
-              state={MAIN_LINK_STATES[link]}
-              active={route.serversView === "join"}
-              onNavigate={onNavigate}
-            />
-          )}
-          {!several && link !== "managed" && link !== "waiting" && (
-            <FootEntry
-              href="#add-server"
-              icon={Plus}
-              label="Add server"
-              {...(adding ? { state: { label: "Not finished yet", tone: "warn" } } : {})}
-              active={route.serversView === "add" || (!link && route.serversView === "join")}
-              onNavigate={onNavigate}
-            />
-          )}
-          {!several && (
-            <NavLink item={navItem(props, "keys", MAIN_SERVER_ID)} onNavigate={onNavigate} />
-          )}
-        </div>
-      )}
-
-      <div className="grid gap-1 border-t border-line pt-3">
-        <StreamerSwitch />
-        <a href="#access" onClick={onNavigate} className={`${footLink} hover:bg-surface-2`}>
-          <span
-            className={`mx-1 h-[7px] w-[7px] shrink-0 rounded-full ${
-              aiReady ? "bg-cpu gateway-dot" : "bg-muted"
-            }`}
+      <div className="grid gap-0.5">
+        {link && (
+          <MenuEntry
+            href="#join-main-server"
+            icon={Link2}
+            label="Main server connection"
+            state={MAIN_LINK_STATES[link]}
+            active={route.serversView === "join"}
+            onNavigate={onNavigate}
           />
-          <span className="min-w-0 flex-1">
-            <span className="block text-[14px] font-medium text-fg">AI connection</span>
-            <span className="block truncate text-[13px] text-muted">
-              {aiReady
-                ? `${keys.activeCount} active ${keys.activeCount === 1 ? "key" : "keys"}`
-                : "Needs a web address"}
-            </span>
-          </span>
-          <ChevronRight className="h-4 w-4 shrink-0 text-muted group-hover:text-fg" />
-        </a>
+        )}
+        {!several && link !== "managed" && link !== "waiting" && (
+          <AddServerEntry
+            active={route.serversView === "add" || (!link && route.serversView === "join")}
+            onNavigate={onNavigate}
+          />
+        )}
+        <NavLink
+          item={navItem(props, "keys", several ? ALL_SERVERS : MAIN_SERVER_ID)}
+          onNavigate={onNavigate}
+        />
       </div>
 
-      <div className="flex items-center justify-between gap-2 border-t border-line pt-3 pl-3">
-        <span
-          className="truncate font-mono text-[12px] text-muted"
-          title={summary?.hostname ?? undefined}
-        >
-          {summary?.hostname ?? "VPSAgent"}
-        </span>
+      <div className="grid gap-0.5 border-t border-line pt-2.5">
+        <StreamerSwitch className={menuRow} />
         <button
           type="button"
           onClick={() => {
@@ -329,9 +348,9 @@ function SidebarFoot(props: NavigationProps) {
               setSignOutError(errorMessage(err, "Could not sign you out. Try again in a moment.")),
             );
           }}
-          className="btn-press inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-[7px] px-2 text-[13px] text-muted hover:bg-surface-2 hover:text-fg max-lg:min-h-[44px] cursor-pointer"
+          className={`${menuRow} ${idleRow} cursor-pointer`}
         >
-          <LogOut className="h-3.5 w-3.5" />
+          <MenuIcon icon={LogOut} />
           Sign out
         </button>
       </div>
@@ -344,15 +363,19 @@ function SidebarFoot(props: NavigationProps) {
   );
 }
 
-/** Desktop fixed left navigation rail. */
+/** Desktop menu. Only the pages scroll, so the lines at the bottom are always there. */
 export function Sidebar(props: NavigationProps) {
   return (
-    <aside className="hidden lg:flex fixed inset-y-0 left-0 w-[232px] flex-col gap-7 overflow-y-auto border-r border-line bg-nav px-3.5 pb-4">
-      <div className="flex h-[72px] shrink-0 items-center px-3">
+    <aside className="hidden lg:flex fixed inset-y-0 left-0 w-[232px] flex-col overflow-y-auto border-r border-line bg-nav">
+      <div className="flex h-[72px] shrink-0 items-center px-[26px]">
         <Logo markSize={24} textClassName="text-[19px]" className="gap-2.5" />
       </div>
-      <NavSections {...props} />
-      <SidebarFoot {...props} />
+      <div className="flex min-h-[160px] flex-1 flex-col gap-5 overflow-y-auto px-3.5 py-2">
+        <NavSections {...props} />
+      </div>
+      <div className="shrink-0 px-3.5 pb-3.5 pt-2">
+        <SidebarFoot {...props} />
+      </div>
     </aside>
   );
 }
@@ -384,16 +407,12 @@ export function MobileMenu({
   );
 }
 
-/** Tablet page tabs (640px to 1023px). */
+/** Tablet page tabs (640px to 1023px), with one server. With several, the menu has them. */
 export function QuickNav(props: NavigationProps) {
-  const { several, server } = props;
-  const items: NavItem[] = !several
-    ? (["overview", "monitor", "apps", "approvals", "access", "activity", "keys"] as const).map(
-        (page) => navItem(props, page, MAIN_SERVER_ID),
-      )
-    : server
-      ? SERVER_PAGES.map((page) => navItem(props, page, server.id))
-      : ALL_PAGES.map((page) => navItem(props, page, ALL_SERVERS));
+  if (props.several) return null;
+  const items = (
+    ["overview", "monitor", "apps", "approvals", "access", "activity", "keys"] as const
+  ).map((page) => navItem(props, page, MAIN_SERVER_ID));
   return (
     <nav
       aria-label="Pages"

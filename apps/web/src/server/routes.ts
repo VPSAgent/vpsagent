@@ -80,12 +80,11 @@ const DASHBOARD_PAGES: Partial<Record<PageId, string>> = {
 };
 
 /** Pages that can show every server at once. */
-export const ALL_SERVERS_PAGES: ReadonlySet<PageId> = new Set<PageId>([
+const ALL_SERVERS_PAGES: ReadonlySet<PageId> = new Set<PageId>([
   "overview",
   "apps",
   "servers",
   "approvals",
-  "activity",
   "keys",
 ]);
 
@@ -219,18 +218,6 @@ export function formatRoute(route: Route): string {
   if (route.scope === MAIN_SERVER_ID) return `#${path}`;
   if (route.scope === ALL_SERVERS) return `#all/${path}`;
   return `#servers/${route.scope}/${path}`;
-}
-
-/**
- * The address to open when switching server (or to "all"): the same page, but never the
- * same app or form, because another server can have a different app with the same name.
- */
-export function routeOnServer(route: Route, scope: string): Route {
-  const keepsPage =
-    isServerPage(route.page) &&
-    route.page !== "approvals" &&
-    (scope !== ALL_SERVERS || ALL_SERVERS_PAGES.has(route.page));
-  return { scope, page: keepsPage ? route.page : "overview" };
 }
 
 /**

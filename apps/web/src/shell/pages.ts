@@ -4,6 +4,7 @@ import {
   Activity,
   Boxes,
   History,
+  House,
   KeyRound,
   Layers,
   LayoutGrid,
@@ -21,7 +22,6 @@ const loadApps = () => import("../apps/AppsTab");
 const loadServers = () => import("../servers/ServersPage");
 const loadAllApprovals = () => import("../approvals/AllApprovalsPage");
 const loadApprovals = () => import("../approvals/ApprovalsTab");
-const loadChooseActivity = () => import("../all/ChooseActivityPage");
 const loadActivity = () => import("../components/ActivityTab");
 const loadAccess = () => import("../settings/access/AccessPage");
 const loadSharedSettings = () => import("../settings/SharedSettingsPage");
@@ -59,9 +59,6 @@ export const AllApprovalsPage = lazy(() =>
 export const ApprovalsTab = lazy(() =>
   loadApprovals().then((m) => ({ default: m.ApprovalsTab })),
 );
-export const ChooseActivityPage = lazy(() =>
-  loadChooseActivity().then((m) => ({ default: m.ChooseActivityPage })),
-);
 export const ActivityTab = lazy(() =>
   loadActivity().then((m) => ({ default: m.ActivityTab })),
 );
@@ -94,10 +91,9 @@ const PAGES: Record<PageId, PageInfo> = {
 
 /** The same pages when they show every server at once. */
 const ALL_PAGES: Partial<Record<PageId, PageInfo>> = {
-  overview: { label: "Home", icon: LayoutGrid, preload: loadHome },
+  overview: { label: "Home", icon: House, preload: loadHome },
   apps: { ...PAGES.apps, preload: loadAllApps },
   approvals: { ...PAGES.approvals, preload: loadAllApprovals },
-  activity: { ...PAGES.activity, preload: loadChooseActivity },
   keys: { ...PAGES.keys, preload: loadSharedSettings },
 };
 

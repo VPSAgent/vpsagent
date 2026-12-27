@@ -102,7 +102,7 @@ const SHARED_PARTS = new RegExp(
       "components/(?:AppIcon|AppStatus|CopyBox|FilterBar|LoadFailed|ServerTag|Tabs|TextField|UnreadableNotice|useCopy|useMessages)",
       "all/(?:AppRows|app-rows)",
       "servers/(?:useLinkStatus|useOwnerCheck)",
-      "settings/(?:SettingsLayout|alert-state)",
+      "settings/(?:SettingsCard|SettingsLayout|alert-state)",
     ].join("|") +
     ")\\.tsx?$",
 );

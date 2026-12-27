@@ -39,3 +39,28 @@ export function DnsInstructions({ serverIp }: { serverIp: string | null }) {
     </div>
   );
 }
+
+/** The one DNS record a domain needs before it is saved. */
+export function DnsRecord({ name, serverIp }: { name: string; serverIp: string | null }) {
+  const rows = [
+    ["Type", serverIp?.includes(":") ? "AAAA" : "A"],
+    ["Name", name],
+    ["Points to", serverIp ?? "the IP address of this server"],
+  ] as const;
+  return (
+    <div className="surface-well space-y-3 rounded-[10px] p-4 text-[13px]">
+      <p className="text-fg-2">
+        <strong className="font-semibold text-fg">Before you save:</strong> sign in where you
+        bought the domain and add this DNS record (it points the name to this server).
+      </p>
+      <dl className="grid gap-x-8 gap-y-2 sm:flex sm:flex-wrap">
+        {rows.map(([label, value]) => (
+          <div key={label} className="min-w-0">
+            <dt className="text-muted">{label}</dt>
+            <dd className="font-mono text-[14px] text-fg break-all">{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </div>
+  );
+}

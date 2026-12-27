@@ -2,14 +2,9 @@ import { useEffect, useMemo, useState } from "react";
 import type { FleetServerOverviewEntry } from "../api";
 import { countApps } from "../all/app-counts";
 import { entryServerId } from "../all/attention";
-import { ExternalLink, Plus } from "../components/Icons";
+import { ExternalLink } from "../components/Icons";
 import { Notice } from "../components/Notice";
-import {
-  PageHeader,
-  buttonGhost,
-  buttonPrimary,
-  buttonSecondary,
-} from "../components/PageHeader";
+import { buttonGhost, buttonSecondary } from "../components/PageHeader";
 import { useMessages } from "../components/useMessages";
 import { useAllApps, useJoinRequests, useLatestVersion } from "../data/AllServersProvider";
 import { serverErrorMessage } from "../errors";
@@ -93,15 +88,6 @@ export function ServersPage() {
   return (
     <div>
       {view}
-      <PageHeader
-        description="Every server you manage from this dashboard."
-        actions={
-          <a href="#add-server" className={buttonPrimary}>
-            <Plus className="h-4 w-4" />
-            Add server
-          </a>
-        }
-      />
       {error && (
         <div className="mb-4">
           <Notice tone="warn">Could not refresh. You see what was last known. {error}</Notice>
@@ -156,6 +142,7 @@ export function ServersPage() {
                   type="button"
                   disabled={busyId !== null || state.label === "Not connected yet"}
                   aria-label={`${paused ? "Allow new apps on" : "Pause new apps on"} ${server.name}`}
+                  title="Running apps are not affected"
                   onClick={() => void togglePause(server, paused)}
                   className={buttonGhost}
                 >

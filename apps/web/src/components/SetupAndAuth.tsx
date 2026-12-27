@@ -601,7 +601,7 @@ export function SetupAndAuth({ session, onAuthenticated }: SetupAndAuthProps) {
                         <p className="text-[12px] text-warn">
                           Setup leaves your existing port 443 routes untouched.
                           Move those services and click Refresh, or continue to
-                          the dashboard and confirm the exact changes in Settings, Network.
+                          the dashboard and confirm the exact changes in Settings, Web address.
                         </p>
                       </div>
                     )}

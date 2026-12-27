@@ -13,6 +13,7 @@ import {
   type ResourceSample,
 } from "../resource-display";
 import { ActionGate, useServerScope } from "../server/ServerScope";
+import { useServers } from "../server/ServersProvider";
 import { AppStatus } from "./AppStatus";
 import { AppIcon } from "./AppIcon";
 import {
@@ -90,6 +91,7 @@ export function OverviewTab({
   onRefresh,
 }: OverviewTabProps) {
   const { api, nav, reachable } = useServerScope();
+  const { several } = useServers();
   const [range, setRange] = useState<TelemetryRange>("1h");
   const [rangeSamples, setRangeSamples] = useState<ResourceSample[] | null>(
     null,
@@ -176,21 +178,29 @@ export function OverviewTab({
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2.5">
               <h2 className="truncate text-[26px] sm:text-[32px] font-medium tracking-[-0.04em] leading-[1.2] text-fg">
-                {metrics.hostname}
+                {!several ? metrics.hostname : reachable ? "Online" : "Not reachable"}
               </h2>
-              <span
-                className={`inline-flex items-center gap-[7px] rounded-[6px] px-2.5 py-[3px] text-[13px] font-medium whitespace-nowrap ${
-                  reachable ? "bg-ok-soft text-cpu" : "bg-bad-soft text-bad"
-                }`}
-              >
+              {!several && (
                 <span
-                  className={`h-[7px] w-[7px] rounded-full ${reachable ? "bg-cpu" : "bg-bad"}`}
-                />
-                {reachable ? "Online" : "Not reachable"}
-              </span>
+                  className={`inline-flex items-center gap-[7px] rounded-[6px] px-2.5 py-[3px] text-[13px] font-medium whitespace-nowrap ${
+                    reachable ? "bg-ok-soft text-cpu" : "bg-bad-soft text-bad"
+                  }`}
+                >
+                  <span
+                    className={`h-[7px] w-[7px] rounded-full ${reachable ? "bg-cpu" : "bg-bad"}`}
+                  />
+                  {reachable ? "Online" : "Not reachable"}
+                </span>
+              )}
             </div>
 
             <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[13px] sm:text-[14px] text-muted">
+              {several && (
+                <>
+                  <span title="The name of the computer itself">{metrics.hostname}</span>
+                  <span className="h-[3px] w-[3px] rounded-full bg-[#666a72]" aria-hidden="true" />
+                </>
+              )}
               <span>
                 {metrics.cpuCount} processor {metrics.cpuCount === 1 ? "core" : "cores"}
               </span>

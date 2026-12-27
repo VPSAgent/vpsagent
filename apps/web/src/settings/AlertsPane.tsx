@@ -4,16 +4,18 @@ import { Loader2 } from "../components/Icons";
 import { LoadFailed } from "../components/LoadFailed";
 import { Notice } from "../components/Notice";
 import { buttonPrimary, buttonSecondary } from "../components/PageHeader";
+import { Switch } from "../components/Switch";
 import { TextField } from "../components/TextField";
 import { useAlertSettings } from "../data/AllServersProvider";
 import { errorMessage } from "../errors";
 import { formatFullTime } from "../format";
 import { useMainApi, useServers } from "../server/ServersProvider";
 import { alertState } from "./alert-state";
+import { CardButtons, SettingsCard } from "./SettingsCard";
 import type { PaneProps } from "./types";
 
 const CHANNELS: Record<NotificationChannel, string> = {
-  none: "Nowhere (off)",
+  none: "Nowhere (alerts are off)",
   discord: "Discord",
   slack: "Slack",
   telegram: "Telegram",
@@ -132,26 +134,35 @@ function AlertsForm({
 
   const linkField = LINK_FIELDS[channel];
   return (
-    <form
-      onSubmit={(e) => {
-        e.preventDefault();
-        void save();
-      }}
-      className="surface-panel space-y-5 p-5 sm:p-6"
+    <SettingsCard
+      title="Alerts"
+      status={
+        state === "working"
+          ? { tone: "ok", label: "On" }
+          : state === "failing"
+            ? { tone: "bad", label: "Not delivered" }
+            : { tone: watchesOthers ? "warn" : "muted", label: "Off" }
+      }
+      description={`Get a message when something needs you, for example when an app goes down.${several ? " Alerts from all your servers arrive in one place." : ""}`}
+      action={
+        isSaved && (
+          <button
+            type="button"
+            disabled={busy !== null || isChanged}
+            title={isChanged ? "Save first" : undefined}
+            onClick={() => void sendTest()}
+            className={buttonSecondary}
+          >
+            {busy === "test" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            {busy === "test" ? "Sending…" : "Send test alert"}
+          </button>
+        )
+      }
     >
-      <div>
-        <h2 className="section-title">Alerts</h2>
-        <p className="mt-1 text-[14px] text-muted">
-          Get a message when your AI asks for approval, an app goes down, a build fails or someone signs in.
-          {several && " Alerts from all your servers arrive here."}
-        </p>
-      </div>
-
-      {state === "off" && (
-        <Notice tone={watchesOthers ? "warn" : "plain"}>
-          {watchesOthers
-            ? "Alerts are not set up, so nobody is told when a server or app has trouble. Choose where they should go, save, and send a test."
-            : "Alerts are off, so you are not told when an app has trouble."}
+      {state === "off" && watchesOthers && (
+        <Notice tone="warn">
+          Nobody is told when a server or app has trouble. Choose where alerts should go, save, and
+          send a test.
         </Notice>
       )}
       {state === "failing" && (
@@ -160,133 +171,128 @@ function AlertsForm({
         </Notice>
       )}
 
-      <label className="block sm:max-w-[320px]">
-        <span className="field-label">Send alerts to</span>
-        <select
-          value={channel}
-          onChange={(e) => {
-            const next = e.target.value as NotificationChannel;
-            change({ channel: next, enabled: next !== "none", link: "" });
-          }}
-          className="field-input w-full rounded-[8px] px-3.5 py-2 text-[14px]"
-        >
-          {Object.entries(CHANNELS).map(([id, label]) => (
-            <option key={id} value={id}>
-              {label}
-            </option>
-          ))}
-        </select>
-      </label>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void save();
+        }}
+        className="space-y-5"
+      >
+        {isSaved && channel !== "none" && (
+          <Switch
+            checked={form.enabled}
+            onChange={(enabled) => change({ enabled })}
+            label="Alerts are on"
+            hint={form.enabled === settings.enabled ? undefined : "Click Save to apply this."}
+          />
+        )}
 
-      {channel === "telegram" && (
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <label className="block sm:max-w-[320px]">
+          <span className="field-label">Send alerts to</span>
+          <select
+            value={channel}
+            onChange={(e) => {
+              const next = e.target.value as NotificationChannel;
+              change({ channel: next, enabled: next !== "none", link: "" });
+            }}
+            className="field-input w-full rounded-[8px] px-3.5 py-2 text-[14px]"
+          >
+            {Object.entries(CHANNELS).map(([id, label]) => (
+              <option key={id} value={id}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        {channel === "telegram" && (
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <TextField
+              label="Telegram bot token"
+              hint="The bot’s password. @BotFather gives it to you when you create a bot."
+              type="password"
+              autoComplete="off"
+              value={form.telegramToken}
+              onChange={(telegramToken) => change({ telegramToken })}
+              placeholder={keepHint ?? "123456789:AA…"}
+              required={!isSaved}
+              mono
+            />
+            <TextField
+              label="Telegram chat ID"
+              hint="The number of your chat, or the @name of a channel."
+              value={form.telegramChatId}
+              onChange={(telegramChatId) => change({ telegramChatId })}
+              placeholder="123456789 or @mychannel"
+              required
+              mono
+            />
+          </div>
+        )}
+        {linkField && (
           <TextField
-            label="Telegram bot token"
-            hint="The bot’s password. @BotFather gives it to you when you create a bot."
+            key={channel}
+            label={linkField.label}
+            hint={linkField.hint}
             type="password"
             autoComplete="off"
-            value={form.telegramToken}
-            onChange={(telegramToken) => change({ telegramToken })}
-            placeholder={keepHint ?? "123456789:AA…"}
+            value={form.link}
+            onChange={(link) => change({ link })}
+            placeholder={keepHint ?? linkField.placeholder}
             required={!isSaved}
             mono
           />
-          <TextField
-            label="Telegram chat ID"
-            hint="The number of your chat, or the @name of a channel."
-            value={form.telegramChatId}
-            onChange={(telegramChatId) => change({ telegramChatId })}
-            placeholder="123456789 or @mychannel"
-            required
-            mono
-          />
-        </div>
-      )}
-      {linkField && (
-        <TextField
-          key={channel}
-          label={linkField.label}
-          hint={linkField.hint}
-          type="password"
-          autoComplete="off"
-          value={form.link}
-          onChange={(link) => change({ link })}
-          placeholder={keepHint ?? linkField.placeholder}
-          required={!isSaved}
-          mono
-        />
-      )}
-      {isSaved && settings.targetHint && (
-        <p className="text-[13px] text-muted">
-          Saved: <span className="font-mono text-fg-2 wrap-anywhere">{settings.targetHint}</span>
-        </p>
-      )}
-
-      {channel !== "none" && (
-        <fieldset className="space-y-1">
-          <legend className="field-label">Send an alert when</legend>
-          <Choice
-            label="My AI asks for approval"
-            checked={form.notifyOnApproval}
-            onChange={(notifyOnApproval) => change({ notifyOnApproval })}
-          />
-          <Choice
-            label={several ? "A server or app goes down, or is back" : "An app goes down, or is back"}
-            checked={form.notifyOnAppDown}
-            onChange={(notifyOnAppDown) => change({ notifyOnAppDown })}
-          />
-          <Choice
-            label="A new version of an app fails"
-            checked={form.notifyOnDeployFailure}
-            onChange={(notifyOnDeployFailure) => change({ notifyOnDeployFailure })}
-          />
-          <Choice
-            label="A scheduled task starts to fail, or works again"
-            checked={form.notifyOnTaskFailure}
-            onChange={(notifyOnTaskFailure) => change({ notifyOnTaskFailure })}
-          />
-          <Choice
-            label="Someone signs in to the dashboard, or keeps failing to"
-            checked={form.notifyOnSignIn}
-            onChange={(notifyOnSignIn) => change({ notifyOnSignIn })}
-          />
-        </fieldset>
-      )}
-      {channel !== "none" && (
-        <Choice
-          label="Alerts are on"
-          checked={form.enabled}
-          onChange={(enabled) => change({ enabled })}
-        />
-      )}
-
-      {settings.lastSentAt && (
-        <p className="text-[13px] text-muted">
-          Last alert sent: {formatFullTime(settings.lastSentAt)}
-        </p>
-      )}
-
-      <div className="flex flex-wrap items-center justify-end gap-2.5">
-        {isSaved && isChanged && (
-          <span className="mr-auto text-[13px] text-muted">Save first, then you can send a test.</span>
         )}
-        {isSaved && (
-          <button
-            type="button"
-            disabled={busy !== null || isChanged}
-            onClick={() => void sendTest()}
-            className={buttonSecondary}
-          >
-            {busy === "test" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-            {busy === "test" ? "Sending…" : "Send test alert"}
+        {isSaved && settings.targetHint && (
+          <p className="text-[13px] text-muted">
+            Saved: <span className="font-mono text-fg-2 wrap-anywhere">{settings.targetHint}</span>
+          </p>
+        )}
+
+        {channel !== "none" && (
+          <fieldset className="space-y-1">
+            <legend className="mb-1 text-[15px] font-medium text-fg">Tell me when</legend>
+            <Choice
+              label="My AI asks for approval"
+              checked={form.notifyOnApproval}
+              onChange={(notifyOnApproval) => change({ notifyOnApproval })}
+            />
+            <Choice
+              label={several ? "A server or app goes down, or is back" : "An app goes down, or is back"}
+              checked={form.notifyOnAppDown}
+              onChange={(notifyOnAppDown) => change({ notifyOnAppDown })}
+            />
+            <Choice
+              label="A new version of an app fails"
+              checked={form.notifyOnDeployFailure}
+              onChange={(notifyOnDeployFailure) => change({ notifyOnDeployFailure })}
+            />
+            <Choice
+              label="A scheduled task starts to fail, or works again"
+              checked={form.notifyOnTaskFailure}
+              onChange={(notifyOnTaskFailure) => change({ notifyOnTaskFailure })}
+            />
+            <Choice
+              label="Someone signs in to the dashboard, or keeps failing to"
+              checked={form.notifyOnSignIn}
+              onChange={(notifyOnSignIn) => change({ notifyOnSignIn })}
+            />
+          </fieldset>
+        )}
+        {settings.lastSentAt && (
+          <p className="text-[13px] text-muted">
+            Last alert sent: {formatFullTime(settings.lastSentAt)}
+          </p>
+        )}
+
+        <CardButtons>
+          <button type="submit" disabled={busy !== null || !isChanged} className={buttonPrimary}>
+            {busy === "save" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            {busy === "save" ? "Saving…" : "Save"}
           </button>
-        )}
-        <button type="submit" disabled={busy !== null || !isChanged} className={buttonPrimary}>
-          {busy === "save" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-          {busy === "save" ? "Saving…" : "Save"}
-        </button>
-      </div>
-    </form>
+        </CardButtons>
+      </form>
+    </SettingsCard>
   );
 }
 
