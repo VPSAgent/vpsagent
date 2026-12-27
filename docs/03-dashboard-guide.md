@@ -12,7 +12,7 @@ This guide follows the pages of the dashboard. If you have one server, you see a
 | :--- | :--- |
 | **Server** | Overview, Monitor, Apps |
 | **AI agents** | Approvals, Access keys, Activity |
-| **At the bottom** | Add server, Settings, Streamer mode, Sign out |
+| **At the bottom** | Add server, Settings, Docs, Streamer mode, Sign out |
 
 Server names and server choices stay hidden, because there is nothing to choose.
 
@@ -24,7 +24,7 @@ The menu always stays the same:
 | :--- | :--- |
 | **Top** | Home, Apps, Approvals, Access keys. These cover all servers at once. |
 | **Servers** | Every server, with a dot that shows if it can be reached. **Manage** opens the list with details, and **Add server** adds one. |
-| **At the bottom** | Settings that all servers share, Streamer mode, Sign out |
+| **At the bottom** | Settings that all servers share, Docs, Streamer mode, Sign out |
 
 Click a server to open it. Its name is at the top of the page, with its own tabs below: **Overview, Monitor, Apps, Activity and Settings**.
 
@@ -106,17 +106,50 @@ At the top: **Start / Stop** (and **Wake up** for a [sleeping app](#sleeping-app
 | :--- | :--- |
 | **First steps** | Only for ready-made apps: what to do after the launch, the first password, and updates. |
 | **Versions** | Follow a build step by step and read earlier build logs. |
-| **Previews** | Try out a branch of a GitHub app at a temporary address. It deletes itself after the time you choose. |
+| **Previews** | Try out a branch of a GitHub app at a [temporary address](#temporary-previews). It deletes itself after the time you choose. |
 | **Screens** | Only for T3 Code apps: [watch your agents work](#agent-screens) on their private screens, or use mouse and keyboard yourself. |
 | **Pairing** | Only for T3 Code apps: create a one-time link to connect a device. |
 | **Logs** | Watch what the app writes, [as it happens](#live-logs). Passwords and tokens are removed. |
 | **Tasks** | Run a command inside the app at set times. See [Scheduled tasks](#scheduled-tasks). |
 | **Address** | Connect your own domain with automatic `https://`, or remove it to keep the app private. One app can have [several addresses](#several-addresses-for-one-app). See [whether they work](#is-the-address-working) and ask visitors for [a password](#a-password-for-visitors). |
 | **Variables** | Add or change settings and secrets of the app. Secrets are stored encrypted. |
-| **Health** | See whether the app answers and is safely separated from others. Turn **Restart automatically** on or off. |
+| **Health** | See whether the app answers and is safely separated from others. Turn [Restart automatically](#automatic-recovery-restart-automatically) on or off. |
 | **Settings** | Change limits, port, branch or image, add a database, let the app [sleep when nobody visits](#sleeping-apps), turn on updates after every GitHub push, and save, check or restore **recovery points** (with size estimate, optional `/workspace` folder, live progress, and cancel). |
 
 An app's direct `.tar.gz` download works for apps up to 100 MB and is only available on the main server for now. For bigger apps (up to 50 GB) or apps on managed servers, use **Recovery points** right above it (see [Backups](06-api-and-operations.md#2-backups-restore--password-recovery)).
+
+#### Temporary Previews
+
+For any app deployed from GitHub, **Previews** lets you launch a temporary copy of another branch (for example `feat/new-checkout`) at its own `https://` address without touching your live app.
+
+1. Open the app and go to **Previews**.
+2. Enter the **GitHub branch** name you want to test.
+3. Choose **how long the preview should live** (default: 24 hours). When the timer runs out, VPSAgent deletes the preview container and its route automatically.
+4. *(Optional)* Leave **Copy environment variables** ticked so the preview inherits your app's current variables, or enter a custom preview domain (if you set a base domain for apps, VPSAgent creates one automatically).
+5. Click **Create preview**.
+
+Once the preview is running, you can:
+
+- **Open** it in your browser to test your changes.
+- **Extend (+24h)** if you need more time before it cleans itself up.
+- **Make it live** (promote) to switch the main app to that branch and rebuild it with one click.
+- **Delete** it immediately when you are done.
+
+**Good to know:**
+
+- If the main app has [a password for visitors](#a-password-for-visitors), every preview automatically inherits that same password.
+- Previews start without [scheduled tasks](#scheduled-tasks), so a test copy never sends duplicate emails or reports.
+
+#### Automatic Recovery (Restart Automatically)
+
+Under **Health**, you can see three live checks (**App says it is**, **Regular check**, and **Check right now**) plus whether the app passes all **Locked Apartment** isolation checks.
+
+Below that is **Restart automatically** (self-healing):
+
+- **How it works:** VPSAgent periodically checks whether the app container is running and answering HTTP requests. If the app crashes or stops answering, VPSAgent restarts it automatically and records the event in **Activity**.
+- **Safety brake:** If an app keeps crashing repeatedly right after restart, VPSAgent backs off and pauses automatic restarts so a broken release does not spin in an endless loop.
+- **Alerts:** If you set up [Alerts](#alerts), you receive a message when an app goes down and when it recovers.
+- **Turn it on or off:** Click the button in the **Restart automatically** card at any time (for example, turn it off while debugging a crash).
 
 #### Live Logs
 
@@ -347,11 +380,34 @@ Choose a group of settings in the row at the top of the page. With one server, t
 
 **Restart server** only works when host administration is switched on for that server over SSH.
 
-### Signing In and Out
+### Signing In, Two-Step Login (2FA) & Signing Out
 
 - **Sign out** ends the sign-in of this browser for good, also for a copy of it. Your other devices stay signed in.
 - **Sign out all devices** under **Account** ends every sign-in at once.
-- **Two-step login (2FA)** is under **Account**. Click **Turn on**, enter your password, scan the QR code with an authenticator app and type its 6-digit code. Then save the recovery codes: each lets you in once if you lose your phone.
+
+#### Two-Step Login (2FA)
+
+Two-step login protects your dashboard with a 6-digit code from an authenticator app (such as 1Password, Bitwarden, Authy, or Google Authenticator) in addition to your password. Turning it on is strongly recommended — especially if you manage several servers from one dashboard.
+
+**To turn it on:**
+
+1. Open **Settings → Account**.
+2. In the **Two-step login** card, click **Turn on** and enter your current dashboard password.
+3. Scan the QR code with your authenticator app (or copy the setup key manually).
+4. Enter the 6-digit code shown in your app and click **Confirm**.
+5. **Save your recovery codes right away.** They are shown only once. Each recovery code lets you sign in one time if you lose your phone.
+
+**Managing 2FA later:**
+
+- **Generate new recovery codes:** Under **Settings → Account**, enter your password and a current 6-digit code to replace your old recovery codes with a fresh set.
+- **Turn off 2FA:** Enter your password and a current 6-digit code (or a recovery code). Turning 2FA off signs out all other devices immediately.
+- **Locked out without your phone or recovery codes?** SSH into your server and run:
+
+  ```bash
+  sudo python3 /var/lib/vpsagent/runtime-bridge.py --disable-2fa
+  ```
+
+  This turns off two-step login on that server and signs out existing sessions so you can sign in with your password again.
 
 ### Changing the Address of the Main Server
 
@@ -386,7 +442,11 @@ For showing your dashboard in a stream, video or screenshot. Turn it on at the b
 
 States such as "Running" stay readable. **The address bar of your browser is not covered**: it shows the address of your dashboard and the short names of apps. Use full screen (F11), or share only the page. The names of downloaded files and pages outside the dashboard are not covered either.
 
-## 9. Opening a Managed Server Directly
+## 9. Built-In Docs
+
+Click **Docs** at the bottom of the menu to read and search all VPSAgent guides right inside the dashboard. You can jump between guides, search across every page at once, copy commands with one click, and follow links straight to related sections without leaving your server.
+
+## 10. Opening a Managed Server Directly
 
 You normally never need this. It is for when the main server is broken, or when you want to change the connection itself. Through an SSH tunnel you first see a link to your main dashboard, with **Emergency access** below it. If the server has its own web address, you can also sign in there as before. A bar at the top reminds you that you are signed in directly on a managed server. See [Emergency access](01-getting-started.md#emergency-access).
 

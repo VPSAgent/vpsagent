@@ -61,8 +61,8 @@ We built a lot in four weeks. Before adding more, make sure nothing already buil
   - **Why:** With a 24 GB folder this took about 3 minutes out of a 4 minute limit. A little more data and the app will fail to start.
   - **Done when:** Starting takes about the same time however big the folder is, and a test proves it.
 
-- [ ] **5. Bring the guides back in line with the product.** *(Medium.)*
-  - **Why:** The AI tool list is complete and checked by a test, and the dashboard guide now covers every page, including several servers. Still thin: step-by-step help for two-step login, preview links and self-restarting apps. People and AIs cannot use, or trust, what is not written down.
+- [x] **5. Bring the guides back in line with the product.** *(Medium.)*
+  - **Why:** The AI tool list is complete and checked by a test, and the dashboard guide now covers every page, including two-step login (2FA), temporary preview links, self-restarting apps, several servers, and the built-in Docs page. People and AIs cannot use, or trust, what is not written down.
   - **Done when:** Every dashboard page and every AI tool is described. An automatic check fails if the tool list in the guides and the code ever disagree (done).
 
 - [ ] **6. Small truth fixes.** *(Small.)* The AI doorway now reports its real version. The installer and a few other places still say "v2" and "4-tab". There are about 20 finished branches still on GitHub, and test files named after old pull request numbers.

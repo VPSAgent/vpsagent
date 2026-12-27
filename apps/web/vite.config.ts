@@ -78,7 +78,14 @@ function streamerMode(): Plugin {
       const runtime = /^react\/(jsx-(?:dev-)?runtime)$/.exec(source)?.[1];
       if (!runtime || !importer) return null;
       const from = importer.replace(/\\/g, "/");
-      if (from.includes("/node_modules/") || from.includes("/src/streamer/jsx-")) return null;
+      if (
+        from.includes("/node_modules/") ||
+        from.includes("/src/streamer/jsx-") ||
+        from.includes("/src/docs/MarkdownView.tsx") ||
+        from.includes("/src/docs/DocsPage.tsx")
+      ) {
+        return null;
+      }
       return sourceFile(`streamer/${runtime}.ts`);
     },
     load(id) {
@@ -107,8 +114,41 @@ const SHARED_PARTS = new RegExp(
     ")\\.tsx?$",
 );
 
+const DOC_FILES = [
+  "01-getting-started.md",
+  "02-architecture-and-security.md",
+  "03-dashboard-guide.md",
+  "04-connecting-ai-agents.md",
+  "05-mcp-reference.md",
+  "06-api-and-operations.md",
+  "07-multi-vps-design.md",
+] as const;
+
+const docsDir = fileURLToPath(new URL("../../docs", import.meta.url));
+
+/** Bundles the repo's markdown guides into the lazy-loaded Docs page (single source of truth). */
+function bundledDocs(): Plugin {
+  const virtualId = "virtual:docs";
+  return {
+    name: "vpsagent-docs",
+    resolveId(source) {
+      return source === virtualId ? `\0${virtualId}` : null;
+    },
+    load(id) {
+      if (id !== `\0${virtualId}`) return null;
+      const entries: Record<string, string> = {};
+      for (const file of DOC_FILES) {
+        const fullPath = path.join(docsDir, file);
+        this.addWatchFile(fullPath);
+        entries[file] = fs.readFileSync(fullPath, "utf8");
+      }
+      return `export const DOC_SOURCES = ${JSON.stringify(entries)};`;
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [streamerMode(), react(), tailwindcss(), precompressStaticAssets()],
+  plugins: [streamerMode(), bundledDocs(), react(), tailwindcss(), precompressStaticAssets()],
   server: {
     port: 5173,
     proxy: {

@@ -156,4 +156,29 @@ describe("dashboard addresses", () => {
     });
     assert.equal(settleRoute({ scope: "all", page: "servers" }, false).scope, "all");
   });
+
+  it("parses and formats docs routes for guides and sections", () => {
+    assert.deepEqual(parseRoute("#docs"), { scope: "all", page: "docs" });
+    assert.deepEqual(parseRoute("#docs/dashboard-guide"), {
+      scope: "all",
+      page: "docs",
+      doc: { guide: "dashboard-guide" },
+    });
+    assert.deepEqual(parseRoute("#docs/dashboard-guide/two-step-login-2fa"), {
+      scope: "all",
+      page: "docs",
+      doc: { guide: "dashboard-guide", section: "two-step-login-2fa" },
+    });
+    assert.equal(parseRoute("#servers/srv_london/docs")?.scope, "all");
+    assert.equal(isServerPage("docs"), false);
+    assert.equal(parseRoute("#docs/unknown-guide"), null);
+    assert.equal(parseRoute("#docs/dashboard-guide/bad/extra"), null);
+    for (const hash of [
+      "#docs",
+      "#docs/getting-started",
+      "#docs/dashboard-guide/temporary-previews",
+    ]) {
+      assert.equal(formatRoute(parseRoute(hash)!), hash);
+    }
+  });
 });
