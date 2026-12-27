@@ -1,11 +1,14 @@
 import { useState } from "react";
+import { DnsRecord } from "../apps/DnsInstructions";
 import { Notice } from "../components/Notice";
 import { buttonPrimary } from "../components/PageHeader";
+import { TextField } from "../components/TextField";
 import { useSession } from "../data/SessionProvider";
 import { errorMessage } from "../errors";
 import { useMainApi } from "../server/ServersProvider";
 import { afterCutOff, describeCutOff } from "./address-change";
 import { AppsDomainForm } from "./AppsDomainForm";
+import { CardButtons, SettingsCard } from "./SettingsCard";
 import { TailscaleSection } from "./TailscaleSection";
 import type { PaneProps } from "./types";
 import { useAddressGuard } from "./useAddressGuard";
@@ -26,6 +29,19 @@ export function NetworkPane({
   const { check, accept } = useAddressGuard();
   const newDomain = domain.trim() || null;
   const cutOff = check(setup.domain, newDomain);
+
+  const changed =
+    newDomain !== setup.domain || (acmeEmail.trim() || null) !== (setup.acmeEmail || null);
+  const secure = setup.httpsActive && setup.tlsStatus === "active";
+  /** Saving the same domain again asks for the secure connection once more. */
+  const retry = setup.domain !== null && !secure;
+  const state = !setup.domain
+    ? { tone: "muted" as const, label: "Not set up" }
+    : secure
+      ? { tone: "ok" as const, label: "Works" }
+      : setup.tlsStatus === "failed"
+        ? { tone: "bad" as const, label: "Does not work" }
+        : { tone: "warn" as const, label: "Not ready yet" };
 
   const handleUpdateDomain = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -62,68 +78,67 @@ export function NetworkPane({
 
   return (
     <>
-      <section className="surface-panel p-5 sm:p-6 space-y-6">
-        <div className="flex items-center gap-2">
-          <h2 className="section-title">
-            Web address of this dashboard
-          </h2>
-        </div>
-
-        <form
-          onSubmit={handleUpdateDomain}
-          className="grid grid-cols-1 md:grid-cols-3 gap-3.5 items-end"
-        >
-          <div>
-            <label htmlFor="network-domain" className="field-label">
-              Domain
-            </label>
-            <input id="network-domain"
-              type="text"
-              value={domain}
-              onChange={(e) => setDomain(e.target.value)}
+      <SettingsCard
+        title="Address of this dashboard"
+        status={state}
+        description={
+          setup.domain ? (
+            <>
+              This dashboard opens at{" "}
+              <a href={`https://${setup.domain}`} className="link wrap-anywhere">
+                https://{setup.domain}
+              </a>
+              .
+            </>
+          ) : (
+            "Open this dashboard at your own domain. No domain? Use the private address with Tailscale below instead."
+          )
+        }
+      >
+        {setup.domain && setup.tlsStatus === "failed" && setup.tlsError && (
+          <Notice tone="bad">{setup.tlsError}</Notice>
+        )}
+        <form onSubmit={handleUpdateDomain} className="space-y-5">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <TextField
+              label="Domain"
+              hint="Leave empty to use no domain."
               placeholder="vps.yourdomain.com"
-              className="field-input w-full rounded-lg px-3.5 py-2 text-sm"
+              value={domain}
+              onChange={setDomain}
             />
-          </div>
-          <div>
-            <label htmlFor="network-email-for-certificate" className="field-label">
-              Email for certificate warnings (optional)
-            </label>
-            <input id="network-email-for-certificate"
+            <TextField
+              label="Your email (optional)"
+              hint="Only used to warn you when the secure connection has a problem."
               type="email"
-              value={acmeEmail}
-              onChange={(e) => setAcmeEmail(e.target.value)}
               placeholder="you@yourdomain.com"
-              className="field-input w-full rounded-lg px-3.5 py-2 text-sm"
+              value={acmeEmail}
+              onChange={setAcmeEmail}
             />
           </div>
-          <button
-            type="submit"
-            disabled={busy}
-            className={`${buttonPrimary} min-h-[42px] md:justify-self-start md:px-6`}
-          >
-            Save
-          </button>
-          {cutOff && (
-            <div className="md:col-span-3">
-              <Notice tone="warn">
-                <p className="font-semibold">{describeCutOff(cutOff)}</p>
-                <p className="mt-1 text-fg-2">{afterCutOff(cutOff)}</p>
-              </Notice>
-            </div>
+          {newDomain && newDomain !== setup.domain && (
+            <DnsRecord name={newDomain} serverIp={session.publicIp} />
           )}
+          {cutOff && (
+            <Notice tone="warn">
+              <p className="font-semibold">{describeCutOff(cutOff)}</p>
+              <p className="mt-1 text-fg-2">{afterCutOff(cutOff)}</p>
+            </Notice>
+          )}
+          <CardButtons>
+            <button type="submit" disabled={busy || (!changed && !retry)} className={buttonPrimary}>
+              {busy ? "Saving…" : !changed && retry ? "Try again" : "Save"}
+            </button>
+          </CardButtons>
         </form>
-
-        <div className="border-t border-line pt-5">
-          <AppsDomainForm
-            savedDomain={setup.appsBaseDomain}
-            publicIp={session.publicIp}
-            onRefresh={onRefresh}
-            setError={setError}
-            setNotice={setNotice}
-          />
-        </div>
-      </section>
+      </SettingsCard>
+      <AppsDomainForm
+        savedDomain={setup.appsBaseDomain}
+        publicIp={session.publicIp}
+        onRefresh={onRefresh}
+        setError={setError}
+        setNotice={setNotice}
+      />
       <TailscaleSection onRefresh={onRefresh} setError={setError} setNotice={setNotice} />
     </>
   );

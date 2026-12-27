@@ -11,7 +11,7 @@ import { AppsDomainForm } from "./AppsDomainForm";
 import { AccountPane, AlertsPane, GithubPane } from "./panes";
 import { ResourceDisplayCard } from "./ResourceDisplayCard";
 import { RestartServerCard } from "./RestartServerCard";
-import { SettingsLayout } from "./SettingsLayout";
+import { SettingsLayout, type SettingsPane } from "./SettingsLayout";
 import type { UpdateState } from "./UpdatesPane";
 
 const NetworkPane = lazy(() =>
@@ -25,19 +25,18 @@ const UpdatesPane = lazy(() =>
 );
 
 /** With one server everything is in one list. */
-const ONLY_SERVER: SettingsSection[] = [
+const ONLY_SERVER: SettingsPane[] = [
   "general",
-  "account",
-  "access",
   "network",
-  "github",
-  "alerts",
-  "backups",
   "updates",
+  "backups",
+  "alerts",
+  "github",
+  "account",
 ];
 /** With several, what they share has its own page. */
-const MAIN_SERVER: SettingsSection[] = ["general", "network", "backups", "updates"];
-const OTHER_SERVER: SettingsSection[] = ["general", "network", "github", "backups", "updates"];
+const MAIN_SERVER: SettingsPane[] = ["general", "network", "updates", "backups"];
+const OTHER_SERVER: SettingsPane[] = ["general", "network", "updates", "backups", "github"];
 
 interface SettingsTabProps {
   section: SettingsSection | undefined;
@@ -72,8 +71,7 @@ export function SettingsTab({
   const messages = { setError, setNotice };
 
   const sections = !several ? ONLY_SERVER : server.isMain ? MAIN_SERVER : OTHER_SERVER;
-  const current =
-    section && section !== "access" && sections.includes(section) ? section : "general";
+  const current = sections.find((id) => id === section) ?? "general";
 
   // Whether restarting is allowed comes with the list of access keys.
   const { loaded: keysLoaded, refresh: refreshKeys } = keys;
@@ -85,15 +83,11 @@ export function SettingsTab({
     await Promise.allSettled([refreshServers(), onRefresh()]);
   }, [refreshServers, onRefresh]);
 
-  const render = (id: SettingsSection): ReactNode => {
+  const render = (id: SettingsPane): ReactNode => {
     switch (id) {
       case "general":
         return (
           <>
-            <ResourceDisplayCard
-              resourceDisplay={resourceDisplay}
-              onResourceDisplayChange={onResourceDisplayChange}
-            />
             <ActionGate>
               <OverloadProtection {...messages} />
             </ActionGate>
@@ -107,24 +101,26 @@ export function SettingsTab({
                 setError={setError}
               />
             </ActionGate>
+            <ResourceDisplayCard
+              resourceDisplay={resourceDisplay}
+              onResourceDisplayChange={onResourceDisplayChange}
+            />
           </>
         );
       case "network":
         if (server.isMain) return <NetworkPane onRefresh={onRefresh} {...messages} />;
         return (
           <ActionGate>
-            <section className="surface-panel p-5 sm:p-6">
-              {overviewLoaded ? (
-                <AppsDomainForm
-                  savedDomain={appsBaseDomain}
-                  publicIp={null}
-                  onRefresh={onRefresh}
-                  {...messages}
-                />
-              ) : (
-                <p className="text-[14px] text-muted">Loading…</p>
-              )}
-            </section>
+            {overviewLoaded ? (
+              <AppsDomainForm
+                savedDomain={appsBaseDomain}
+                publicIp={null}
+                onRefresh={onRefresh}
+                {...messages}
+              />
+            ) : (
+              <div aria-busy="true" aria-label="Loading" className="h-52 rounded-[12px] skeleton-bar" />
+            )}
           </ActionGate>
         );
       case "github":
@@ -162,14 +158,15 @@ export function SettingsTab({
         sections={sections}
         current={current}
         marked={update.status?.updateAvailable ? "updates" : null}
+        nested={several}
         render={render}
-        footer={
+        about={
           several && (
             <>
-              These settings are only for {server.name}. Your account, alerts
-              {server.isMain ? ", GitHub" : ""} and access keys are in the{" "}
+              Only for <strong className="font-medium text-fg">{server.name}</strong>. Your
+              password{server.isMain ? ", alerts and GitHub" : " and alerts"} are shared:{" "}
               <a href="#all/keys" className="link">
-                settings for all servers
+                open the settings for all servers
               </a>
               .
             </>

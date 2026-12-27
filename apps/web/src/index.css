@@ -370,11 +370,6 @@
     background: linear-gradient(110deg, #231f19, var(--color-surface) 85%);
   }
 
-  /* Gateway glowing indicator dot */
-  .gateway-dot {
-    box-shadow: 0 0 0 4px #203630;
-  }
-
   /* Activity timeline connector */
   .timeline-row {
     position: relative;

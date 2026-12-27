@@ -12,16 +12,21 @@ This guide follows the pages of the dashboard. If you have one server, you see a
 | :--- | :--- |
 | **Server** | Overview, Monitor, Apps |
 | **AI agents** | Approvals, Access keys, Activity |
-| **At the bottom** | Add server, Settings |
+| **At the bottom** | Add server, Settings, Streamer mode, Sign out |
 
 Server names and server choices stay hidden, because there is nothing to choose.
 
 ### With several servers
 
-At the top of the menu is the **server switcher**. It decides what the menu below it shows:
+The menu always stays the same:
 
-- **All servers:** Home, Apps, Approvals, Servers, Access keys, Activity and Settings. These pages cover everything at once.
-- **One server:** Overview, Monitor, Apps, Activity and Settings of that server. Its name is shown on the page, so you always know where you are.
+| Menu part | What is there |
+| :--- | :--- |
+| **Top** | Home, Apps, Approvals, Access keys. These cover all servers at once. |
+| **Servers** | Every server, with a dot that shows if it can be reached. **Manage** opens the list with details, and **Add server** adds one. |
+| **At the bottom** | Settings that all servers share, Streamer mode, Sign out |
+
+Click a server to open it. Its name is at the top of the page, with its own tabs below: **Overview, Monitor, Apps, Activity and Settings**.
 
 The first server, where you sign in, is called **Main server**. The others are managed from it.
 
@@ -292,22 +297,21 @@ See [Connecting Your AI Agent](04-connecting-ai-agents.md) for details.
 
 ## 7. Activity
 
-A searchable record of what you, your AI and VPSAgent did. Each server keeps its own record, so with several servers you choose one first.
+A searchable record of what you, your AI and VPSAgent did. Each server keeps its own record. With several servers, click a server in the menu and open its **Activity** tab.
 
 ---
 
 ## 8. Settings
 
-With one server, all settings are in one list. With several, they are split in two places:
+Choose a group of settings in the row at the top of the page. With one server, they are all together. With several, they are split in two places, and the first line of the page says which servers the settings are for:
 
 | Setting | What it is for | Where, with several servers |
 | :--- | :--- | :--- |
 | **Account** | Password, two-step login (2FA), sign out all devices | All servers |
 | **Alerts** | Messages through Discord, Slack, Telegram or a webhook | All servers |
 | **GitHub** | Access to private projects | All servers, plus a copy on each server that needs it |
-| **Access keys** | Opens the page described above | All servers |
-| **General** | Chart display, overload protection, restart the server | Each server |
-| **Network** | Address of the dashboard, Tailscale, base domain for apps | Each server. On managed servers only the base domain for apps |
+| **General** | Overload protection, restart the server, look of the Overview page | Each server |
+| **Web address** | Address of the dashboard, Tailscale, base domain for apps | Each server. On managed servers only the base domain for apps |
 | **Backups** | Daily encrypted backups to your own storage | Each server. The download of a whole-server backup is on the main server only |
 | **Updates** | New versions of VPSAgent | Each server |
 
@@ -321,7 +325,7 @@ With one server, all settings are in one list. With several, they are split in t
 
 ### Changing the Address of the Main Server
 
-Managed servers remember the address they joined with. If you change or remove it under **Network** (your domain or the Tailscale address), they lose contact. The page tells you how many servers this affects and asks you to confirm.
+Managed servers remember the address they joined with. If you change or remove it under **Web address** (your domain or the Tailscale address), they lose contact. The page tells you how many servers this affects and asks you to confirm.
 
 It is easiest to disconnect those servers first, then change the address, then add them again. If you change the address first, disconnect each one under **Servers** and add it again. A server that has its own password must also be disconnected in its own dashboard, under **Main server connection**. Their apps keep running.
 

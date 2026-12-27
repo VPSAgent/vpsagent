@@ -23,7 +23,6 @@ import {
   MonitorTab,
   OverviewTab,
   SettingsTab,
-  pageTitle,
 } from "./pages";
 import { OfflineBanner } from "./ServerStatus";
 import type { ServerSummary } from "./Sidebar";
@@ -36,8 +35,9 @@ interface ServerWorkspaceProps {
   visible: boolean;
   onSummary: (summary: ServerSummary) => void;
   menu: MenuButtonProps;
-  /** The tablet page tabs, shown between the title and the page. */
-  quickNav: React.ReactNode;
+  heading: { title: string; server: DashboardServer | null };
+  /** Shown between the title and the page. */
+  tabs: React.ReactNode;
 }
 
 /** All pages of one server and the data they share. Use below a `key={server.id}`. */
@@ -57,10 +57,10 @@ function WorkspacePages({
   visible,
   onSummary,
   menu,
-  quickNav,
+  heading,
+  tabs,
 }: ServerWorkspaceProps) {
   const { server, reachable } = useServerScope();
-  const { several } = useServers();
   const { session, refreshSession, keys } = useSession();
   const page = visible ? route.page : null;
 
@@ -103,18 +103,12 @@ function WorkspacePages({
     onSummary({
       serverId: server.id,
       // The menu is shared by all servers, so only plain values may get there.
-      hostname: typeof hostname === "string" ? hostname : null,
       pendingApprovals: typeof pendingApprovals === "number" ? pendingApprovals : 0,
       updateLabel: typeof updateLabel === "string" ? updateLabel : null,
     });
-  }, [onSummary, server.id, hostname, pendingApprovals, updateLabel]);
+  }, [onSummary, server.id, pendingApprovals, updateLabel]);
 
-  const { reportActiveCount, loaded: keysLoaded, refresh: refreshKeys } = keys;
-  const activeKeys = server.isMain ? overview?.activeMcpTokens : undefined;
-  useEffect(() => {
-    if (activeKeys !== undefined && !keysLoaded) reportActiveCount(activeKeys);
-  }, [activeKeys, keysLoaded, reportActiveCount]);
-
+  const { refresh: refreshKeys } = keys;
   const { refresh: refreshGit } = git;
   const refreshSettings = useCallback(async () => {
     await Promise.allSettled([
@@ -221,11 +215,7 @@ function WorkspacePages({
 
   return (
     <>
-      <TopBar
-        title={pageTitle(route)}
-        server={several ? server : null}
-        menu={menu}
-      >
+      <TopBar {...heading} menu={menu}>
         {page !== "monitor" && (
           <RefreshButton
             loading={main.loading}
@@ -237,10 +227,10 @@ function WorkspacePages({
           <NewAppLink scope={server.id} disabled={!reachable} />
         )}
       </TopBar>
-      {quickNav}
+      {tabs}
       <main id="main-content" tabIndex={-1} className="min-w-0 outline-none">
         {!reachable && (
-          <OfflineBanner server={server} hasData={hasSavedData} />
+          <OfflineBanner server={server} hasData={page === "keys" ? null : hasSavedData} />
         )}
         {reachable && pageError && (
           <div className="mt-5">

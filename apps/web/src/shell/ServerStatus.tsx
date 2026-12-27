@@ -10,7 +10,8 @@ export function OfflineBanner({
   hasData,
 }: {
   server: DashboardServer;
-  hasData: boolean;
+  /** Null for pages that never show saved data. */
+  hasData: boolean | null;
 }) {
   return (
     <div
@@ -18,7 +19,11 @@ export function OfflineBanner({
       className="mt-5 rounded-[10px] border border-warn-line bg-warn-soft px-4 py-3 text-[14px] text-warn"
     >
       <strong className="font-semibold">{server.name} is not reachable.</strong>{" "}
-      {hasData ? "Showing the last known data." : "Nothing was saved for this page."}
+      {hasData === null
+        ? null
+        : hasData
+          ? "Showing the last known data."
+          : "Nothing was saved for this page."}
       <span className="mt-0.5 block text-[13px] text-fg-2">
         Last contact: {formatLastContactAge(server.lastContactAgeSeconds).toLowerCase()}. Changes are
         switched off until it is back. This page updates by itself.

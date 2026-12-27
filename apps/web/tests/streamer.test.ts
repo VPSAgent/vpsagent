@@ -19,7 +19,7 @@ describe("streamer mode: text", () => {
       "Update available",
       "Connect your T3 Code app",
       "15 minutes (default)",
-      "New password (8 characters or more)",
+      "8 characters or more.",
       "Turn on 2FA",
       "https://github.com/settings/personal-access-tokens/new",
     ]) {

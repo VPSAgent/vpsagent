@@ -4,7 +4,6 @@ import {
   formatRoute,
   isServerPage,
   parseRoute,
-  routeOnServer,
   settleRoute,
   type Route,
 } from "../src/server/routes.ts";
@@ -93,20 +92,6 @@ describe("dashboard addresses", () => {
     );
   });
 
-  it("drops the open app and form when switching server", () => {
-    assert.deepEqual(
-      routeOnServer(
-        { scope: "main", page: "apps", app: { slug: "shop", section: "env" } },
-        "srv_london",
-      ),
-      { scope: "srv_london", page: "apps" },
-    );
-    assert.deepEqual(routeOnServer({ scope: "all", page: "servers" }, "srv_london"), {
-      scope: "srv_london",
-      page: "overview",
-    });
-  });
-
   it("has pages for all servers together", () => {
     assert.deepEqual(parseRoute("#all"), { scope: "all", page: "overview" });
     assert.deepEqual(parseRoute("#all/new-app"), { scope: "all", page: "apps", newApp: true });
@@ -118,6 +103,7 @@ describe("dashboard addresses", () => {
     // One app always belongs to one server, and use is measured per server.
     assert.deepEqual(parseRoute("#all/apps/shop/env"), { scope: "all", page: "apps" });
     assert.deepEqual(parseRoute("#all/monitor"), { scope: "all", page: "overview" });
+    assert.deepEqual(parseRoute("#all/activity"), { scope: "all", page: "overview" });
     for (const hash of ["#add-server", "#join-main-server", "#all/apps", "#all/new-app"]) {
       assert.equal(formatRoute(parseRoute(hash)!), hash);
     }

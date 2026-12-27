@@ -138,7 +138,7 @@ Next, choose how you want to reach your dashboard and AI doorway (`POST /mcp`):
 - **Custom Domain:** Enter your domain (e.g. `vps.yourdomain.com`) and email. VPSAgent configures Caddy and checks that your live `https://` padlock certificate is active.
 - **Tailscale (No Domain):** Click **Sign in to Tailscale**, then **Turn on and finish**, to get an instant `https://<machine>.<tailnet>.ts.net` address.
 
-> **You can change or add either option later** inside **Settings → Network** in the dashboard.
+> **You can change or add either option later** inside **Settings → Web address** in the dashboard.
 
 ---
 
@@ -150,7 +150,7 @@ You can manage several servers from one dashboard. The server where you sign in 
 
 ### What you need
 
-- **An `https://` address on the main server**, through a domain or Tailscale. The other servers connect to it. Set it up under **Settings → Network** first.
+- **An `https://` address on the main server**, through a domain or Tailscale. The other servers connect to it. Set it up under **Settings → Web address** first.
 - **Another server** with one of the [supported systems](#1-what-you-need-before-you-start). It does not have to be the same system as the main server. It does not need its own domain, and it opens no extra port for management.
 - If the main server uses **Tailscale**, the new server must be in the same Tailscale network.
 

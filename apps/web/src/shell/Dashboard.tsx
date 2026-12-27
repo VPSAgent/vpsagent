@@ -20,6 +20,7 @@ import {
 } from "../server/routes";
 import { MAIN_SERVER_NAME, type DashboardServer } from "../server/server-list";
 import { useServers } from "../server/ServersProvider";
+import { hasWebAddress } from "../servers/web-address";
 import { forViewers } from "../streamer/mode";
 import { MainLinkBanner, ManagedServerBanner } from "./ManagedServer";
 import { JoinRequestBanner } from "../servers/JoinRequests";
@@ -29,7 +30,6 @@ import {
   AddServerPage,
   AllApprovalsPage,
   AllAppsPage,
-  ChooseActivityPage,
   ChooseServerPage,
   HomePage,
   JoinMainServerPage,
@@ -39,8 +39,9 @@ import {
 } from "./pages";
 import { BrokenPage, ServersNotLoaded, UnknownServer, WatchOnlyServer } from "./ServerStatus";
 import { ServerWorkspace } from "./ServerWorkspace";
+import { ServerTabs } from "./ServerTabs";
 import { MobileMenu, QuickNav, Sidebar, type ServerSummary } from "./Sidebar";
-import { NewAppLink, RefreshButton, TopBar, type MenuButtonProps } from "./TopBar";
+import { AddServerLink, NewAppLink, RefreshButton, TopBar, type MenuButtonProps } from "./TopBar";
 
 /** Used until the list of servers is loaded, so the main server's pages open at once. */
 const MAIN_SERVER: DashboardServer = {
@@ -77,7 +78,7 @@ function useSettledRoute(): Route {
 /** The signed-in dashboard: navigation around the pages of one server or of all. */
 export function Dashboard() {
   const route = useSettledRoute();
-  const { session, keys } = useSession();
+  const { session } = useSession();
   const { servers, several, loading, error, refresh } = useServers();
   const pendingEverywhere = usePendingApprovals();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -97,17 +98,14 @@ export function Dashboard() {
     servers.find((s) => s.id === serverId) ??
     (serverId === MAIN_SERVER_ID ? MAIN_SERVER : null);
 
-  // On the main server its overview brings the number of active keys along.
-  const { loaded: keysLoaded, refresh: refreshKeys } = keys;
-  const needsKeyCount = !keysLoaded && serverId !== MAIN_SERVER_ID;
-  useEffect(() => {
-    if (needsKeyCount) refreshKeys().catch(() => {});
-  }, [needsKeyCount, refreshKeys]);
-
   const address = formatRoute(route);
   const { link: mainLink } = useMainServerLink();
   const title =
-    route.serversView === "join" && mainLink ? "Main server connection" : pageTitle(route);
+    route.serversView === "join" && mainLink
+      ? "Main server connection"
+      : several && onServerPage && !server
+        ? "Server not found"
+        : pageTitle(route);
   const pageServer = onServerPage && several ? server : null;
   useEffect(() => {
     document.title = forViewers(
@@ -126,14 +124,30 @@ export function Dashboard() {
     server: onServerPage ? server : null,
     summary: onServerPage || !several ? currentSummary : null,
     pendingApprovals,
+    aiReady: hasWebAddress(session.setup),
   };
   const menu: MenuButtonProps = {
     open: menuOpen,
     onOpen: openMenu,
     marked: pendingApprovals > 0,
   };
-  const quickNav = <QuickNav {...nav} />;
   const canOpen = server !== null && server.connection !== "watch-only";
+  // An open app has tabs of its own, so there the server is only named above the title.
+  const insideApps = Boolean(route.app || route.newApp);
+  const heading = {
+    title: pageServer && !insideApps ? pageServer.name : title,
+    server: insideApps ? pageServer : null,
+  };
+  const tabs =
+    pageServer && canOpen && !insideApps ? (
+      <ServerTabs
+        server={pageServer}
+        route={route}
+        updateLabel={currentSummary?.updateLabel ?? null}
+      />
+    ) : (
+      <QuickNav {...nav} />
+    );
 
   const renderWithoutServer = () => {
     if (server) return <WatchOnlyServer server={server} />;
@@ -168,8 +182,8 @@ export function Dashboard() {
               fallback={
                 onServerPage && (
                   <>
-                    <TopBar title={title} server={pageServer} menu={menu} />
-                    {quickNav}
+                    <TopBar {...heading} menu={menu} />
+                    {tabs}
                     <main id="main-content" tabIndex={-1} className="pt-6 outline-none">
                       <BrokenPage server={pageServer} />
                     </main>
@@ -183,21 +197,17 @@ export function Dashboard() {
                 visible={onServerPage}
                 onSummary={setSummary}
                 menu={menu}
-                quickNav={quickNav}
+                heading={heading}
+                tabs={tabs}
               />
             </ErrorBoundary>
           )}
           {(!onServerPage || !canOpen) && (
             <>
-              <TopBar
-                title={title}
-                server={pageServer}
-                allServers={several && !onServerPage}
-                menu={menu}
-              >
+              <TopBar {...heading} menu={menu}>
                 {!onServerPage && <AllPagesActions route={route} />}
               </TopBar>
-              {quickNav}
+              {tabs}
               <main id="main-content" tabIndex={-1} className="min-w-0 pt-6 outline-none">
                 <ErrorBoundary resetKey={address} fallback={<BrokenPage />}>
                   <Suspense fallback={<PageFallback />}>
@@ -235,8 +245,6 @@ function AllPages({ route }: { route: Route }) {
       return route.newApp ? <ChooseServerPage /> : <AllAppsPage />;
     case "approvals":
       return <AllApprovalsPage />;
-    case "activity":
-      return <ChooseActivityPage />;
     case "keys":
       return <SharedSettingsPage section={route.settings} />;
     case "servers":
@@ -277,6 +285,7 @@ function AllPagesActions({ route }: { route: Route }) {
       {(route.page === "overview" || route.page === "apps") && !route.newApp && (
         <NewAppLink scope={ALL_SERVERS} />
       )}
+      {route.page === "servers" && !route.serversView && <AddServerLink />}
     </>
   );
 }

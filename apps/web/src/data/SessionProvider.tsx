@@ -35,8 +35,6 @@ export interface AccessKeys {
   activeCount: number;
   loaded: boolean;
   refresh: () => Promise<void>;
-  /** The overview answer already contains the number of active keys. */
-  reportActiveCount: (count: number) => void;
 }
 
 const SessionContext = createContext<SessionContextValue | null>(null);
@@ -61,7 +59,7 @@ function useAccessKeysState(): AccessKeys {
     setLoaded(true);
   }, [api]);
 
-  // Count again at the moment the next temporary key expires.
+  // Count again at the moment the next temporary key expires. This also redraws the list of keys.
   useEffect(() => {
     let timer: number | undefined;
     const scheduleExpiry = () => {
@@ -87,7 +85,6 @@ function useAccessKeysState(): AccessKeys {
       activeCount,
       loaded,
       refresh,
-      reportActiveCount: setActiveCount,
     }),
     [tokens, snippets, serverTimeOffsetMs, hostAdminEnabled, activeCount, loaded, refresh],
   );

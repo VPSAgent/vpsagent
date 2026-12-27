@@ -1,12 +1,14 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { buttonGhost, buttonPrimary, buttonSecondary } from "../components/PageHeader";
 import type { GitCredentialRecord } from "../api";
 import { useConfirm } from "../components/ConfirmDialog";
-import { Check, ExternalLink, Loader2, Lock } from "../components/Icons";
+import { Check, ExternalLink, Loader2 } from "../components/Icons";
 import { errorMessage, serverErrorMessage } from "../errors";
 import type { DashboardServer } from "../server/server-list";
 import { useServerScope } from "../server/ServerScope";
 import { useMainApi, useServers } from "../server/ServersProvider";
+import { TextField } from "../components/TextField";
+import { CardButtons, MoreOptions, SettingsCard } from "./SettingsCard";
 import type { PaneProps } from "./types";
 import { formatFullTime } from "../format";
 
@@ -104,107 +106,74 @@ export function GithubPane({
     }
   };
 
-  return (
-    <section
-      className="surface-panel p-5 sm:p-6 space-y-5"
-    >
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="space-y-1">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <h2 className="section-title">
-              Private GitHub projects
-            </h2>
-            {gitCredentials.length > 0 ? (
-              <span className="inline-flex items-center gap-1.5 text-[13px] text-ok">
-                <span className="h-1.5 w-1.5 rounded-full bg-ok" />
-                Connected ({gitCredentials.length})
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-fill px-2.5 py-0.5 text-[12px] font-medium text-muted">
-                Not connected
-              </span>
-            )}
+  const connected = gitCredentials.length > 0;
+  const addToken = (
+    <form onSubmit={handleAddGithubToken}>
+      <ol className="space-y-5">
+        <Step number={1} title="Create a token on GitHub">
+          <p>Sign in to GitHub, give the token any name, and choose:</p>
+          <ul className="list-disc space-y-0.5 pl-5">
+            <li>
+              Repository access: <strong className="font-medium text-fg">Only select repositories</strong>,
+              then pick your projects
+            </li>
+            <li>
+              Repository permissions: <strong className="font-medium text-fg">Contents</strong> on{" "}
+              <strong className="font-medium text-fg">Read-only</strong>
+            </li>
+          </ul>
+          <a
+            href="https://github.com/settings/personal-access-tokens/new"
+            target="_blank"
+            rel="noreferrer"
+            className={buttonSecondary}
+          >
+            Open GitHub
+            <ExternalLink className="h-3.5 w-3.5" />
+          </a>
+        </Step>
+        <Step number={2} title="Paste it here">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <TextField
+              label="GitHub token"
+              type="password"
+              autoComplete="off"
+              value={githubToken}
+              onChange={setGithubToken}
+              placeholder="github_pat_..."
+              required
+              mono
+            />
+            <TextField
+              label="Name (optional)"
+              value={githubLabel}
+              onChange={setGithubLabel}
+              placeholder="My GitHub"
+            />
           </div>
-          <p className="text-[13px] text-muted leading-relaxed">
-            A GitHub token is a password for apps. With one that may only read, you and your AI can launch your private projects. It is stored locked, never shown again and never sent to an AI.
-          </p>
-        </div>
-        <a
-          href="https://github.com/settings/personal-access-tokens/new"
-          target="_blank"
-          rel="noreferrer"
-          className={`${buttonSecondary} shrink-0`}
-        >
-          <span>Create token on GitHub</span>
-          <ExternalLink className="h-3.5 w-3.5" />
-        </a>
-      </div>
-
-      <div className="surface-well rounded-lg px-4 py-3 text-[13px] text-fg-2 space-y-1">
-        <p className="font-medium text-fg">
-          On GitHub, in 3 steps:
-        </p>
-        <ol className="list-decimal list-inside space-y-0.5 text-muted">
-          <li>
-            Choose <strong className="text-fg">Only select repositories</strong> (or All repositories).
-          </li>
-          <li>
-            Under <strong className="text-fg">Repository permissions</strong>, set{" "}
-            <strong className="text-fg">Contents</strong> to{" "}
-            <strong className="text-fg">Read-only</strong> (GitHub adds “Metadata” itself).
-          </li>
-          <li>
-            Click <strong className="text-fg">Generate token</strong>, copy it, and paste it below.
-          </li>
-        </ol>
-      </div>
-
-      <form
-        onSubmit={handleAddGithubToken}
-        className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-end"
-      >
-        <div className="lg:col-span-5">
-          <label htmlFor="github-github-token" className="field-label">
-            GitHub token
-          </label>
-          <input id="github-github-token"
-            type="password"
-            value={githubToken}
-            onChange={(e) => setGithubToken(e.target.value)}
-            placeholder="github_pat_... or ghp_..."
-            required
-            autoComplete="off"
-            className="field-input w-full rounded-lg px-3.5 py-2 text-sm font-mono"
-          />
-        </div>
-        <div className="lg:col-span-4">
-          <label htmlFor="github-name-optional" className="field-label">
-            Name (optional)
-          </label>
-          <input id="github-name-optional"
-            type="text"
-            value={githubLabel}
-            onChange={(e) => setGithubLabel(e.target.value)}
-            placeholder="My GitHub"
-            className="field-input w-full rounded-lg px-3.5 py-2 text-sm"
-          />
-        </div>
-        <div className="lg:col-span-3">
+        </Step>
+      </ol>
+      <div className="mt-5">
+        <CardButtons>
           <button
             type="submit"
             disabled={githubBusy || !githubToken.trim()}
-            className={`${buttonPrimary} min-h-[42px] w-full`}
+            className={buttonPrimary}
           >
-            {githubBusy ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Lock className="h-3.5 w-3.5" />
-            )}
+            {githubBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
             {githubBusy ? "Checking…" : "Connect"}
           </button>
-        </div>
-      </form>
+        </CardButtons>
+      </div>
+    </form>
+  );
 
+  return (
+    <SettingsCard
+      title="Private GitHub projects"
+      status={connected ? { tone: "ok", label: "Connected" } : { tone: "muted", label: "Not connected" }}
+      description="Only needed to launch projects that are private on GitHub. You give VPSAgent a read-only token (a password for apps). It is stored locked and never shown to an AI."
+    >
       {gitCredentials.length > 0 && (
         <div className="divide-y divide-line rounded-lg border border-line bg-canvas">
           {gitCredentials.map((cred) => (
@@ -275,7 +244,34 @@ export function GithubPane({
           ))}
         </div>
       )}
-    </section>
+
+      {connected ? <MoreOptions label="Add another token">{addToken}</MoreOptions> : addToken}
+    </SettingsCard>
+  );
+}
+
+function Step({
+  number,
+  title,
+  children,
+}: {
+  number: number;
+  title: string;
+  children: ReactNode;
+}) {
+  return (
+    <li className="flex gap-3.5">
+      <span
+        aria-hidden="true"
+        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-surface-2 text-[13px] font-medium text-fg-2"
+      >
+        {number}
+      </span>
+      <div className="min-w-0 flex-1 space-y-3 text-[14px] text-muted">
+        <h3 className="text-[15px] font-medium text-fg">{title}</h3>
+        {children}
+      </div>
+    </li>
   );
 }
 

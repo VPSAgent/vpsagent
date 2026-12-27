@@ -3,8 +3,8 @@ import type { CapacityAdmissionStatusResponse } from "../api";
 import { buttonSecondary } from "../components/PageHeader";
 import { errorMessage } from "../errors";
 import { useServerScope } from "../server/ServerScope";
+import { SettingsCard } from "../settings/SettingsCard";
 import type { PaneProps } from "../settings/types";
-import { Badge } from "./Badge";
 import { useOwnerCheck } from "./useOwnerCheck";
 
 /** Keeps two heavy jobs from overloading this server at the same time. */
@@ -55,18 +55,19 @@ export function OverloadProtection({ setError, setNotice }: PaneProps) {
   };
 
   return (
-    <section className="surface-panel space-y-4 p-5 sm:p-6">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0 flex-1 basis-64">
-          <h2 className="section-title">Overload protection</h2>
-          <p className="mt-1 text-[14px] text-muted">
-            Checks for free room before launching, rebuilding or backing up an app, so two heavy
-            jobs cannot slow this server down together.
-          </p>
-        </div>
-        <Badge tone={status.enforced ? "ok" : "muted"} label={status.enforced ? "On" : "Off"} />
-      </div>
-      {changing ? (
+    <SettingsCard
+      title="Overload protection"
+      status={status.enforced ? { tone: "ok", label: "On" } : { tone: "muted", label: "Off" }}
+      description="Checks for free room before an app is launched, rebuilt or backed up, so two heavy jobs cannot slow this server down together. Best left on."
+      action={
+        !changing && (
+          <button type="button" onClick={() => setChanging(true)} className={buttonSecondary}>
+            {status.enforced ? "Turn off" : "Turn on"}
+          </button>
+        )
+      }
+    >
+      {changing && (
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -91,11 +92,7 @@ export function OverloadProtection({ setError, setNotice }: PaneProps) {
             </button>
           </div>
         </form>
-      ) : (
-        <button type="button" onClick={() => setChanging(true)} className={buttonSecondary}>
-          {status.enforced ? "Turn off" : "Turn on"}
-        </button>
       )}
-    </section>
+    </SettingsCard>
   );
 }

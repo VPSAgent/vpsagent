@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
-import { Check, DatabaseBackup, Loader2 } from "./Icons";
+import { DatabaseBackup, Loader2 } from "./Icons";
 import type { BackupRunRecord, BackupStorageSettings } from "../api";
 import { errorMessage } from "../errors";
 import { useApi } from "../server/ServerScope";
 import { buttonPrimary, buttonSecondary } from "./PageHeader";
 import { formatFullTime } from "../format";
 import { LoadFailed } from "./LoadFailed";
+import { CardButtons, MoreOptions, SettingsCard } from "../settings/SettingsCard";
+import { Switch } from "./Switch";
+import { TextField } from "./TextField";
 
 const RUN_STATUS: Record<string, string> = {
   running: "Running",
@@ -81,6 +84,8 @@ export function ScheduledBackupsPanel({
     };
   }, [api, applySettings, attempt]);
 
+  const isSetUp = config?.hasSecretAccessKey === true;
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
@@ -88,7 +93,8 @@ export function ScheduledBackupsPanel({
     onNotice(null);
     try {
       const res = await api.updateBackupStorageSettings({
-        enabled,
+        // Filling in the form for the first time is meant to turn them on.
+        enabled: isSetUp ? enabled : true,
         endpoint: endpoint.trim(),
         region: region.trim() || "auto",
         bucket: bucket.trim(),
@@ -174,211 +180,178 @@ export function ScheduledBackupsPanel({
     );
   }
 
+  const canTest = Boolean(
+    endpoint.trim() &&
+      bucket.trim() &&
+      accessKeyId.trim() &&
+      (secretAccessKey.trim() || config.hasSecretAccessKey),
+  );
+
   return (
-    <form
-      onSubmit={(e) => void handleSave(e)}
-      className="surface-panel p-5 sm:p-6 space-y-5"
-    >
-      <div>
-        <div className="flex flex-wrap items-center gap-2">
-          <h2 className="section-title">
-            Daily backups
-          </h2>
-          <span
-            className={`inline-flex items-center rounded-md px-2 py-0.5 text-[12px] font-medium ${
-              config?.enabled
-                ? "bg-ok-soft text-ok"
-                : "bg-surface-2 text-muted"
-            }`}
-          >
-            {config?.enabled
-              ? `Every day at ${hourLabel(config.scheduleHourUtc)}`
-              : config?.hasSecretAccessKey
-                ? "Off (storage is connected)"
-                : "Not set up"}
-          </span>
-        </div>
-        <p className="text-[13px] text-muted mt-1">
-          Saves a locked copy of every app and its database outside this server, once a day. You need
-          online storage of the “S3” kind, for example Cloudflare R2, Backblaze B2 or Amazon S3. Each
-          backup is downloaded once to check it, which your storage provider may charge for.
-        </p>
-      </div>
-
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        <label className="block">
-          <span className="field-label">
-            Address of the storage (endpoint)
-          </span>
-          <input
-            type="url"
-            value={endpoint}
-            onChange={(e) => setEndpoint(e.target.value)}
-            placeholder="https://<account>.r2.cloudflarestorage.com"
-            className="field-input w-full rounded-lg px-3 py-2 text-sm"
-          />
-        </label>
-        <label className="block">
-          <span className="field-label">
-            Bucket (the storage folder you created there)
-          </span>
-          <input
-            type="text"
-            value={bucket}
-            onChange={(e) => setBucket(e.target.value)}
-            placeholder="my-vps-backups"
-            className="field-input w-full rounded-lg px-3 py-2 text-sm"
-          />
-        </label>
-        <label className="block">
-          <span className="field-label"> Region (“auto” if you are not sure) </span>
-          <input
-            type="text"
-            value={region}
-            onChange={(e) => setRegion(e.target.value)}
-            placeholder="auto"
-            className="field-input w-full rounded-lg px-3 py-2 text-sm"
-          />
-        </label>
-        <label className="block">
-          <span className="field-label">
-            Folder inside the bucket
-          </span>
-          <input
-            type="text"
-            value={prefix}
-            onChange={(e) => setPrefix(e.target.value)}
-            placeholder="vpsagent"
-            className="field-input w-full rounded-lg px-3 py-2 text-sm"
-          />
-        </label>
-        <label className="block">
-          <span className="field-label">
-            Access key ID (the user name)
-          </span>
-          <input
-            type="text"
-            value={accessKeyId}
-            onChange={(e) => setAccessKeyId(e.target.value)}
-            placeholder="AKIA..."
-            className="field-input w-full rounded-lg px-3 py-2 text-sm font-mono"
-          />
-        </label>
-        <label className="block">
-          <span className="field-label">
-            Secret access key (the password)
-          </span>
-          <input
-            type="password"
-            value={secretAccessKey}
-            onChange={(e) => setSecretAccessKey(e.target.value)}
-            placeholder={
-              config?.hasSecretAccessKey
-                ? "Leave empty to keep the saved one"
-                : "Paste your secret access key"
-            }
-            className="field-input w-full rounded-lg px-3 py-2 text-sm font-mono"
-          />
-        </label>
-        <label className="block">
-          <span className="field-label">
-            Time of day
-          </span>
-          <select
-            value={hourUtc}
-            onChange={(e) => setHourUtc(Number(e.target.value))}
-            className="field-input w-full rounded-lg px-3 py-2 text-sm tabular-nums"
-          >
-            {Array.from({ length: 24 }, (_, hr) => (
-              <option key={hr} value={hr}>
-                {hourLabel(hr)}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="block">
-          <span className="field-label">
-            How many backups to keep per app
-          </span>
-          <input
-            type="number"
-            min={1}
-            max={30}
-            value={retention}
-            onChange={(e) =>
-              setRetention(Math.max(1, Math.min(30, Number(e.target.value) || 7)))
-            }
-            className="field-input w-full rounded-lg px-3 py-2 text-sm tabular-nums"
-          />
-        </label>
-      </div>
-
-      <label className="block">
-        <span className="field-label">
-          Password for the backups (optional)
-        </span>
-        <input
-          type="password"
-          value={passphrase}
-          onChange={(e) => setPassphrase(e.target.value)}
-          placeholder={
-            config?.hasEncryptionKey
-              ? "Leave empty to keep the current one"
-              : "Leave empty to create a strong one, or type 12 or more characters"
-          }
-          className="field-input w-full rounded-lg px-3 py-2 text-sm"
-        />
-        <span className="mt-1 block text-[12px] text-subtle">
-          Older backups can only be opened with the password they were made with, so change it only if you must.
-        </span>
-      </label>
-
-      <label className="inline-flex items-center gap-2 text-sm text-fg-2 cursor-pointer">
-        <input
-          type="checkbox"
-          checked={enabled}
-          onChange={(e) => setEnabled(e.target.checked)}
-          className="tick"
-        />
-        Back up every day
-      </label>
-
-      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-        <div className="flex flex-wrap items-center gap-2">
+    <SettingsCard
+      title="Daily backups"
+      status={
+        config.enabled
+          ? { tone: "ok", label: "On" }
+          : { tone: "muted", label: isSetUp ? "Off" : "Not set up" }
+      }
+      description={
+        config.enabled
+          ? `Every day at ${hourLabel(config.scheduleHourUtc)}, a locked copy of every app and its database is saved outside this server.`
+          : "Once a day, saves a locked copy of every app and its database outside this server. If the server breaks, you still have your apps."
+      }
+      action={
+        isSetUp && (
           <button
             type="button"
-            disabled={testing || !endpoint.trim() || !bucket.trim()}
+            disabled={runningNow}
+            onClick={() => void handleRunNow()}
+            className={buttonSecondary}
+          >
+            {runningNow ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <DatabaseBackup className="h-3.5 w-3.5" />
+            )}
+            {runningNow ? "Backing up…" : "Back up now"}
+          </button>
+        )
+      }
+    >
+      <form onSubmit={(e) => void handleSave(e)} className="space-y-6">
+        {isSetUp && (
+          <Switch
+            checked={enabled}
+            onChange={setEnabled}
+            label="Back up every day"
+            hint={enabled === config.enabled ? undefined : "Click Save to apply this."}
+          />
+        )}
+
+        <fieldset className="space-y-4">
+          <legend className="text-[15px] font-medium text-fg">Where to save them</legend>
+          <p className="text-[14px] text-muted">
+            You need online storage of the “S3” kind, for example Cloudflare R2, Backblaze B2 or
+            Amazon S3. Create a bucket (a storage folder) and an access key there, then copy the
+            details here.
+          </p>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <TextField
+              label="Storage address (endpoint)"
+              type="url"
+              value={endpoint}
+              onChange={setEndpoint}
+              placeholder="https://<account>.r2.cloudflarestorage.com"
+              required
+            />
+            <TextField
+              label="Bucket name"
+              value={bucket}
+              onChange={setBucket}
+              placeholder="my-vps-backups"
+              required
+            />
+            <TextField
+              label="Access key ID"
+              autoComplete="off"
+              value={accessKeyId}
+              onChange={setAccessKeyId}
+              placeholder="AKIA..."
+              required
+              mono
+            />
+            <TextField
+              label="Secret access key"
+              type="password"
+              autoComplete="off"
+              value={secretAccessKey}
+              onChange={setSecretAccessKey}
+              placeholder={isSetUp ? "Leave empty to keep the saved one" : "Paste it here"}
+              required={!isSetUp}
+              mono
+            />
+          </div>
+        </fieldset>
+
+        <fieldset className="space-y-4">
+          <legend className="mb-4 text-[15px] font-medium text-fg">When, and how many</legend>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <label className="block">
+              <span className="field-label">Time of day</span>
+              <select
+                value={hourUtc}
+                onChange={(e) => setHourUtc(Number(e.target.value))}
+                className="field-input w-full rounded-[8px] px-3.5 py-2 text-[14px] tabular-nums"
+              >
+                {Array.from({ length: 24 }, (_, hr) => (
+                  <option key={hr} value={hr}>
+                    {hourLabel(hr)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <TextField
+              label="Backups to keep per app"
+              hint="From 1 to 30. Older ones are deleted."
+              type="number"
+              min={1}
+              max={30}
+              value={retention}
+              onChange={(value) => setRetention(Math.max(1, Math.min(30, Number(value) || 7)))}
+            />
+          </div>
+        </fieldset>
+
+        <MoreOptions label="More options">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <TextField
+              label="Region"
+              hint="Keep “auto”, unless your storage provider names one."
+              value={region}
+              onChange={setRegion}
+              placeholder="auto"
+            />
+            <TextField
+              label="Folder inside the bucket"
+              value={prefix}
+              onChange={setPrefix}
+              placeholder="vpsagent"
+            />
+          </div>
+          <TextField
+            label="Password for the backups"
+            hint="Older backups only open with the password they were made with, so change it only if you must."
+            type="password"
+            autoComplete="new-password"
+            value={passphrase}
+            onChange={setPassphrase}
+            placeholder={
+              config.hasEncryptionKey
+                ? "Leave empty to keep the current one"
+                : "Leave empty to create a strong one, or type 12 or more characters"
+            }
+          />
+          <p className="text-[13px] text-muted">
+            Each backup is downloaded once to check it. Your storage provider may charge for that.
+          </p>
+        </MoreOptions>
+
+        <CardButtons>
+          <button
+            type="button"
+            disabled={testing || !canTest}
             onClick={() => void handleTest()}
             className={buttonSecondary}
           >
-            {testing ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Check className="h-3.5 w-3.5" />
-            )}
+            {testing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
             {testing ? "Testing…" : "Test connection"}
           </button>
-          {config?.hasSecretAccessKey && (
-            <button
-              type="button"
-              disabled={runningNow}
-              onClick={() => void handleRunNow()}
-              className={buttonSecondary}
-            >
-              {runningNow ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <DatabaseBackup className="h-3.5 w-3.5" />
-              )}
-              {runningNow ? "Backing up…" : "Back up all apps now"}
-            </button>
-          )}
-        </div>
-        <button type="submit" disabled={saving} className={buttonPrimary}>
-          {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-          {saving ? "Saving…" : "Save backup settings"}
-        </button>
-      </div>
+          <button type="submit" disabled={saving} className={buttonPrimary}>
+            {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            {saving ? "Saving…" : isSetUp ? "Save" : "Turn on daily backups"}
+          </button>
+        </CardButtons>
+      </form>
 
       {runs.length > 0 && (
         <div className="border-t border-line pt-4 space-y-2">
@@ -416,6 +389,6 @@ export function ScheduledBackupsPanel({
           </ul>
         </div>
       )}
-    </form>
+    </SettingsCard>
   );
 }

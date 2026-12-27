@@ -1,12 +1,14 @@
 import { useState } from "react";
+import { CopyBox } from "../components/CopyBox";
 import { useConfirm } from "../components/ConfirmDialog";
-import { Check, Copy, Loader2 } from "../components/Icons";
+import { Loader2 } from "../components/Icons";
 import { buttonPrimary, buttonSecondary } from "../components/PageHeader";
+import { TextField } from "../components/TextField";
 import { TwoFactorPanel } from "../components/TwoFactorPanel";
-import { useCopy } from "../components/useCopy";
 import { useSession } from "../data/SessionProvider";
 import { errorMessage } from "../errors";
 import { useMainApi } from "../server/ServersProvider";
+import { CardButtons, SettingsCard } from "./SettingsCard";
 import type { PaneProps } from "./types";
 
 const RESET_PASSWORD_CMD =
@@ -17,7 +19,6 @@ export function AccountPane({ setError, setNotice }: PaneProps) {
   const api = useMainApi();
   const { reload } = useSession();
   const confirm = useConfirm();
-  const { copiedId, copy } = useCopy();
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmNewPassword, setConfirmNewPassword] = useState("");
@@ -73,74 +74,53 @@ export function AccountPane({ setError, setNotice }: PaneProps) {
   };
 
   return (
-    <div className="space-y-6">
-      <form
-        onSubmit={(e) => void handleChangePassword(e)}
-        className="surface-panel p-5 sm:p-6 space-y-4"
+    <div className="space-y-5">
+      <SettingsCard
+        title="Change your password"
+        description="You stay signed in here. Every other browser and device is signed out."
       >
-        <div>
-          <h2 className="section-title">
-            Change your password
-          </h2>
-          <p className="text-[13px] text-muted mt-1">
-            You stay signed in here. Every other browser and device is signed out.
-          </p>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-          <div>
-            <label htmlFor="account-current-password" className="field-label">
-              Current password
-            </label>
-            <input id="account-current-password"
+        <form onSubmit={(e) => void handleChangePassword(e)} className="space-y-5">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+            <TextField
+              label="Current password"
               type="password"
+              autoComplete="current-password"
               value={currentPassword}
-              onChange={(e) => setCurrentPassword(e.target.value)}
+              onChange={setCurrentPassword}
               required
-              className="field-input w-full rounded-lg px-3.5 py-2 text-sm"
             />
-          </div>
-          <div>
-            <label htmlFor="account-new-password-characters" className="field-label">
-              New password (8 characters or more)
-            </label>
-            <input id="account-new-password-characters"
+            <TextField
+              label="New password"
+              hint="8 characters or more."
               type="password"
+              autoComplete="new-password"
               value={newPassword}
-              onChange={(e) => setNewPassword(e.target.value)}
+              onChange={setNewPassword}
               minLength={8}
               required
-              className="field-input w-full rounded-lg px-3.5 py-2 text-sm"
             />
-          </div>
-          <div>
-            <label htmlFor="account-new-password-again" className="field-label">
-              New password again
-            </label>
-            <input id="account-new-password-again"
+            <TextField
+              label="New password again"
               type="password"
+              autoComplete="new-password"
               value={confirmNewPassword}
-              onChange={(e) => setConfirmNewPassword(e.target.value)}
+              onChange={setConfirmNewPassword}
               minLength={8}
               required
-              className="field-input w-full rounded-lg px-3.5 py-2 text-sm"
             />
           </div>
-        </div>
-
-        <div className="flex justify-end">
-          <button
-            type="submit"
-            disabled={accountBusy}
-            className={buttonPrimary}
-          >
-            {accountBusy ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : null}
-            Update password
-          </button>
-        </div>
-      </form>
+          <CardButtons>
+            <button
+              type="submit"
+              disabled={accountBusy || !currentPassword || !newPassword || !confirmNewPassword}
+              className={buttonPrimary}
+            >
+              {accountBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              Change password
+            </button>
+          </CardButtons>
+        </form>
+      </SettingsCard>
 
       <TwoFactorPanel
         onMessage={(msg) => {
@@ -154,52 +134,27 @@ export function AccountPane({ setError, setNotice }: PaneProps) {
         onRetry={() => setError(null)}
       />
 
-      <section className="surface-panel p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h2 className="section-title">
-            Signed-in devices
-          </h2>
-          <p className="text-[13px] text-muted mt-1">
-            Sign out every browser and device at once, including this one.
-          </p>
-        </div>
-        <button
-          type="button"
-          disabled={accountBusy}
-          onClick={() => void handleLogoutAll()}
-          className={buttonSecondary}
-        >
-          Sign out all devices
-        </button>
-      </section>
-
-      <section className="surface-panel p-5 sm:p-6 space-y-3">
-        <h2 className="section-title">
-          Forgot your password?
-        </h2>
-        <p className="text-[13px] text-muted">
-          If you are ever locked out, open your server’s command line (SSH, or the console on your hosting provider’s website) and run:
-        </p>
-        <div className="flex items-center justify-between gap-3 rounded-lg border border-line bg-canvas px-3.5 py-2.5 text-[13px]">
-          <code className="font-mono text-fg break-all">
-            {RESET_PASSWORD_CMD}
-          </code>
+      <SettingsCard
+        title="Signed-in devices"
+        description="Lost a device, or signed in somewhere you do not trust? Sign out everywhere at once, including here."
+        action={
           <button
             type="button"
-            onClick={() =>
-              void copy("reset-cmd", RESET_PASSWORD_CMD)
-            }
+            disabled={accountBusy}
+            onClick={() => void handleLogoutAll()}
             className={buttonSecondary}
           >
-            {copiedId === "reset-cmd" ? (
-              <Check className="h-3.5 w-3.5 text-ok" />
-            ) : (
-              <Copy className="h-3.5 w-3.5" />
-            )}
-            Copy
+            Sign out all devices
           </button>
-        </div>
-      </section>
+        }
+      />
+
+      <SettingsCard
+        title="If you forget your password"
+        description="Run this on your server’s command line (SSH, or the console on your hosting provider’s website). It lets you choose a new one."
+      >
+        <CopyBox text={RESET_PASSWORD_CMD} label="Copy command" />
+      </SettingsCard>
     </div>
   );
 }

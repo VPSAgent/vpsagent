@@ -4,6 +4,7 @@ import { ApiHttpError, type RestartStatus } from "../api";
 import { useConfirm } from "../components/ConfirmDialog";
 import { Check, Loader2 } from "../components/Icons";
 import { useServerScope } from "../server/ServerScope";
+import { SettingsCard } from "./SettingsCard";
 
 export function RestartServerCard({
   hostname,
@@ -179,38 +180,48 @@ export function RestartServerCard({
   }
 
   return (
-    <section className="surface-panel p-5 sm:p-6 space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="min-w-0 flex-auto sm:basis-72">
-          <h2 className="section-title">
-            Restart server
-          </h2>
-          <p className="mt-1 text-[13px] text-muted" role="status">
-            {restartPolling
-              ? "Restarting your server. This page will reconnect automatically and verify your apps."
-              : `The whole server restarts. All its apps${server.isMain ? ", this dashboard and the AI connection" : ""} are offline for a few minutes.`}
-          </p>
-          {!hostAdminEnabled && (
-            <p className="mt-2 text-[13px] text-muted">
-              {server.isMain
-                  ? "Restarting from here is switched off. Under Access keys, “How to allow Full admin” shows how to switch it on."
-                  : "Restarting from here is switched off. It can only be switched on over SSH on that server."}
-            </p>
+    <SettingsCard
+      title="Restart server"
+      status={hostAdminEnabled ? null : { tone: "muted", label: "Not allowed from here" }}
+      description={
+        <span role="status">
+          {restartPolling
+            ? "Restarting your server. This page will reconnect automatically and verify your apps."
+            : `Turns the whole server off and on again. All its apps${server.isMain ? ", this dashboard and the AI connection" : ""} are offline for a few minutes.`}
+        </span>
+      }
+      action={
+        hostAdminEnabled && (
+          <button
+            type="button"
+            className={buttonDanger}
+            disabled={restartState !== "idle" || restartPolling}
+            onClick={() => void handleRestartVps()}
+          >
+            {restartState === "sending"
+              ? "Scheduling…"
+              : restartPolling
+                ? "Restarting…"
+                : "Restart server"}
+          </button>
+        )
+      }
+    >
+      {!hostAdminEnabled && (
+        <p className="text-[14px] text-muted">
+          {server.isMain ? (
+            <>
+              For safety, this is switched off. To allow it, open{" "}
+              <a href="#access" className="link">
+                Access keys
+              </a>{" "}
+              and read “How to allow Full admin”.
+            </>
+          ) : (
+            "For safety, this is switched off. It can only be switched on over SSH on that server."
           )}
-        </div>
-        <button
-          type="button"
-          className={buttonDanger}
-          disabled={!hostAdminEnabled || restartState !== "idle" || restartPolling}
-          onClick={() => void handleRestartVps()}
-        >
-          {restartState === "sending"
-            ? "Scheduling…"
-            : restartPolling
-              ? "Restarting…"
-              : "Restart server"}
-        </button>
-      </div>
+        </p>
+      )}
       {restartStatus && (
         <RestartProgress
           status={restartStatus}
@@ -218,7 +229,7 @@ export function RestartServerCard({
           onDismiss={() => setRestartStatus(null)}
         />
       )}
-    </section>
+    </SettingsCard>
   );
 }
 

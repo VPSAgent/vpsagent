@@ -66,6 +66,13 @@ export const Inbox = createIcon(
   </>,
 );
 
+export const House = createIcon(
+  <>
+    <path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z" />
+    <path d="M9 21v-8h6v8" />
+  </>,
+);
+
 export const LayoutGrid = createIcon(
   <>
     <rect width="7" height="7" x="3" y="3" rx="1" />

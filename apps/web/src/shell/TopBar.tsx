@@ -4,7 +4,7 @@ import { Menu, Plus, RefreshCw } from "../components/Icons";
 import { buttonGhost, buttonPrimary } from "../components/PageHeader";
 import { formatRoute } from "../server/routes";
 import type { DashboardServer } from "../server/server-list";
-import { ConnectionDot } from "./ServerSwitcher";
+import { ConnectionDot } from "./ConnectionDot";
 
 export interface MenuButtonProps {
   open: boolean;
@@ -17,15 +17,12 @@ export interface MenuButtonProps {
 export function TopBar({
   title,
   server,
-  allServers = false,
   menu,
   children,
 }: {
   title: string;
-  /** Only when there are several servers and the page is about one of them. */
+  /** Shown above the title: where the open app or form belongs, with several servers. */
   server?: DashboardServer | null;
-  /** The page is about all of several servers. */
-  allServers?: boolean;
   menu: MenuButtonProps;
   children?: ReactNode;
 }) {
@@ -48,18 +45,18 @@ export function TopBar({
           <LogoMark size={22} />
         </span>
         <div className="min-w-0 sm:border-l sm:border-line sm:pl-3.5 lg:border-none lg:pl-0">
-          {allServers && (
-            <p className="text-[13px] leading-[1.3] text-muted">All servers</p>
-          )}
           {server && (
-            <p className="flex items-center gap-1.5 text-[13px] leading-[1.3] text-fg-2">
+            <a
+              href={formatRoute({ scope: server.id, page: "overview" })}
+              className="flex items-center gap-1.5 text-[13px] leading-[1.3] text-fg-2 hover:text-fg hover:underline"
+            >
               <ConnectionDot server={server} />
               <span className="truncate">{server.name}</span>
-            </p>
+            </a>
           )}
           <h1
             className={`truncate text-[18px] sm:text-[21px] font-semibold tracking-[-0.025em] text-fg ${
-              server || allServers ? "leading-[1.3]" : ""
+              server ? "leading-[1.3]" : ""
             }`}
           >
             {title}
@@ -91,6 +88,15 @@ export function RefreshButton({
       <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
       <span className="hidden sm:inline">Refresh</span>
     </button>
+  );
+}
+
+export function AddServerLink() {
+  return (
+    <a href="#add-server" className={buttonPrimary}>
+      <Plus className="h-4 w-4" strokeWidth={2.2} />
+      Add server
+    </a>
   );
 }
 
