@@ -144,12 +144,14 @@ Ask your agent to run `deploy_app({ "template": "t3-code", "slug": "t3" })`. VPS
 
 ## Documentation
 
+Browse the **[Documentation Index](docs/README.md)** — or open the built-in **Docs** page right inside your VPSAgent dashboard (with full-text search and one-click command copy).
+
 | Guide | What You'll Learn |
 | :--- | :--- |
 | **[1. Getting Started & Install](docs/01-getting-started.md)** | Prerequisites, 4 install options (Domain, SSH Tunnel, Tailscale, Public 1-liner), 2-step first-time setup, and adding more servers. |
 | **[2. Architecture & Security Model](docs/02-architecture-and-security.md)** | Zero-Root Safety Wall, Locked Apartment rules, 5 AI Visitor Pass scopes, AES-256-GCM secret encryption, log redaction, and how several servers trust each other. |
-| **[3. Dashboard User Guide](docs/03-dashboard-guide.md)** | Every page: Home, Apps, Approvals, Servers, Access keys, Activity and Settings. |
-| **[4. Connecting Your AI Agent](docs/04-connecting-ai-agents.md)** | Creating Visitor Passes, copy-paste configs for Claude Code, Cursor, and Codex, and the AI deploy workflow. |
+| **[3. Dashboard User Guide](docs/03-dashboard-guide.md)** | Every page: Home, Apps, Previews, Agent screens, Approvals, Servers, Access keys, Activity, Settings (including 2FA & automatic recovery), and built-in Docs. |
+| **[4. Connecting Your AI Agent](docs/04-connecting-ai-agents.md)** | Creating Visitor Passes, copy-paste configs for Claude Code, Cursor, and Codex, the AI deploy workflow, and troubleshooting. |
 | **[5. MCP Tools & Resources Reference](docs/05-mcp-reference.md)** | **49 MCP tools** and **4 MCP resources** with parameters, defaults, and permission rules. |
 | **[6. Operations, Upgrades & API](docs/06-api-and-operations.md)** | One-click SHA-256 updates, backups, Tailscale troubleshooting, `.env` variables, and REST API endpoints. |
 | **[7. Several Servers: Design](docs/07-multi-vps-design.md)** | Technical details of how the main server and managed servers work together. |

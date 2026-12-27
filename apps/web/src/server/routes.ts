@@ -12,6 +12,8 @@
  *       one page for all servers together (see ALL_SERVERS_PAGES)
  */
 
+import { isDocSlug } from "../docs/catalog.ts";
+
 export const MAIN_SERVER_ID = "main";
 export const ALL_SERVERS = "all";
 
@@ -23,7 +25,8 @@ export type PageId =
   | "approvals"
   | "access"
   | "activity"
-  | "keys";
+  | "keys"
+  | "docs";
 
 export const APP_SECTIONS = [
   "start",
@@ -59,6 +62,11 @@ export interface AppRoute {
   deploymentId?: string;
 }
 
+export interface DocRoute {
+  guide: string;
+  section?: string;
+}
+
 export interface Route {
   /** "main", "all", or the id of another server. */
   scope: string;
@@ -67,6 +75,8 @@ export interface Route {
   /** The "New app" form is open. */
   newApp?: boolean;
   settings?: SettingsSection;
+  /** A guide and optional heading anchor on the Docs page. */
+  doc?: DocRoute;
   /** A step-by-step page that belongs to the Servers page. */
   serversView?: "add" | "join";
   /** With `add`: the request to continue. This is its id, never the secret join code. */
@@ -77,6 +87,7 @@ export interface Route {
 const DASHBOARD_PAGES: Partial<Record<PageId, string>> = {
   servers: ALL_SERVERS,
   access: MAIN_SERVER_ID,
+  docs: ALL_SERVERS,
 };
 
 /** Pages that can show every server at once. */
@@ -97,6 +108,7 @@ export const SHARED_SETTINGS: ReadonlySet<SettingsSection> = new Set<SettingsSec
 
 const SLUG = /^[a-z0-9][a-z0-9-]{0,46}[a-z0-9]$/;
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+const DOC_ANCHOR = /^[\p{L}\p{N}][\p{L}\p{N}-]{0,127}$/u;
 
 const JOIN_REQUEST = /^inv_[a-f0-9]{20}$/;
 
@@ -110,6 +122,7 @@ const SIMPLE_PAGES: Record<string, PageId> = {
   activity: "activity",
   keys: "keys",
   settings: "keys",
+  docs: "docs",
 };
 
 /** True for pages that belong to one server (so its name must be shown). */
@@ -144,6 +157,14 @@ function parsePage(parts: string[], scope: string): Route | null {
     // "AI access" has its own page.
     if (section === "access") return { scope, page: "access" };
     return { scope, page, settings: section };
+  }
+  if (page === "docs" && rest.length <= 2) {
+    const guide = rest[0]!.toLowerCase();
+    if (!isDocSlug(guide)) return null;
+    const section = rest[1]?.toLowerCase();
+    if (section === undefined) return { scope, page, doc: { guide } };
+    if (!DOC_ANCHOR.test(section)) return null;
+    return { scope, page, doc: { guide, section } };
   }
   return null;
 }
@@ -205,6 +226,12 @@ export function formatRoute(route: Route): string {
     return route.serversView === "join" ? "#join-main-server" : "#servers";
   }
   if (route.page === "access") return "#access";
+  if (route.page === "docs") {
+    if (!route.doc) return "#docs";
+    return route.doc.section
+      ? `#docs/${route.doc.guide}/${route.doc.section}`
+      : `#docs/${route.doc.guide}`;
+  }
   let path: string = route.page;
   if (route.page === "apps" && route.newApp) path = "new-app";
   else if (route.page === "apps" && route.app) {

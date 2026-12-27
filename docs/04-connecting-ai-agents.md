@@ -126,4 +126,18 @@ Your AI connects to your main server only, with one address and one pass. If the
 
 ---
 
+## 5. Troubleshooting AI Connections
+
+If your AI client cannot connect to `/mcp`, run **Check connection** on the **Access keys** page first, then check these common causes:
+
+| Symptom | Likely Cause & Fix |
+| :--- | :--- |
+| **`401 Unauthorized`** | The token is missing, mistyped, expired, or revoked. Make sure the header is `Authorization: Bearer vpsmcp_...` (with the `Bearer ` prefix) and create a new key if needed. |
+| **`403 Forbidden` on a tool call** | Either your Visitor Pass is **`read-only`**, locked to specific apps (`allowedSlugs`), or trying to run a host-admin tool while host administration is off. Check the pass scope under **Access keys**. |
+| **TLS / HTTPS error or refused connection** | VPSAgent requires `https://` for remote `/mcp` requests. Finish **Settings → Web address** (Custom Domain or Tailscale) and verify ports `80` and `443` are open if using a custom domain. |
+| **Tailscale URL cannot be reached** | Make sure both your laptop (running the AI client) and the VPS are signed in to the same Tailscale network, and that `tailscale funnel` is not occupying port `443`. |
+| **AI says "waiting for approval"** | Your pass uses **Ask first** (`approval-required`) or tried a protected action like `delete_app`. Open **Approvals** in the dashboard to review and click **Approve** or **Reject**. |
+
+---
+
 **Next:** [Complete MCP Tools & Resources Reference →](05-mcp-reference.md)

@@ -17,6 +17,7 @@ COPY apps/api/src apps/api/src
 COPY apps/api/scripts apps/api/scripts
 COPY apps/web/public apps/web/public
 COPY apps/web/src apps/web/src
+COPY docs docs
 
 RUN pnpm --filter @vpsagent/shared build \
   && pnpm --parallel --filter @vpsagent/api --filter @vpsagent/web build \

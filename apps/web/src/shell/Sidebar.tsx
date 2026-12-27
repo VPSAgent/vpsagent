@@ -62,7 +62,7 @@ function navItem(props: NavigationProps, page: PageId, scope: string): NavItem {
     // Pages that exist once have a fixed scope of their own.
     active:
       route.page === page &&
-      (route.scope === scope || page === "servers" || page === "access"),
+      (route.scope === scope || page === "servers" || page === "access" || page === "docs"),
     count: page === "approvals" ? pendingApprovals : 0,
     mark:
       page === "keys" && scope !== ALL_SERVERS && summary?.updateLabel
@@ -336,6 +336,10 @@ function SidebarFoot(props: NavigationProps) {
           item={navItem(props, "keys", several ? ALL_SERVERS : MAIN_SERVER_ID)}
           onNavigate={onNavigate}
         />
+        <NavLink
+          item={navItem(props, "docs", ALL_SERVERS)}
+          onNavigate={onNavigate}
+        />
       </div>
 
       <div className="grid gap-0.5 border-t border-line pt-2.5">
@@ -411,8 +415,8 @@ export function MobileMenu({
 export function QuickNav(props: NavigationProps) {
   if (props.several) return null;
   const items = (
-    ["overview", "monitor", "apps", "approvals", "access", "activity", "keys"] as const
-  ).map((page) => navItem(props, page, MAIN_SERVER_ID));
+    ["overview", "monitor", "apps", "approvals", "access", "activity", "keys", "docs"] as const
+  ).map((page) => navItem(props, page, page === "docs" ? ALL_SERVERS : MAIN_SERVER_ID));
   return (
     <nav
       aria-label="Pages"

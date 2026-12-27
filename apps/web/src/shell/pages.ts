@@ -2,6 +2,7 @@ import { lazy } from "react";
 import { ALL_SERVERS, type PageId, type Route } from "../server/routes";
 import {
   Activity,
+  BookOpen,
   Boxes,
   History,
   House,
@@ -26,6 +27,7 @@ const loadActivity = () => import("../components/ActivityTab");
 const loadAccess = () => import("../settings/access/AccessPage");
 const loadSharedSettings = () => import("../settings/SharedSettingsPage");
 const loadSettings = () => import("../settings/SettingsTab");
+const loadDocs = () => import("../docs/DocsPage");
 
 export const SetupAndAuth = lazy(() =>
   loadSetupAndAuth().then((m) => ({ default: m.SetupAndAuth })),
@@ -69,6 +71,7 @@ export const SharedSettingsPage = lazy(() =>
 export const SettingsTab = lazy(() =>
   loadSettings().then((m) => ({ default: m.SettingsTab })),
 );
+export const DocsPage = lazy(() => loadDocs().then((m) => ({ default: m.DocsPage })));
 
 export interface PageInfo {
   label: string;
@@ -87,6 +90,7 @@ const PAGES: Record<PageId, PageInfo> = {
   access: { label: "Access keys", icon: KeyRound, preload: loadAccess },
   activity: { label: "Activity", icon: History, preload: loadActivity },
   keys: { label: "Settings", icon: Settings2, preload: loadSettings },
+  docs: { label: "Docs", icon: BookOpen, preload: loadDocs },
 };
 
 /** The same pages when they show every server at once. */

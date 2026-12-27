@@ -31,6 +31,7 @@ import {
   AllApprovalsPage,
   AllAppsPage,
   ChooseServerPage,
+  DocsPage,
   HomePage,
   JoinMainServerPage,
   ServersPage,
@@ -247,6 +248,8 @@ function AllPages({ route }: { route: Route }) {
       return <AllApprovalsPage />;
     case "keys":
       return <SharedSettingsPage section={route.settings} />;
+    case "docs":
+      return <DocsPage guideSlug={route.doc?.guide} section={route.doc?.section} />;
     case "servers":
       if (route.serversView === "add") return <AddServerPage requestId={route.joinRequest ?? null} />;
       return route.serversView === "join" ? <JoinMainServerPage /> : <ServersPage />;
