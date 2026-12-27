@@ -24,7 +24,7 @@
 | :--- | :--- | :--- |
 | **Now** | Lock in what is built | 1 to 6 (27 is done) |
 | **Next** | Be dependable on a bad day | 7 to 16 |
-| **Later** | Do more | 17 to 26 |
+| **Later** | Do more | 17 to 26 (28 is done) |
 
 ---
 
@@ -139,6 +139,9 @@ Ideas, roughly in the order people are likely to need them. Pick by demand. None
 - [ ] **24. More sources and databases.** GitLab, Gitea and Bitbucket alongside GitHub. MySQL or MariaDB alongside Postgres and Redis.
 - [ ] **25. A report card for AI-friendliness.** A fixed set of everyday jobs ("launch this project", "find out why this app is down") run by real AI tools against a test server, so we can measure whether a change makes VPSAgent easier or harder for an AI to use.
 - [ ] **26. The road to 1.0.** An outside security review, a written promise about what will not change between versions, and a clean uninstall command.
+- [x] **28. Apps that sleep when nobody visits.** *(Medium. Built, not in a release yet.)* More apps fit on a small server, because an app without visitors gives its memory back and wakes by itself on the next visit.
+  - **Done when:** You can turn it on per app, "asleep" is never mixed up with "stopped", nothing sent to a sleeping app is lost while it wakes, and a visit can only wake that one app. Automatic tests prove it.
+  - **Do this before the next release:** try it once on a real server: let an app fall asleep, open its page, send it a webhook, and restart the server while it sleeps. So far this was tested with the real web server, but not with real Docker.
 
 ### Helping others try it
 

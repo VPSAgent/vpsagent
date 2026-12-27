@@ -17,6 +17,7 @@ import { FleetStore } from "./fleet-store.js";
 import { AppPasswordStore } from "./app-passwords.js";
 import { parseRuntimeOptionsJson, runtimeOptionsToJson } from "./runtime-options-json.js";
 import { SelfHealingStore } from "./self-healing.js";
+import { SleepingAppStore } from "./sleeping-apps.js";
 import {
   type StatementCache,
   createStatementCache,
@@ -416,6 +417,7 @@ export type StoreChange = "apps" | "approvals";
 export class RegistryStore {
   readonly selfHealing: SelfHealingStore;
   readonly appPasswords: AppPasswordStore;
+  readonly sleeping: SleepingAppStore;
   readonly fleet: FleetStore;
   readonly admission: AdmissionStore;
   readonly tasks: TaskStore;
@@ -480,6 +482,7 @@ export class RegistryStore {
     this.migrate();
     this.selfHealing = new SelfHealingStore(this.db);
     this.appPasswords = new AppPasswordStore(this.db, () => this.emitDataChanged("apps"));
+    this.sleeping = new SleepingAppStore(this.db, () => this.emitDataChanged("apps"));
     this.fleet = new FleetStore(this.db);
     this.admission = new AdmissionStore(this.db);
     this.tasks = new TaskStore(this.db, cipher);
@@ -1318,6 +1321,8 @@ export class RegistryStore {
         record.updatedAt,
       );
 
+    this.wakeIfNotStopped(safeSlug, record.status);
+    record.sleep = this.sleeping.view(safeSlug, record);
     this.emitDataChanged("apps");
     return record;
   }
@@ -1350,8 +1355,14 @@ export class RegistryStore {
     if (res.changes === 0) {
       return null;
     }
+    this.wakeIfNotStopped(slug, status);
     this.emitDataChanged("apps");
     return this.getApp(slug);
+  }
+
+  /** An app that runs or crashed is no longer asleep. A build may still fail and leave it so. */
+  private wakeIfNotStopped(slug: string, status: AppStatus): void {
+    if (status === "running" || status === "error") this.sleeping.clearAsleep(slug);
   }
 
   updateAppStatuses(
@@ -1370,6 +1381,7 @@ export class RegistryStore {
         const res = stmt.run(item.status, now, item.slug);
         if (Number(res.changes) > 0) {
           changed = true;
+          this.wakeIfNotStopped(item.slug, item.status);
         }
       }
     });
@@ -1592,6 +1604,8 @@ export class RegistryStore {
       row.env_example_keys_json && row.env_example_keys_json !== "[]"
         ? (JSON.parse(row.env_example_keys_json) as string[])
         : [];
+    const runtimeOptions = parseRuntimeOptionsJson(row.runtime_options_json);
+    const previewOfSlug = row.preview_of_slug ?? null;
     return {
       slug: row.slug,
       name: row.name,
@@ -1611,6 +1625,7 @@ export class RegistryStore {
       probeHttp: row.probe_http !== 0,
       probePath: row.probe_path || "/",
       status: row.status,
+      sleep: this.sleeping.view(row.slug, { domain: row.domain, previewOfSlug, runtimeOptions }),
       cpuLimit: row.cpu_limit,
       memoryLimitMb: row.memory_limit_mb,
       companions,
@@ -1623,10 +1638,10 @@ export class RegistryStore {
       previousCommitSha: row.previous_commit_sha ?? null,
       previousImage: row.previous_image ?? null,
       rollbackAvailable: (row.rollback_available ?? 0) !== 0,
-      previewOfSlug: row.preview_of_slug ?? null,
+      previewOfSlug,
       previewBranch: row.preview_branch ?? null,
       previewExpiresAt: row.preview_expires_at ?? null,
-      runtimeOptions: parseRuntimeOptionsJson(row.runtime_options_json),
+      runtimeOptions,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };

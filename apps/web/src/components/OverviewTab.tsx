@@ -384,7 +384,7 @@ export function OverviewTab({
                     </span>
                   </span>
 
-                  <AppStatus status={app.status} />
+                  <AppStatus app={app} />
 
                   <span className="hidden sm:block text-right text-[13px] text-fg-2 tabular-nums">
                     {app.status === "running"

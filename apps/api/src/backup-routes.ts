@@ -9,6 +9,7 @@ import { z } from "zod";
 import type { AdmissionController } from "./admission-controller.js";
 import { assertSecureTransport, type TransportContextOptions } from "./auth.js";
 import { createSafeStreamedBackupResponse, handleError } from "./route-helpers.js";
+import type { AppExecutor } from "./executor.js";
 import type { BackupScheduler } from "./scheduled-backups.js";
 
 const SystemBackupBodySchema = z.object({
@@ -23,6 +24,7 @@ export interface BackupRoutesDeps {
   store: RegistryStore;
   transportOptions: TransportContextOptions;
   backupScheduler: BackupScheduler;
+  executor: AppExecutor;
 }
 
 /** Server backups, backup storage and recovery points. */
@@ -36,6 +38,7 @@ export function registerBackupRoutes(
     store,
     transportOptions,
     backupScheduler,
+    executor,
   }: BackupRoutesDeps,
 ): void {
   app.post("/api/system/backup", async (c) => {
@@ -97,6 +100,9 @@ export function registerBackupRoutes(
           },
           501,
         );
+      }
+      if (includeAppData) {
+        for (const app of store.listApps()) await executor.wakeForBackup(app.slug);
       }
       if (admissionController.isEnforced()) {
         const acquired = await admissionController.acquireAdmission({

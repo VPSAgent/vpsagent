@@ -397,6 +397,7 @@ export interface CommittedWorkloadItem {
   cpuLimit: string | number;
   memoryLimitMb: number;
   companions?: CompanionService[] | undefined;
+  sleep?: { asleepSince: string | null } | undefined;
 }
 
 export interface CommittedResourcesTotal {
@@ -646,23 +647,37 @@ export function resolveWorkloadRequirements(
  * Sums total committed CPU (mCPU) and RAM (MiB) across existing managed apps,
  * including stopped apps, failed (`error`) apps whose containers/data still exist,
  * companion databases, and active previews.
+ *
+ * Sleeping apps together count as the largest one of them. That is the point of sleeping: more
+ * apps fit. Before one wakes, VPSAgent checks the memory that is free at that moment.
  */
 export function sumCommittedWorkloads(
   apps: readonly CommittedWorkloadItem[],
 ): CommittedResourcesTotal {
   let cpuMcpu = 0;
   let memoryMb = 0;
+  let largestAsleepMcpu = 0;
+  let largestAsleepMb = 0;
 
   for (const app of apps) {
     AppStatusSchema.parse(app.status);
-    cpuMcpu += parseCpuLimitToMcpu(app.cpuLimit);
-    memoryMb += validateMemoryLimitMb(app.memoryLimitMb);
+    let appMcpu = parseCpuLimitToMcpu(app.cpuLimit);
+    let appMb = validateMemoryLimitMb(app.memoryLimitMb);
     for (const compType of deduplicateCompanionTypes(app.companions)) {
       const limits = COMPANION_RESOURCE_LIMITS[compType];
-      cpuMcpu += limits.cpuMcpu;
-      memoryMb += limits.memoryMb;
+      appMcpu += limits.cpuMcpu;
+      appMb += limits.memoryMb;
+    }
+    if (app.status === "stopped" && app.sleep?.asleepSince) {
+      largestAsleepMcpu = Math.max(largestAsleepMcpu, appMcpu);
+      largestAsleepMb = Math.max(largestAsleepMb, appMb);
+    } else {
+      cpuMcpu += appMcpu;
+      memoryMb += appMb;
     }
   }
+  cpuMcpu += largestAsleepMcpu;
+  memoryMb += largestAsleepMb;
 
   return {
     cpuMcpu,

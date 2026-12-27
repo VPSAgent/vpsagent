@@ -5,6 +5,7 @@ import { ChevronRight } from "../components/Icons";
 import { ServerTag } from "../components/ServerTag";
 import { formatRelativeTime } from "../format";
 import { formatRoute } from "../server/routes";
+import { isAsleep } from "../apps/asleep";
 import type { AppRow } from "./app-rows";
 
 /** Apps of several servers. The server is always part of the row. */
@@ -53,10 +54,10 @@ const Row = memo(function Row({ row }: { row: AppRow }) {
           <ServerTag name={app.serverName} strong={sameNameElsewhere} />
         </span>
         {current ? (
-          <AppStatus status={app.status} />
+          <AppStatus app={app} />
         ) : (
           <span
-            title={`${app.serverName} is not reachable. Last known: ${app.status}.`}
+            title={`${app.serverName} is not reachable. Last known: ${isAsleep(app) ? "asleep" : app.status}.`}
             className="text-[13px] text-muted"
           >
             Not known

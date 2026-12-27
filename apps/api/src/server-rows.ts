@@ -50,6 +50,16 @@ const AppRow = z.object({
   probeHttp: z.boolean().default(true),
   probePath: text(255).default("/"),
   status: AppStatusSchema,
+  /** Missing when that server's version has no sleeping apps. */
+  sleep: z
+    .object({
+      afterHours: z.number().nullable(),
+      asleepSince: nullable(40),
+      lastVisitAt: nullable(40),
+      wakesLastDay: z.number(),
+      cannotSleepBecause: nullable(300),
+    })
+    .optional(),
   cpuLimit: text(16),
   memoryLimitMb: z.number(),
   companions: shortArray(

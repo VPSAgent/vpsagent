@@ -323,6 +323,7 @@ export function registerAppRoutes(
           501,
         );
       }
+      await executor.wakeForBackup(slug);
       if (admissionController.isEnforced()) {
         const acquired = await admissionController.acquireAdmission({
           slug,

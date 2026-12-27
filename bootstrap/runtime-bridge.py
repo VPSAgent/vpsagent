@@ -14,6 +14,7 @@ Exposes a strict, schema-validated allowlist of operations:
   - POST /v1/apps/build-git    (DNS-checked HTTPS Git clone + Dockerfile build with timeout)
   - POST /v1/apps/logs         (tail bounded & secret-redacted logs; `since` asks what is new)
   - POST /v1/apps/route-caddy  (attach network, write scoped .caddy, validate & reload)
+  - POST /v1/apps/visits       (read-only: when sleepy apps were last visited)
   - POST /v1/apps/route-protected, /v1/apps/password, /v1/apps/check-addresses
   - POST /v1/apps/remove       (compose down, remove route, optional folder cleanup)
   - POST /v1/apps/statuses     (batch live Compose status lookup with overall deadline)
@@ -4430,6 +4431,19 @@ def _extract_domains_from_caddy_text(text: str) -> set[str]:
     return domains
 
 
+# Inside Caddy's container, on its own data volume.
+VISIT_NOTES_DIR = "/data/vpsagent-visits"
+# VPSAgent's wake door. It has no port on the server, so only Caddy reaches it.
+WAKE_UPSTREAM = "vpsagent-core:3004"
+# Requests that failed do not count: scanners looking for weak spots must not keep apps awake.
+_READ_VISITS_SCRIPT = (
+    f'for slug in "$@"; do printf "%s " "$slug"; '
+    f'tail -c 262144 "{VISIT_NOTES_DIR}/$slug.log" 2>/dev/null '
+    """| grep -E '^[{].*"status":[123][0-9][0-9][,}]' | tail -n 1 | grep . || echo; done; echo; echo ==; """
+    "exec wget -qO- http://127.0.0.1:2019/reverse_proxy/upstreams"
+)
+
+
 def _render_app_route(
     slug: str,
     domain: str,
@@ -4437,6 +4451,7 @@ def _render_app_route(
     internal_port: int,
     password: dict[str, str] | None = None,
     check_token: str | None = None,
+    wakes_on_visit: bool = False,
 ) -> str:
     """
     One Caddy block per address, so `_extract_domains_from_caddy_text` finds them all and a
@@ -4450,14 +4465,10 @@ def _render_app_route(
     )
     upstream = f"\treverse_proxy vpsagent-app-{slug}:{internal_port}"
     if password is None:
-        serve = f"{check}\tencode zstd gzip\n{upstream}\n"
+        upstream = f"{upstream}\n"
+        serve = f"{check}\tencode zstd gzip\n{upstream}"
     else:
-        serve = (
-            f"{check}"
-            "\tencode zstd gzip\n"
-            '\tbasic_auth bcrypt "Private app" {\n'
-            f"\t\t{password['user']} {password['hash']}\n"
-            "\t}\n"
+        upstream = (
             f"{upstream} {{\n"
             # The app must not learn the password, and no proxy in front may keep a copy of
             # a page and show it to somebody who never entered it.
@@ -4465,6 +4476,16 @@ def _render_app_route(
             "\t\theader_down CDN-Cache-Control no-store\n"
             "\t}\n"
         )
+        serve = (
+            f"{check}"
+            "\tencode zstd gzip\n"
+            '\tbasic_auth bcrypt "Private app" {\n'
+            f"\t\t{password['user']} {password['hash']}\n"
+            "\t}\n"
+            f"{upstream}"
+        )
+    if wakes_on_visit:
+        serve += _render_wake_on_visit(slug, upstream)
     # Browsers remember a permanent redirect. The time limit lets the owner swap addresses
     # later without sending returning visitors in circles.
     forward = (
@@ -4479,12 +4500,56 @@ def _render_app_route(
     return f"# Managed by VPSAgent Runtime Bridge for app: {slug}\n" + "".join(blocks)
 
 
+def _render_wake_on_visit(slug: str, upstream: str) -> str:
+    """
+    For an app that may sleep. Falling asleep and waking never change this file: loading Caddy
+    again would cut the live connections of every app.
+
+    - Notes when a request came and whether it worked, and nothing else about it.
+    - When the app cannot be reached at all, asks VPSAgent to wake this one app and then sends
+      the same request on. The visitor cannot choose the app, and a wrong app password
+      ends before this point. A request the app already began to answer is never repeated.
+    """
+    return (
+        "\tlog_skip @vpsagent_check\n"
+        "\tlog {\n"
+        f"\t\toutput file {VISIT_NOTES_DIR}/{slug}.log {{\n"
+        "\t\t\troll_size 1MiB\n"
+        "\t\t\troll_keep 1\n"
+        "\t\t}\n"
+        "\t\tformat filter {\n"
+        "\t\t\twrap json\n"
+        "\t\t\tfields {\n"
+        "\t\t\t\trequest delete\n"
+        "\t\t\t\tresp_headers delete\n"
+        "\t\t\t\tuser_id delete\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\thandle_errors {\n"
+        "\t\t@vpsagent_asleep {\n"
+        '\t\t\texpression `{err.status_code} == 502 && {err.message}.contains("dial")`\n'
+        f"\t\t\tnot path {ADDRESS_CHECK_PATH}*\n"
+        "\t\t}\n"
+        "\t\thandle @vpsagent_asleep {\n"
+        f"\t\t\tforward_auth {WAKE_UPSTREAM} {{\n"
+        f"\t\t\t\turi /wake/{slug}\n"
+        "\t\t\t\theader_up -Authorization\n"
+        "\t\t\t\theader_up -Cookie\n"
+        "\t\t\t}\n"
+        + "".join(f"\t\t{line}\n" for line in upstream.splitlines())
+        + "\t\t}\n"
+        "\t}\n"
+    )
+
+
 def _parse_app_route(slug: str, text: str) -> dict[str, Any] | None:
     """Reads a file of `_render_app_route`, also an older one. None if it has another shape."""
     upstream = re.compile(rf"reverse_proxy vpsagent-app-{re.escape(slug)}:(\d{{1,5}})(?: \{{)?")
     blocks: list[dict[str, Any]] = []
     port: int | None = None
     token: str | None = None
+    wakes_on_visit = False
     for line in text.splitlines():
         if not line or line.startswith(("#", "}")):
             continue
@@ -4507,6 +4572,8 @@ def _parse_app_route(slug: str, text: str) -> dict[str, Any] | None:
             blocks[-1]["redirect"] = True
         elif words[0] == "header" and ADDRESS_CHECK_HEADER in words:
             token = words[-1]
+        elif words[:2] == ["forward_auth", WAKE_UPSTREAM]:
+            wakes_on_visit = True
     if port is None or blocks[0]["redirect"] or any(b["redirect"] is None for b in blocks):
         return None
     return {
@@ -4514,6 +4581,7 @@ def _parse_app_route(slug: str, text: str) -> dict[str, Any] | None:
         "extraDomains": blocks[1:],
         "internalPort": port,
         "checkToken": token,
+        "wakesOnVisit": wakes_on_visit,
     }
 
 
@@ -10974,6 +11042,7 @@ class RuntimeService:
                         "domain": None,
                         "extraDomains": [],
                         "routed": False,
+                        "wakesOnVisit": False,
                         "passwordProtected": self._read_app_password(slug) is not None,
                     }
 
@@ -11024,6 +11093,7 @@ class RuntimeService:
                             ),
                         )
 
+                wakes_on_visit = payload.get("wakeOnVisit") is True
                 previous_route = _parse_app_route(slug, previous_content or "")
                 route_body = _render_app_route(
                     slug,
@@ -11032,6 +11102,7 @@ class RuntimeService:
                     internal_port,
                     password,
                     previous_route["checkToken"] if previous_route else None,
+                    wakes_on_visit,
                 )
 
                 try:
@@ -11071,9 +11142,42 @@ class RuntimeService:
                     "domain": domain,
                     "extraDomains": extra_domains,
                     "routed": True,
+                    "wakesOnVisit": wakes_on_visit,
                     "passwordProtected": password is not None,
                     "passwordUser": password["user"] if password else None,
                 }
+
+    def app_visits(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """
+        For apps that may sleep: when the newest visit that worked ended (seconds since 1970,
+        None if there is no note of one), and how many requests or live connections are open.
+        """
+        raw_slugs = payload.get("slugs")
+        if not isinstance(raw_slugs, list) or not 1 <= len(raw_slugs) <= MAX_STATUS_SLUGS:
+            raise BridgeRequestError(400, f"Field 'slugs' must hold 1 to {MAX_STATUS_SLUGS} app slugs.")
+        slugs = list(dict.fromkeys(validate_slug(item) for item in raw_slugs))
+        proc = self._run_docker(
+            ["exec", self.caddy_container, "sh", "-c", _READ_VISITS_SCRIPT, "visits", *slugs],
+            timeout=20,
+        )
+        notes, _, upstreams_text = proc.stdout.partition("\n==\n")
+        visits: dict[str, dict[str, Any]] = {
+            slug: {"lastVisitAt": None, "openRequests": 0} for slug in slugs
+        }
+        try:
+            for line in notes.splitlines():
+                slug, _, note = line.partition(" ")
+                if slug in visits and note:
+                    visits[slug]["lastVisitAt"] = float(json.loads(note)["ts"])
+            for upstream in json.loads(upstreams_text):
+                name = str(upstream["address"]).rpartition(":")[0]
+                slug = name.removeprefix("vpsagent-app-")
+                if slug != name and slug in visits:
+                    visits[slug]["openRequests"] += int(upstream["num_requests"])
+        except (ValueError, KeyError, TypeError) as exc:
+            # "Not known" must never look like "nobody is there".
+            raise BridgeRequestError(502, "Caddy's answer about visits could not be read.") from exc
+        return {"visits": visits}
 
     def _app_password_path(self, slug: str) -> str:
         return os.path.join(self.app_passwords_dir, f"{validate_slug(slug)}.json")
@@ -11181,6 +11285,7 @@ class RuntimeService:
                 route["internalPort"],
                 record,
                 route["checkToken"],
+                route["wakesOnVisit"],
             )
 
         def write_routes(routes: dict[str, str]) -> None:
@@ -11514,6 +11619,12 @@ class RuntimeService:
                             fh.write(previous_content)
                         os.chmod(route_path, 0o644)
                         raise
+                    if f"{VISIT_NOTES_DIR}/{slug}.log" in previous_content:
+                        self._run_docker(
+                            ["exec", self.caddy_container, "rm", "-f", f"{VISIT_NOTES_DIR}/{slug}.log"],
+                            timeout=15,
+                            check=False,
+                        )
                 # Kept with the app's files, and also when an AI deletes the app: creating
                 # it again must not be a way around the password.
                 if remove_files and payload.get("keepPassword") is not True:
@@ -18298,6 +18409,8 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, service.route_caddy(payload))
                 elif self.path == "/v1/apps/route-protected":
                     self._send_json(200, service.route_protected_app(payload))
+                elif self.path == "/v1/apps/visits":
+                    self._send_json(200, service.app_visits(payload))
                 elif self.path == "/v1/apps/password":
                     self._send_json(200, service.app_password(payload))
                 elif self.path == "/v1/apps/check-addresses":

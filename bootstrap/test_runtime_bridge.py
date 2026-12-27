@@ -8526,7 +8526,8 @@ class AppPasswordAndAddressCheckTests(unittest.TestCase):
             self.assertTrue(res["passwordProtected"])
             self.assertNotIn("$2a", json.dumps(res))
             text = self._text()
-            self.assertEqual(text.count("reverse_proxy"), text.count("basic_auth bcrypt"))
+            # Every address that serves the app asks for the password.
+            self.assertEqual(text.count("encode zstd gzip"), text.count("basic_auth bcrypt"))
         self.assertEqual(text.count("basic_auth bcrypt"), 2)
 
         self.assertTrue(self.svc.route_caddy({**self.route, "domain": None})["passwordProtected"])
@@ -8943,6 +8944,122 @@ class AppPasswordAndAddressCheckTests(unittest.TestCase):
             self.assertEqual(self.svc._caddy_passwords_synced, False)
             status = self.svc.app_password({"slug": "blog", "action": "status"})
             self.assertEqual(status["passwordProtected"], False)
+
+
+class SleepingAppRouteTests(AppPasswordAndAddressCheckTests):
+    """Runs every password and address test again for an app that wakes on a visit."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.route["wakeOnVisit"] = True
+
+
+class SleepingAppBridgeTests(unittest.TestCase):
+    setUp = AppPasswordAndAddressCheckTests.setUp
+    _text = AppPasswordAndAddressCheckTests._text
+    _turn_on = AppPasswordAndAddressCheckTests._turn_on
+    HASH = AppPasswordAndAddressCheckTests.HASH
+    PASSWORD = AppPasswordAndAddressCheckTests.PASSWORD
+    exec_output = ""
+
+    def _fake_cmd(self, cmd: list[str], **kwargs: Any):
+        proc = AppPasswordAndAddressCheckTests._fake_cmd(self, cmd, **kwargs)  # type: ignore[arg-type]
+        if rb._READ_VISITS_SCRIPT in cmd:
+            proc.stdout = self.exec_output
+        return proc
+
+    def test_only_apps_that_ask_for_it_wake_on_a_visit(self) -> None:
+        answer = self.svc.route_caddy(self.route)
+        self.assertFalse(answer["wakesOnVisit"])
+        for word in ("handle_errors", "/wake/", "output file"):
+            self.assertNotIn(word, self._text())
+        for value in ("true", 1, None):
+            self.assertFalse(self.svc.route_caddy({**self.route, "wakeOnVisit": value})["wakesOnVisit"])
+
+        self.assertTrue(self.svc.route_caddy({**self.route, "wakeOnVisit": True})["wakesOnVisit"])
+        text = self._text()
+        # The address of the wake door holds this app's own name and nothing from the visitor.
+        self.assertEqual(re.findall(r"uri (\S+)", text), ["/wake/blog"])
+        self.assertIn("forward_auth vpsagent-core:3004 {", text)
+        for private in ("request delete", "resp_headers delete", "user_id delete"):
+            self.assertIn(private, text)
+
+    def test_a_password_change_keeps_waking_and_the_password_stays_in_front(self) -> None:
+        self.svc.route_caddy({**self.route, "wakeOnVisit": True})
+        self._turn_on()
+        text = self._text()
+        self.assertTrue(rb._parse_app_route("blog", text)["wakesOnVisit"])
+        self.assertLess(text.index("basic_auth"), text.index("handle_errors"))
+        # Also the request that is sent on after waking hides the password from the app.
+        self.assertEqual(text.count("reverse_proxy vpsagent-app-blog:3000 {"), 2)
+        self.assertEqual(text.count("header_up -Authorization\n\t\theader_down"), 1)
+        self.assertEqual(text.count("header_up -Authorization"), 3)
+
+    def test_reads_visits(self) -> None:
+        self.exec_output = (
+            'blog {"ts":1790000000.5,"status":200}\nshop \nchat \n\n==\n'
+            + json.dumps(
+                [
+                    {"address": "vpsagent-app-chat:3000", "num_requests": 2, "fails": 0},
+                    {"address": "vpsagent-app-other:3000", "num_requests": 9, "fails": 0},
+                    {"address": "vpsagent-core:3000", "num_requests": 1, "fails": 0},
+                ]
+            )
+        )
+        self.assertEqual(
+            self.svc.app_visits({"slugs": ["blog", "shop", "chat", "blog"]})["visits"],
+            {
+                "blog": {"lastVisitAt": 1790000000.5, "openRequests": 0},
+                "shop": {"lastVisitAt": None, "openRequests": 0},
+                "chat": {"lastVisitAt": None, "openRequests": 2},
+            },
+        )
+
+    def test_an_unreadable_answer_is_never_no_visitors(self) -> None:
+        for output in ("", "blog \n\n==\n", "blog {broken\n\n==\n[]", 'blog \n\n==\n{"error":1}'):
+            with self.subTest(output=output), self.assertRaises(rb.BridgeRequestError) as ctx:
+                self.exec_output = output
+                self.svc.app_visits({"slugs": ["blog"]})
+            self.assertEqual(ctx.exception.status_code, 502)
+
+    def test_refuses_other_names(self) -> None:
+        for slugs in (None, [], "blog", ["../x"], ["a b"], ["$(id)"], ["x" * 3] * 1000):
+            with self.subTest(slugs=slugs), self.assertRaises((rb.BridgeRequestError, ValueError)):
+                self.svc.app_visits({"slugs": slugs})
+        self.assertEqual(self.calls, [])
+
+    def test_the_script_finds_the_newest_visit_that_worked(self) -> None:
+        notes = Path(self.tmp) / "visits"
+        notes.mkdir()
+        tools = Path(self.tmp) / "tools"
+        tools.mkdir()
+        (tools / "wget").write_text("#!/bin/sh\necho '[]'\n")
+        (tools / "wget").chmod(0o755)
+        lines = [
+            {"level": "info", "ts": 10.5, "msg": "handled request", "size": 5, "status": 200},
+            {"level": "info", "ts": 20.5, "msg": "handled request", "size": 5, "status": 101},
+            {"level": "error", "ts": 30.5, "msg": "handled request", "size": 5, "status": 404},
+            {"level": "error", "ts": 40.5, "msg": "handled request", "size": 5, "status": 502},
+        ]
+        (notes / "blog.log").write_text(
+            "".join(json.dumps(line, separators=(",", ":")) + "\n" for line in lines)
+        )
+        (notes / "bad.log").write_text(json.dumps(lines[2], separators=(",", ":")) + "\n")
+        script = rb._READ_VISITS_SCRIPT.replace(rb.VISIT_NOTES_DIR, str(notes))
+        self.exec_output = subprocess.run(
+            ["sh", "-c", script, "visits", "blog", "bad", "none"],
+            env={"PATH": f"{tools}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        visits = self.svc.app_visits({"slugs": ["blog", "bad", "none"]})["visits"]
+        self.assertEqual({k: v["lastVisitAt"] for k, v in visits.items()}, {"blog": 20.5, "bad": None, "none": None})
+
+    def test_removing_the_app_removes_its_notes(self) -> None:
+        self.svc.route_caddy({**self.route, "wakeOnVisit": True})
+        self.svc.remove_workload({"slug": "blog", "removeFiles": True})
+        self.assertTrue(any("/data/vpsagent-visits/blog.log" in cmd for cmd, _ in self.calls))
 
 
 class WrongChipTests(unittest.TestCase):

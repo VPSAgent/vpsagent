@@ -9,6 +9,7 @@ import {
 } from "@vpsagent/shared";
 import { createVpsAgentApp } from "./app.js";
 import { closeServers } from "./shutdown.js";
+import { createWakeDoor } from "./wake-door.js";
 import { handleWebSocketUpgrades, webSocketServerOptions } from "./web-sockets.js";
 
 export * from "./admission-controller.js";
@@ -29,6 +30,7 @@ export * from "./relay-client.js";
 export * from "./relay-executor.js";
 export * from "./relay-hub.js";
 export * from "./server-directory.js";
+export * from "./sleeping-apps.js";
 export * from "./telemetry.js";
 
 const SHUTDOWN_GRACE_MS = 5_000;
@@ -165,6 +167,7 @@ function startServerFromEnv(): void {
   if (process.env.VPSAGENT_BACKUP_SCHEDULER !== "0") {
     backupScheduler.start();
   }
+  executor.sleeping.start();
   executor.tasks.runner.start({ schedule: process.env.VPSAGENT_TASK_SCHEDULER !== "0" });
 
   if (generatedClaimToken) {
@@ -227,12 +230,21 @@ function startServerFromEnv(): void {
     servers.push(localServer);
   }
 
+  // Where Caddy asks to wake a sleeping app. Never published: only Caddy shares this network.
+  // The number is also in `WAKE_UPSTREAM` in bootstrap/runtime-bridge.py.
+  const wakeDoor = createWakeDoor(executor.sleeping);
+  wakeDoor.on("error", (error) => {
+    console.error("[vpsagent-api] Sleeping apps cannot be woken by a visit:", error.message);
+  });
+  wakeDoor.listen(Number.parseInt(process.env.VPSAGENT_WAKE_PORT ?? "3004", 10));
+
   // Release waiting relay polls at once so managed servers reconnect without a long wait,
   // stop background timers, give running requests a moment to answer, and close SQLite cleanly.
   const shutdown = () => {
     // First, while the bridge still answers, so that no key or mouse button stays down.
     screenViewers.close();
     screenRelay.close();
+    executor.sleeping.stop();
     executor.tasks.runner.stop();
     relayClient.stop();
     relayHub.close();
@@ -242,6 +254,8 @@ function startServerFromEnv(): void {
     healthAlerter.stop();
     previewSweeper.stop();
     backupScheduler.stop();
+    wakeDoor.close();
+    wakeDoor.closeAllConnections();
     void closeServers(servers, SHUTDOWN_GRACE_MS).finally(() => {
       try {
         bridge?.close();

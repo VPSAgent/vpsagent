@@ -100,7 +100,7 @@ Click **New app**, then **Ready-made**. Pick an app, give it a name and a web ad
 
 ### The Page of an App
 
-At the top: **Start / Stop**, **Restart**, **Rebuild**, **Go back a version** (when an earlier working version is saved) and **Delete**.
+At the top: **Start / Stop** (and **Wake up** for a [sleeping app](#sleeping-apps)), **Restart**, **Rebuild**, **Go back a version** (when an earlier working version is saved) and **Delete**.
 
 | Section | What you can do |
 | :--- | :--- |
@@ -114,7 +114,7 @@ At the top: **Start / Stop**, **Restart**, **Rebuild**, **Go back a version** (w
 | **Address** | Connect your own domain with automatic `https://`, or remove it to keep the app private. One app can have [several addresses](#several-addresses-for-one-app). See [whether they work](#is-the-address-working) and ask visitors for [a password](#a-password-for-visitors). |
 | **Variables** | Add or change settings and secrets of the app. Secrets are stored encrypted. |
 | **Health** | See whether the app answers and is safely separated from others. Turn **Restart automatically** on or off. |
-| **Settings** | Change limits, port, branch or image, add a database, turn on updates after every GitHub push, and save, check or restore **recovery points** (with size estimate, optional `/workspace` folder, live progress, and cancel). |
+| **Settings** | Change limits, port, branch or image, add a database, let the app [sleep when nobody visits](#sleeping-apps), turn on updates after every GitHub push, and save, check or restore **recovery points** (with size estimate, optional `/workspace` folder, live progress, and cancel). |
 
 An app's direct `.tar.gz` download works for apps up to 100 MB and is only available on the main server for now. For bigger apps (up to 50 GB) or apps on managed servers, use **Recovery points** right above it (see [Backups](06-api-and-operations.md#2-backups-restore--password-recovery)).
 
@@ -124,7 +124,7 @@ Under **Logs**, new messages appear by themselves while the page is open. The li
 
 - **Live:** you see new messages within a few seconds. In quiet times the page looks less often, down to once every 10 seconds.
 - **Paused:** you clicked **Pause**, or you are reading older messages and the list is full. **Continue** shows what was written since.
-- **App is stopped** or **App is restarting:** new messages appear when the app runs again. A line in the list shows where the app was restarted.
+- **App is stopped**, **App is asleep** or **App is restarting:** new messages appear when the app runs again. A line in the list shows where the app was restarted.
 - **Not connected:** the server cannot be reached. The page tries again by itself, so you do not have to do anything.
 - **Not live:** this server has an older version of VPSAgent. Click **Refresh** to see new messages, or update the server.
 
@@ -204,7 +204,7 @@ An AI can see that the password is on, but it cannot set, change or remove it. A
 
 #### Scheduled Tasks
 
-A task runs a command inside the app by itself, for example to send a report every morning or clean up every night. The app must be running. Under **Tasks**, click **Add a task** and fill in:
+A task runs a command inside the app by itself, for example to send a report every morning or clean up every night. The app must be running, or [asleep](#sleeping-apps): then the task wakes it. Under **Tasks**, click **Add a task** and fill in:
 
 - **Name** and **Command**. The command can use the app's **Variables**. Do not write passwords into it.
 - **Repeat:** every day, on certain days of the week, once a month, or every few minutes or hours. **Advanced** accepts a cron expression, a short code for schedules that some tools give you.
@@ -230,6 +230,36 @@ Good to know:
 - **Deleting an app** deletes its tasks and their history.
 
 How missed runs, clock changes and limits work is in the [operations guide](06-api-and-operations.md#6-scheduled-tasks).
+
+#### Sleeping Apps
+
+An app that nobody visits can be stopped to free its memory. It wakes by itself on the next visit. This way more apps fit on a small server. It is off until you turn it on for an app.
+
+Under **Settings → Sleep when nobody visits**, choose how long nobody may visit before the app falls asleep: 1 hour, 6 hours (suggested), 1 day, 3 days or 7 days. The page also shows the last visit and how often the app woke up in the last 24 hours.
+
+**What visitors notice**
+
+- Somebody who opens a page sees "This app is waking up" for a few seconds. Then the app opens by itself.
+- Phone apps, webhooks (messages from other websites) and uploads wait until the app is awake and then arrive complete. After about a minute they are told to try again later.
+- If the server has too little free memory, visitors see "The server is full right now" and you get one alert. No other app is stopped to make room.
+
+**What counts as a visit**
+
+- A request that worked, and any live connection, such as an open chat. Requests that fail do not count, so programs that search the internet for weak spots do not keep the app awake.
+- They can still wake it, because nobody knows beforehand whether a request will fail. An app with [a password for visitors](#a-password-for-visitors) is only woken by people who enter it.
+
+**Asleep is not stopped**
+
+- **Asleep:** VPSAgent stopped the app because nobody came. You get no alert about that. The next visit wakes it.
+- **Stopped:** a person or an AI stopped it. No visit starts it. To do that with a sleeping app, click **Stop**.
+
+**Do not use it for apps that work without visitors.** Chat bots, email senders and anything on its own clock do nothing while they sleep. **Miniflux** collects no news while it sleeps and catches up afterwards, but can miss items that a site only shows for a short time. T3 Code, Uptime Kuma, previews and apps without a web address cannot sleep.
+
+Good to know:
+
+- [Scheduled tasks](#scheduled-tasks) wake the app, run, and let it sleep again. Backups do that too when the app has a database.
+- Turning sleep on or off briefly cuts the live connections of all apps on that server, as changing an address does. They normally connect again by themselves. Falling asleep and waking up do not do that.
+- After a restart of the server, sleeping apps stay asleep.
 
 ---
 
@@ -334,7 +364,7 @@ It is easiest to disconnect those servers first, then change the address, then a
 You set up alerts once, on the main server. They cover all managed servers and start with the server's name. You can be told when:
 
 - your AI asks for approval
-- an app goes down or is back
+- an app goes down or is back, or a [sleeping app](#sleeping-apps) cannot wake up
 - a managed server has been out of reach for about 5 minutes, or is back
 - a new version of an app fails, or a backup fails
 - a scheduled task starts to fail, or works again

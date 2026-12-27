@@ -80,6 +80,8 @@ export const RuntimeRouteCaddyResultSchema = z.object({
   /** Missing in the answer of a Runtime Bridge that only knows the main address. */
   extraDomains: ExtraDomainsSchema.optional(),
   routed: z.boolean(),
+  /** Missing in the answer of a Runtime Bridge that does not know sleeping apps. */
+  wakesOnVisit: z.boolean().optional(),
   /** True when the bridge knows that these addresses ask for a password. */
   passwordProtected: z.boolean().optional(),
   passwordUser: z.string().max(64).nullable().optional(),
@@ -87,6 +89,19 @@ export const RuntimeRouteCaddyResultSchema = z.object({
 export type RuntimeRouteCaddyResult = z.infer<
   typeof RuntimeRouteCaddyResultSchema
 >;
+
+export const RuntimeAppVisitsSchema = z.object({
+  visits: z.record(
+    z.string(),
+    z.object({
+      /** When the newest visit that worked ended, in seconds since 1970. */
+      lastVisitAt: z.number().nullable(),
+      /** Requests and live connections that are open right now. */
+      openRequests: z.number().int().nonnegative(),
+    }),
+  ),
+});
+export type RuntimeAppVisits = z.infer<typeof RuntimeAppVisitsSchema>["visits"];
 
 export const RuntimeAppPasswordResultSchema = z.object({
   slug: z.string(),
@@ -926,7 +941,11 @@ export interface RuntimeBridge {
     extraDomains?: readonly ExtraDomain[];
     internalPort: number;
     requirePassword?: boolean;
+    /** Notes visits and wakes the app when it sleeps. */
+    wakeOnVisit?: boolean;
   }): Promise<RuntimeRouteCaddyResult>;
+  /** Only for apps that are routed with `wakeOnVisit`. */
+  getAppVisits?(slugs: string[]): Promise<RuntimeAppVisits>;
   /** Never log the input: "set" carries the password itself. */
   appPassword?(input: RuntimeAppPasswordInput): Promise<RuntimeAppPasswordResult>;
   /** Checks the addresses that are saved on the host for this app. */
@@ -1420,6 +1439,7 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
     extraDomains?: readonly ExtraDomain[];
     internalPort: number;
     requirePassword?: boolean;
+    wakeOnVisit?: boolean;
   }): Promise<RuntimeRouteCaddyResult> {
     const safeSlug = validateAppSlug(input.slug);
     const safeDomain = input.domain ? validateDomain(input.domain) : null;
@@ -1440,6 +1460,7 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
         domain: safeDomain,
         extraDomains: safeExtras,
         internalPort: safePort,
+        ...(input.wakeOnVisit ? { wakeOnVisit: true } : {}),
       },
       this.defaultTimeoutMs,
     );
@@ -1453,7 +1474,23 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
         "The host Runtime Bridge needs a one-time update before an app can have several web addresses.",
       );
     }
+    if (input.wakeOnVisit && result.routed && !result.wakesOnVisit) {
+      throw new RuntimeBridgeError(
+        501,
+        "The host Runtime Bridge needs a one-time update before apps can sleep.",
+      );
+    }
     return result;
+  }
+
+  async getAppVisits(slugs: string[]): Promise<RuntimeAppVisits> {
+    const raw = await this.requestJson(
+      "POST",
+      "/v1/apps/visits",
+      { slugs: slugs.map((slug) => validateAppSlug(slug)) },
+      SHORT_TIMEOUT_MS,
+    ).catch(explainOutdatedBridge("apps can sleep"));
+    return RuntimeAppVisitsSchema.parse(raw).visits;
   }
 
   async appPassword(input: RuntimeAppPasswordInput): Promise<RuntimeAppPasswordResult> {
@@ -2694,7 +2731,13 @@ export async function syncAppStatuses(
     const updates: Array<{ slug: string; status: AppStatus }> = [];
     for (const app of existingApps) {
       if (!isSyncEligible(app)) continue;
-      const live = liveStatuses[app.slug];
+      const answer = liveStatuses[app.slug];
+      // Many programs end with an error code when they are told to stop.
+      const asleepSince = app.sleep?.asleepSince;
+      const live = asleepSince && answer === "error" ? "stopped" : answer;
+      // The answer is older than a start, stop or nap that finished in the meantime.
+      const current = store.getApp(app.slug);
+      if (current?.status !== app.status || current.sleep?.asleepSince !== asleepSince) continue;
       if (live && live !== app.status) {
         updates.push({ slug: app.slug, status: live });
       }

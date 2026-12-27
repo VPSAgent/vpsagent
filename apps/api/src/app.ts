@@ -268,6 +268,11 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       healApp: (slug): Promise<void> => executor.healApp(slug),
     });
 
+  const noteAppStarted = (slug: string) => {
+    healthAlerter.clearIntentionalStop(slug);
+    store.sleeping.noteActive(slug);
+  };
+
   const telemetryCollector =
     options.telemetryCollector ?? new TelemetryCollector({ store, bridge });
 
@@ -286,7 +291,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       githubFetchFn: options.githubFetchFn,
       notifier,
       onIntentionalStop: (slug) => healthAlerter.markIntentionalStop(slug),
-      onAppStarted: (slug) => healthAlerter.clearIntentionalStop(slug),
+      onAppStarted: noteAppStarted,
     });
   const webhookHitsBySlug = new Map<string, number[]>();
 
@@ -314,7 +319,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       s3Client: options.s3Client,
       lookupFn: options.lookupFn,
       onIntentionalStop: (slug) => healthAlerter.markIntentionalStop(slug),
-      onAppStarted: (slug) => healthAlerter.clearIntentionalStop(slug),
+      onAppStarted: noteAppStarted,
     });
   if (!options.executor && !options.shared?.executor) {
     executor.setBackupActiveCheck((slug) => backupScheduler.hasActiveJobForApp(slug));
@@ -953,6 +958,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     store,
     transportOptions,
     backupScheduler,
+    executor,
   });
 
   registerNotificationRoutes(app, { store, transportOptions, assertSameOriginPost, notifier });

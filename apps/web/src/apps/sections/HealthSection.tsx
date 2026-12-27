@@ -6,6 +6,7 @@ import { errorMessage } from "../../errors";
 import { formatRelativeTime } from "../../format";
 import { formatSafetyCheckHealth, type HealthBadge } from "../../health-display";
 import { useApi } from "../../server/ServerScope";
+import { isAsleep } from "../asleep";
 import type { SectionProps } from "../types";
 import type { AppSectionData } from "../useAppSection";
 
@@ -59,7 +60,12 @@ export function HealthSection({
 
   return (
     <div className="space-y-3 text-[13px]">
-      {inspectData && health ? (
+      {isAsleep(app) ? (
+        <p className="text-muted">
+          This app is asleep because nobody visited it. That is fine: the next visit wakes it, and
+          its health is checked again then.
+        </p>
+      ) : inspectData && health ? (
         <div className="space-y-3">
           <div className="flex flex-wrap items-center gap-4">
             <span

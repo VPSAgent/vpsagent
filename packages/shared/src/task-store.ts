@@ -342,6 +342,19 @@ export class TaskStore {
     );
   }
 
+  /** Whether a run may be going inside the app, or an enabled task is due before `until`. */
+  keepsAppAwake(slug: string, now: number, until: number): boolean {
+    return Boolean(
+      this.stmt(
+        `SELECT 1 FROM app_tasks t WHERE t.slug = ?1 AND (
+           (t.enabled = 1 AND t.next_run_at <= ?3)
+           OR EXISTS (SELECT 1 FROM app_task_runs r WHERE r.task_id = t.id
+                      AND (r.status = 'running' OR r.may_run_until > ?2))
+         ) LIMIT 1`,
+      ).get(slug, now, until),
+    );
+  }
+
   startRun(
     taskId: string,
     trigger: TaskRunTrigger,

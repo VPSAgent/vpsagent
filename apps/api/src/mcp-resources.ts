@@ -1,5 +1,5 @@
 import { type McpTokenRecord, isHostAdminEnabled } from "@vpsagent/shared";
-import type { McpContext } from "./mcp-context.js";
+import { type McpContext, withSleepStatus } from "./mcp-context.js";
 
 export const MCP_RESOURCES = [
   {
@@ -55,7 +55,7 @@ export async function readMcpResource(
     case "vpsagent://server/performance":
       return context.buildHostPerformanceSummary(token, "1h");
     case "vpsagent://apps/list":
-      return { apps: await context.listVisibleApps(token) };
+      return { apps: (await context.listVisibleApps(token)).map(withSleepStatus) };
     case "vpsagent://audit/recent":
       return { events: context.listVisibleAuditEvents(token, { limit: 30 }) };
     default:

@@ -5,6 +5,7 @@ import { ArrowDown, Check, Copy, Pause, Play, RefreshCw } from "../../components
 import { buttonSecondary } from "../../components/PageHeader";
 import { useCopy } from "../../components/useCopy";
 import { useServerScope } from "../../server/ServerScope";
+import { isAsleep } from "../asleep";
 import { LINES_PER_ANSWER, createLogFollower, isFull, type LogRow } from "../log-follow";
 import { useStickToEnd } from "../useStickToEnd";
 
@@ -56,7 +57,7 @@ export function LogsSection({ app }: { app: AppRecord }) {
               : data.state === "restarting"
                 ? ["bg-warn", "App is restarting", "It stopped and is being started again."]
                 : data.state === "stopped"
-                  ? ["bg-muted", "App is stopped", "New messages appear when it runs again."]
+                  ? ["bg-muted", isAsleep(app) ? "App is asleep" : "App is stopped", "New messages appear when it runs again."]
                   : ["bg-cpu", "Live", "New messages appear by themselves."];
 
   return (

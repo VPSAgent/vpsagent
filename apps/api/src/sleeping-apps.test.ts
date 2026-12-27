@@ -1,0 +1,399 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  type AppStatus,
+  RegistryStore,
+  type RuntimeAppVisits,
+  type RuntimeBridge,
+  RuntimeBridgeError,
+  isAsleep,
+} from "@vpsagent/shared";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createVpsAgentApp } from "./app.js";
+import { OWNER_REQUESTER } from "./app-tasks.js";
+import { createStubBridge } from "./bridge.test-support.js";
+import type { AppExecutor } from "./executor.js";
+
+const START = Date.parse("2026-12-27T10:00:00Z");
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+
+let tmp: string;
+let store: RegistryStore;
+let executor: AppExecutor;
+let built: ReturnType<typeof createVpsAgentApp>;
+/** What the bridge was told to do, in order. */
+let done: string[];
+let live: Record<string, AppStatus>;
+let visits: RuntimeAppVisits;
+let freeMb: number;
+let ready: boolean;
+let alerts: string[];
+let bridge: RuntimeBridge;
+
+function addApp(slug: string, change: Record<string, unknown> = {}) {
+  live[slug] = "running";
+  visits[slug] = { lastVisitAt: null, openRequests: 0 };
+  store.upsertApp({
+    slug,
+    name: slug,
+    sourceType: "image",
+    image: "nginx",
+    gitRepoUrl: null,
+    gitBranch: null,
+    dockerfilePath: "Dockerfile",
+    domain: `${slug}.example.com`,
+    folderPath: path.join(tmp, slug),
+    internalPort: 3000,
+    status: "running",
+    cpuLimit: "0.5",
+    memoryLimitMb: 256,
+    companions: [],
+    ...change,
+  } as Parameters<RegistryStore["upsertApp"]>[0]);
+}
+
+const app = (slug = "shop") => store.getApp(slug)!;
+const pass = (ms: number) => vi.setSystemTime(Date.now() + ms);
+const visited = (slug: string, at = Date.now()) => {
+  visits[slug] = { lastVisitAt: at / 1000, openRequests: 0 };
+};
+
+/** An app that fell asleep the normal way. */
+async function asleep(slug = "shop", change: Record<string, unknown> = {}) {
+  addApp(slug, change);
+  await executor.updateAppSettings(slug, { sleepAfterHours: 1 }, "user");
+  pass(HOUR);
+  await executor.sleeping.check();
+  expect(isAsleep(app(slug))).toBe(true);
+  done = [];
+}
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"], now: START });
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-sleep-"));
+  store = new RegistryStore(":memory:", { encryptionSecret: "sleeping-apps-test-secret-32-bytes" });
+  done = [];
+  live = {};
+  visits = {};
+  freeMb = 2000;
+  ready = true;
+  alerts = [];
+  bridge = createStubBridge({
+    getStatuses: async () => ({ ...live }),
+    getAppVisits: async (slugs) => {
+      done.push(`visits ${slugs.join(",")}`);
+      return Object.fromEntries(slugs.map((slug) => [slug, visits[slug]!]));
+    },
+    getHostPerformance: async () => {
+      throw new Error("no numbers");
+    },
+    getHostStats: async () =>
+      ({ metrics: { memoryAvailableMb: freeMb } }) as Awaited<ReturnType<RuntimeBridge["getHostStats"]>>,
+    lifecycle: async (slug, action) => {
+      done.push(`${action} ${slug}`);
+      live[slug] = action === "stop" ? "stopped" : "running";
+      return { ok: true, slug, status: live[slug] } as Awaited<ReturnType<RuntimeBridge["lifecycle"]>>;
+    },
+    waitForReadiness: async () =>
+      ({ ready, reason: ready ? null : "It did not answer." }) as Awaited<
+        ReturnType<RuntimeBridge["waitForReadiness"]>
+      >,
+    routeCaddy: async ({ slug, domain, wakeOnVisit }) => {
+      done.push(`route ${slug}${wakeOnVisit ? " wakes" : ""}`);
+      return { ok: true, slug, domain, routed: Boolean(domain), wakesOnVisit: wakeOnVisit === true };
+    },
+    execInApp: async ({ slug }) => {
+      done.push(`exec ${slug}`);
+      return { exitCode: 0, stdout: "ok", stderr: "", durationMs: 1, truncated: false, timedOut: false };
+    },
+  } as Partial<RuntimeBridge>);
+  built = createVpsAgentApp({
+    store,
+    bridge,
+    appsRoot: tmp,
+    sessionSecret: "sleep-test-session-secret",
+    trustProxy: true,
+    defaultPeerIp: "172.18.0.2",
+  });
+  executor = built.executor;
+  vi.spyOn(built.notifier, "sendMessage").mockImplementation(async (event) => {
+    alerts.push(event.title);
+    return { ok: true };
+  });
+});
+afterEach(() => {
+  built.healthAlerter.stop();
+  built.backupScheduler.stop();
+  vi.useRealTimers();
+  store.close();
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+describe("choosing when an app sleeps", () => {
+  it("changes the route only when sleeping goes on or off", async () => {
+    addApp("shop");
+    const on = await executor.updateAppSettings("shop", { sleepAfterHours: 6 }, "user");
+    expect(on.app.sleep?.afterHours).toBe(6);
+    expect(done).toEqual(["route shop wakes"]);
+    await executor.updateAppSettings("shop", { sleepAfterHours: 24 }, "user");
+    expect(done).toHaveLength(1);
+    await executor.updateAppSettings("shop", { sleepAfterHours: null }, "user");
+    expect(done).toEqual(["route shop wakes", "route shop"]);
+  });
+
+  it("keeps waking on visits after a change of the address", async () => {
+    addApp("shop");
+    await executor.updateAppSettings("shop", { sleepAfterHours: 6 }, "user");
+    done = [];
+    await executor.setAppDomain("shop", { domain: "new.example.com" }, "user");
+    expect(done).toContain("route shop wakes");
+  });
+
+  it("refuses other times and apps that cannot sleep", async () => {
+    addApp("shop");
+    addApp("bot", { domain: null });
+    const set = (slug: string, sleepAfterHours: number) =>
+      executor.updateAppSettings(slug, { sleepAfterHours }, "user");
+    await expect(set("shop", 2)).rejects.toThrow(/1, 6, 24, 72, 168/);
+    await expect(set("bot", 6)).rejects.toThrow(/no web address/);
+    expect(done).toEqual([]);
+  });
+
+  it("stays off when the server helper is too old or refuses", async () => {
+    addApp("shop");
+    bridge.routeCaddy = async () => {
+      throw new RuntimeBridgeError(501, "The host Runtime Bridge needs a one-time update.");
+    };
+    await expect(
+      executor.updateAppSettings("shop", { sleepAfterHours: 6 }, "user"),
+    ).rejects.toThrow(/one-time update/);
+    expect(app().sleep?.afterHours).toBeNull();
+  });
+
+  it("wakes the app when sleeping is switched off", async () => {
+    await asleep();
+    await executor.updateAppSettings("shop", { sleepAfterHours: null }, "user");
+    expect(app().status).toBe("running");
+    expect(done).toEqual(["start shop", "route shop"]);
+  });
+});
+
+describe("falling asleep", () => {
+  it("waits for the chosen time, counted from the last visit", async () => {
+    addApp("shop");
+    await executor.updateAppSettings("shop", { sleepAfterHours: 1 }, "user");
+    pass(50 * MINUTE);
+    visited("shop");
+    await executor.sleeping.check();
+    pass(50 * MINUTE);
+    await executor.sleeping.check();
+    expect(app().status).toBe("running");
+    pass(10 * MINUTE);
+    await executor.sleeping.check();
+    expect(isAsleep(app())).toBe(true);
+    expect(done.at(-1)).toBe("stop shop");
+    expect(app().sleep?.lastVisitAt).toBe(new Date(START + 50 * MINUTE).toISOString());
+  });
+
+  it("leaves apps alone that never got the setting", async () => {
+    addApp("shop");
+    pass(1000 * HOUR);
+    await executor.sleeping.check();
+    expect(done).toEqual([]);
+    expect(app().status).toBe("running");
+  });
+
+  it("stays awake while somebody is connected, however long that takes", async () => {
+    addApp("chat");
+    await executor.updateAppSettings("chat", { sleepAfterHours: 1 }, "user");
+    visits.chat = { lastVisitAt: null, openRequests: 1 };
+    for (let i = 0; i < 5; i += 1) {
+      pass(HOUR);
+      await executor.sleeping.check();
+    }
+    expect(app("chat").status).toBe("running");
+  });
+
+  it("notices a visitor who comes while the round is going on", async () => {
+    addApp("shop");
+    await executor.updateAppSettings("shop", { sleepAfterHours: 1 }, "user");
+    pass(HOUR);
+    bridge.getHostPerformance = async () => {
+      visited("shop");
+      throw new Error("no numbers");
+    };
+    await executor.sleeping.check();
+    expect(app().status).toBe("running");
+    expect(done).not.toContain("stop shop");
+  });
+
+  it("does nothing when nobody can say whether there were visitors", async () => {
+    addApp("shop");
+    await executor.updateAppSettings("shop", { sleepAfterHours: 1 }, "user");
+    pass(HOUR);
+    bridge.getAppVisits = async () => {
+      throw new RuntimeBridgeError(502, "Caddy's answer about visits could not be read.");
+    };
+    const said = vi.spyOn(console, "error").mockImplementation(() => {});
+    await executor.sleeping.check();
+    expect(app().status).toBe("running");
+    expect(said).toHaveBeenCalled();
+  });
+
+  it("is not an app that went down", async () => {
+    addApp("shop");
+    store.updateNotificationSettings({
+      enabled: true,
+      channel: "webhook",
+      webhookUrl: "https://hooks.example.com/alerts",
+      notifyOnAppDown: true,
+    });
+    await built.healthAlerter.checkOnce();
+    await executor.updateAppSettings("shop", { sleepAfterHours: 1 }, "user");
+    pass(HOUR);
+    await executor.sleeping.check();
+    // Many programs end with an error code when they are told to stop.
+    live.shop = "error";
+    await built.healthAlerter.checkOnce();
+    expect(isAsleep(app())).toBe(true);
+    expect(alerts).toEqual([]);
+  });
+});
+
+describe("waking up", () => {
+  it("starts the app once for many visitors, and no other app", async () => {
+    await asleep("shop");
+    await asleep("blog");
+    const all = await Promise.all(
+      Array.from({ length: 20 }, () => executor.sleeping.wake("shop", "visit")),
+    );
+    expect(new Set(all.map((one) => one.state))).toEqual(new Set(["awake"]));
+    expect(done).toEqual(["start shop"]);
+    expect(app("shop").sleep).toMatchObject({ asleepSince: null, wakesLastDay: 1 });
+    expect(isAsleep(app("blog"))).toBe(true);
+    // Its hour begins again.
+    pass(50 * MINUTE);
+    await executor.sleeping.check();
+    expect(app("shop").status).toBe("running");
+  });
+
+  it("never starts an app that a person stopped, also while it was asleep", async () => {
+    addApp("shop");
+    await executor.updateAppSettings("shop", { sleepAfterHours: 1 }, "user");
+    await executor.lifecycleApp("shop", "stop", "user");
+    done = [];
+    expect((await executor.sleeping.wake("shop", "visit")).state).toBe("not_asleep");
+
+    await asleep("blog");
+    await executor.lifecycleApp("blog", "stop", "user");
+    done = [];
+    expect((await executor.sleeping.wake("blog", "visit")).state).toBe("not_asleep");
+    expect((await executor.sleeping.wake("unknown", "visit")).state).toBe("not_asleep");
+    expect(done).toEqual([]);
+  });
+
+  it("does not wake without enough free memory, and tells the owner once", async () => {
+    await asleep();
+    freeMb = 200;
+    for (let i = 0; i < 5; i += 1) {
+      expect((await executor.sleeping.wake("shop", "visit")).state).toBe("no_memory");
+      pass(2 * MINUTE);
+    }
+    expect(done).toEqual([]);
+    expect(isAsleep(app())).toBe(true);
+    expect(alerts).toEqual(['VPSAgent: "shop" could not wake up']);
+    freeMb = 2000;
+    expect((await executor.sleeping.wake("shop", "visit")).state).toBe("awake");
+  });
+
+  it("does not promise the same free memory to two apps", async () => {
+    await asleep("shop");
+    await asleep("blog");
+    // Each needs 256 MB and 64 MB to spare: enough for one, not for both.
+    freeMb = 400;
+    const states = await Promise.all(
+      ["shop", "blog"].map((slug) => executor.sleeping.wake(slug, "visit")),
+    );
+    expect(states.map((one) => one.state).sort()).toEqual(["awake", "no_memory"]);
+  });
+
+  it("reports an app that starts but does not answer, and does not start it again and again", async () => {
+    await asleep();
+    ready = false;
+    expect((await executor.sleeping.wake("shop", "visit")).state).toBe("failed");
+    expect(app().status).toBe("error");
+    expect((await executor.sleeping.wake("shop", "visit")).state).toBe("not_asleep");
+    expect(done).toEqual(["start shop"]);
+    expect(alerts).toHaveLength(1);
+  });
+});
+
+describe("VPSAgent's own work in a sleeping app", () => {
+  it("wakes it for a command", async () => {
+    await asleep();
+    await executor.execInApp({ slug: "shop", command: "ls" }, "user");
+    expect(done).toEqual(["start shop", "exec shop"]);
+    expect(app().sleep?.wakesLastDay).toBe(0);
+  });
+
+  it("wakes it for a scheduled task, after which it sleeps again", async () => {
+    await asleep();
+    bridge.execTask = async ({ slug }) => {
+      done.push(`task ${slug}`);
+      return { exitCode: 0, stdout: "", stderr: "", durationMs: 1, truncated: false, timedOut: false, containerChanged: false };
+    };
+    const { tasks } = executor;
+    const task = tasks.save(
+      tasks.prepareSave("shop", null, {
+        name: "Report",
+        command: "node report.js",
+        schedule: { kind: "daily", time: "08:00" },
+        timeZone: "UTC",
+      }),
+      OWNER_REQUESTER,
+    );
+    const run = await tasks.runner.runNow(task).finished;
+    expect(run?.status).toBe("succeeded");
+    expect(done).toEqual(["start shop", "task shop"]);
+    pass(5 * MINUTE);
+    await executor.sleeping.check();
+    expect(isAsleep(app())).toBe(true);
+  });
+
+  it("wakes it for a backup only when there is a database to copy", async () => {
+    await asleep("notes");
+    await executor.wakeForBackup("notes");
+    expect(isAsleep(app("notes"))).toBe(true);
+    await asleep("crm", { companions: [{ type: "postgres" }] });
+    await executor.wakeForBackup("crm");
+    expect(app("crm").status).toBe("running");
+    pass(5 * MINUTE);
+    await executor.sleeping.check();
+    expect(isAsleep(app("crm"))).toBe(true);
+  });
+
+  it("wakes it for a downloaded backup, so that its database is never left out", async () => {
+    await asleep("crm", { companions: [{ type: "postgres" }] });
+    let statusThen: string | undefined;
+    bridge.downloadAppBackupStream = async () => {
+      statusThen = app("crm").status;
+      throw new RuntimeBridgeError(502, "far enough for this test");
+    };
+    store.updateSetupState({ claimed: true });
+    const response = await built.app.request("https://vps.example.com/api/apps/crm/backup", {
+      method: "POST",
+      headers: {
+        cookie: `vpsagent_session=${built.sessions.createSessionToken()}`,
+        host: "vps.example.com",
+        origin: "https://vps.example.com",
+        "x-forwarded-proto": "https",
+        "content-type": "application/json",
+      },
+      body: "{}",
+    });
+    expect(await response.text()).toContain("far enough");
+    expect(statusThen).toBe("running");
+  });
+});
