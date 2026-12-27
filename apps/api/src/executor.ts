@@ -3407,10 +3407,8 @@ export class AppExecutor {
     );
   }
 
-  /** Wakes the app if it sleeps. Resolves with why that did not work, or null. */
+  /** Wakes the app if it sleeps or is falling asleep. Resolves with why that did not work, or null. */
   async wakeForWork(slug: string, cause: WakeCause): Promise<string | null> {
-    const app = this.store.getApp(slug);
-    if (!app || !isAsleep(app)) return null;
     const result = await this.sleeping.wake(slug, cause);
     return result.state === "failed" || result.state === "no_memory" ? result.reason : null;
   }
@@ -3969,10 +3967,8 @@ export class AppExecutor {
       throw new RuntimeBridgeError(404, `App "${slug}" not found.`);
     }
 
-    if (isAsleep(existing)) {
-      const problem = await this.wakeForWork(slug, "command");
-      if (problem) throw new RuntimeBridgeError(409, problem);
-    }
+    const problem = await this.wakeForWork(slug, "command");
+    if (problem) throw new RuntimeBridgeError(409, problem);
     this.store.sleeping.noteActive(slug);
     const rawResult = await this.bridge.execInApp({
       slug,

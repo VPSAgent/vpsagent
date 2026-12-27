@@ -204,6 +204,24 @@ describe("updating a sleeping app", () => {
   });
 });
 
+describe("downloading a backup", () => {
+  it("allows more time when the database of a sleeping app must be started first", async () => {
+    const client = new HttpRuntimeBridgeClient({ baseUrl: "http://127.0.0.1:1", runtimeToken: "test-token-1234567890" });
+    const limits: unknown[] = [];
+    const note = async (...args: unknown[]) => void limits.push(args[3]);
+    Object.assign(client, { requestBinary: note, requestBinaryStream: note });
+    for (const startDatabase of [false, true]) {
+      await client.downloadAppBackup("shop", { startDatabase });
+      await client.downloadAppBackupStream("shop", { startDatabase });
+    }
+    await client.downloadCoreBackup({ startDatabases: ["shop", "blog"] });
+    await client.downloadCoreBackupStream({ startDatabases: ["shop", "blog"] });
+    client.close();
+    // Starting and stopping it may take almost 3 minutes.
+    expect(limits).toEqual([180_000, 180_000, 360_000, 360_000, 600_000, 600_000]);
+  });
+});
+
 describe("asking for visits", () => {
   it("splits a long list, because the bridge takes 100 at once", async () => {
     const asked: number[] = [];
@@ -213,7 +231,7 @@ describe("asking for visits", () => {
       req.on("end", () => {
         const { slugs } = JSON.parse(body) as { slugs: string[] };
         asked.push(slugs.length);
-        const seen = { lastVisitAt: null, openRequests: 0, wakesOnVisit: true };
+        const seen = { lastVisitAt: null, notesSince: null, openRequests: 0, wakesOnVisit: true };
         res.setHeader("content-type", "application/json");
         res.end(JSON.stringify({ visits: Object.fromEntries(slugs.map((slug) => [slug, seen])) }));
       });

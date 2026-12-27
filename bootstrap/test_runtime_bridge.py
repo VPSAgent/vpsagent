@@ -5536,6 +5536,65 @@ sys.exit(0)
         self.svc._databases_up_for_backup.add("nap-app")
         self.assertNotIn("nap-app", self.svc.statuses({"slugs": ["nap-app"]})["statuses"])
 
+    def test_a_database_that_only_runs_for_a_backup_is_not_the_app(self) -> None:
+        self._write_minimal_app("nap-app", with_postgres=True)
+
+        def container(name: str, running: bool, ip: str) -> dict[str, Any]:
+            return {
+                "Id": name,
+                "Name": f"/{name}",
+                "State": {"Status": "running" if running else "exited", "Running": running, "ExitCode": 0},
+                "NetworkSettings": {"Networks": {"vpsagent-nap-app_app_net": {"IPAddress": ip}}},
+            }
+
+        found = [
+            container("vpsagent-app-nap-app", False, ""),
+            container("vpsagent-app-nap-app-postgres", True, "172.20.0.2"),
+        ]
+        rows = [("vpsagent-nap-app", "exited", "Exited (0)"), ("vpsagent-nap-app", "running", "Up 2 seconds")]
+
+        def backup_begins() -> None:
+            self.svc._start_database_for_backup("nap-app", "/tmp", "/tmp/docker-compose.yml")
+
+        def backup_ends() -> None:
+            self.svc._stop_database_after_backup("nap-app", "/tmp", "/tmp/docker-compose.yml")
+
+        def look(*during: Any) -> tuple[Any, dict[str, Any]]:
+            """What both questions answer when `during` happens while Docker is asked."""
+
+            def seen(answer: Any) -> Any:
+                def ask(*_: Any, **__: Any) -> Any:
+                    for step in during:
+                        step()
+                    return answer
+
+                return ask
+
+            with mock.patch.object(self.svc, "_run_docker", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                with mock.patch.object(self.svc, "_list_container_states", side_effect=seen(rows)):
+                    status = self.svc.statuses({"slugs": ["nap-app"]})["statuses"].get("nap-app")
+                if backup_ends in during and backup_begins not in during:
+                    backup_begins()
+                with mock.patch.object(self.svc, "_inspect_from_socket", side_effect=seen(found)), mock.patch.object(
+                    rb, "_probe_container_http"
+                ) as probe:
+                    inspected = self.svc.inspect_workload(
+                        {"slug": "nap-app", "probeHttp": True, "internalPort": 3000}
+                    )
+                # The database is never asked whether the app works.
+                probe.assert_not_called()
+            return status, inspected
+
+        # Without a backup, a running database without its app is a half-running app as before.
+        self.assertEqual(look()[0], "running")
+        for during in ((backup_begins, backup_ends), (backup_begins,), (), (backup_ends,)):
+            with self.subTest(during=[step.__name__ for step in during]):
+                status, inspected = look(*during)
+                self.assertIsNone(status)
+                self.assertEqual(inspected["status"], "stopped")
+                self.assertFalse(inspected["httpProbe"]["attempted"])
+        self.assertEqual(look()[0], "running")
+
     def test_backups_exclude_env_secrets_and_symlinks_and_include_dumps(self) -> None:
         self._write_minimal_app("pg-app", with_postgres=True)
         # Mark pg-app as running in fake docker so pg_dump executes
@@ -9034,6 +9093,7 @@ class SleepingAppBridgeTests(unittest.TestCase):
         # The address of the wake door holds this app's own name and nothing from the visitor.
         self.assertEqual(re.findall(r"uri (\S+)", text), ["/wake/blog"])
         self.assertIn("forward_auth vpsagent-core:3004 {", text)
+        self.assertIn("roll_uncompressed", text)
         for private in ("request delete", "resp_headers delete", "user_id delete"):
             self.assertIn(private, text)
 
@@ -9052,7 +9112,7 @@ class SleepingAppBridgeTests(unittest.TestCase):
         self.svc.route_caddy({**self.route, "wakeOnVisit": True})
         self.svc.route_caddy({"slug": "shop", "domain": "shop.com", "internalPort": 3000})
         self.exec_output = (
-            'blog {"ts":1790000000.5,"status":200}\nshop \nchat \n\n==\n'
+            'blog {"ts":1790000000.5,"status":200}\nshop ?\nchat <{"ts":1780000000.5,"status":404}\n\n==\n'
             + json.dumps(
                 [
                     {"address": "vpsagent-app-chat:3000", "num_requests": 2, "fails": 0},
@@ -9064,11 +9124,14 @@ class SleepingAppBridgeTests(unittest.TestCase):
         self.assertEqual(
             self.svc.app_visits({"slugs": ["blog", "shop", "chat", "blog"]})["visits"],
             {
-                "blog": {"lastVisitAt": 1790000000.5, "openRequests": 0, "wakesOnVisit": True},
-                "shop": {"lastVisitAt": None, "openRequests": 0, "wakesOnVisit": False},
-                "chat": {"lastVisitAt": None, "openRequests": 2, "wakesOnVisit": False},
+                "blog": {"lastVisitAt": 1790000000.5, "notesSince": None, "openRequests": 0, "wakesOnVisit": True},
+                # It has no notes because its route does not wake it. It is reported to be repaired.
+                "shop": {"lastVisitAt": None, "notesSince": None, "openRequests": 0, "wakesOnVisit": False},
+                "chat": {"lastVisitAt": None, "notesSince": 1780000000.5, "openRequests": 2, "wakesOnVisit": False},
             },
         )
+        self.exec_output = "blog ?\nshop \n\n==\n[]"
+        self.assertEqual(list(self.svc.app_visits({"slugs": ["blog", "shop"]})["visits"]), ["shop"])
 
     def test_an_unreadable_answer_is_never_no_visitors(self) -> None:
         for output in ("", "blog \n\n==\n", "blog {broken\n\n==\n[]", 'blog \n\n==\n{"error":1}'):
@@ -9084,6 +9147,7 @@ class SleepingAppBridgeTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_the_script_finds_the_newest_visit_that_worked(self) -> None:
+        slugs = ["blog", "bad", "new", "busy", "rolled", "rolled-2", "flooded", "none", "odd"]
         notes = Path(self.tmp) / "visits"
         notes.mkdir()
         tools = Path(self.tmp) / "tools"
@@ -9099,17 +9163,43 @@ class SleepingAppBridgeTests(unittest.TestCase):
         (notes / "blog.log").write_text(
             "".join(json.dumps(line, separators=(",", ":")) + "\n" for line in lines)
         )
-        (notes / "bad.log").write_text(json.dumps(lines[2], separators=(",", ":")) + "\n")
+        failed = json.dumps(lines[2], separators=(",", ":")) + "\n"
+        (notes / "bad.log").write_text(failed)
+        (notes / "new.log").write_text("")
+        # Far more failed requests after the visit than the end of the file would show.
+        worked = json.dumps(lines[0], separators=(",", ":")) + "\n"
+        (notes / "busy.log").write_text(worked + failed * 10_000)
+        # The visit is in the older file, or was in one that is gone.
+        for name in ("rolled", "flooded", "rolled-2"):
+            (notes / f"{name}.log").write_text(failed)
+        (notes / "rolled-2026-12-27T10-00-00.000-size.log").write_text(worked + failed)
+        (notes / "flooded-2026-12-26T10-00-00.000-size.log").write_text(worked)
+        (notes / "flooded-2026-12-27T10-00-00.000-size.log").write_text(failed * 2)
+        (notes / "odd.log").write_text(failed)
+        (notes / "odd-2026-12-27T10-00-00.000-size.log").write_text("")
         script = rb._READ_VISITS_SCRIPT.replace(rb.VISIT_NOTES_DIR, str(notes))
         self.exec_output = subprocess.run(
-            ["sh", "-c", script, "visits", "blog", "bad", "none"],
+            ["sh", "-c", script, "visits", *slugs],
             env={"PATH": f"{tools}:{os.environ['PATH']}"},
             capture_output=True,
             text=True,
             check=True,
         ).stdout
-        visits = self.svc.app_visits({"slugs": ["blog", "bad", "none"]})["visits"]
-        self.assertEqual({k: v["lastVisitAt"] for k, v in visits.items()}, {"blog": 20.5, "bad": None, "none": None})
+        with mock.patch.object(self.svc, "_route_wakes", return_value=True):
+            visits = self.svc.app_visits({"slugs": slugs})["visits"]
+        self.assertEqual(
+            {slug: (seen["lastVisitAt"], seen["notesSince"]) for slug, seen in visits.items()},
+            {
+                "blog": (20.5, None),
+                "bad": (None, None),
+                "new": (None, None),
+                "busy": (10.5, None),
+                "rolled": (10.5, None),
+                "rolled-2": (None, None),
+                "flooded": (None, 30.5),
+                # "none" and "odd" are missing: not known is not the same as no visitors.
+            },
+        )
 
     def test_removing_the_app_removes_its_notes_and_no_others(self) -> None:
         # Also when it no longer sleeps.

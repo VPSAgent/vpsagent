@@ -289,7 +289,7 @@ export class TaskRunner {
       startedAt +
       task.timeoutSeconds * 1000 +
       STOP_MARGIN_MS +
-      (app && isAsleep(app) ? WAKE_MARGIN_MS : 0);
+      (app?.sleep?.asleepSince ? WAKE_MARGIN_MS : 0);
     const run = this.store.tasks.startRun(task.id, trigger, startedAt, mayRunUntil);
     this.running.set(trigger, (this.running.get(trigger) ?? 0) + 1);
 
@@ -337,7 +337,8 @@ export class TaskRunner {
     mayRunUntil: number,
   ): Promise<Outcome | null> {
     const app = this.store.getApp(task.slug);
-    if (app && isAsleep(app) && this.options.wakeApp) {
+    // Also while it is only falling asleep.
+    if (app?.sleep?.asleepSince && this.options.wakeApp) {
       const problem = await this.options.wakeApp(task.slug);
       if (this.isStopped) return null;
       if (problem) {

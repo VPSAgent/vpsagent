@@ -2,6 +2,7 @@ import {
   type AppRecord,
   isAsleep,
   type RegistryStore,
+  type RuntimeAppVisits,
   type RuntimeBridge,
   RuntimeBridgeError,
   SLEEP_AFTER_HOURS,
@@ -57,6 +58,8 @@ export class SleepingApps {
   private readonly pause: (ms: number) => Promise<void>;
   private readonly waking = new Map<string, Promise<WakeResult>>();
   private readonly awakeSince = new Map<string, number>();
+  /** Until when the visits of an app are known. */
+  private readonly visitsKnownUntil = new Map<string, number>();
   private readonly failures = new Map<string, { at: number; result: WakeResult }>();
   private readonly alertedAt = new Map<string, number>();
   /** Memory promised to apps that are waking at this moment, by app. */
@@ -145,11 +148,12 @@ export class SleepingApps {
       }
       const awake = sleepy.filter((app) => app.status === "running" && !whyAppCannotSleep(app));
       if (awake.length === 0 || !this.bridge.getAppVisits) return;
+      const askedAt = this.now();
       const visits = await this.bridge.getAppVisits(awake.map((app) => app.slug));
       for (const { slug } of awake) {
         const seen = visits[slug];
         if (!seen) continue;
-        this.noteVisits(slug, seen);
+        this.noteVisits(slug, seen, askedAt);
         if (!this.mayFallAsleep(slug)) continue;
         if (seen.wakesOnVisit) await this.fallAsleep(slug);
         else await this.repairRoute(slug);
@@ -161,11 +165,16 @@ export class SleepingApps {
     }
   }
 
-  private noteVisits(slug: string, seen: { lastVisitAt: number | null; openRequests: number }): void {
+  private noteVisits(slug: string, seen: RuntimeAppVisits[string], askedAt: number): void {
+    const time = (seconds: number) => Math.min(this.now(), Math.round(seconds * 1000));
     if (seen.openRequests > 0) this.store.sleeping.noteVisit(slug, this.now());
-    else if (seen.lastVisitAt !== null) {
-      this.store.sleeping.noteVisit(slug, Math.min(this.now(), Math.round(seen.lastVisitAt * 1000)));
+    else if (seen.lastVisitAt !== null) this.store.sleeping.noteVisit(slug, time(seen.lastVisitAt));
+    else if (seen.notesSince !== null && time(seen.notesSince) > (this.visitsKnownUntil.get(slug) ?? 0)) {
+      // Many failed requests pushed older notes out, maybe with a visit among them.
+      this.store.sleeping.noteActive(slug, time(seen.notesSince));
     }
+    // Without a route that wakes the app, nobody writes visits down.
+    if (seen.wakesOnVisit) this.visitsKnownUntil.set(slug, askedAt);
   }
 
   private mayFallAsleep(slug: string): boolean {
@@ -187,6 +196,8 @@ export class SleepingApps {
     try {
       await this.options.runExclusive(slug, async () => {
         await routeApp(this.store, this.bridge, this.requireApp(slug));
+        // Nobody wrote down who came until now.
+        this.store.sleeping.noteActive(slug, this.now());
       });
     } catch (error) {
       if (isBusyError(error)) return;
@@ -201,9 +212,10 @@ export class SleepingApps {
         const app = this.store.getApp(slug);
         if (app?.status !== "running" || whyAppCannotSleep(app)) return;
         // Once more, because somebody may have come since the round began.
+        const askedAt = this.now();
         const seen = (await this.bridge.getAppVisits!([slug]))[slug];
         if (!seen?.wakesOnVisit) return;
-        this.noteVisits(slug, seen);
+        this.noteVisits(slug, seen, askedAt);
         // A task may have started since then too.
         if (this.store.tasks.keepsAppAwake(slug, this.now(), this.now() + TASK_SOON_MS)) return;
         const row = this.store.sleeping.get(slug);
@@ -238,7 +250,10 @@ export class SleepingApps {
     const going = this.waking.get(slug);
     if (going) return going;
     const app = this.store.getApp(slug);
-    if (!app || !isAsleep(app)) {
+    // The nap is written down before the app is stopped. Somebody who comes in between waits
+    // until it is stopped, and then wakes it.
+    const isFallingAsleep = app?.status === "running" && Boolean(app.sleep?.asleepSince);
+    if (!app || !(isAsleep(app) || isFallingAsleep)) {
       const isJustAwake =
         app?.status === "running" &&
         this.now() - (this.awakeSince.get(slug) ?? 0) < JUST_AWAKE_MS;

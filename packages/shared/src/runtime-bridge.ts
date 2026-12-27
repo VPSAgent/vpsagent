@@ -96,6 +96,11 @@ export const RuntimeAppVisitsSchema = z.object({
     z.object({
       /** When the newest visit that worked ended, in seconds since 1970. */
       lastVisitAt: z.number().nullable(),
+      /**
+       * Set when there is no such visit in the notes and older notes are gone: visits before
+       * this moment are unknown. In seconds since 1970.
+       */
+      notesSince: z.number().nullable(),
       /** Requests and live connections that are open right now. */
       openRequests: z.number().int().nonnegative(),
       /** Whether Caddy would wake the app right now. */
@@ -103,6 +108,7 @@ export const RuntimeAppVisitsSchema = z.object({
     }),
   ),
 });
+/** An app whose notes could not be read is missing. That never means "no visitors". */
 export type RuntimeAppVisits = z.infer<typeof RuntimeAppVisitsSchema>["visits"];
 
 export const RuntimeAppPasswordResultSchema = z.object({
@@ -1103,6 +1109,8 @@ const SHORT_TIMEOUT_MS = 30_000;
 const APP_PASSWORD_TIMEOUT_MS = 120_000;
 /** The bridge stops after 20 seconds, and may first wait as long for another check. */
 const ADDRESS_CHECK_TIMEOUT_MS = 60_000;
+/** The longest the bridge may take to start a sleeping app's database and stop it again. */
+const BACKUP_DATABASE_START_MS = 180_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_STATUS_BATCH = 100;
 
@@ -2190,7 +2198,7 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       "POST",
       "/v1/apps/backup",
       { slug: safeSlug, ...(options?.startDatabase ? { startDatabase: true } : {}) },
-      180_000,
+      180_000 + (options?.startDatabase ? BACKUP_DATABASE_START_MS : 0),
     );
   }
 
@@ -2205,7 +2213,7 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
         includeAppData: Boolean(options?.includeAppData),
         ...(options?.startDatabases?.length ? { startDatabases: options.startDatabases } : {}),
       },
-      240_000 + (options?.startDatabases?.length ?? 0) * 60_000,
+      240_000 + (options?.startDatabases?.length ?? 0) * BACKUP_DATABASE_START_MS,
     );
   }
 
@@ -2222,7 +2230,7 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
       "POST",
       "/v1/apps/backup",
       { slug: safeSlug, ...(options?.startDatabase ? { startDatabase: true } : {}) },
-      180_000,
+      180_000 + (options?.startDatabase ? BACKUP_DATABASE_START_MS : 0),
       undefined,
       options?.idleTimeoutMs,
       options?.signal,
@@ -2280,7 +2288,7 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
         includeAppData: Boolean(options?.includeAppData),
         ...(options?.startDatabases?.length ? { startDatabases: options.startDatabases } : {}),
       },
-      240_000 + (options?.startDatabases?.length ?? 0) * 60_000,
+      240_000 + (options?.startDatabases?.length ?? 0) * BACKUP_DATABASE_START_MS,
       undefined,
       options?.idleTimeoutMs,
       options?.signal,

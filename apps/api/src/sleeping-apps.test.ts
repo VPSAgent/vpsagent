@@ -35,7 +35,7 @@ let bridge: RuntimeBridge;
 
 function addApp(slug: string, change: Record<string, unknown> = {}) {
   live[slug] = "running";
-  visits[slug] = { lastVisitAt: null, openRequests: 0, wakesOnVisit: true };
+  visits[slug] = { lastVisitAt: null, notesSince: null, openRequests: 0, wakesOnVisit: true };
   store.upsertApp({
     slug,
     name: slug,
@@ -58,7 +58,7 @@ function addApp(slug: string, change: Record<string, unknown> = {}) {
 const app = (slug = "shop") => store.getApp(slug)!;
 const pass = (ms: number) => vi.setSystemTime(Date.now() + ms);
 const visited = (slug: string, at = Date.now()) => {
-  visits[slug] = { lastVisitAt: at / 1000, openRequests: 0, wakesOnVisit: true };
+  visits[slug] = { lastVisitAt: at / 1000, notesSince: null, openRequests: 0, wakesOnVisit: true };
 };
 
 /** An app that fell asleep the normal way. */
@@ -223,7 +223,7 @@ describe("falling asleep", () => {
   it("stays awake while somebody is connected, however long that takes", async () => {
     addApp("chat");
     await executor.updateAppSettings("chat", { sleepAfterHours: 1 }, "user");
-    visits.chat = { lastVisitAt: null, openRequests: 1, wakesOnVisit: true };
+    visits.chat = { lastVisitAt: null, notesSince: null, openRequests: 1, wakesOnVisit: true };
     for (let i = 0; i < 5; i += 1) {
       pass(HOUR);
       await executor.sleeping.check();
@@ -255,6 +255,46 @@ describe("falling asleep", () => {
     await executor.sleeping.check();
     expect(app().status).toBe("running");
     expect(said).toHaveBeenCalled();
+  });
+
+  it("does not count an app without readable notes as an app without visitors", async () => {
+    addApp("shop");
+    addApp("blog");
+    await executor.updateAppSettings("shop", { sleepAfterHours: 1 }, "user");
+    await executor.updateAppSettings("blog", { sleepAfterHours: 1 }, "user");
+    pass(HOUR);
+    bridge.getAppVisits = async () => ({ blog: visits.blog! });
+    await executor.sleeping.check();
+    expect(app("shop").status).toBe("running");
+    expect(isAsleep(app("blog"))).toBe(true);
+  });
+
+  it("stays awake when notes were lost that nobody had read yet", async () => {
+    addApp("shop");
+    await executor.updateAppSettings("shop", { sleepAfterHours: 1 }, "user");
+    const lostBefore = (at: number) => {
+      visits.shop = { lastVisitAt: null, notesSince: at / 1000, openRequests: 0, wakesOnVisit: true };
+    };
+    pass(50 * MINUTE);
+    await executor.sleeping.check();
+    pass(10 * MINUTE);
+    // A flood of failed requests pushed out what came between the last look and 2 minutes ago.
+    const since = Date.now() - 2 * MINUTE;
+    lostBefore(since);
+    await executor.sleeping.check();
+    expect(app().status).toBe("running");
+    expect(app().sleep?.lastVisitAt).toBeNull();
+    // The flood goes on, but from now on every note is read before it is lost.
+    for (let i = 0; i < 11; i += 1) {
+      pass(5 * MINUTE);
+      lostBefore(Date.now() - 6 * MINUTE);
+      await executor.sleeping.check();
+      expect(app().status).toBe("running");
+    }
+    pass(5 * MINUTE);
+    lostBefore(Date.now() - 6 * MINUTE);
+    await executor.sleeping.check();
+    expect(isAsleep(app())).toBe(true);
   });
 
   it("leaves the app awake while a task started by hand runs, also after the task is deleted", async () => {
@@ -310,6 +350,10 @@ describe("falling asleep", () => {
     expect(app().status).toBe("running");
     expect(done.at(-1)).toBe("route shop wakes");
     visits.shop!.wakesOnVisit = true;
+    // Visits before the repair were not written down, so its hour begins again.
+    await executor.sleeping.check();
+    expect(app().status).toBe("running");
+    pass(HOUR);
     await executor.sleeping.check();
     expect(isAsleep(app())).toBe(true);
   });
@@ -349,6 +393,41 @@ describe("waking up", () => {
     pass(50 * MINUTE);
     await executor.sleeping.check();
     expect(app("shop").status).toBe("running");
+  });
+
+  /** Runs `meanwhile` while the app is being stopped for its nap. */
+  async function duringTheStop(meanwhile: () => void, stopFails = false) {
+    addApp("shop");
+    await executor.updateAppSettings("shop", { sleepAfterHours: 1 }, "user");
+    pass(HOUR);
+    done = [];
+    const { lifecycle } = bridge;
+    bridge.lifecycle = async (slug, action) => {
+      if (action === "stop") {
+        meanwhile();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        if (stopFails) throw new RuntimeBridgeError(502, "Docker did not answer.");
+      }
+      return lifecycle(slug, action);
+    };
+    await executor.sleeping.check();
+  }
+
+  it.each([false, true])("keeps a visitor who comes while the app falls asleep (stop fails: %s)", async (stopFails) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    let visit!: Promise<{ state: string }>;
+    await duringTheStop(() => (visit = executor.sleeping.wake("shop", "visit")), stopFails);
+    expect((await visit).state).toBe("awake");
+    expect(app().status).toBe("running");
+    expect(app().sleep?.asleepSince).toBeNull();
+    expect(done.filter((step) => !step.startsWith("visits"))).toEqual(stopFails ? [] : ["stop shop", "start shop"]);
+  });
+
+  it("runs a command only after the app that was falling asleep is awake again", async () => {
+    let command!: Promise<unknown>;
+    await duringTheStop(() => (command = executor.execInApp({ slug: "shop", command: "ls" }, "user")));
+    await command;
+    expect(done.slice(-3)).toEqual(["stop shop", "start shop", "exec shop"]);
   });
 
   it("never starts an app that a person stopped, also while it was asleep", async () => {

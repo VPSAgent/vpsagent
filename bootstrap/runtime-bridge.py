@@ -4436,11 +4436,32 @@ VISIT_NOTES_DIR = "/data/vpsagent-visits"
 # VPSAgent's wake door. It has no port on the server, so only Caddy reaches it.
 WAKE_UPSTREAM = "vpsagent-core:3004"
 # Requests that failed do not count: scanners looking for weak spots must not keep apps awake.
+# Per app: its newest visit that worked, else "<" and the oldest note there is, else nothing.
+# "?" when the notes cannot be read. The older file is looked up last, because Caddy may move
+# the current one there at any moment.
 _READ_VISITS_SCRIPT = (
-    f'for slug in "$@"; do printf "%s " "$slug"; '
-    f'tail -c 262144 "{VISIT_NOTES_DIR}/$slug.log" 2>/dev/null '
-    """| grep -E '^[{].*"status":[123][0-9][0-9][,}]' | tail -n 1 | grep . || echo; done; echo; echo ==; """
-    "exec wget -qO- http://127.0.0.1:2019/reverse_proxy/upstreams"
+    """worked='^[{].*"status":[123][0-9][0-9][,}]'
+newest() {
+  [ -r "$1" ] || { echo '?'; return; }
+  grep -qE "$worked" "$1"
+  case $? in 0) grep -E "$worked" "$1" | tail -n 1 ;; 1) ;; *) echo '?' ;; esac
+}
+for slug in "$@"; do
+"""
+    f'  notes="{VISIT_NOTES_DIR}/$slug"\n'
+    """  found=$(newest "$notes.log")
+  if [ -z "$found" ]; then
+    for old in "$notes"-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*.log; do :; done
+    if [ -e "$old" ]; then
+      found=$(newest "$old")
+      [ -n "$found" ] || found="<$(head -n 1 "$old")"
+      [ "$found" != "<" ] || found='?'
+    fi
+  fi
+  printf '%s %s\n' "$slug" "$found"
+done
+echo; echo ==
+exec wget -qO- http://127.0.0.1:2019/reverse_proxy/upstreams"""
 )
 
 _REMOVE_VISITS_SCRIPT = (
@@ -4521,6 +4542,8 @@ def _render_wake_on_visit(slug: str, upstream: str) -> str:
         f"\t\toutput file {VISIT_NOTES_DIR}/{slug}.log {{\n"
         "\t\t\troll_size 1MiB\n"
         "\t\t\troll_keep 1\n"
+        # `app_visits` reads the older file too.
+        "\t\t\troll_uncompressed\n"
         "\t\t}\n"
         "\t\tformat filter {\n"
         "\t\t\twrap json\n"
@@ -8716,6 +8739,8 @@ class RuntimeService:
         self._slug_locks: dict[str, _SlugLockEntry] = {}
         # Sleeping apps whose database runs for a moment, only to be copied.
         self._databases_up_for_backup: set[str] = set()
+        # How often that happened, to notice one that began and ended during a look at Docker.
+        self._database_backup_starts: dict[str, int] = {}
         self._caddy_lock = threading.Lock()
         self._caddy_passwords_synced = False
         # Next to apps.d, which Caddy's container can read, but not inside it.
@@ -11161,6 +11186,10 @@ class RuntimeService:
         For apps that may sleep: when the newest visit that worked ended (seconds since 1970,
         None if there is no note of one), how many requests or live connections are open, and
         whether the app's route really wakes it. If not, it must not fall asleep.
+
+        Notes are limited in size, so failed requests can push out a visit. `notesSince` tells
+        how far back they reach when they hold no visit; None means nothing was pushed out.
+        An app that should have notes but whose notes cannot be read is left out.
         """
         raw_slugs = payload.get("slugs")
         if not isinstance(raw_slugs, list) or not 1 <= len(raw_slugs) <= MAX_STATUS_SLUGS:
@@ -11172,13 +11201,25 @@ class RuntimeService:
         )
         notes, _, upstreams_text = proc.stdout.partition("\n==\n")
         visits: dict[str, dict[str, Any]] = {
-            slug: {"lastVisitAt": None, "openRequests": 0, "wakesOnVisit": self._route_wakes(slug)}
+            slug: {
+                "lastVisitAt": None,
+                "notesSince": None,
+                "openRequests": 0,
+                "wakesOnVisit": self._route_wakes(slug),
+            }
             for slug in slugs
         }
+        unknown: set[str] = set()
         try:
             for line in notes.splitlines():
                 slug, _, note = line.partition(" ")
-                if slug in visits and note:
+                if slug not in visits or not note:
+                    continue
+                if note == "?":
+                    unknown.add(slug)
+                elif note.startswith("<"):
+                    visits[slug]["notesSince"] = float(json.loads(note[1:])["ts"])
+                else:
                     visits[slug]["lastVisitAt"] = float(json.loads(note)["ts"])
             for upstream in json.loads(upstreams_text):
                 name = str(upstream["address"]).rpartition(":")[0]
@@ -11188,7 +11229,14 @@ class RuntimeService:
         except (ValueError, KeyError, TypeError) as exc:
             # "Not known" must never look like "nobody is there".
             raise BridgeRequestError(502, "Caddy's answer about visits could not be read.") from exc
-        return {"visits": visits}
+        # Without a route that wakes there are no notes. That app is reported, to be repaired.
+        return {
+            "visits": {
+                slug: seen
+                for slug, seen in visits.items()
+                if slug not in unknown or not seen["wakesOnVisit"]
+            }
+        }
 
     def _route_wakes(self, slug: str) -> bool:
         try:
@@ -11848,6 +11896,7 @@ class RuntimeService:
     def _start_database_for_backup(self, slug: str, project_dir: str, compose_path: str) -> None:
         """Only the database of a sleeping app, not the app. The caller holds the app's lock."""
         base = self._compose_cmd_base(slug, project_dir, compose_path)
+        self._database_backup_starts[slug] = self._database_backup_starts.get(slug, 0) + 1
         self._databases_up_for_backup.add(slug)
         try:
             self._run_docker([*base, "up", "-d", "--no-deps", "--no-recreate", "postgres"], timeout=60)
@@ -11871,6 +11920,13 @@ class RuntimeService:
             raise BridgeRequestError(
                 502, f'The database of the sleeping app "{slug}" could not be started for the backup: {exc}'
             ) from exc
+
+    def _database_backup_mark(self, slug: str) -> tuple[bool, int]:
+        return slug in self._databases_up_for_backup, self._database_backup_starts.get(slug, 0)
+
+    def _database_was_up_for_backup(self, slug: str, before: tuple[bool, int]) -> bool:
+        """Whether Docker's answer since `before` may show a database that only runs to be copied."""
+        return before[0] or self._database_backup_mark(slug) != before
 
     def _stop_database_after_backup(self, slug: str, project_dir: str, compose_path: str) -> None:
         try:
@@ -12665,6 +12721,7 @@ class RuntimeService:
         if not active_slugs:
             return {"statuses": out}
 
+        backup_marks = {slug: self._database_backup_mark(slug) for slug in active_slugs}
         rows = self._list_container_states()
         if rows is None:
             for slug in active_slugs:
@@ -12681,7 +12738,7 @@ class RuntimeService:
                 )
 
         for slug in active_slugs:
-            if slug in self._databases_up_for_backup:
+            if self._database_was_up_for_backup(slug, backup_marks[slug]):
                 # Neither running nor stopped. No answer means "as before".
                 continue
             raw_status = derive_app_status(grouped.get(slug, []))
@@ -12704,8 +12761,17 @@ class RuntimeService:
         )
         if exact is not None:
             return exact
+        # Its database or cache must never answer for the app.
+        companions = (f"{primary_name}-postgres", f"{primary_name}-redis")
         return next(
-            (c for c in containers if c.get("running") and c.get("ipAddress")), None
+            (
+                c
+                for c in containers
+                if c.get("running")
+                and c.get("ipAddress")
+                and c.get("name") not in companions
+            ),
+            None,
         )
 
     def _inspect_from_socket(
@@ -12914,6 +12980,7 @@ class RuntimeService:
 
         primary_name = f"vpsagent-app-{slug}"
 
+        backup_mark = self._database_backup_mark(slug)
         inspected_raw = self._inspect_from_socket(
             slug, primary_name, time.monotonic() + _budget(15.0)
         )
@@ -13085,6 +13152,9 @@ class RuntimeService:
                 }
             )
 
+        only_for_backup = (
+            f"{primary_name}-postgres" if self._database_was_up_for_backup(slug, backup_mark) else None
+        )
         status = derive_app_status(
             [
                 {
@@ -13093,6 +13163,7 @@ class RuntimeService:
                     "ExitCode": c["exitCode"],
                 }
                 for c in containers
+                if c["name"] != only_for_backup
             ]
         )
         locked_apartment_compliant = len(containers) > 0 and all(
