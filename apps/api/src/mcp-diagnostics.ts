@@ -99,18 +99,6 @@ export async function diagnoseApp(store: RegistryStore, bridge: RuntimeBridge, s
   const app = store.getApp(slug);
   const [latest] = store.listDeployments({ slug, limit: 1 });
   if (latest?.status === "failed") findings.push(failedDeployment(slug));
-  if (app && isAsleep(app)) {
-    return report(slug, [
-      ...findings,
-      {
-        code: "app-asleep",
-        severity: "info",
-        reason: "The app is asleep because nobody visited it for a while.",
-        suggestion:
-          "That is fine. It wakes by itself on the next visit to its web address. Use start_app to wake it now.",
-      },
-    ]);
-  }
   if (!app) return findings.length ? report(slug, findings) : null;
 
   const deploying = latest && latest.status !== "failed" && latest.status !== "succeeded";
@@ -120,6 +108,18 @@ export async function diagnoseApp(store: RegistryStore, bridge: RuntimeBridge, s
       reason: `The latest deployment is still in progress (${latest.status}).`,
       suggestion: "Wait for the deployment to finish, then check health again.",
     });
+  }
+  if (isAsleep(app)) {
+    return report(slug, [
+      ...findings,
+      {
+        code: "app-asleep",
+        severity: "info",
+        reason: "The app is asleep because nobody visited it for a while.",
+        suggestion:
+          "That is fine. The next visit to its web address wakes it if the server has enough free memory. Use start_app to wake it now.",
+      },
+    ]);
   }
   const [inspect, perf] = await Promise.all([
     bridge.inspectWorkload(slug, {

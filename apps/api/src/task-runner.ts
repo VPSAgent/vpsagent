@@ -28,8 +28,8 @@ const CLOCK_STEP_MS = 30_000;
 const STOP_MARGIN_MS = 15_000;
 /** When the whole server shuts down, apps stop just before VPSAgent is told to. */
 const SHUTDOWN_GRACE_MS = 3_000;
-/** Extra time for a run that first has to wake its app. */
-const WAKE_MARGIN_MS = 3 * 60_000;
+/** For a run that first wakes its app: 1 minute to wait, 3 to start and 1 to answer, plus some. */
+const WAKE_MARGIN_MS = 6 * 60_000;
 const MAX_DETAIL_CHARS = 400;
 
 export interface TaskRunnerOptions {

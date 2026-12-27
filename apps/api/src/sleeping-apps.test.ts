@@ -651,6 +651,36 @@ describe("VPSAgent's own work in a sleeping app", () => {
     expect(isAsleep(app("crm"))).toBe(true);
   });
 
+  it("allows a task the longest wake-up on top of its own time", async () => {
+    await asleep();
+    const { tasks } = executor;
+    const task = tasks.save(
+      tasks.prepareSave("shop", null, {
+        name: "Report",
+        command: "node report.js",
+        schedule: { kind: "daily", time: "08:00" },
+        timeZone: "UTC",
+        timeoutSeconds: 600,
+      }),
+      OWNER_REQUESTER,
+    );
+    const { lifecycle } = bridge;
+    bridge.lifecycle = async (slug, action) => {
+      // 1 minute for the lock, 3 to start and 1 until it answers.
+      pass(5 * MINUTE);
+      return lifecycle(slug, action);
+    };
+    let isCovered = false;
+    bridge.execTask = async () => {
+      // As if VPSAgent restarts while the command runs, so only the written time protects it.
+      store.tasks.interruptRunning("VPSAgent restarted.", Date.now());
+      isCovered = store.tasks.isStillGoing(task.id, Date.now() + 10 * MINUTE);
+      return { exitCode: 0, stdout: "", stderr: "", durationMs: 1, truncated: false, timedOut: false, containerChanged: false };
+    };
+    await tasks.runner.runNow(task).finished;
+    expect(isCovered).toBe(true);
+  });
+
   it("does not hide a failed update from the AI check-up", async () => {
     await asleep();
     const deployment = store.createDeployment({
@@ -664,5 +694,8 @@ describe("VPSAgent's own work in a sleeping app", () => {
     expect(report?.findings.map((finding) => finding.code)).toEqual(
       expect.arrayContaining(["deployment-failed", "app-asleep"]),
     );
+    store.updateDeployment(deployment.id, { status: "building" });
+    const during = await diagnoseApp(store, bridge, "shop");
+    expect(during?.findings.map((finding) => finding.code)).toEqual(["deployment-pending", "app-asleep"]);
   });
 });

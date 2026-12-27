@@ -18,9 +18,10 @@ export function SleepSection({
 }: SectionProps & { app: AppRecord }) {
   const api = useApi();
   // What the server confirmed, until the list of apps shows it too.
-  const [saved, setSaved] = useState<AppRecord["sleep"] | null>(null);
-  useEffect(() => setSaved(null), [app.sleep]);
-  const sleep = saved ?? app.sleep;
+  const [saved, setSaved] = useState<AppRecord | null>(null);
+  useEffect(() => setSaved(null), [app]);
+  const shown = saved ?? app;
+  const { sleep } = shown;
   const current = sleep?.afterHours ?? null;
   const [picked, setPicked] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -39,7 +40,7 @@ export function SleepSection({
           ? `${app.name} no longer sleeps.`
           : `Saved. ${app.name} falls asleep after ${labelOf(chosen)} without visitors.`,
       );
-      setSaved(res.app.sleep ?? null);
+      setSaved(res.app);
       setPicked(null);
       await onRefresh();
     } catch (err) {
@@ -122,9 +123,9 @@ export function SleepSection({
                 [
                   [
                     "Now",
-                    isAsleep(app)
+                    isAsleep(shown)
                       ? `Fell asleep ${formatRelativeTime(sleep.asleepSince!)}`
-                      : app.status === "running"
+                      : shown.status === "running"
                         ? "Awake"
                         : "Not running",
                   ],
