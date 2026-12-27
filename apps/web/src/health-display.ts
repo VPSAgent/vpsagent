@@ -1,4 +1,5 @@
 import type { AppRecord, InspectResult } from "./api";
+import { isAsleep } from "./apps/asleep.ts";
 
 export interface HealthBadge {
   label: string;
@@ -22,7 +23,12 @@ export function applyInspectStatusToApps(
 ): AppRecord[] {
   let changed = false;
   const next = apps.map((app) => {
-    if (app.slug !== inspect.slug || app.status === inspect.status) {
+    if (
+      app.slug !== inspect.slug ||
+      app.status === inspect.status ||
+      // Its parts are switched off on purpose, which a check can see as a fault.
+      (isAsleep(app) && inspect.status !== "running")
+    ) {
       return app;
     }
     changed = true;

@@ -1,6 +1,7 @@
 import path from "node:path";
 import {
   type AppRecord,
+  isAsleep,
   type ApprovalActionType,
   type McpTokenRecord,
   type RegistryStore,
@@ -187,6 +188,14 @@ export function isRepoBoundToAllowedApp(
 }
 
 export type McpContext = ReturnType<typeof createMcpContext>;
+
+/**
+ * AI tools read "asleep" instead of "stopped": nothing is wrong with the app, and it must not
+ * be started just to look at it.
+ */
+export function withSleepStatus(app: AppRecord): Omit<AppRecord, "status"> & { status: string } {
+  return isAsleep(app) ? { ...app, status: "asleep" } : app;
+}
 
 /** What every tool and resource shares: pass-scoped views, access checks and the approval gate. */
 export function createMcpContext(deps: McpToolDeps) {

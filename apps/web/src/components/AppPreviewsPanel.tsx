@@ -262,7 +262,7 @@ export function AppPreviewsPanel({
                       >
                         {preview.previewBranch ?? preview.gitBranch ?? preview.slug}
                       </button>
-                      <AppStatus status={preview.status} />
+                      <AppStatus app={preview} />
                       <span className="text-[12px] text-muted">
                         {formatTimeRemaining(preview.previewExpiresAt)}
                       </span>

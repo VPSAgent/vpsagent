@@ -105,6 +105,18 @@ export const ExtraDomainSchema = z.object({
 export type ExtraDomain = z.infer<typeof ExtraDomainSchema>;
 export const ExtraDomainsSchema = z.array(ExtraDomainSchema).max(MAX_EXTRA_DOMAINS);
 
+/** Sleeping while nobody visits. `status` is "stopped" while `asleepSince` is set. */
+export const AppSleepSchema = z.object({
+  /** Hours without visitors before the app falls asleep. Null: it never sleeps. */
+  afterHours: z.number().int().positive().nullable(),
+  asleepSince: z.string().nullable(),
+  lastVisitAt: z.string().nullable(),
+  wakesLastDay: z.number().int().nonnegative(),
+  /** Why sleeping cannot be turned on for this app, in plain words. */
+  cannotSleepBecause: z.string().nullable(),
+});
+export type AppSleep = z.infer<typeof AppSleepSchema>;
+
 export const AppRecordSchema = z.object({
   slug: z.string().min(2).max(48),
   name: z.string().min(1).max(100),
@@ -123,6 +135,8 @@ export const AppRecordSchema = z.object({
   probeHttp: z.boolean().default(true),
   probePath: z.string().min(1).max(128).default("/"),
   status: AppStatusSchema,
+  /** Always set by the store. Use `isAsleep` to tell a sleeping app from a stopped one. */
+  sleep: AppSleepSchema.optional(),
   cpuLimit: z.string().min(1).max(16),
   memoryLimitMb: z.number().int().min(64).max(131072),
   companions: z.array(CompanionServiceSchema).default([]),

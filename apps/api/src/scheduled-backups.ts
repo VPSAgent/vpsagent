@@ -459,6 +459,7 @@ export class BackupScheduler {
     }
 
     const { settings, target, encryptionKey, destinationId } = this.getConfiguredTarget();
+    await this.executor.wakeForBackup(slug);
 
     return this.executor.runExclusiveForApp(slug, async () => {
       this.activeOpsCount += 1;

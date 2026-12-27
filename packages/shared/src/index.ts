@@ -17,6 +17,7 @@ export * from "./runtime-bridge.js";
 export * from "./safety.js";
 export * from "./schedule.js";
 export * from "./self-healing.js";
+export * from "./sleeping-apps.js";
 export * from "./store.js";
 export * from "./task-store.js";
 export * from "./tasks.js";

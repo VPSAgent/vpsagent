@@ -308,9 +308,11 @@ export function registerAppRoutes(
     let slug = "";
     try {
       slug = validateAppSlug(c.req.param("slug"));
-      if (!store.getApp(slug)) {
+      const appRecord = store.getApp(slug);
+      if (!appRecord) {
         return c.json({ error: `App "${slug}" not found.` }, 404);
       }
+      const startDatabase = executor.needsDatabaseForBackup(appRecord);
       if (
         !bridge.downloadAppBackup &&
         !bridge.downloadAppBackupStream
@@ -349,7 +351,7 @@ export function registerAppRoutes(
       // method stays as a fallback for older bridges and test stubs.
       const reqSignal = c.req.raw.signal;
       const streamed = bridge.downloadAppBackupStream
-        ? await bridge.downloadAppBackupStream(slug, { signal: reqSignal })
+        ? await bridge.downloadAppBackupStream(slug, { startDatabase, signal: reqSignal })
         : null;
       if (streamed) {
         // Pre-reads the first chunk so a bridge failure before any data
@@ -374,7 +376,7 @@ export function registerAppRoutes(
         }
         return response;
       }
-      const bak = await bridge.downloadAppBackup!(slug);
+      const bak = await bridge.downloadAppBackup!(slug, { startDatabase });
       store.recordAudit({
         actor: "user",
         action: "app.backup_downloaded",

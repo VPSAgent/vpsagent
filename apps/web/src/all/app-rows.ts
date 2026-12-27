@@ -1,8 +1,9 @@
 import type { AggregatedServerState, AppRecord, OnServer } from "../api/types";
 import { appAddresses } from "../apps/addresses.ts";
+import { isAsleep } from "../apps/asleep.ts";
 
 export type ServerApp = AppRecord & OnServer;
-export type AppStateFilter = "all" | "running" | "stopped" | "problem" | "unreachable";
+export type AppStateFilter = "all" | "running" | "asleep" | "stopped" | "problem" | "unreachable";
 
 export interface AllAppsFilter {
   query: string;
@@ -55,6 +56,7 @@ function matchesState(row: AppRow, state: AppStateFilter): boolean {
   if (state === "unreachable") return !row.current;
   if (!row.current) return false;
   if (state === "problem") return row.app.status === "error";
+  if (isAsleep(row.app)) return state === "asleep";
   return row.app.status === state;
 }
 

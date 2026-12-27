@@ -21,6 +21,7 @@ const NO_FILTER: AllAppsFilter = { query: "", serverId: "", state: "all" };
 const STATES: ReadonlyArray<readonly [AppStateFilter, string]> = [
   ["all", "Any state"],
   ["running", "Running"],
+  ["asleep", "Asleep"],
   ["stopped", "Stopped"],
   ["problem", "With a problem"],
   ["unreachable", "Server not reachable"],

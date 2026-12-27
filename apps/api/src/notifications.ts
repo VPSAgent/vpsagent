@@ -13,6 +13,7 @@ import {
   generateRandomNonce,
   redactSecrets,
   resolveAndValidateHttpTarget,
+  isAsleep,
   syncAppStatuses,
 } from "@vpsagent/shared";
 import { type DashboardLinks, createDashboardLinks } from "./dashboard-links.js";
@@ -620,7 +621,7 @@ export class AppHealthAlerter {
       if (prev === "running") {
         const unexpectedDown =
           app.status === "error" ||
-          (app.status === "stopped" && !this.intentionallyStopped.has(app.slug));
+          (app.status === "stopped" && !isAsleep(app) && !this.intentionallyStopped.has(app.slug));
         if (unexpectedDown && !this.downAlertedSlugs.has(app.slug)) {
           const lastAt = this.lastAlertAtBySlug.get(app.slug) ?? 0;
           if (now - lastAt >= this.cooldownMs) {

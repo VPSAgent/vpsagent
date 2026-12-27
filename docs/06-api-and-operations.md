@@ -113,7 +113,7 @@ For safety, host-level administration (`run_host_command`, `write_file`, `delete
 
 ### One-Click Dashboard Backups
 
-- **App Backup:** Open an app's **Settings** section and click **Download backup** to get a `.tar.gz` containing its `docker-compose.yml`, `probe.json`, `/app/data` files, and a clean `postgres.sql` dump (when Postgres is running). Direct app downloads are capped at **100 MB**; for bigger apps, use **Verified recovery points** below (up to **50 GB** per app).
+- **App Backup:** Open an app's **Settings** section and click **Download backup** to get a `.tar.gz` containing its `docker-compose.yml`, `probe.json`, `/app/data` files, and a clean `postgres.sql` dump (when Postgres is running; a [sleeping app](03-dashboard-guide.md#sleeping-apps) keeps sleeping: only its database is started for a moment, one app after the other in a server backup with app data). Direct app downloads are capped at **100 MB**; for bigger apps, use **Verified recovery points** below (up to **50 GB** per app).
 - **Server Backup:** Open **Settings → Backups** and click **Download backup** to export a consistent SQLite `registry.db` snapshot, Caddy route files, app blueprints, and optionally all app data + Postgres dumps.
 
 **With several servers,** both downloads only work for the main server for now. For apps on managed servers, use the recovery points below. You can set them up, check them and restore them from the main dashboard. To download a file anyway, sign in on that server directly through [emergency access](01-getting-started.md#emergency-access).
@@ -261,7 +261,7 @@ All `/api/*` endpoints require an authenticated dashboard session cookie, except
 | | `GET /api/apps` / `POST /api/apps` | List apps or deploy a new app |
 | | `GET /api/apps/_ready-made` | List the ready-made apps this server offers |
 | | `GET /api/apps/:slug/first-steps` / `POST /api/apps/:slug/first-password` | A ready-made app's first steps and version / its first password (owner only, noted in the activity log) |
-| | `GET` / `PATCH` / `DELETE /api/apps/:slug` | Get details, update settings, or delete an app |
+| | `GET` / `PATCH` / `DELETE /api/apps/:slug` | Get details, update settings, or delete an app. `sleepAfterHours` (1, 6, 24, 72, 168 or `null`) sets when it [sleeps](03-dashboard-guide.md#sleeping-apps); `sleep` in the answer says whether it does and when somebody last visited |
 | | `POST /api/apps/:slug/{start,stop,restart,rebuild,rollback}` | App lifecycle controls & one-click rollback |
 | | `POST` / `DELETE /api/apps/:slug/webhook` | Enable/rotate or disable GitHub push auto-deploy webhook |
 | | `POST /api/webhooks/github/:slug` | Public HMAC-SHA256 verified GitHub push webhook receiver |
@@ -372,6 +372,7 @@ A single command (`exec_in_app`) still ends after 180 seconds at most. Tasks may
 | Situation | What happens |
 | :--- | :--- |
 | The app is stopped | The run is skipped. No alert. |
+| The app is [asleep](03-dashboard-guide.md#sleeping-apps) | The task wakes it, runs, and the app falls asleep again within about 10 minutes. |
 | The app is being built, restarted or backed up | The task waits and starts when that is done, up to 15 minutes late. After that it is skipped. |
 | The app is rebuilt, restarted or stopped during a run | The run ends as **Interrupted**. No failure, no alert, no second try before its next time. |
 | The app goes down by itself during a run, for example out of memory | The run **failed**, with an alert. |
