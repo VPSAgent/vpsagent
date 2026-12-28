@@ -457,6 +457,13 @@ export class RegistryStore {
       1000,
     );
     this.db = new DatabaseSync(dbPath);
+    if (dbPath !== ":memory:") {
+      try {
+        fs.chmodSync(dbPath, 0o600);
+      } catch {
+        // Non-fatal on filesystems that ignore POSIX permissions (e.g. Windows).
+      }
+    }
     this.stmt = createStatementCache(this.db);
     this.db.function("unicode_lower", { deterministic: true }, (value) =>
       typeof value === "string" ? value.toLowerCase() : "",

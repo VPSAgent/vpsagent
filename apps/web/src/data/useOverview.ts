@@ -13,7 +13,7 @@ import { useMainApi, useServers } from "../server/ServersProvider";
 import { reuseUnchanged } from "./poller";
 
 const APPS_FRESH_MS = 4_000;
-const LIVE_POLL_MS = 10_000;
+const LIVE_POLL_MS = 15_000;
 
 /** Overview and apps of the current server, kept up to date by one place. */
 export function useOverview({ live, showApps }: { live: boolean; showApps: boolean }) {
@@ -134,7 +134,7 @@ export function useOverview({ live, showApps }: { live: boolean; showApps: boole
       pollCount += 1;
       const baseVersion = baseVersionRef.current;
       void api
-        .getMetrics({ light: true })
+        .getMetrics({ light: true, history: false })
         .then((sample) => {
           if (baseVersionRef.current !== baseVersion) return;
           setBase((prev) =>
@@ -143,7 +143,9 @@ export function useOverview({ live, showApps }: { live: boolean; showApps: boole
                   ...prev,
                   metrics: sample.metrics,
                   disk: sample.disk,
-                  telemetryHistory: sample.telemetryHistory,
+                  ...(sample.telemetryHistory && sample.telemetryHistory.length > 0
+                    ? { telemetryHistory: sample.telemetryHistory }
+                    : {}),
                   insights: sample.insights,
                   pendingApprovals: sample.pendingApprovals,
                 }

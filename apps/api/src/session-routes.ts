@@ -60,11 +60,24 @@ export function registerSessionRoutes(
     const setup = store.getSetupState();
     const authenticated = sessions.isAuthenticatedRequest(c);
     const managed = fleetService.getManagedIdentity();
+    const exposeDetails = authenticated || !setup.claimed;
+    const safeSetup = exposeDetails
+      ? setup
+      : {
+          ...setup,
+          domain: null,
+          appsBaseDomain: null,
+          acmeEmail: null,
+          tlsError: null,
+          claimedAt: null,
+          tailscaleDomain: null,
+          tailscaleServeEnabled: false,
+        };
     return c.json({
       claimed: setup.claimed,
       authenticated,
-      setup,
-      publicIp: options.publicIp ?? null,
+      setup: safeSetup,
+      publicIp: exposeDetails ? (options.publicIp ?? null) : null,
       managedBy:
         managed && (authenticated || isGenuineLocalLoopback(c, transportOptions))
           ? { origin: managed.link.hubOrigin }

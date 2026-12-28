@@ -69,19 +69,25 @@ const serverCalls = (send: Send, remote: boolean) => ({
   getTailscaleStatus: () =>
     send<TailscaleStatusResponse>("/api/tailscale/status"),
   getOverview: () => send<OverviewResponse>("/api/overview"),
-  getMetrics: (options?: { light?: boolean }) =>
-    send<
+  getMetrics: (options?: { light?: boolean; history?: boolean }) => {
+    const params = new URLSearchParams();
+    if (options?.light) params.set("light", "1");
+    if (options?.history === false) params.set("history", "0");
+    const qs = params.toString();
+    return send<
       Pick<
         OverviewResponse,
         "metrics" | "disk" | "telemetryHistory" | "insights" | "apps" | "pendingApprovals"
       > & {
         approvals: ApprovalRequest[];
       }
-    >(options?.light ? "/api/metrics?light=1" : "/api/metrics"),
-  getPerformance: (range: TelemetryRange = "1h") =>
-    send<PerformanceResponse>(
-      `/api/performance?range=${encodeURIComponent(range)}`,
-    ),
+    >(qs ? `/api/metrics?${qs}` : "/api/metrics");
+  },
+  getPerformance: (range: TelemetryRange = "1h", options?: { since?: string }) => {
+    const params = new URLSearchParams({ range });
+    if (options?.since) params.set("since", options.since);
+    return send<PerformanceResponse>(`/api/performance?${params.toString()}`);
+  },
   listApps: () => send<{ apps: AppRecord[] }>("/api/apps"),
   listAppPreviews: (slug: string) =>
     send<{ previews: AppRecord[] }>(

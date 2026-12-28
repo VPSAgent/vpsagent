@@ -7334,7 +7334,7 @@ sys.exit(0)
             req_info = rb._inspect_cloned_repo(py_req, "https://github.com/acme/py-req", "main", "abc", "auto")
             req_df = req_info["generatedDockerfile"]
             self.assertIn("COPY requirements.txt ./\n", req_df)
-            self.assertIn("--mount=type=cache,id=pip,target=/root/.cache/pip", req_df)
+            self.assertRegex(req_df, r"--mount=type=cache,id=pip-[0-9a-f]{12},target=/root/\.cache/pip")
             self.assertLess(req_df.index("pip install -r requirements.txt"), req_df.index("COPY . ."))
 
             # 2. requirements.txt referencing -r requirements/base.txt -> COPY . . before pip install
@@ -7347,7 +7347,7 @@ sys.exit(0)
             nested_info = rb._inspect_cloned_repo(py_nested, "https://github.com/acme/py-nested", "main", "abc2", "auto")
             nested_df = nested_info["generatedDockerfile"]
             self.assertNotIn("COPY requirements.txt ./", nested_df)
-            self.assertIn("--mount=type=cache,id=pip,target=/root/.cache/pip", nested_df)
+            self.assertRegex(nested_df, r"--mount=type=cache,id=pip-[0-9a-f]{12},target=/root/\.cache/pip")
             self.assertLess(nested_df.index("COPY . ."), nested_df.index("pip install -r requirements.txt"))
 
             # 2b. requirements.txt with editable/local references (-e ., ../shared, file:...) -> COPY . . first
@@ -7372,7 +7372,7 @@ sys.exit(0)
             proj_info = rb._inspect_cloned_repo(py_proj, "https://github.com/acme/py-proj", "main", "def", "auto")
             proj_df = proj_info["generatedDockerfile"]
             self.assertNotIn("COPY pyproject.toml ./", proj_df)
-            self.assertIn("--mount=type=cache,id=pip,target=/root/.cache/pip", proj_df)
+            self.assertRegex(proj_df, r"--mount=type=cache,id=pip-[0-9a-f]{12},target=/root/\.cache/pip")
             self.assertLess(proj_df.index("COPY . ."), proj_df.index("pip install ."))
 
             # 4. Next.js prunes .next/cache in build step

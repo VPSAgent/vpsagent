@@ -95,9 +95,21 @@ export function registerAccountRoutes(
       }
       signInWork.changingPassword = true;
       acquiredPwLock = true;
+      const clientKey = getClientKey(c, transportOptions);
+      if (!sessions.tryAcquireLoginSlot(clientKey)) {
+        return c.json(
+          { error: "Too many wrong passwords. Please wait 5 minutes." },
+          429,
+        );
+      }
       const sessionVersionBefore = store.getSessionVersion();
-      if (!(await store.verifyAdminPassphraseAsync(body.currentPassword))) {
-        return c.json({ error: "Current password is incorrect." }, 401);
+      try {
+        if (!(await store.verifyAdminPassphraseAsync(body.currentPassword))) {
+          sessions.recordLoginFailure(clientKey);
+          return c.json({ error: "Current password is incorrect." }, 401);
+        }
+      } finally {
+        sessions.releaseLoginSlot(clientKey);
       }
       if (
         store.getSessionVersion() !== sessionVersionBefore ||
@@ -268,15 +280,28 @@ export function registerAccountRoutes(
           409,
         );
       }
-      const check = verifyTotpCode(pendingSecret, body.code);
-      if (!check.valid || check.matchedStep === null) {
+      const clientKey = getClientKey(c, transportOptions);
+      if (!sessions.tryAcquireLoginSlot(clientKey)) {
         return c.json(
-          {
-            error:
-              "That 6-digit code did not match. Check your authenticator app and try again.",
-          },
-          400,
+          { error: "Too many wrong codes. Please wait 5 minutes." },
+          429,
         );
+      }
+      let check: ReturnType<typeof verifyTotpCode>;
+      try {
+        check = verifyTotpCode(pendingSecret, body.code);
+        if (!check.valid || check.matchedStep === null) {
+          sessions.recordLoginFailure(clientKey);
+          return c.json(
+            {
+              error:
+                "That 6-digit code did not match. Check your authenticator app and try again.",
+            },
+            400,
+          );
+        }
+      } finally {
+        sessions.releaseLoginSlot(clientKey);
       }
       const recoveryCodes = generateRecoveryCodes(8);
       const recoveryHashes = recoveryCodes.map((code) =>
@@ -328,20 +353,36 @@ export function registerAccountRoutes(
         );
       }
       const body = DisableTwoFactorInputSchema.parse(await c.req.json());
-      if (!(await store.verifyAdminPassphraseAsync(body.currentPassword))) {
-        return c.json({ error: "Current password is incorrect." }, 401);
-      }
-      const check = store.verifyTwoFactorCode(body.code, {
-        allowRecoveryCode: true,
-      });
-      if (!check.valid) {
+      const clientKey = getClientKey(c, transportOptions);
+      if (!sessions.tryAcquireLoginSlot(clientKey)) {
         return c.json(
-          {
-            error:
-              "Invalid 6-digit code or recovery code. Check your authenticator app and try again.",
-          },
-          401,
+          { error: "Too many wrong passwords or codes. Please wait 5 minutes." },
+          429,
         );
+      }
+      try {
+        if (!(await store.verifyAdminPassphraseAsync(body.currentPassword))) {
+          sessions.recordLoginFailure(clientKey);
+          return c.json({ error: "Current password is incorrect." }, 401);
+        }
+        if (!sessions.isAuthenticatedRequest(c)) {
+          return c.json({ error: "Authentication required." }, 401);
+        }
+        const check = store.verifyTwoFactorCode(body.code, {
+          allowRecoveryCode: true,
+        });
+        if (!check.valid) {
+          sessions.recordLoginFailure(clientKey);
+          return c.json(
+            {
+              error:
+                "Invalid 6-digit code or recovery code. Check your authenticator app and try again.",
+            },
+            401,
+          );
+        }
+      } finally {
+        sessions.releaseLoginSlot(clientKey);
       }
       store.disableTwoFactor();
       store.bumpSessionVersion();
@@ -384,20 +425,36 @@ export function registerAccountRoutes(
         );
       }
       const body = RegenerateRecoveryCodesInputSchema.parse(await c.req.json());
-      if (!(await store.verifyAdminPassphraseAsync(body.currentPassword))) {
-        return c.json({ error: "Current password is incorrect." }, 401);
-      }
-      const check = store.verifyTwoFactorCode(body.code, {
-        allowRecoveryCode: false,
-      });
-      if (!check.valid) {
+      const clientKey = getClientKey(c, transportOptions);
+      if (!sessions.tryAcquireLoginSlot(clientKey)) {
         return c.json(
-          {
-            error:
-              "Invalid 6-digit authenticator code. Enter the current code from your authenticator app.",
-          },
-          401,
+          { error: "Too many wrong passwords or codes. Please wait 5 minutes." },
+          429,
         );
+      }
+      try {
+        if (!(await store.verifyAdminPassphraseAsync(body.currentPassword))) {
+          sessions.recordLoginFailure(clientKey);
+          return c.json({ error: "Current password is incorrect." }, 401);
+        }
+        if (!sessions.isAuthenticatedRequest(c)) {
+          return c.json({ error: "Authentication required." }, 401);
+        }
+        const check = store.verifyTwoFactorCode(body.code, {
+          allowRecoveryCode: false,
+        });
+        if (!check.valid) {
+          sessions.recordLoginFailure(clientKey);
+          return c.json(
+            {
+              error:
+                "Invalid 6-digit authenticator code. Enter the current code from your authenticator app.",
+            },
+            401,
+          );
+        }
+      } finally {
+        sessions.releaseLoginSlot(clientKey);
       }
       const recoveryCodes = generateRecoveryCodes(8);
       const recoveryHashes = recoveryCodes.map((code) =>
