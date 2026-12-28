@@ -11847,8 +11847,16 @@ class RuntimeService:
         )
         try:
             fd = os.open(src_path, open_flags)
-        except OSError:
-            return False
+        except OSError as exc:
+            if exc.errno in (
+                errno.ENOENT,
+                errno.ELOOP,
+                errno.ENOTDIR,
+                errno.ENXIO,
+                errno.EISDIR,
+            ):
+                return False
+            raise
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
@@ -13645,9 +13653,6 @@ class RuntimeService:
                     or lower_part.endswith(".sqlite")
                     or lower_part.endswith(".sqlite-wal")
                     or lower_part.endswith(".sqlite-shm")
-                    or lower_part.endswith(".db")
-                    or lower_part.endswith(".db-wal")
-                    or lower_part.endswith(".db-shm")
                     or lower_part == "registry.db"
                     or lower_part.startswith("registry.db-")
                 ):
@@ -14628,18 +14633,25 @@ class RuntimeService:
         restricted_roots: list[str] | None = None,
         create_dirs: bool = False,
         inherit_owner: tuple[int, int] | None = None,
+        missing_parent_status: int = 400,
     ) -> tuple[int, str, str]:
-        """Walks from a canonical allowed root to `dirname(target_path)` with O_NOFOLLOW."""
-        self._assert_allowed_file_path(
-            target_path,
-            allow_root_self=False,
-            restricted_roots=restricted_roots,
-        )
-        resolved = os.path.realpath(target_path)
+        """Walks from a canonical allowed root to `dirname(target_path)` with O_NOFOLLOW.
+
+        Resolves only the parent directory so the final component (`leaf`) is never
+        followed across symlinks; callers operate on `leaf` relative to `parent_fd`.
+        """
+        norm_target = os.path.normpath(target_path)
+        parent_dir, leaf = os.path.split(norm_target)
+        if not leaf or leaf in (".", ".."):
+            raise BridgeRequestError(
+                403, f"Path '{target_path}' escapes the allowed directory."
+            )
+        resolved_parent = os.path.realpath(parent_dir)
+        resolved_leaf_path = os.path.join(resolved_parent, leaf)
         matching_allowed = [
             root
             for root in self.allowed_file_roots
-            if self._is_within_roots(resolved, [root])
+            if self._is_within_roots(resolved_parent, [root])
         ]
         if not matching_allowed:
             raise BridgeRequestError(
@@ -14650,7 +14662,7 @@ class RuntimeService:
             matching_restricted = [
                 root
                 for root in restricted_roots
-                if self._is_within_roots(resolved, [root])
+                if self._is_within_roots(resolved_parent, [root])
             ]
             if not matching_restricted:
                 raise BridgeRequestError(
@@ -14660,20 +14672,31 @@ class RuntimeService:
             base_root = pass_root if len(pass_root) >= len(base_root) else base_root
 
         self._assert_not_secret_file(base_root)
-        rel_target = os.path.relpath(resolved, base_root)
-        parts = [p for p in rel_target.split(os.sep) if p and p != "."]
-        if not parts or any(p == ".." for p in parts):
+        rel_parent = os.path.relpath(resolved_parent, base_root)
+        parent_parts = [p for p in rel_parent.split(os.sep) if p and p != "."]
+        if any(p == ".." for p in parent_parts):
             raise BridgeRequestError(
                 403, f"Path '{target_path}' escapes the allowed directory."
             )
-        parent_parts, leaf = parts[:-1], parts[-1]
         dir_flags = (
             os.O_RDONLY
             | getattr(os, "O_CLOEXEC", 0)
             | getattr(os, "O_DIRECTORY", 0)
         )
         nofollow_flag = getattr(os, "O_NOFOLLOW", 0)
-        cur_fd = os.open(base_root, dir_flags)
+        if create_dirs and not os.path.exists(base_root):
+            os.makedirs(base_root, exist_ok=True)
+        try:
+            cur_fd = os.open(base_root, dir_flags)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                msg = (
+                    f"Path not found: {target_path}"
+                    if missing_parent_status == 404
+                    else f"Parent directory does not exist: {parent_dir}"
+                )
+                raise BridgeRequestError(missing_parent_status, msg) from exc
+            raise BridgeRequestError(500, redact_secrets(str(exc))) from exc
         cur_logical = base_root
         try:
             for part in parent_parts:
@@ -14694,9 +14717,12 @@ class RuntimeService:
                             except OSError:
                                 pass
                     elif exc.errno == errno.ENOENT:
-                        raise BridgeRequestError(
-                            400, f"Parent directory does not exist: {os.path.dirname(target_path)}"
-                        ) from exc
+                        msg = (
+                            f"Path not found: {target_path}"
+                            if missing_parent_status == 404
+                            else f"Parent directory does not exist: {parent_dir}"
+                        )
+                        raise BridgeRequestError(missing_parent_status, msg) from exc
                     elif exc.errno == errno.ELOOP:
                         raise BridgeRequestError(
                             403, f"Refusing to follow symlink during scoped file access: {target_path}"
@@ -14706,7 +14732,7 @@ class RuntimeService:
                 os.close(cur_fd)
                 cur_fd = next_fd
             self._assert_not_secret_file(os.path.join(cur_logical, leaf))
-            return cur_fd, leaf, resolved
+            return cur_fd, leaf, resolved_leaf_path
         except Exception:
             os.close(cur_fd)
             raise
@@ -14822,6 +14848,7 @@ class RuntimeService:
             target_path,
             restricted_roots=restricted_roots,
             create_dirs=False,
+            missing_parent_status=404,
         )
         try:
             try:

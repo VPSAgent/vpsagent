@@ -102,8 +102,9 @@ export function registerAccountRoutes(
           429,
         );
       }
-      const sessionVersionBefore = store.getSessionVersion();
+      let sessionVersionBefore: number;
       try {
+        sessionVersionBefore = store.getSessionVersion();
         if (!(await store.verifyAdminPassphraseAsync(body.currentPassword))) {
           sessions.recordLoginFailure(clientKey);
           return c.json({ error: "Current password is incorrect." }, 401);

@@ -253,29 +253,10 @@ export function MonitorTab() {
       const requestId = ++requestSeqRef.current;
       if (!silent) setLoading(true);
       try {
-        const cached = lastLoads.get(server.id);
-        const canIncremental =
-          silent &&
-          cached &&
-          cached.range === selectedRange &&
-          cached.data.history.length > 0;
-        const lastTs = canIncremental
-          ? cached.data.history[cached.data.history.length - 1]?.collectedAt
-          : undefined;
-        const res = await api.getPerformance(
-          selectedRange,
-          lastTs ? { since: lastTs } : undefined,
-        );
+        const res = await api.getPerformance(selectedRange);
         if (requestId !== requestSeqRef.current) return;
-        const mergedHistory = canIncremental
-          ? [...cached.data.history, ...res.history].slice(-120)
-          : res.history;
-        const nextData: PerformanceResponse = {
-          ...res,
-          history: mergedHistory,
-        };
-        lastLoads.set(server.id, { range: selectedRange, at: Date.now(), data: nextData });
-        setData(nextData);
+        lastLoads.set(server.id, { range: selectedRange, at: Date.now(), data: res });
+        setData(res);
         setError(null);
       } catch (err) {
         if (requestId !== requestSeqRef.current) return;

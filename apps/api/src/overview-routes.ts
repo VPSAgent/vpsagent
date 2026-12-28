@@ -137,10 +137,10 @@ export function registerOverviewRoutes(
       });
       const { history, summary } = telemetryCollector.getHistory(range, 120);
       const sinceRaw = c.req.query("since")?.trim();
-      const filteredHistory =
-        sinceRaw && Number.isFinite(Date.parse(sinceRaw))
-          ? history.filter((sample) => sample.collectedAt > sinceRaw)
-          : history;
+      const sinceMs = sinceRaw ? Date.parse(sinceRaw) : Number.NaN;
+      const filteredHistory = Number.isFinite(sinceMs)
+        ? history.filter((sample) => Date.parse(sample.collectedAt) > sinceMs)
+        : history;
       const insights = analyzePerformanceInsights({
         metrics: perf.metrics,
         disk: perf.disk,

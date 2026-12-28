@@ -134,7 +134,7 @@ export function useOverview({ live, showApps }: { live: boolean; showApps: boole
       pollCount += 1;
       const baseVersion = baseVersionRef.current;
       void api
-        .getMetrics({ light: true, history: false })
+        .getMetrics({ light: true })
         .then((sample) => {
           if (baseVersionRef.current !== baseVersion) return;
           setBase((prev) =>
@@ -143,9 +143,7 @@ export function useOverview({ live, showApps }: { live: boolean; showApps: boole
                   ...prev,
                   metrics: sample.metrics,
                   disk: sample.disk,
-                  ...(sample.telemetryHistory && sample.telemetryHistory.length > 0
-                    ? { telemetryHistory: sample.telemetryHistory }
-                    : {}),
+                  telemetryHistory: sample.telemetryHistory,
                   insights: sample.insights,
                   pendingApprovals: sample.pendingApprovals,
                 }

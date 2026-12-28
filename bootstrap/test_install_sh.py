@@ -2034,9 +2034,11 @@ fi""",
             return [line for line in lines if line.startswith("ufw allow")]
 
         def assert_ssh_and_web_only(allows: list[str]) -> None:
-            self.assertEqual(len(allows), 3)
+            self.assertEqual(len(allows), 4)
             self.assertRegex(allows[0], r"^ufw allow \d+/tcp$")
-            self.assertEqual(allows[1:], ["ufw allow 80/tcp", "ufw allow 443/tcp"])
+            self.assertEqual(
+                allows[1:], ["ufw allow 80/tcp", "ufw allow 443/tcp", "ufw allow 443/udp"]
+            )
 
         self._join("configure_firewall", extra="--tailscale")
         assert_ssh_and_web_only(ufw_allows())

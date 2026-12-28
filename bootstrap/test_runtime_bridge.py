@@ -7024,7 +7024,16 @@ sys.exit(0)
             self.assertEqual(
                 without_marker(route_file.read_text(encoding="utf-8")),
                 "# Managed by VPSAgent Runtime Bridge for app: blog\n"
-                "blog.com {\n\tencode zstd gzip\n\treverse_proxy vpsagent-app-blog:3000\n}\n",
+                "blog.com {\n"
+                "\tencode zstd gzip\n"
+                "\theader {\n"
+                '\t\t?Strict-Transport-Security "max-age=31536000"\n'
+                '\t\t?X-Content-Type-Options "nosniff"\n'
+                '\t\t?Referrer-Policy "strict-origin-when-cross-origin"\n'
+                "\t\t-Server\n"
+                "\t}\n"
+                "\treverse_proxy vpsagent-app-blog:3000\n"
+                "}\n",
             )
 
             res = svc.route_caddy({**base, "extraDomains": [www, shop]})

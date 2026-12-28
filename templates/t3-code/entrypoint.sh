@@ -14,7 +14,8 @@ mkdir -p "$HOME_DIR" "$SETTINGS_DIR" "$HOME_DIR/.npm-global/bin" "$HOME_DIR/.loc
 
 # Prune stale temporary files (>24h old) on startup so caches like /tmp/claude-*
 # do not grow indefinitely inside the container's writable disk layer.
-find /tmp -mindepth 1 -maxdepth 2 -user "$(id -u)" -mtime +0 ! -path '/tmp/t3-screens*' -exec rm -rf {} + 2>/dev/null || true
+find /tmp -mindepth 1 -maxdepth 2 -user "$(id -u)" -mtime +0 ! -path '/tmp/t3-screens*' -type f -delete 2>/dev/null || true
+find /tmp -mindepth 1 -maxdepth 2 -depth -user "$(id -u)" -mtime +0 ! -path '/tmp/t3-screens*' -type d -empty -delete 2>/dev/null || true
 
 # A brand-new kept home folder starts empty: give it the normal shell dotfiles.
 for skel_file in .bashrc .profile .bash_logout; do

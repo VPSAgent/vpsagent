@@ -586,10 +586,12 @@ detect_public_ip() {
 
 configure_network_tuning() {
   local perf_sysctl="${VPSAGENT_PERF_SYSCTL_PATH:-/etc/sysctl.d/99-vpsagent-perf.conf}"
-  if [[ -d "$(dirname "${perf_sysctl}")" ]]; then
+  local perf_dir
+  perf_dir="$(dirname "${perf_sysctl}")"
+  if [[ -d "${perf_dir}" && -w "${perf_dir}" ]]; then
     if modprobe tcp_bbr >/dev/null 2>&1; then
       printf 'net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\nnet.ipv4.tcp_fastopen=3\n' > "${perf_sysctl}"
-      if [[ -d /etc/modules-load.d ]]; then
+      if [[ -d /etc/modules-load.d && -w /etc/modules-load.d ]]; then
         printf 'tcp_bbr\n' > /etc/modules-load.d/vpsagent-bbr.conf
       fi
     else
@@ -601,10 +603,14 @@ configure_network_tuning() {
 
 configure_docker_daemon() {
   local daemon_json="${VPSAGENT_DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"
+  local daemon_dir
+  daemon_dir="$(dirname "${daemon_json}")"
   if [[ -f "${daemon_json}" ]]; then
     return 0
   fi
-  mkdir -p "$(dirname "${daemon_json}")"
+  if ! mkdir -p "${daemon_dir}" 2>/dev/null || [[ ! -w "${daemon_dir}" ]]; then
+    return 0
+  fi
   cat > "${daemon_json}" <<'EOF'
 {
   "log-driver": "json-file",
