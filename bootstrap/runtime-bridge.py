@@ -87,7 +87,7 @@ BACKUP_SECRET_BASENAME_RE = re.compile(
     r"^(?:\.env(?:\..*)?|runtime\.token|.*\.(?:pem|key|p12|pfx))$", re.IGNORECASE
 )
 
-SERVICE_UNIT_PATTERN = re.compile(r"^[A-Za-z0-9@._-]{1,128}$")
+SERVICE_UNIT_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._-]{0,127}$")
 ALLOWED_SERVICE_ACTIONS = frozenset(
     {"start", "stop", "restart", "reload", "enable", "disable", "status"}
 )
@@ -118,8 +118,15 @@ PROTECTED_SERVICES = frozenset(
         "ssh.socket",
         "sshd.socket",
         "docker.socket",
+        "containerd.socket",
         "systemd-journald.socket",
         "systemd-networkd.socket",
+        "nftables",
+        "iptables",
+        "netfilter-persistent",
+        "apparmor",
+        "dbus",
+        "fail2ban",
     }
 )
 
@@ -156,6 +163,15 @@ PROTECTED_DELETE_PATHS = frozenset(
 SECRET_FILE_BASENAMES = frozenset(
     {
         ".env",
+        ".git-credentials",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".pgpass",
+        "authorized_keys",
+        "hosts.yml",
+        ".credentials.json",
+        "auth.json",
         "shadow",
         "gshadow",
         "id_rsa",
@@ -368,6 +384,9 @@ MAX_BUILD_ARGS_BYTES = 16 * 1024
 
 PEM_KEY_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+TRUNCATED_PEM_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*"
 )
 URL_CREDS_RE = re.compile(
     r"\b([A-Za-z][A-Za-z0-9+.-]*://)([^:@\s/]*):([^@\s/]+)@", re.IGNORECASE
@@ -793,6 +812,7 @@ def redact_secrets(text: str) -> str:
     result = text
     if "PRIVATE KEY" in result:
         result = PEM_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", result)
+        result = TRUNCATED_PEM_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", result)
     lower = result.lower()
     if "://" in result:
         if "@" in result:
@@ -1311,11 +1331,15 @@ def _is_self_contained_requirements_txt(req_text: str) -> bool:
 
 
 def _build_node_install_lines(
-    pkg_manager: str, *, use_buildkit_cache: bool = True
+    pkg_manager: str,
+    *,
+    use_buildkit_cache: bool = True,
+    repo_id: str | None = None,
 ) -> list[str]:
+    suffix = f"-{repo_id}" if repo_id else ""
     if pkg_manager == "pnpm":
         mount = (
-            "--mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store "
+            f"--mount=type=cache,id=pnpm{suffix},target=/root/.local/share/pnpm/store "
             if use_buildkit_cache
             else ""
         )
@@ -1326,7 +1350,7 @@ def _build_node_install_lines(
         ]
     if pkg_manager == "yarn":
         mount = (
-            "--mount=type=cache,id=yarn,target=/usr/local/share/.cache/yarn "
+            f"--mount=type=cache,id=yarn{suffix},target=/usr/local/share/.cache/yarn "
             if use_buildkit_cache
             else ""
         )
@@ -1343,7 +1367,11 @@ def _build_node_install_lines(
             "COPY package.json bun.lock* bun.lockb* ./",
             "RUN NODE_ENV=development bun install --frozen-lockfile || NODE_ENV=development bun install",
         ]
-    mount = "--mount=type=cache,id=npm,target=/root/.npm " if use_buildkit_cache else ""
+    mount = (
+        f"--mount=type=cache,id=npm{suffix},target=/root/.npm "
+        if use_buildkit_cache
+        else ""
+    )
     return [
         "COPY package.json package-lock.json* ./",
         f"RUN {mount}if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi",
@@ -1475,8 +1503,9 @@ def _inspect_cloned_repo(
             pkg_manager = "npm"
             run_prefix = "npm run"
 
+        repo_cache_id = hashlib.sha256(repo_url.encode("utf-8")).hexdigest()[:12]
         install_lines = _build_node_install_lines(
-            pkg_manager, use_buildkit_cache=use_buildkit_cache
+            pkg_manager, use_buildkit_cache=use_buildkit_cache, repo_id=repo_cache_id
         )
 
         if "next" in deps:
@@ -1555,7 +1584,8 @@ def _inspect_cloned_repo(
                     "",
                     "FROM nginxinc/nginx-unprivileged:alpine",
                     "COPY --from=builder /app/dist /usr/share/nginx/html",
-                    r'RUN printf "server {\n  listen 8080;\n  server_name _;\n  root /usr/share/nginx/html;\n  index index.html;\n  location / {\n    try_files \$uri \$uri/ /index.html;\n  }\n}\n" > /etc/nginx/conf.d/default.conf',
+                    r'RUN printf "server {\n  listen 8080;\n  server_name _;\n  root /usr/share/nginx/html;\n  index index.html;\n  sendfile on;\n  etag on;\n  location /assets/ {\n    add_header Cache-Control \"public, max-age=31536000, immutable\" always;\n    try_files \$uri =404;\n  }\n  location = /index.html {\n    add_header Cache-Control \"no-cache\" always;\n  }\n  location / {\n    try_files \$uri \$uri/ /index.html;\n  }\n}\n" > /etc/nginx/conf.d/default.conf',
+                    "USER 101",
                     "EXPOSE 8080",
                     "",
                 ]
@@ -1671,8 +1701,9 @@ def _inspect_cloned_repo(
             "ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PORT=8000",
             "RUN useradd --create-home --uid 10001 appuser",
         ]
+        py_cache_id = hashlib.sha256(repo_url.encode("utf-8")).hexdigest()[:12]
         pip_mount = (
-            "--mount=type=cache,id=pip,target=/root/.cache/pip "
+            f"--mount=type=cache,id=pip-{py_cache_id},target=/root/.cache/pip "
             if use_buildkit_cache
             else ""
         )
@@ -1736,7 +1767,8 @@ def _inspect_cloned_repo(
             [
                 "FROM nginxinc/nginx-unprivileged:alpine",
                 "COPY . /usr/share/nginx/html",
-                "RUN printf '%s\\n' 'server {' '  listen 8080;' '  server_name _;' '  root /usr/share/nginx/html;' '  index index.html;' '  location ~ (^/\\.(?!well-known(/|$))|.+/\\.) {' '    deny all;' '    return 404;' '  }' '  location / {' '    try_files $uri $uri/ =404;' '  }' '}' > /etc/nginx/conf.d/default.conf",
+                "RUN printf '%s\\n' 'server {' '  listen 8080;' '  server_name _;' '  root /usr/share/nginx/html;' '  index index.html;' '  sendfile on;' '  etag on;' '  location ~ (^/\\.(?!well-known(/|$))|.+/\\.) {' '    deny all;' '    return 404;' '  }' '  location ~* \\.(?:css|js|svg|png|jpg|jpeg|webp|avif|woff2|ico)$ {' '    add_header Cache-Control \"public, max-age=604800\" always;' '    try_files $uri =404;' '  }' '  location / {' '    try_files $uri $uri/ =404;' '  }' '}' > /etc/nginx/conf.d/default.conf",
+                "USER 101",
                 "EXPOSE 8080",
                 "",
             ]
@@ -4489,22 +4521,32 @@ def _render_app_route(
         f"\t@vpsagent_check path {ADDRESS_CHECK_PATH}*\n"
         f"\theader @vpsagent_check {ADDRESS_CHECK_HEADER} {check_token or secrets.token_hex(16)}\n"
     )
+    security_headers = (
+        "\theader {\n"
+        '\t\t?Strict-Transport-Security "max-age=31536000"\n'
+        '\t\t?X-Content-Type-Options "nosniff"\n'
+        '\t\t?Referrer-Policy "strict-origin-when-cross-origin"\n'
+        "\t\t-Server\n"
+        "\t}\n"
+    )
     upstream = f"\treverse_proxy vpsagent-app-{slug}:{internal_port}"
     if password is None:
         upstream = f"{upstream}\n"
-        serve = f"{check}\tencode zstd gzip\n{upstream}"
+        serve = f"{check}\tencode zstd gzip\n{security_headers}{upstream}"
     else:
         upstream = (
             f"{upstream} {{\n"
             # The app must not learn the password, and no proxy in front may keep a copy of
             # a page and show it to somebody who never entered it.
             "\t\theader_up -Authorization\n"
+            '\t\theader_down Cache-Control "private, no-store"\n'
             "\t\theader_down CDN-Cache-Control no-store\n"
             "\t}\n"
         )
         serve = (
             f"{check}"
             "\tencode zstd gzip\n"
+            f"{security_headers}"
             '\tbasic_auth bcrypt "Private app" {\n'
             f"\t\t{password['user']} {password['hash']}\n"
             "\t}\n"
@@ -11794,25 +11836,46 @@ class RuntimeService:
     def _copy_regular_file_for_backup(
         self, src_path: str, dst_path: str, remaining_budget: list[int]
     ) -> bool:
-        if not os.path.lexists(src_path) or os.path.islink(src_path):
-            return False
-        if not os.path.isfile(src_path):
-            return False
         name = os.path.basename(src_path)
         if self._is_backup_excluded_filename(name):
             return False
-        st = os.lstat(src_path)
-        if not stat.S_ISREG(st.st_mode):
-            return False
-        remaining_budget[0] -= st.st_size
-        if remaining_budget[0] < 0:
-            raise BridgeRequestError(
-                413,
-                "Backup data exceeds maximum staging size limit (200 MB).",
-            )
-        os.makedirs(os.path.dirname(dst_path), mode=0o750, exist_ok=True)
-        shutil.copyfile(src_path, dst_path)
-        return True
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        try:
+            fd = os.open(src_path, open_flags)
+        except OSError as exc:
+            if exc.errno in (
+                errno.ENOENT,
+                errno.ELOOP,
+                errno.ENOTDIR,
+                errno.ENXIO,
+                errno.EISDIR,
+            ):
+                return False
+            raise
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return False
+            remaining_budget[0] -= st.st_size
+            if remaining_budget[0] < 0:
+                raise BridgeRequestError(
+                    413,
+                    "Backup data exceeds maximum staging size limit (200 MB).",
+                )
+            os.makedirs(os.path.dirname(dst_path), mode=0o750, exist_ok=True)
+            with os.fdopen(fd, "rb") as src_fh:
+                fd = -1
+                with open(dst_path, "wb") as dst_fh:
+                    shutil.copyfileobj(src_fh, dst_fh, length=65536)
+            return True
+        finally:
+            if fd >= 0:
+                os.close(fd)
 
     def _copy_safe_tree_for_backup(
         self,
@@ -13580,11 +13643,13 @@ class RuntimeService:
                     continue
                 lower_part = part.lower()
                 if (
-                    part in SECRET_FILE_BASENAMES
+                    lower_part in SECRET_FILE_BASENAMES
                     or lower_part == ".env"
                     or lower_part.startswith(".env.")
                     or lower_part.endswith(".pem")
                     or lower_part.endswith(".key")
+                    or lower_part.endswith(".p12")
+                    or lower_part.endswith(".pfx")
                     or lower_part.endswith(".sqlite")
                     or lower_part.endswith(".sqlite-wal")
                     or lower_part.endswith(".sqlite-shm")
@@ -14561,10 +14626,122 @@ class RuntimeService:
             "truncated": scan_truncated or truncated or (actual_end < total_lines),
         }
 
+    def _open_scoped_parent_fd(
+        self,
+        target_path: str,
+        *,
+        restricted_roots: list[str] | None = None,
+        create_dirs: bool = False,
+        inherit_owner: tuple[int, int] | None = None,
+        missing_parent_status: int = 400,
+    ) -> tuple[int, str, str]:
+        """Walks from a canonical allowed root to `dirname(target_path)` with O_NOFOLLOW.
+
+        Resolves only the parent directory so the final component (`leaf`) is never
+        followed across symlinks; callers operate on `leaf` relative to `parent_fd`.
+        """
+        norm_target = os.path.normpath(target_path)
+        parent_dir, leaf = os.path.split(norm_target)
+        if not leaf or leaf in (".", ".."):
+            raise BridgeRequestError(
+                403, f"Path '{target_path}' escapes the allowed directory."
+            )
+        resolved_parent = os.path.realpath(parent_dir)
+        resolved_leaf_path = os.path.join(resolved_parent, leaf)
+        matching_allowed = [
+            root
+            for root in self.allowed_file_roots
+            if self._is_within_roots(resolved_parent, [root])
+        ]
+        if not matching_allowed:
+            raise BridgeRequestError(
+                403, f"Path '{target_path}' is outside allowed host directories."
+            )
+        base_root = min(matching_allowed, key=len)
+        if restricted_roots is not None:
+            matching_restricted = [
+                root
+                for root in restricted_roots
+                if self._is_within_roots(resolved_parent, [root])
+            ]
+            if not matching_restricted:
+                raise BridgeRequestError(
+                    403, f"Path '{target_path}' is outside the allowed file scope."
+                )
+            pass_root = min(matching_restricted, key=len)
+            base_root = pass_root if len(pass_root) >= len(base_root) else base_root
+
+        self._assert_not_secret_file(base_root)
+        rel_parent = os.path.relpath(resolved_parent, base_root)
+        parent_parts = [p for p in rel_parent.split(os.sep) if p and p != "."]
+        if any(p == ".." for p in parent_parts):
+            raise BridgeRequestError(
+                403, f"Path '{target_path}' escapes the allowed directory."
+            )
+        dir_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_DIRECTORY", 0)
+        )
+        nofollow_flag = getattr(os, "O_NOFOLLOW", 0)
+        if create_dirs and not os.path.exists(base_root):
+            os.makedirs(base_root, exist_ok=True)
+        try:
+            cur_fd = os.open(base_root, dir_flags)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                msg = (
+                    f"Path not found: {target_path}"
+                    if missing_parent_status == 404
+                    else f"Parent directory does not exist: {parent_dir}"
+                )
+                raise BridgeRequestError(missing_parent_status, msg) from exc
+            raise BridgeRequestError(500, redact_secrets(str(exc))) from exc
+        cur_logical = base_root
+        try:
+            for part in parent_parts:
+                cur_logical = os.path.join(cur_logical, part)
+                self._assert_not_secret_file(cur_logical)
+                try:
+                    next_fd = os.open(part, dir_flags | nofollow_flag, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno == errno.ENOENT and create_dirs:
+                        try:
+                            os.mkdir(part, 0o755, dir_fd=cur_fd)
+                        except FileExistsError:
+                            pass
+                        next_fd = os.open(part, dir_flags | nofollow_flag, dir_fd=cur_fd)
+                        if inherit_owner is not None:
+                            try:
+                                os.fchown(next_fd, inherit_owner[0], inherit_owner[1])
+                            except OSError:
+                                pass
+                    elif exc.errno == errno.ENOENT:
+                        msg = (
+                            f"Path not found: {target_path}"
+                            if missing_parent_status == 404
+                            else f"Parent directory does not exist: {parent_dir}"
+                        )
+                        raise BridgeRequestError(missing_parent_status, msg) from exc
+                    elif exc.errno == errno.ELOOP:
+                        raise BridgeRequestError(
+                            403, f"Refusing to follow symlink during scoped file access: {target_path}"
+                        ) from exc
+                    else:
+                        raise BridgeRequestError(500, redact_secrets(str(exc))) from exc
+                os.close(cur_fd)
+                cur_fd = next_fd
+            self._assert_not_secret_file(os.path.join(cur_logical, leaf))
+            return cur_fd, leaf, resolved_leaf_path
+        except Exception:
+            os.close(cur_fd)
+            raise
+
     def write_file(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._require_host_admin("write_file")
         target_path = self._validate_abs_path(payload.get("path"))
-        self._assert_allowed_file_path(target_path)
+        restricted_roots = self._resolve_restricted_file_roots(payload)
+        self._assert_allowed_file_path(target_path, restricted_roots=restricted_roots)
 
         content = payload.get("content")
         if not isinstance(content, str):
@@ -14579,7 +14756,6 @@ class RuntimeService:
         create_dirs = bool(payload.get("createDirs", False))
 
         parent_dir = os.path.dirname(target_path)
-        created_dirs: list[str] = []
         inherit_owner: tuple[int, int] | None = None
         if hasattr(os, "geteuid") and os.geteuid() == 0:
             # Inherit the nearest existing ancestor's non-root owner (e.g. an app's data/
@@ -14598,42 +14774,53 @@ class RuntimeService:
                 except OSError:
                     inherit_owner = None
 
-        if parent_dir and not os.path.exists(parent_dir):
-            if create_dirs:
-                cur = parent_dir
-                while cur and not os.path.exists(cur):
-                    created_dirs.append(cur)
-                    nxt = os.path.dirname(cur)
-                    if nxt == cur:
-                        break
-                    cur = nxt
-                os.makedirs(parent_dir, exist_ok=True)
-            else:
-                raise BridgeRequestError(
-                    400, f"Parent directory does not exist: {parent_dir}"
-                )
-        # Re-verify resolved path after optional parent creation
-        self._assert_allowed_file_path(target_path)
-
-        existed_before = os.path.lexists(target_path)
-        mode = "a" if append else "w"
+        parent_fd, leaf, _ = self._open_scoped_parent_fd(
+            target_path,
+            restricted_roots=restricted_roots,
+            create_dirs=create_dirs,
+            inherit_owner=inherit_owner,
+        )
         try:
-            with open(target_path, mode, encoding="utf-8") as fh:
-                fh.write(content)
-            if inherit_owner is not None:
-                uid, gid = inherit_owner
-                for d in reversed(created_dirs):
+            existed_before = True
+            try:
+                os.lstat(leaf, dir_fd=parent_fd)
+            except FileNotFoundError:
+                existed_before = False
+            open_flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | (os.O_APPEND if append else os.O_TRUNC)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            file_fd = os.open(leaf, open_flags, 0o644, dir_fd=parent_fd)
+            try:
+                fst = os.fstat(file_fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    raise BridgeRequestError(
+                        400, f"Path is not a regular file: {target_path}"
+                    )
+                if inherit_owner is not None and not existed_before:
                     try:
-                        os.chown(d, uid, gid, follow_symlinks=False)
+                        os.fchown(file_fd, inherit_owner[0], inherit_owner[1])
                     except OSError:
                         pass
-                if not existed_before:
-                    try:
-                        os.chown(target_path, uid, gid, follow_symlinks=False)
-                    except OSError:
-                        pass
+                with os.fdopen(file_fd, "wb") as fh:
+                    file_fd = -1
+                    fh.write(encoded)
+            finally:
+                if file_fd >= 0:
+                    os.close(file_fd)
+        except BridgeRequestError:
+            raise
         except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise BridgeRequestError(
+                    403, f"Refusing to follow symlink while writing file: {target_path}"
+                ) from exc
             raise BridgeRequestError(500, redact_secrets(str(exc))) from exc
+        finally:
+            os.close(parent_fd)
 
         return {
             "ok": True,
@@ -14645,48 +14832,63 @@ class RuntimeService:
     def delete_file(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._require_host_admin("delete_file")
         target_path = self._validate_abs_path(payload.get("path"))
+        restricted_roots = self._resolve_restricted_file_roots(payload)
         if target_path in PROTECTED_DELETE_PATHS or os.path.realpath(
             target_path
         ) in PROTECTED_DELETE_PATHS:
             raise BridgeRequestError(
                 403, f"Refusing to delete protected system path: {target_path}"
             )
-        self._assert_allowed_file_path(target_path, allow_root_self=False)
+        self._assert_allowed_file_path(
+            target_path, allow_root_self=False, restricted_roots=restricted_roots
+        )
 
         recursive = bool(payload.get("recursive", False))
-        if not os.path.lexists(target_path):
-            raise BridgeRequestError(404, f"Path not found: {target_path}")
-
-        if os.path.isdir(target_path) and not os.path.islink(target_path) and recursive:
-            for dirpath, dirnames, filenames in os.walk(target_path, followlinks=False):
-                for entry_name in (*dirnames, *filenames):
-                    entry_path = os.path.join(dirpath, entry_name)
-                    if self._is_secret_path(entry_path):
-                        raise BridgeRequestError(
-                            403,
-                            f"Refusing recursive delete because directory contains protected file: {entry_name}",
-                        )
-                    if not self._is_within_allowed_roots(os.path.realpath(entry_path)):
-                        raise BridgeRequestError(
-                            403,
-                            f"Refusing recursive delete because entry resolves outside allowed directories: {entry_name}",
-                        )
-
+        parent_fd, leaf, resolved_target = self._open_scoped_parent_fd(
+            target_path,
+            restricted_roots=restricted_roots,
+            create_dirs=False,
+            missing_parent_status=404,
+        )
         try:
-            if os.path.islink(target_path):
-                os.unlink(target_path)
+            try:
+                st = os.lstat(leaf, dir_fd=parent_fd)
+            except FileNotFoundError as exc:
+                raise BridgeRequestError(404, f"Path not found: {target_path}") from exc
+
+            if stat.S_ISLNK(st.st_mode):
+                os.unlink(leaf, dir_fd=parent_fd)
                 deleted_type = "symlink"
-            elif os.path.isdir(target_path):
+            elif stat.S_ISDIR(st.st_mode):
                 if recursive:
-                    shutil.rmtree(target_path)
+                    for dirpath, dirnames, filenames in os.walk(
+                        resolved_target, followlinks=False
+                    ):
+                        for entry_name in (*dirnames, *filenames):
+                            entry_path = os.path.join(dirpath, entry_name)
+                            if self._is_secret_path(entry_path):
+                                raise BridgeRequestError(
+                                    403,
+                                    f"Refusing recursive delete because directory contains protected file: {entry_name}",
+                                )
+                            if not self._is_within_allowed_roots(os.path.realpath(entry_path)):
+                                raise BridgeRequestError(
+                                    403,
+                                    f"Refusing recursive delete because entry resolves outside allowed directories: {entry_name}",
+                                )
+                    shutil.rmtree(resolved_target)
                 else:
-                    os.rmdir(target_path)
+                    os.rmdir(leaf, dir_fd=parent_fd)
                 deleted_type = "dir"
             else:
-                os.unlink(target_path)
+                os.unlink(leaf, dir_fd=parent_fd)
                 deleted_type = "file"
+        except BridgeRequestError:
+            raise
         except OSError as exc:
             raise BridgeRequestError(400, redact_secrets(str(exc))) from exc
+        finally:
+            os.close(parent_fd)
 
         return {
             "ok": True,
@@ -14712,7 +14914,7 @@ class RuntimeService:
         limit = max(1, min(raw_limit, 300))
 
         cmd = [
-            "systemctl",
+            self.systemctl_bin,
             "list-units",
             "--type=service",
             "--all",
@@ -14776,12 +14978,12 @@ class RuntimeService:
                 f"Cannot {action} protected system service '{service}' because it could lock you out or break VPSAgent.",
             )
 
-        cmd = ["systemctl", action, service]
+        cmd = [self.systemctl_bin, action, "--", service]
         if action == "status":
             cmd.insert(1, "--no-pager")
         proc = self._run_cmd(cmd, label="systemd", timeout=60, check=False)
         state_proc = self._run_cmd(
-            ["systemctl", "is-active", service],
+            [self.systemctl_bin, "is-active", "--", service],
             label="systemd",
             timeout=10,
             check=False,
@@ -14821,6 +15023,7 @@ class RuntimeService:
 
         steps: list[tuple[str, list[str]]] = [
             ("containers", ["container", "prune", "-f"]),
+            ("networks", ["network", "prune", "-f"]),
         ]
         if prune_images:
             steps.append(("dangling-images", ["image", "prune", "-f"]))

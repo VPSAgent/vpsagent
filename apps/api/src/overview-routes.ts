@@ -85,13 +85,16 @@ export function registerOverviewRoutes(
       });
       // Light mode for Overview chart polls: same response shape, but skips
       // the full app list and the approval decrypt/execution-review pass
-      // (~60% smaller payload, zero approval CPU per poll).
+      // (~60% smaller payload, zero approval CPU per poll). When `history=0`
+      // is passed (live incremental poll after initial load), skips resending
+      // all 60 historical samples (~85% smaller payload).
       if (c.req.query("light") === "1") {
+        const omitHistory = c.req.query("history") === "0";
         return c.json({
           ok: true,
           metrics: hostStats.metrics,
           disk: hostStats.disk,
-          telemetryHistory,
+          telemetryHistory: omitHistory ? [] : telemetryHistory,
           insights,
           pendingApprovals: store.countPendingApprovals(),
           apps: [],
@@ -133,6 +136,11 @@ export function registerOverviewRoutes(
         ...(perf.filesystems ? { filesystems: perf.filesystems } : {}),
       });
       const { history, summary } = telemetryCollector.getHistory(range, 120);
+      const sinceRaw = c.req.query("since")?.trim();
+      const sinceMs = sinceRaw ? Date.parse(sinceRaw) : Number.NaN;
+      const filteredHistory = Number.isFinite(sinceMs)
+        ? history.filter((sample) => Date.parse(sample.collectedAt) > sinceMs)
+        : history;
       const insights = analyzePerformanceInsights({
         metrics: perf.metrics,
         disk: perf.disk,
@@ -141,7 +149,7 @@ export function registerOverviewRoutes(
       return c.json({
         ...perf,
         range,
-        history,
+        history: filteredHistory,
         summary,
         insights,
       });

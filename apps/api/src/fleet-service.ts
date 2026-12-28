@@ -668,10 +668,18 @@ export class FleetService {
    * Handles signed `POST /api/fleet/ingress/pair-activate` once both owners have confirmed
    * the SAS code, delivering the signed genesis `nextAckToken` to the authenticated member.
    */
-  handlePairingActivateRaw(rawBodyText: string): string {
+  handlePairingActivateRaw(rawBodyText: string, sourceKey = "global"): string {
     const nowMs = this.nowFn();
     if (Buffer.byteLength(rawBodyText, "utf8") > FLEET_MAX_REPORT_BYTES) {
       throw new FleetServiceError(413, "payload_too_large", "Payload exceeds 4 KiB limit.");
+    }
+    if (!this.rateLimiter.check(`pair-activate:${sourceKey}`, 30, 60_000, nowMs)) {
+      throw new FleetServiceError(
+        429,
+        "rate_limited",
+        "Too many pairing activation attempts. Try again shortly.",
+        30,
+      );
     }
     const hub = this.requireActiveHubKey();
 
@@ -1126,7 +1134,7 @@ export class FleetService {
    * its Ed25519 link signing key (dual-key proof of possession: signed by old key + proof
    * signed by new key).
    */
-  handleMemberKeyRotationRaw(rawBodyText: string): {
+  handleMemberKeyRotationRaw(rawBodyText: string, sourceKey = "global"): {
     status: number;
     responseJson: string;
     member: FleetMemberRecord;
@@ -1135,6 +1143,14 @@ export class FleetService {
     const nowIso = new Date(nowMs).toISOString();
     if (Buffer.byteLength(rawBodyText, "utf8") > FLEET_MAX_REPORT_BYTES) {
       throw new FleetServiceError(413, "payload_too_large", "Payload exceeds 4 KiB limit.");
+    }
+    if (!this.rateLimiter.check(`rotate-key:${sourceKey}`, 20, 60_000, nowMs)) {
+      throw new FleetServiceError(
+        429,
+        "rate_limited",
+        "Too many key rotation attempts. Try again shortly.",
+        30,
+      );
     }
     const hub = this.requireActiveHubKey();
 

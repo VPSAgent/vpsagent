@@ -765,3 +765,131 @@ describe("MCP gateway syncAppStatuses singleflight", () => {
     }
   });
 });
+
+describe("Audit performance & security hardening", () => {
+  it("supports zstd JSON compression, incremental telemetry polls, and Cache-Control: no-store", async () => {
+    const { bridge } = createCountingBridge();
+    const { tmp, store, app, claimToken } = createHarness(bridge);
+    try {
+      const cookie = await claimOwnerSession(app, store, claimToken);
+      const ownerGet = (extraHeaders: Record<string, string> = {}) => ({
+        headers: {
+          cookie,
+          host: "vps.example.com",
+          "x-forwarded-proto": "https",
+          ...extraHeaders,
+        },
+      });
+
+      // Seed enough apps so /api/apps exceeds 1 KiB and triggers compression
+      for (let i = 0; i < 6; i += 1) {
+        seedApp(store, `app-${i}`);
+      }
+      const zstdRes = await app.request(
+        "https://vps.example.com/api/apps",
+        ownerGet({ "accept-encoding": "zstd, gzip" }),
+      );
+      expect(zstdRes.status).toBe(200);
+      expect(zstdRes.headers.get("content-encoding")).toBe("zstd");
+
+      // history=0 skips sending the 60-point telemetryHistory on live light polls
+      const lightNoHist = await app.request(
+        "https://vps.example.com/api/metrics?light=1&history=0",
+        ownerGet(),
+      );
+      expect(lightNoHist.status).toBe(200);
+      const lightJson = (await lightNoHist.json()) as { telemetryHistory: unknown[] };
+      expect(lightJson.telemetryHistory).toEqual([]);
+
+      // Sensitive authenticated endpoints return Cache-Control: no-store
+      const sessionRes = await app.request(
+        "https://vps.example.com/api/auth/session",
+        ownerGet(),
+      );
+      expect(sessionRes.headers.get("cache-control")).toBe("no-store");
+
+      const approvalsRes = await app.request(
+        "https://vps.example.com/api/approvals",
+        ownerGet(),
+      );
+      expect(approvalsRes.headers.get("cache-control")).toBe("no-store");
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("hides private server metadata from unauthenticated /api/auth/session once claimed and scopes get_setup_status for app-locked passes", async () => {
+    const { bridge } = createCountingBridge();
+    const { tmp, store, app, claimToken } = createHarness(bridge);
+    try {
+      await claimOwnerSession(app, store, claimToken);
+      store.updateSetupState({
+        domain: "vps.example.com",
+        acmeEmail: "owner@example.com",
+        tailscaleDomain: "node.tailnet.ts.net",
+        tailscaleServeEnabled: true,
+        appsBaseDomain: "apps.example.com",
+      });
+
+      const anonRes = await app.request("https://vps.example.com/api/auth/session", {
+        headers: { host: "vps.example.com", "x-forwarded-proto": "https" },
+      });
+      expect(anonRes.status).toBe(200);
+      const anonJson = (await anonRes.json()) as {
+        claimed: boolean;
+        authenticated: boolean;
+        publicIp: string | null;
+        setup: {
+          domain: string | null;
+          acmeEmail: string | null;
+          tailscaleDomain: string | null;
+          appsBaseDomain: string | null;
+        };
+      };
+      expect(anonJson.claimed).toBe(true);
+      expect(anonJson.authenticated).toBe(false);
+      expect(anonJson.publicIp).toBeNull();
+      expect(anonJson.setup.tailscaleDomain).toBeNull();
+      expect(anonJson.setup.acmeEmail).toBeNull();
+      expect(anonJson.setup.appsBaseDomain).toBeNull();
+
+      // App-locked MCP pass calling get_setup_status does not receive tailscaleDomain or acmeEmail
+      seedApp(store, "demo");
+      const { rawToken } = store.createMcpToken({
+        name: "Scoped",
+        scope: "read-only",
+        allowedSlugs: ["demo"],
+      });
+      const mcpRes = await app.request("https://vps.example.com/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawToken}`,
+          "Content-Type": "application/json",
+          host: "vps.example.com",
+          "x-forwarded-proto": "https",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "get_setup_status", arguments: {} },
+        }),
+      });
+      expect(mcpRes.status).toBe(200);
+      const rpc = (await mcpRes.json()) as {
+        result: { content: Array<{ text: string }> };
+      };
+      const payload = JSON.parse(rpc.result.content[0]!.text) as {
+        setup: { acmeEmail: string | null; tailscaleDomain: string | null };
+        tailscale: unknown;
+      };
+      expect(payload.setup.acmeEmail).toBeNull();
+      expect(payload.setup.tailscaleDomain).toBeNull();
+      expect(payload.tailscale).toBeNull();
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

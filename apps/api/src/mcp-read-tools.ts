@@ -630,8 +630,15 @@ export function createReadTools(context: McpContext): McpToolHandler {
       }
 
       case "get_setup_status": {
+        const isAppScoped = token.allowedSlugs.length > 0;
         let setup = store.getSetupState();
-        if (args.recheckTls === true && setup.domain && bridge.checkCoreTls) {
+        if (
+          args.recheckTls === true &&
+          !isAppScoped &&
+          canScopeMutate(token.scope) &&
+          setup.domain &&
+          bridge.checkCoreTls
+        ) {
           const checked = await bridge.checkCoreTls(setup.domain);
           setup = store.updateSetupState({
             httpsActive: checked.httpsActive,
@@ -640,7 +647,7 @@ export function createReadTools(context: McpContext): McpToolHandler {
           });
         }
         let tailscale = null;
-        if (bridge.getTailscaleStatus) {
+        if (!isAppScoped && bridge.getTailscaleStatus) {
           try {
             const rawTs = await getMemoizedTailscaleStatus(store, bridge);
             const nextDomain = rawTs.dnsName || null;
@@ -664,7 +671,15 @@ export function createReadTools(context: McpContext): McpToolHandler {
             tailscale = null;
           }
         }
-        callResult = toolOk({ setup, tailscale });
+        const safeSetup = isAppScoped
+          ? {
+              ...setup,
+              acmeEmail: null,
+              tailscaleDomain: null,
+              tailscaleServeEnabled: false,
+            }
+          : setup;
+        callResult = toolOk({ setup: safeSetup, tailscale });
         break;
       }
 

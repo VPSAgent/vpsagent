@@ -13,7 +13,7 @@ import { useMainApi, useServers } from "../server/ServersProvider";
 import { reuseUnchanged } from "./poller";
 
 const APPS_FRESH_MS = 4_000;
-const LIVE_POLL_MS = 10_000;
+const LIVE_POLL_MS = 15_000;
 
 /** Overview and apps of the current server, kept up to date by one place. */
 export function useOverview({ live, showApps }: { live: boolean; showApps: boolean }) {

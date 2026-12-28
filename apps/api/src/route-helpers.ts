@@ -15,6 +15,10 @@ import { BackupBusyError, BackupCancelledError } from "./big-backup-runner.js";
 
 // Hoisted once instead of re-allocating promisified wrappers per request.
 export const gzipAsync = promisify(zlib.gzip);
+export const zstdAsync =
+  typeof zlib.zstdCompress === "function"
+    ? promisify(zlib.zstdCompress)
+    : null;
 
 export interface CachedStaticAsset {
   signature: string;
@@ -180,6 +184,7 @@ export async function createSafeStreamedBackupResponse(
 export interface AcceptEncodingQualities {
   gzip: number | null;
   brotli: number | null;
+  zstd: number | null;
   wildcard: number | null;
 }
 
@@ -190,6 +195,7 @@ export function parseAcceptEncodingQualities(
   const qualities: AcceptEncodingQualities = {
     gzip: null,
     brotli: null,
+    zstd: null,
     wildcard: null,
   };
   if (!acceptEncoding) {
@@ -221,6 +227,9 @@ export function parseAcceptEncodingQualities(
         qualities.brotli === null
           ? quality
           : Math.max(qualities.brotli, quality);
+    } else if (coding === "zstd") {
+      qualities.zstd =
+        qualities.zstd === null ? quality : Math.max(qualities.zstd, quality);
     } else if (coding === "*") {
       qualities.wildcard =
         qualities.wildcard === null

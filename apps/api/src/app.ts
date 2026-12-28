@@ -25,6 +25,7 @@ import { registerAppSettingsRoutes } from "./app-settings-routes.js";
 import { listOwnerApprovals } from "./approval-list.js";
 import { registerApprovalRoutes } from "./approval-routes.js";
 import {
+  getClientKey,
   getRequestHost,
   getRequestProtocol,
   normalizeHostWithoutDefaultPort,
@@ -62,6 +63,7 @@ import {
   handleError,
   MAX_GITHUB_WEBHOOK_BYTES,
   parseAcceptEncodingQualities,
+  zstdAsync,
 } from "./route-helpers.js";
 import type { S3CompatibleClient } from "./s3-client.js";
 import { BackupScheduler } from "./scheduled-backups.js";
@@ -173,13 +175,30 @@ function readInstalledPackageVersion(): string | null {
   return null;
 }
 
-function clientAcceptsGzip(acceptEncoding: string | undefined): boolean {
+function selectApiEncoding(
+  acceptEncoding: string | undefined,
+): "zstd" | "gzip" | null {
   const qualities = parseAcceptEncodingQualities(acceptEncoding);
-  if (qualities.gzip !== null) {
-    return qualities.gzip > 0;
+  const gzipQuality =
+    qualities.gzip !== null ? qualities.gzip : (qualities.wildcard ?? 0);
+  const zstdQuality = qualities.zstd ?? 0;
+  if (zstdAsync && zstdQuality > 0 && zstdQuality >= gzipQuality) {
+    return "zstd";
   }
-  return qualities.wildcard !== null && qualities.wildcard > 0;
+  if (gzipQuality > 0) {
+    return "gzip";
+  }
+  return null;
 }
+
+const NO_STORE_API_PREFIXES = [
+  "/api/approvals",
+  "/api/auth/",
+  "/api/audit",
+  "/api/git/credentials",
+  "/api/notifications",
+  "/api/mcp/tokens",
+];
 
 function appendVaryAcceptEncoding(headers: Headers): void {
   const existingVary = headers.get("vary");
@@ -433,6 +452,13 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
 
     const res = c.res;
     if (
+      res &&
+      !res.headers.has("cache-control") &&
+      NO_STORE_API_PREFIXES.some((prefix) => c.req.path.startsWith(prefix))
+    ) {
+      res.headers.set("cache-control", "no-store");
+    }
+    if (
       !res ||
       res.status === 204 ||
       res.status === 304 ||
@@ -452,7 +478,8 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     ) {
       return;
     }
-    if (!clientAcceptsGzip(c.req.header("accept-encoding"))) {
+    const encoding = selectApiEncoding(c.req.header("accept-encoding"));
+    if (!encoding) {
       appendVaryAcceptEncoding(res.headers);
       return;
     }
@@ -476,14 +503,17 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
       });
       return;
     }
-    // Async gzip so large JSON responses never block the event loop for
-    // concurrent MCP calls / webhooks. Same headers as the old sync path.
-    const gz = await gzipAsync(rawBuf, { level: 5 });
+    // Async zstd (preferred, smaller & faster on Node 24) or gzip so large JSON
+    // responses never block the event loop for concurrent MCP calls / webhooks.
+    const compressed =
+      encoding === "zstd" && zstdAsync
+        ? await zstdAsync(rawBuf)
+        : await gzipAsync(rawBuf, { level: 5 });
     const headers = new Headers(res.headers);
-    headers.set("content-encoding", "gzip");
-    headers.set("content-length", String(gz.length));
+    headers.set("content-encoding", encoding);
+    headers.set("content-length", String(compressed.length));
     appendVaryAcceptEncoding(headers);
-    c.res = new Response(new Uint8Array(gz), {
+    c.res = new Response(new Uint8Array(compressed), {
       status: res.status,
       statusText: res.statusText,
       headers,
@@ -794,35 +824,49 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         error: "Confirm your owner password to perform this security action.",
       };
     }
-    if (!(await store.verifyAdminPassphraseAsync(params.passphrase))) {
-      return { ok: false, status: 401, error: "Incorrect owner password." };
-    }
-    // Re-verify the owner session after async scrypt work so a session invalidated
-    // (logout / password change / 2FA reset) mid-request cannot consume a TOTP code
-    // or complete a privileged security action.
-    if (!sessions.isAuthenticatedRequest(c)) {
+    const clientKey = getClientKey(c, transportOptions);
+    if (!sessions.tryAcquireLoginSlot(clientKey)) {
       return {
         ok: false,
-        status: 401,
-        error: "Your session expired. Sign in again to continue.",
+        status: 429,
+        error: "Too many wrong passwords or codes. Please wait 5 minutes.",
       };
     }
-    if (store.getTwoFactorStatus().enabled) {
-      if (!params.totpCode || !params.totpCode.trim()) {
+    try {
+      if (!(await store.verifyAdminPassphraseAsync(params.passphrase))) {
+        sessions.recordLoginFailure(clientKey);
+        return { ok: false, status: 401, error: "Incorrect owner password." };
+      }
+      // Re-verify the owner session after async scrypt work so a session invalidated
+      // (logout / password change / 2FA reset) mid-request cannot consume a TOTP code
+      // or complete a privileged security action.
+      if (!sessions.isAuthenticatedRequest(c)) {
         return {
           ok: false,
           status: 401,
-          error: "Enter your 2FA code to confirm this security action.",
+          error: "Your session expired. Sign in again to continue.",
         };
       }
-      const check = store.verifyTwoFactorCode(params.totpCode.trim(), {
-        allowRecoveryCode: true,
-      });
-      if (!check.valid) {
-        return { ok: false, status: 401, error: "Invalid 2FA verification code." };
+      if (store.getTwoFactorStatus().enabled) {
+        if (!params.totpCode || !params.totpCode.trim()) {
+          return {
+            ok: false,
+            status: 401,
+            error: "Enter your 2FA code to confirm this security action.",
+          };
+        }
+        const check = store.verifyTwoFactorCode(params.totpCode.trim(), {
+          allowRecoveryCode: true,
+        });
+        if (!check.valid) {
+          sessions.recordLoginFailure(clientKey);
+          return { ok: false, status: 401, error: "Invalid 2FA verification code." };
+        }
       }
+      return { ok: true };
+    } finally {
+      sessions.releaseLoginSlot(clientKey);
     }
-    return { ok: true };
   };
 
   // Target-local capacity admission controls & crash reconciliation (PR 5, opt-in)

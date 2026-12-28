@@ -81,7 +81,12 @@ export function registerStaticDashboard(
     : undefined;
 
   if (webDistDir && fs.existsSync(webDistDir)) {
+    const realWebDistDir = fs.realpathSync(webDistDir);
     const indexPath = path.join(webDistDir, "index.html");
+
+    const isInsideRealDist = (resolvedPath: string): boolean =>
+      resolvedPath === realWebDistDir ||
+      resolvedPath.startsWith(`${realWebDistDir}${path.sep}`);
 
     const touchCache = (key: string, entry: CachedStaticAsset): CachedStaticAsset => {
       assetCache.delete(key);
@@ -98,11 +103,15 @@ export function registerStaticDashboard(
       sourceMtimeMs: number,
     ): Promise<Buffer | null> => {
       try {
-        const sidecarStat = await fs.promises.stat(sidecarPath);
+        const realSidecar = await fs.promises.realpath(sidecarPath);
+        if (!isInsideRealDist(realSidecar)) {
+          return null;
+        }
+        const sidecarStat = await fs.promises.stat(realSidecar);
         if (!sidecarStat.isFile() || sidecarStat.mtimeMs + 1000 < sourceMtimeMs) {
           return null;
         }
-        return await fs.promises.readFile(sidecarPath);
+        return await fs.promises.readFile(realSidecar);
       } catch {
         return null;
       }
@@ -123,9 +132,12 @@ export function registerStaticDashboard(
         return inFlight;
       }
       const loader = (async (): Promise<CachedStaticAsset | null> => {
+        let realPath: string;
         let stat: fs.Stats;
         try {
-          stat = await fs.promises.stat(filePath);
+          realPath = await fs.promises.realpath(filePath);
+          if (!isInsideRealDist(realPath)) return null;
+          stat = await fs.promises.stat(realPath);
           if (!stat.isFile()) return null;
         } catch {
           return null;
@@ -135,7 +147,7 @@ export function registerStaticDashboard(
         if (existing && existing.signature === signature) {
           return touchCache(filePath, existing);
         }
-        const raw = await fs.promises.readFile(filePath);
+        const raw = await fs.promises.readFile(realPath);
         const ext = path.extname(filePath).toLowerCase();
         const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
         const compressible =

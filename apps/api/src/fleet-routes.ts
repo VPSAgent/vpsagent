@@ -110,7 +110,12 @@ export function registerFleetRoutes(app: Hono, deps: FleetRouteDeps): void {
   );
   app.post(
     "/api/fleet/ingress/pair-activate",
-    route(async (c) => signedJson(c, fleet.handlePairingActivateRaw(await c.req.text()))),
+    route(async (c) =>
+      signedJson(
+        c,
+        fleet.handlePairingActivateRaw(await c.req.text(), getClientKey(c, deps.transportOptions)),
+      ),
+    ),
   );
   app.post(
     "/api/fleet/ingress/report",
@@ -135,7 +140,10 @@ export function registerFleetRoutes(app: Hono, deps: FleetRouteDeps): void {
   app.post(
     "/api/fleet/ingress/rotate-key",
     route(async (c) => {
-      const res = fleet.handleMemberKeyRotationRaw(await c.req.text());
+      const res = fleet.handleMemberKeyRotationRaw(
+        await c.req.text(),
+        getClientKey(c, deps.transportOptions),
+      );
       return signedJson(c, res.responseJson, res.status);
     }),
   );

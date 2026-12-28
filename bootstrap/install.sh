@@ -584,18 +584,68 @@ detect_public_ip() {
   done
 }
 
+configure_network_tuning() {
+  local perf_sysctl="${VPSAGENT_PERF_SYSCTL_PATH:-/etc/sysctl.d/99-vpsagent-perf.conf}"
+  local perf_dir
+  perf_dir="$(dirname "${perf_sysctl}")"
+  if [[ -d "${perf_dir}" && -w "${perf_dir}" ]]; then
+    if modprobe tcp_bbr >/dev/null 2>&1; then
+      printf 'net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\nnet.ipv4.tcp_fastopen=3\n' > "${perf_sysctl}"
+      if [[ -d /etc/modules-load.d && -w /etc/modules-load.d ]]; then
+        printf 'tcp_bbr\n' > /etc/modules-load.d/vpsagent-bbr.conf
+      fi
+    else
+      printf 'net.ipv4.tcp_fastopen=3\n' > "${perf_sysctl}"
+    fi
+    sysctl -q -p "${perf_sysctl}" >/dev/null 2>&1 || true
+  fi
+}
+
+configure_docker_daemon() {
+  local daemon_json="${VPSAGENT_DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"
+  local daemon_dir
+  daemon_dir="$(dirname "${daemon_json}")"
+  if [[ -f "${daemon_json}" ]]; then
+    return 0
+  fi
+  if ! mkdir -p "${daemon_dir}" 2>/dev/null || [[ ! -w "${daemon_dir}" ]]; then
+    return 0
+  fi
+  cat > "${daemon_json}" <<'EOF'
+{
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  },
+  "default-address-pools": [
+    { "base": "172.17.0.0/12", "size": 24 },
+    { "base": "192.168.0.0/16", "size": 24 }
+  ],
+  "builder": {
+    "gc": {
+      "enabled": true,
+      "defaultKeepStorage": "3GB"
+    }
+  }
+}
+EOF
+  systemctl reload docker >/dev/null 2>&1 || systemctl restart docker >/dev/null 2>&1 || true
+}
+
 configure_firewall() {
   local ssh_port="22"
   if [[ -f /etc/ssh/sshd_config ]]; then
     ssh_port="$(awk '/^[[:space:]]*Port[[:space:]]+[0-9]+/ {print $2; exit}' /etc/ssh/sshd_config || true)"
     ssh_port="${ssh_port:-22}"
   fi
-  log "Configuring UFW firewall (allowing SSH ${ssh_port}/tcp, 80/tcp, 443/tcp)..."
+  log "Configuring UFW firewall (allowing SSH ${ssh_port}/tcp, 80/tcp, 443/tcp, 443/udp)..."
   ufw default deny incoming
   ufw default allow outgoing
   ufw allow "${ssh_port}/tcp"
   ufw allow 80/tcp
   ufw allow 443/tcp
+  ufw allow 443/udp || true
   # A managed server only calls out to its main server, so it needs no private dashboard access.
   if [[ -z "${ARG_JOIN_CODE}" && -z "${CORE_MANAGED_BY}" ]] \
     && { [[ "${ARG_TAILSCALE}" == "true" ]] || command -v tailscale >/dev/null 2>&1; }; then
@@ -669,6 +719,7 @@ prepare_state_and_secrets() {
   mkdir -p "${VPSAGENT_ROOT}/data" "${VPSAGENT_ROOT}/config" "${VPSAGENT_ROOT}/apps" \
     "${VPSAGENT_ROOT}/run" "${VPSAGENT_ROOT}/caddy/core.d" "${VPSAGENT_ROOT}/caddy/apps.d"
   chmod 750 "${VPSAGENT_ROOT}" "${VPSAGENT_ROOT}/config" "${VPSAGENT_ROOT}/run" "${VPSAGENT_ROOT}/apps"
+  chmod 700 "${VPSAGENT_ROOT}/data"
   chown 0:1000 "${VPSAGENT_ROOT}/run"
   chown 1000:1000 "${VPSAGENT_ROOT}/data" "${VPSAGENT_ROOT}/config" "${VPSAGENT_ROOT}/apps"
 
@@ -1294,11 +1345,13 @@ main() {
     check_join_possible
   fi
   ensure_docker
+  configure_docker_daemon
   ensure_tailscale
   ensure_join_tailscale
   cleanup_apt_cache
   ensure_repo_checkout
   ensure_swap
+  configure_network_tuning
   configure_firewall
   prepare_state_and_secrets
   configure_runtime_bridge_service
