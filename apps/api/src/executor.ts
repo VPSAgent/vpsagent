@@ -211,6 +211,8 @@ const DeployAppBaseSchema = z.object({
   pidsLimit: z.number().int().nullable().optional(),
   /** Shared memory (/dev/shm) in MB for e.g. headless Chrome (16-1024, default Docker's 64). */
   shmSizeMb: z.number().int().nullable().optional(),
+  /** Give the app container access to the server's NVIDIA GPU (CUDA, utility, video/NVENC). */
+  gpu: z.boolean().optional(),
 });
 
 /** Deploy input; `{ template, slug }` is expanded into a full Git or image recipe first. */
@@ -291,6 +293,7 @@ export function resolveDeployRuntimeOptions(
     mountWorkspace: pick("mountWorkspace", input.mountWorkspace) ?? false,
     pidsLimit: pick("pidsLimit", input.pidsLimit),
     shmSizeMb: pick("shmSizeMb", input.shmSizeMb),
+    gpu: pick("gpu", input.gpu) ?? false,
   });
 }
 
@@ -332,6 +335,8 @@ export const UpdateAppSettingsInputSchema = z.object({
   pidsLimit: z.number().int().nullable().optional(),
   /** Shared memory in MB (16-1024); null resets to Docker's default. */
   shmSizeMb: z.number().int().nullable().optional(),
+  /** Turn NVIDIA GPU access on or off for this app (CUDA, utility, video/NVENC). */
+  gpu: z.boolean().optional(),
   /** Hours without visitors before the app falls asleep; null means never. */
   sleepAfterHours: z.number().int().nullable().optional(),
 });
@@ -559,6 +564,37 @@ export class AppExecutor {
 
   setBackupActiveCheck(check: ((slug: string) => boolean) | undefined): void {
     this.isBackupActiveForApp = check;
+  }
+
+  /**
+   * Verifies that this server has a working NVIDIA GPU and Docker's NVIDIA Container Toolkit.
+   * Throws a clear 400 error if GPU access is unavailable or the Runtime Bridge is too old.
+   */
+  async assertHostGpuAvailable(): Promise<void> {
+    let stats: Awaited<ReturnType<RuntimeBridge["getHostStats"]>>;
+    try {
+      stats = await this.bridge.getHostStats();
+    } catch (err) {
+      throw new RuntimeBridgeError(
+        502,
+        `Could not check whether this server has a usable NVIDIA GPU: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+    if (!stats.gpu) {
+      throw new RuntimeBridgeError(
+        400,
+        "This server's Runtime Bridge does not report GPU support yet. Update VPSAgent first, and make sure an NVIDIA GPU and the NVIDIA Container Toolkit are installed on the host.",
+      );
+    }
+    if (!stats.gpu.available) {
+      throw new RuntimeBridgeError(
+        400,
+        stats.gpu.reason ??
+          "NVIDIA GPU access is not available on this server. Make sure an NVIDIA GPU, NVIDIA driver, and the NVIDIA Container Toolkit are installed and configured for Docker.",
+      );
+    }
   }
 
   /**
@@ -1301,6 +1337,9 @@ export class AppExecutor {
         );
       }
       const runtimeFields = blueprintRuntimeFields(runtimeOptions);
+      if (runtimeOptions.gpu) {
+        await this.assertHostGpuAvailable();
+      }
       const buildTimeoutSeconds = this.buildTimeoutFor(runtimeOptions);
       const runtimeOptionsChanged =
         existing !== null &&
@@ -2806,12 +2845,16 @@ export class AppExecutor {
           ...current.runtimeOptions,
           ...(input.pidsLimit !== undefined ? { pidsLimit: input.pidsLimit } : {}),
           ...(input.shmSizeMb !== undefined ? { shmSizeMb: input.shmSizeMb } : {}),
+          ...(input.gpu !== undefined ? { gpu: input.gpu } : {}),
         });
       } catch (err) {
         throw new RuntimeBridgeError(
           400,
           err instanceof Error ? err.message : String(err),
         );
+      }
+      if (nextRuntimeOptions.gpu && !current.runtimeOptions.gpu) {
+        await this.assertHostGpuAvailable();
       }
       const currentEnv = this.store.getAppEnvMapForRuntime(slug);
       const userEnv = { ...currentEnv };
@@ -3043,7 +3086,11 @@ export class AppExecutor {
         actorTokenId: actorTokenId ?? null,
         action: "update_app_settings",
         targetSlug: slug,
-        summary: `Updated app settings for "${slug}" (${nextCpuLimit} CPU, ${nextMemoryLimitMb} MB, port ${nextInternalPort})`,
+        summary: `Updated app settings for "${slug}" (${nextCpuLimit} CPU, ${nextMemoryLimitMb} MB, port ${nextInternalPort}${
+          nextRuntimeOptions.gpu !== current.runtimeOptions.gpu
+            ? `, GPU ${nextRuntimeOptions.gpu ? "enabled" : "disabled"}`
+            : ""
+        })`,
         riskLevel: "medium",
       });
 
@@ -3733,10 +3780,10 @@ export class AppExecutor {
         actorTokenId,
         {
           ...(preAcquiredPreviewHoldId
-            ? {
-                preAcquiredAdmissionHoldId: preAcquiredPreviewHoldId,
-                deleteAppOnPreDispatchFailure: true,
-              }
+            ? { preAcquiredAdmissionHoldId: preAcquiredPreviewHoldId }
+            : {}),
+          ...(insertedNewPreview
+            ? { deleteAppOnPreDispatchFailure: true }
             : {}),
           buildMemoryLimitMb: previewBuildMemoryMb,
         },

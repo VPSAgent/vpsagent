@@ -7,6 +7,7 @@ import type {
   ContainerResourceStat,
   ExtraDomain,
   FleetManagementMode,
+  HostGpuSupport,
   HostProcessStat,
   McpTokenScope,
   OnServer,
@@ -43,6 +44,8 @@ export type {
   FleetManagementMode,
   GitCredentialRecord,
   GithubRepoSummary,
+  HostGpuDevice,
+  HostGpuSupport,
   HostIoRates,
   HostPressure,
   HostProcessStat,
@@ -394,6 +397,8 @@ export interface AppRecord {
     mountWorkspace: boolean;
     pidsLimit: number | null;
     shmSizeMb: number | null;
+    /** Missing when the server's version has no per-app GPU setting. */
+    gpu?: boolean;
   };
   createdAt: string;
   updatedAt: string;
@@ -443,6 +448,7 @@ export interface PerformanceResponse {
 export interface OverviewResponse {
   metrics: SystemMetrics;
   disk: DiskMetrics;
+  gpu?: HostGpuSupport;
   telemetryHistory?: TelemetrySample[];
   insights?: PerformanceInsight[];
   apps: AppRecord[];
@@ -674,6 +680,7 @@ export interface InspectResult {
     running: boolean;
     healthStatus: string;
     lastHealthOutput?: string | null;
+    gpuEnabled?: boolean;
     security: {
       capDropAll: boolean;
       noNewPrivileges: boolean;

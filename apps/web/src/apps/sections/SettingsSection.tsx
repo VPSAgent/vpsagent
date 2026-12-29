@@ -1,9 +1,15 @@
-import { useState } from "react";
-import type { AppRecord, CompanionService, GitCredentialRecord } from "../../api";
+import { useEffect, useState } from "react";
+import type {
+  AppRecord,
+  CompanionService,
+  GitCredentialRecord,
+  HostGpuSupport,
+} from "../../api";
 import { Loader2 } from "../../components/Icons";
 import { buttonPrimary, buttonSecondary } from "../../components/PageHeader";
 import { errorMessage } from "../../errors";
 import { useApi } from "../../server/ServerScope";
+import { gpuControlState } from "../gpu";
 import { isReadyMade } from "../ready-made";
 import type { SectionProps } from "../types";
 
@@ -21,6 +27,7 @@ function toForm(app: AppRecord) {
     gitCredentialId: app.gitCredentialId ?? "",
     postgres: app.companions.some((c) => c.type === "postgres"),
     redis: app.companions.some((c) => c.type === "redis"),
+    gpu: Boolean(app.runtimeOptions?.gpu),
   };
 }
 
@@ -28,6 +35,7 @@ type SettingsForm = ReturnType<typeof toForm>;
 
 export function SettingsSection({
   app,
+  gpu,
   gitCredentials,
   busy,
   onRebuild,
@@ -36,6 +44,7 @@ export function SettingsSection({
   setNotice,
 }: SectionProps & {
   app: AppRecord;
+  gpu?: HostGpuSupport | null;
   gitCredentials: GitCredentialRecord[];
   busy: boolean;
   onRebuild: () => Promise<void>;
@@ -45,9 +54,18 @@ export function SettingsSection({
   const [saving, setSaving] = useState(false);
   // Version, port and database belong to the ready-made app; the server refuses changes.
   const fixed = isReadyMade(app);
+  const currentGpu = Boolean(app.runtimeOptions?.gpu);
+  const [gpuEdited, setGpuEdited] = useState(false);
+  const gpuState = gpuControlState(gpu, currentGpu);
   const [needsRebuildBanner, setNeedsRebuildBanner] = useState(false);
   const change = (fields: Partial<SettingsForm>) =>
     setForm((prev) => ({ ...prev, ...fields }));
+
+  useEffect(() => {
+    if (!gpuEdited) {
+      setForm((prev) => (prev.gpu === currentGpu ? prev : { ...prev, gpu: currentGpu }));
+    }
+  }, [currentGpu, gpuEdited]);
 
   const save = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -89,6 +107,7 @@ export function SettingsSection({
         probeHttp: form.probeHttp,
         probePath: form.probePath.trim() || "/",
         companions,
+        ...(gpuEdited && form.gpu !== currentGpu ? { gpu: form.gpu } : {}),
         ...(app.sourceType === "image"
           ? { image: form.image.trim() }
           : {
@@ -98,6 +117,7 @@ export function SettingsSection({
             }),
       });
       setForm(toForm(res.app));
+      setGpuEdited(false);
       setNeedsRebuildBanner(res.needsRebuild);
       setNotice(
         res.needsRebuild && res.needsStart
@@ -327,6 +347,49 @@ export function SettingsSection({
             Fast temporary storage (Redis)
           </label>
         </div>
+
+        {gpuState.kind === "ready" && (
+          <div className="rounded-lg border border-line bg-canvas px-4 py-3 space-y-1">
+            <label className="inline-flex items-center gap-2 text-sm text-fg cursor-pointer">
+              <input
+                type="checkbox"
+                checked={form.gpu}
+                onChange={(e) => {
+                  setGpuEdited(true);
+                  change({ gpu: e.target.checked });
+                }}
+                className="tick"
+              />
+              Use the server’s NVIDIA graphics card ({gpuState.label})
+            </label>
+            <p className="text-[12px] text-muted pl-6">
+              Gives this app CUDA compute, nvidia-smi, and hardware video encoding (NVENC)
+              while keeping all container locks. Saving restarts the app if it is running.
+            </p>
+          </div>
+        )}
+
+        {gpuState.kind === "enabled-unavailable" && (
+          <div className="rounded-lg border border-warn-line bg-warn-soft px-4 py-3 space-y-1">
+            <label className="inline-flex items-center gap-2 text-sm text-fg cursor-pointer">
+              <input
+                type="checkbox"
+                checked={form.gpu}
+                onChange={(e) => {
+                  setGpuEdited(true);
+                  change({ gpu: e.target.checked });
+                }}
+                className="tick"
+              />
+              Use the server’s NVIDIA graphics card (GPU)
+            </label>
+            <p className="text-[12px] text-warn pl-6">{gpuState.reason}</p>
+          </div>
+        )}
+
+        {gpuState.kind === "needs-toolkit" && (
+          <p className="text-[12px] text-muted">{gpuState.reason}</p>
+        )}
 
         <div className="flex justify-end pt-1">
           <button

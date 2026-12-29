@@ -35,6 +35,7 @@ function apartment(
     mountWorkspace: false,
     pidsLimit: null,
     shmSizeMb: null,
+    gpu: false,
   };
 }
 

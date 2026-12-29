@@ -148,6 +148,8 @@ export function createReadTools(context: McpContext): McpToolHandler {
             autoDetectedRuntimes: LAUNCHABLE_KINDS,
             supportedCompanions: ["postgres", "redis"],
             defaultLimits: { cpuLimit: "0.5", memoryLimitMb: 512 },
+            gpuAvailable: Boolean(stats.gpu?.available),
+            gpu: stats.gpu ?? null,
           },
           visitorPass: {
             name: token.name,

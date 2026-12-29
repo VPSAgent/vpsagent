@@ -12,7 +12,13 @@ const DOCKER_IMAGE_REF_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{1,200}$/;
 const GIT_BRANCH_PATTERN = /^[A-Za-z0-9._/-]{1,120}$/;
 const DOCKERFILE_PATH_PATTERN = /^[A-Za-z0-9._/-]{1,200}$/;
 
-const FORBIDDEN_APP_ENV_PREFIXES = ["VPSAGENT_", "VPS_OS_", "DOCKER_", "LD_"];
+const FORBIDDEN_APP_ENV_PREFIXES = [
+  "VPSAGENT_",
+  "VPS_OS_",
+  "DOCKER_",
+  "LD_",
+  "NVIDIA_REQUIRE_",
+];
 const FORBIDDEN_APP_ENV_EXACT = new Set([
   "PATH",
   "HOME",
@@ -20,6 +26,9 @@ const FORBIDDEN_APP_ENV_EXACT = new Set([
   "IFS",
   "ENV",
   "BASH_ENV",
+  "NVIDIA_VISIBLE_DEVICES",
+  "NVIDIA_DRIVER_CAPABILITIES",
+  "NVIDIA_DISABLE_REQUIRE",
 ]);
 
 const RESERVED_SLUGS = new Set([

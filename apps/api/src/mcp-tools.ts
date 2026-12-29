@@ -333,7 +333,7 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "get_server_info",
     description:
-      "Read VPSAgent server capabilities, live CPU/RAM/disk headroom, configured default apps base domain, dashboard URL, and your current visitor pass permissions and app restrictions.",
+      "Read VPSAgent server capabilities, live CPU/RAM/disk headroom, NVIDIA GPU availability, configured default apps base domain, dashboard URL, and your current visitor pass permissions and app restrictions.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
@@ -555,7 +555,7 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
           type: "string",
           enum: TEMPLATE_IDS,
           description:
-            "Built-in preset. It fills in everything (source, port, user, kept folder, database) so only slug is required. You may still set name, cpuLimit, memoryLimitMb, pidsLimit, shmSizeMb, domain/noDomain, envVars and, for 't3-code', gitBranch.",
+            "Built-in preset. It fills in everything (source, port, user, kept folder, database) so only slug is required. You may still set name, cpuLimit, memoryLimitMb, pidsLimit, shmSizeMb, gpu, domain/noDomain, envVars and, for 't3-code', gitBranch.",
         },
         allowMajorUpdate: {
           type: "boolean",
@@ -640,6 +640,12 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
           description:
             "Shared memory (/dev/shm) in MB, e.g. 512 for headless Chrome (default: Docker's 64).",
         },
+        gpu: {
+          type: "boolean",
+          default: false,
+          description:
+            "Give the app container access to the server's NVIDIA GPU (CUDA compute, utility/nvidia-smi, and NVENC video encoding) while keeping all container locks. Off by default. Only works on servers with a working NVIDIA GPU and NVIDIA Container Toolkit (check get_server_info first).",
+        },
       },
       required: ["slug"],
     },
@@ -667,7 +673,7 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "update_app_settings",
     description:
-      "Update an existing app's display name, CPU/RAM limits, internal port, health check path, Git branch, Dockerfile path, Docker image, or Postgres/Redis companion databases without losing data or secrets. Can also let the app sleep while nobody visits it (sleepAfterHours).",
+      "Update an existing app's display name, CPU/RAM limits, internal port, health check path, Git branch, Dockerfile path, Docker image, NVIDIA GPU access (gpu), or Postgres/Redis companion databases without losing data or secrets. Can also let the app sleep while nobody visits it (sleepAfterHours).",
     inputSchema: {
       type: "object",
       properties: {
@@ -693,6 +699,11 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
           minimum: 16,
           maximum: 1024,
           description: "Shared memory in MB (null resets to Docker's default).",
+        },
+        gpu: {
+          type: "boolean",
+          description:
+            "Turn NVIDIA GPU access on or off for this app (CUDA compute, utility/nvidia-smi, and NVENC video encoding). Off by default. Fails clearly if the server has no usable NVIDIA GPU or NVIDIA Container Toolkit.",
         },
         sleepAfterHours: {
           type: ["integer", "null"],

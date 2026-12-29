@@ -80,6 +80,13 @@ export function createChangeTools(context: McpContext): McpToolHandler {
         ]);
         const plannedDomain = executor.resolveDefaultDomain(slug, input.domain, input.noDomain);
         assertSafeFirstVisitorLaunch(input, visibleExisting, plannedDomain, "agent");
+        if (
+          input.gpu === true &&
+          canScopeMutate(token.scope) &&
+          isSlugAllowedForToken(token, slug)
+        ) {
+          await executor.assertHostGpuAvailable();
+        }
         const templateSteps = () =>
           input.template
             ? templateFollowUp(
@@ -118,7 +125,7 @@ export function createChangeTools(context: McpContext): McpToolHandler {
           targetSlug: slug,
           summary:
             describeTemplateDeploy(input, visibleApp(token, slug)) ??
-            `Deploy ${input.template ? `${input.template} template` : input.sourceType} app "${input.name}" (${slug})`,
+            `Deploy ${input.template ? `${input.template} template` : input.sourceType} app "${input.name}" (${slug})${input.gpu ? " with NVIDIA GPU" : ""}`,
           payload: input as unknown as Record<string, unknown>,
           riskLevel: "medium",
           run: async () => {
@@ -234,10 +241,23 @@ export function createChangeTools(context: McpContext): McpToolHandler {
           );
           break;
         }
+        const visibleExisting = visibleApp(token, slug);
+        if (
+          settingsInput.gpu === true &&
+          !visibleExisting?.runtimeOptions.gpu &&
+          canScopeMutate(token.scope) &&
+          isSlugAllowedForToken(token, slug)
+        ) {
+          await executor.assertHostGpuAvailable();
+        }
         callResult = await handleMutation(token, {
           action: "update_app_settings",
           targetSlug: slug,
-          summary: `Update settings for "${slug}"`,
+          summary: `Update settings for "${slug}"${
+            settingsInput.gpu !== undefined
+              ? ` (NVIDIA GPU ${settingsInput.gpu ? "on" : "off"})`
+              : ""
+          }`,
           payload: { slug, ...settingsInput } as Record<string, unknown>,
           riskLevel: "medium",
           run: () =>

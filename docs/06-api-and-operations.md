@@ -213,6 +213,42 @@ sudo rm -rf "$TMP_BAK_DIR"
   sudo curl --unix-socket /var/lib/vpsagent/run/runtime.sock http://localhost/health
   ```
 
+### NVIDIA GPU Support
+
+VPSAgent can pass the host server's NVIDIA GPU into individual app containers (including the built-in **T3 Code** template) as a per-app setting (`gpu: true`, off by default) while keeping every Locked Apartment safeguard (`cap_drop: [ALL]`, `no-new-privileges:true`, non-root user, isolated network, no Docker socket).
+
+#### What the host server must have installed
+
+1. **Working NVIDIA Linux driver** on the host, so `nvidia-smi` lists your card(s):
+   ```bash
+   nvidia-smi -L
+   ```
+2. **NVIDIA Container Toolkit** (`nvidia-container-toolkit`) installed from NVIDIA's package repository and registered with Docker:
+   ```bash
+   sudo nvidia-ctk runtime configure --runtime=docker
+   sudo systemctl restart docker
+   ```
+3. **Verify Docker sees the `nvidia` runtime:**
+   ```bash
+   docker info --format '{{json .Runtimes}}'
+   ```
+   The output should include `"nvidia"`. Docker's **default runtime can stay `runc`** — VPSAgent explicitly selects `runtime: "nvidia"` only for apps where GPU access is turned on, and explicitly isolates non-GPU apps with `NVIDIA_VISIBLE_DEVICES=void` if the host's default runtime is set to `nvidia`.
+
+> **Note:** On servers without a usable NVIDIA GPU or without the NVIDIA Container Toolkit configured in Docker, the dashboard hides the GPU toggle and API/MCP requests with `gpu: true` fail immediately with a plain-English explanation.
+
+#### What an app gets when GPU access is enabled
+
+- **Driver capabilities:** VPSAgent sets `NVIDIA_VISIBLE_DEVICES=all` and `NVIDIA_DRIVER_CAPABILITIES=compute,utility,video`:
+  - `compute` — CUDA / PyTorch / llama.cpp / ONNX / TensorRT compute libraries (`libcuda.so`).
+  - `utility` — `nvidia-smi` and NVML monitoring.
+  - `video` — NVENC/NVDEC hardware video encoding and decoding (`libnvidia-encode.so`, `libnvcuvid.so`, usable directly with `ffmpeg -hwaccel cuda` and `h264_nvenc` / `hevc_nvenc` in the T3 Code template).
+- **What else to consider for GPU workloads:**
+  - **Memory (`memoryLimitMb`):** GPU libraries, ML frameworks, and video transcoders still use host RAM for loading models and buffers. Increase the app's memory limit above the 512 MB default (T3 Code defaults to 4096 MB).
+  - **Shared memory (`shmSizeMb`):** PyTorch data loaders and multi-process CUDA workloads often need more than Docker's 64 MB `/dev/shm` (T3 Code defaults to 512 MB; you can set up to 1024 MB).
+  - **In-container CUDA runtime packages:** The host driver provides `libcuda.so`, while frameworks such as PyTorch (`uv pip install torch`) or `llama.cpp` bundle or install their own userspace CUDA runtime inside the container or kept home folder (`/home/dev`).
+  - **Companion databases stay isolated:** Postgres and Redis companions never receive GPU access.
+  - **Persistence:** The `gpu` setting is saved with the app and survives restarts, rebuilds, updates, and rollbacks.
+
 ---
 
 ## 4. Environment Variables (`bootstrap/.env.example`)

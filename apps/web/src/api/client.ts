@@ -264,6 +264,7 @@ const serverCalls = (send: Send, remote: boolean) => ({
       memoryLimitMb: number;
       companions: CompanionService[];
       envVars: Record<string, string>;
+      gpu?: boolean;
       createOnly?: boolean;
     },
     asyncMode = true,
@@ -304,6 +305,7 @@ const serverCalls = (send: Send, remote: boolean) => ({
       dockerfilePath?: string;
       gitCredentialId?: string | null;
       companions?: CompanionService[];
+      gpu?: boolean;
       /** null switches sleeping off. */
       sleepAfterHours?: number | null;
     },
