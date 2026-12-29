@@ -17,13 +17,13 @@ importers:
     dependencies:
       '@hono/node-server':
         specifier: ^1.19.1
-        version: 1.19.19(hono@4.13.21)
+        version: 1.19.19(hono@4.13.26)
       '@vpsagent/shared':
         specifier: workspace:*
         version: link:../../packages/shared
       hono:
-        specifier: ^4.10.3
-        version: 4.13.21
+        specifier: ^4.13.26
+        version: 4.13.26
       ws:
         specifier: ^8.18.3
         version: 8.23.4
@@ -883,8 +883,8 @@ packages:
   graceful-fs@4.2.12:
     resolution: {integrity: sha512-iuyGF2E4oafQfPsRrG2wtY2ILupMhvtdrhzrxB+0VcjsPpSPttpfYdjnGFGsTi5MaJFjI1jOKHPQ6UTbTj9TAw==}
 
-  hono@4.13.21:
-    resolution: {integrity: sha512-h9UsguqfVk4kjUwLvQpHOmOaJpW10jz9lp8bvKUUa04wJG/fabKFBqXZ06D6LFaeKQZtUZRVeg0gfkTTEsX7Mw==}
+  hono@4.13.26:
+    resolution: {integrity: sha512-VHFrQfA69ha3J0bpxZ0P0GgoKVv6vMH6kmhYC5jmWfRrDt3z5GspR7UrCSyDAc63reI9VvsfdWvPUXjzNU3xYQ==}
     engines: {node: '>=16.9.0'}
 
   jiti@2.7.0:
@@ -1404,9 +1404,9 @@ snapshots:
   '@esbuild/win32-x64@0.25.12':
     optional: true
 
-  '@hono/node-server@1.19.19(hono@4.13.21)':
+  '@hono/node-server@1.19.19(hono@4.13.26)':
     dependencies:
-      hono: 4.13.21
+      hono: 4.13.26
 
   '@jridgewell/gen-mapping@0.3.13':
     dependencies:
@@ -1831,7 +1831,7 @@ snapshots:
 
   graceful-fs@4.2.12: {}
 
-  hono@4.13.21: {}
+  hono@4.13.26: {}
 
   jiti@2.7.0: {}
 
