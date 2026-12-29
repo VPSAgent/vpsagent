@@ -48,6 +48,51 @@ export interface ShelfEntry {
   startsPrivate?: boolean | undefined;
 }
 
+const RELEASE_TAG = /^v\d+\.\d+\.\d+(?:[-.][\w.-]+)?$/;
+
+/** The release tag this VPSAgent was installed from, or null when it follows a branch. */
+async function installedReleaseTag(
+  bridge: RuntimeBridge,
+  templateRepoUrl: string,
+): Promise<string | null> {
+  const status = await bridge.getCoreUpdateStatus?.().catch(() => null);
+  if (!status) return null;
+  // A copy of VPSAgent has its own releases, which the template's repository does not know.
+  const repo = `https://github.com/${status.releaseRepo ?? ""}.git`;
+  if (repo.toLowerCase() !== templateRepoUrl.toLowerCase()) return null;
+  const tag = status.installedFrom === "git" ? status.branch : status.currentReleaseTag;
+  return tag && RELEASE_TAG.test(tag) ? tag : null;
+}
+
+/**
+ * What a Git template is built from when nobody chose a branch: the release that this VPSAgent
+ * runs, so that the recipe fits it, or else the template's own branch. An app that already
+ * follows a branch stays on it.
+ */
+export async function templateBranch(
+  template: AppTemplateDefinition,
+  existing: AppRecord | null,
+  bridge: RuntimeBridge,
+): Promise<string | null> {
+  const { source } = template;
+  if (source.type !== "git") return null;
+  const isInstalled =
+    existing?.runtimeOptions.template === template.id && existing.gitRepoUrl === source.repoUrl;
+  const pinned = isInstalled && RELEASE_TAG.test(existing.gitBranch ?? "") ? existing.gitBranch : null;
+  if (isInstalled && !pinned) return source.branch;
+  return (await installedReleaseTag(bridge, source.repoUrl)) ?? pinned ?? source.branch;
+}
+
+/** A rebuild moves an app from the recipe of an older release to the one VPSAgent runs now. */
+export async function rebuildBranch(app: AppRecord, bridge: RuntimeBridge): Promise<string | null> {
+  const template = templateOf(app);
+  const isPinned =
+    template?.source.type === "git" &&
+    app.gitRepoUrl === template.source.repoUrl &&
+    RELEASE_TAG.test(app.gitBranch ?? "");
+  return isPinned ? templateBranch(template, app, bridge) : app.gitBranch;
+}
+
 type DeployInput = {
   template?: string | undefined;
   allowMajorUpdate?: boolean | undefined;

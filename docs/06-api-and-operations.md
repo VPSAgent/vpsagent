@@ -54,7 +54,7 @@ Version 0.1.0 had a separate dashboard, approvals list and AI address on every s
 
 VPSAgent restarted its version numbers at **0.0.1** after `2.0.0-alpha.5`. Servers that still run a `2.0.0-alpha.N` Runtime Bridge rank `v0.0.1` as *older*, so the **release** updater (the one-click update and `--check-update`) will **not** offer it. Servers installed from a Git checkout can still update from their branch as usual. Update each release-based server once by hand. After that, automatic updates resume.
 
-1. Over SSH, run the **current** installer: the one-line command from the README, which always fetches `install.sh` from `main` (the same code as the `v0.0.1` release). Don't reuse an old saved copy of the installer or an old release download.
+1. Over SSH, run the **current** installer: the one-line command from the README, which always fetches the newest `install.sh` and installs the latest release. Don't reuse an old saved copy of the installer or an old release download.
    ```bash
    curl -fsSL https://raw.githubusercontent.com/VPSAgent/vpsagent/main/bootstrap/install.sh | sudo bash
    ```
@@ -66,9 +66,9 @@ VPSAgent restarted its version numbers at **0.0.1** after `2.0.0-alpha.5`. Serve
 
    **Before running it, make sure you can't lock yourself out of SSH.** The installer turns on UFW with "deny incoming" and only allows the SSH port it finds on the first `Port` line of `/etc/ssh/sshd_config` (or 22). It doesn't read `sshd_config.d` drop-in files. Check the port SSH really uses with `sudo sshd -T | grep '^port '`, and if `sudo ufw status` has no rule for it, add one first with `sudo ufw allow <port>/tcp`. Other services you run on this server without a UFW rule may also become unreachable. Keep your VPS provider's web console handy in case SSH drops.
 2. The installer updates things in a fixed order: it installs the new Runtime Bridge first, restarts `vpsagent-runtime.service`, and then rebuilds `vpsagent-core`. The bridge must be updated before the automatic updater can see 0.0.1 and later releases.
-3. Wait for the installer to **finish without errors**. That is the real completion check, because the version label comes from the downloaded source and can already say 0.0.1 if the run was interrupted before the dashboard was rebuilt. If it stopped early, run the same command again. Then reload the dashboard and check that **Settings → Updates** shows `Installed: v0.0.1` (or run `sudo python3 /var/lib/vpsagent/runtime-bridge.py --check-update`, which should report version `0.0.1` and no older release to install).
+3. Wait for the installer to **finish without errors**. That is the real completion check, because the version label comes from the downloaded source and can already be the new one if the run was interrupted before the dashboard was rebuilt. If it stopped early, run the same command again. Then reload the dashboard and check that **Settings → Updates** shows the version of the latest release (or run `sudo python3 /var/lib/vpsagent/runtime-bridge.py --check-update`, which should report that version and nothing to install).
 
-After this step the server keeps a copy of the source at `/opt/vpsagent` that follows the `main` branch, just like a fresh one-line install. The dashboard always prefers a newer published release (official releases ship a checksum). If there is no newer release, it may offer updates from that branch instead. Those are not checksum-verified, so only apply them if you want to follow `main`.
+After this step the server keeps a copy of the release at `/opt/vpsagent`, just like a fresh one-line install, and the dashboard offers each newer release.
 
 Don't use a dashboard **local rebuild** in the middle of this move: rebuilding from the old alpha source copies the old bridge back. If that happens, re-run the installer.
 
@@ -86,6 +86,26 @@ Add `--json` for machine-readable output.
 git -C "$HOME/vpsagent" pull --ff-only
 sudo bash "$HOME/vpsagent/bootstrap/install.sh"
 ```
+
+### Running the Installer Again
+
+You can run the one-line install command again at any time. It keeps your settings and apps, and it never installs an older version than the one you have:
+
+| Your server runs | The installer |
+| --- | --- |
+| A release (from the one-line install or a one-click update) | installs the latest release, or the same one again if yours is the latest or newer |
+| A branch, such as `main` (servers installed before releases were the default, or from a Git clone) | downloads the newest code of that branch. Its code can be newer than the latest release, and going back could break saved data |
+| Something the installer does not recognise | uses `main`, which is never older |
+
+To move from `main` to releases, use the one-click update when the dashboard offers a newer release. From then on the server stays on releases.
+
+To choose yourself, set `VPSAGENT_REPO_REF` to a branch or a release. This always wins, **also when it is an older version**, so be careful with it:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/VPSAgent/vpsagent/main/bootstrap/install.sh | sudo VPSAGENT_REPO_REF=main bash
+```
+
+The script itself always comes from the main copy. After downloading the chosen version it hands over to the installer of that version, so the two never mix. Running `install.sh` from a folder with VPSAgent's code installs the code in that folder.
 
 ### Turning Host Administration On or Off
 

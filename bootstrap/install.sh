@@ -7,12 +7,15 @@ set -euo pipefail
 #   sudo bash "$HOME/vpsagent/bootstrap/install.sh" [--domain vps.yourdomain.com --email you@yourdomain.com]
 # Usage (when repository or release asset is public):
 #   curl -fsSL https://raw.githubusercontent.com/VPSAgent/vpsagent/main/bootstrap/install.sh | sudo bash
+# That installs the latest release. For the newest, less tested code from the main copy:
+#   curl -fsSL .../install.sh | sudo VPSAGENT_REPO_REF=main bash
 # Usage (add this server to your main dashboard; copy the command from Add server):
 #   curl -fsSL .../install.sh | sudo bash -s -- --join vpsjoin_...
 
 VPSAGENT_ROOT="${VPSAGENT_ROOT:-/var/lib/vpsagent}"
 VPSAGENT_REPO_URL="${VPSAGENT_REPO_URL:-https://github.com/VPSAgent/vpsagent.git}"
-VPSAGENT_REPO_REF="${VPSAGENT_REPO_REF:-main}"
+# A branch or release tag. Empty: choose_repo_ref decides.
+VPSAGENT_REPO_REF="${VPSAGENT_REPO_REF:-}"
 VPSAGENT_REPO_DIR="${VPSAGENT_REPO_DIR:-/opt/vpsagent}"
 CORE_NETWORK="${CORE_NETWORK:-vpsagent-core}"
 
@@ -496,20 +499,118 @@ cleanup_apt_cache() {
   fi
 }
 
+is_release_tag() {
+  [[ "$1" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z._-]+)?$ ]]
+}
+
+# Prints the tag of the latest stable release, or fails. GitHub leaves drafts and test versions
+# out of this address, and unlike its API it has no small hourly limit.
+latest_release_tag() {
+  [[ "${VPSAGENT_REPO_URL}" =~ github\.com[:/]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+) ]] || return 1
+  local repo="${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}" address=""
+  address="$(curl -fsSL --retry 2 --max-time 30 -o /dev/null -w '%{url_effective}' \
+    "https://github.com/${repo}/releases/latest")" || return 1
+  [[ "${address}" =~ /releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+)$ ]] || return 1
+  printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+# release_is_newer <installed tag> <latest stable tag>: true when the installed one is newer.
+release_is_newer() {
+  # The numbers started again at 0.0.1 after 2.0.0-alpha.5.
+  [[ "$1" != v2.0.0-alpha* ]] || return 1
+  local installed="${1%%-*}"
+  [[ "${installed}" != "$2" ]] || return 1
+  [[ "$(printf '%s\n' "${installed}" "$2" | sort -V | tail -n 1)" == "${installed}" ]]
+}
+
+# Prints what the VPSAgent on this server was installed from: a release tag or a branch.
+# Prints nothing on a server without VPSAgent.
+installed_ref() {
+  local env_file="${VPSAGENT_ROOT}/.env" folder="" ref=""
+  [[ -f "${env_file}" ]] || return 0
+  # A one-click update moves to another folder and notes it here.
+  if [[ -f "${VPSAGENT_ROOT}/active-source.json" ]]; then
+    folder="$(json_field repoDir < "${VPSAGENT_ROOT}/active-source.json")"
+  fi
+  folder="${folder:-$(awk -F= '/^VPSAGENT_REPO_DIR=/{print $2; exit}' "${env_file}")}"
+  folder="${folder:-${VPSAGENT_REPO_DIR}}"
+  if [[ -e "${folder}/.git" ]]; then
+    # The folder may belong to a normal user, which Git refuses to read as root.
+    local git=(git -c "safe.directory=*" -C "${folder}")
+    ref="$("${git[@]}" symbolic-ref -q HEAD || "${git[@]}" describe --tags --exact-match HEAD 2>/dev/null || true)"
+    ref="${ref#refs/heads/}"
+  elif [[ -f "${folder}/.vpsagent-release.json" ]]; then
+    ref="$(json_field tag < "${folder}/.vpsagent-release.json")"
+  fi
+  # Not known: the main copy is never older than what is installed.
+  printf '%s\n' "${ref:-main}"
+}
+
+# Decides what to install when VPSAGENT_REPO_REF does not say it:
+# - a new server gets the latest release;
+# - a server that runs a release gets the latest one, but never an older one than it has;
+# - a server that follows a branch stays on it. Its code can be newer than the latest release,
+#   and going back could break its saved data.
+choose_repo_ref() {
+  [[ -z "${VPSAGENT_REPO_REF}" ]] || return 0
+  local installed="" latest=""
+  installed="$(installed_ref)"
+  if [[ -n "${installed}" ]] && ! is_release_tag "${installed}"; then
+    log "VPSAgent on this server follows the branch ${installed}, so it stays on it. Your dashboard offers new releases under Settings, Updates."
+    VPSAGENT_REPO_REF="${installed}"
+    return 0
+  fi
+  if ! latest="$(latest_release_tag)"; then
+    die "the installer could not find out which VPSAgent release is the latest one. Check that this server can open https://github.com and try again in a few minutes. To install the newest, less tested code instead, put VPSAGENT_REPO_REF=main right before the word bash in the command (... | sudo VPSAGENT_REPO_REF=main bash ...)."
+  fi
+  if [[ -n "${installed}" ]] && release_is_newer "${installed}" "${latest}"; then
+    log "This server runs ${installed}, which is newer than the latest release ${latest}, so it stays on it."
+    latest="${installed}"
+  fi
+  log "Installing VPSAgent ${latest}."
+  VPSAGENT_REPO_REF="${latest}"
+}
+
+# Gets the chosen version, then lets that version's own installer do the work: this script may be
+# newer than the release. That one runs from a checkout, so it goes on without coming back here.
 ensure_repo_checkout() {
   if [[ -n "${REPO_ROOT}" && -f "${REPO_ROOT}/bootstrap/docker-compose.core.yml" && -f "${REPO_ROOT}/bootstrap/runtime-bridge.py" ]]; then
     return
   fi
+  choose_repo_ref
+  local ref="${VPSAGENT_REPO_REF}" kind="heads"
+  local git=(git -C "${VPSAGENT_REPO_DIR}")
   if [[ -d "${VPSAGENT_REPO_DIR}/.git" ]]; then
     log "Updating VPSAgent repository in ${VPSAGENT_REPO_DIR}..."
-    git -C "${VPSAGENT_REPO_DIR}" fetch --depth 1 origin "${VPSAGENT_REPO_REF}"
-    git -C "${VPSAGENT_REPO_DIR}" checkout --force -B "${VPSAGENT_REPO_REF}" FETCH_HEAD
+    "${git[@]}" fetch --depth 1 origin "${ref}" \
+      || die "\"${ref}\" could not be downloaded into ${VPSAGENT_REPO_DIR}. The reason is in the lines above. To choose another version, set VPSAGENT_REPO_REF to a branch or release, for example VPSAGENT_REPO_REF=main."
+    "${git[@]}" checkout --force -B "${ref}" FETCH_HEAD
   else
     log "Cloning VPSAgent into ${VPSAGENT_REPO_DIR}..."
-    git clone --depth 1 --branch "${VPSAGENT_REPO_REF}" "${VPSAGENT_REPO_URL}" "${VPSAGENT_REPO_DIR}"
+    git -c advice.detachedHead=false clone --depth 1 --branch "${ref}" "${VPSAGENT_REPO_URL}" "${VPSAGENT_REPO_DIR}" \
+      || die "\"${ref}\" could not be downloaded. The reason is in the lines above. To choose another version, set VPSAGENT_REPO_REF to a branch or release, for example VPSAGENT_REPO_REF=main."
+    "${git[@]}" checkout --quiet -B "${ref}"
   fi
-  REPO_ROOT="${VPSAGENT_REPO_DIR}"
-  SCRIPT_DIR="${REPO_ROOT}/bootstrap"
+  # One-click updates read the name of the branch and compare it with origin/<name>. So a release
+  # gets both too, and no tag with the same name, which would make the name unclear to Git.
+  if is_release_tag "${ref}"; then
+    kind="tags"
+    "${git[@]}" tag -d "${ref}" >/dev/null 2>&1 || true
+  fi
+  "${git[@]}" config --replace-all remote.origin.fetch "+refs/${kind}/${ref}:refs/remotes/origin/${ref}"
+  "${git[@]}" config remote.origin.tagOpt --no-tags
+  "${git[@]}" update-ref "refs/remotes/origin/${ref}" HEAD
+
+  local next="${VPSAGENT_REPO_DIR}/bootstrap"
+  if [[ ! -f "${next}/install.sh" || ! -f "${next}/docker-compose.core.yml" || ! -f "${next}/runtime-bridge.py" ]]; then
+    die "\"${ref}\" holds no complete VPSAgent, so nothing was installed."
+  fi
+  export VPSAGENT_REPO_REF VPSAGENT_REPO_URL VPSAGENT_REPO_DIR VPSAGENT_ROOT
+  # The join code was taken out of the environment at the start. Only the next installer gets it.
+  if [[ -n "${ARG_JOIN_CODE}" ]]; then
+    VPSAGENT_JOIN_CODE="${ARG_JOIN_CODE}" exec bash "${next}/install.sh" "$@"
+  fi
+  exec bash "${next}/install.sh" "$@"
 }
 
 # Small VPS plans (1-2 GB RAM) often run out of memory while building apps.
@@ -869,7 +970,7 @@ resolve_prebuilt_core_image() {
     printf '%s\n' "${VPSAGENT_CORE_IMAGE}"
     return 0
   fi
-  if [[ "${VPSAGENT_REPO_REF:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z._-]+)?$ ]]; then
+  if is_release_tag "${VPSAGENT_REPO_REF:-}"; then
     local repo_url="${VPSAGENT_REPO_URL:-https://github.com/VPSAgent/vpsagent.git}"
     local owner=""
     if [[ "${repo_url}" =~ github\.com[:/]([A-Za-z0-9_.-]+)/[A-Za-z0-9_.-]+ ]]; then
@@ -1344,12 +1445,12 @@ main() {
     validate_join_options
     check_join_possible
   fi
+  ensure_repo_checkout "$@"
   ensure_docker
   configure_docker_daemon
   ensure_tailscale
   ensure_join_tailscale
   cleanup_apt_cache
-  ensure_repo_checkout
   ensure_swap
   configure_network_tuning
   configure_firewall

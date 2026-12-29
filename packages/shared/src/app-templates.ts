@@ -10,6 +10,7 @@ export type AppTemplateSource =
   | {
       type: "git";
       repoUrl: string;
+      /** Used when VPSAgent itself does not run from a release (see `templateBranch` in the API). */
       branch: string;
       dockerfilePath: string;
       /** Image build window; big toolchains need the full 10 minutes. */
@@ -307,7 +308,8 @@ function assertTemplateEnvUntouched(
  * Expands `{ template, slug, ... }` deploy input into a full Git or image deploy request.
  * Values the caller sets for tunable fields (name, CPU/RAM, process/shared-memory limits,
  * domain, other env vars, and the branch of a Git template) win; fields that define the
- * template must match it or be left out.
+ * template must match it or be left out. A Git branch that is left out stays left out: only the
+ * server knows which VPSAgent release it runs, and picks the branch or tag at the launch.
  * Idempotent: running it on its own output returns an equivalent object.
  */
 export function applyAppTemplate(raw: unknown): unknown {
@@ -345,7 +347,6 @@ export function applyAppTemplate(raw: unknown): unknown {
     ...locked,
     template: template.id,
     name: input.name ?? template.name,
-    ...(source.type === "git" ? { gitBranch: input.gitBranch ?? source.branch } : {}),
     probeHttp: input.probeHttp ?? template.probeHttp,
     probePath: input.probePath ?? template.probePath,
     cpuLimit: input.cpuLimit ?? template.cpuLimit,

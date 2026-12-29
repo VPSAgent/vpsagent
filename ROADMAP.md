@@ -91,8 +91,8 @@ The theme: when something goes wrong (a dead server, a bad update, a full disk) 
   - **Why:** Checked backups (item 1) prove the saved file is intact. They do not prove the app can start from it.
   - **Done when:** Each app shows the date of its last successful practice restore, and you get an alert when one fails.
 
-- [ ] **10. A safer install and update chain.** *(Medium.)* Install the latest *release* by default. Sign every release, like a wax seal that proves who made it. Refuse an update that cannot be verified unless you say so. Build ready-made apps from the release you have installed.
-  - **Why:** The install command downloads whatever is in the main copy at that moment. Updates are checked against a fingerprint stored right next to the download, which catches a broken download but not a tampered release. The T3 Code template also builds from the main copy.
+- [ ] **10. A safer install and update chain.** *(Medium. Partly built: a new one-line install gets the latest release, and T3 Code is built from the release you run. Signing is still to do.)* Install the latest *release* by default. Sign every release, like a wax seal that proves who made it. Refuse an update that cannot be verified unless you say so. Build ready-made apps from the release you have installed.
+  - **Why:** Updates are checked against a fingerprint stored right next to the download, which catches a broken download but not a tampered release. The small install script itself still comes from the main copy.
   - **Done when:** A tampered download is refused even when its fingerprint file "matches", and a fresh install lands on the latest release.
 
 - [ ] **11. Safer database upgrades.** *(Medium.)*
@@ -103,7 +103,7 @@ The theme: when something goes wrong (a dead server, a bad update, a full disk) 
   - **Why:** The standard had a big revision (dated 2026-07-28) that changes how an AI opens a conversation. VPSAgent speaks the three versions before it. Today's AI tools still accept those, but new tools will expect the new one, and the doorway is the product.
   - **Done when:** New and old AI tools both connect. This is checked with the standard's own test tool and with Claude Code, Cursor and Codex.
 
-- [ ] **13. More systems, tested on real servers.** *(Medium. Partly built.)* VPSAgent now installs on Ubuntu 22.04, 24.04 and 26.04 and on Debian 12 and 13, on Intel/AMD and ARM chips. A robot installs it on a fresh virtual server of each one whenever the installer changes, and every Monday. It launches an app, downloads a backup, installs again and restarts the server.
+- [ ] **13. More systems, tested on real servers.** *(Medium. Partly built.)* VPSAgent now installs on Ubuntu 22.04, 24.04 and 26.04 and on Debian 12 and 13, on Intel/AMD and ARM chips. A robot installs it on a fresh virtual server of each one whenever the installer changes, and every Monday. It launches an app, downloads a backup, installs again, lets an app sleep and wake, and restarts the server.
   - **Why:** Many cheap servers come with Debian. Standard support for Ubuntu 22.04 ends in mid-2027. Systems and Docker change without us, so only a real install shows that it still works.
   - **Done when:** The robot also tests a one-click update and putting a backup back, and a release waits for it. The robot also tries Debian on ARM, and restarts ARM servers. Today it only installs on Ubuntu on ARM, and the rest was tried by hand. After that, decide about the Red Hat family (Rocky Linux, AlmaLinux, Fedora). It needs its own work, because its firewall and its built-in guard (SELinux) work differently.
 
@@ -141,7 +141,7 @@ Ideas, roughly in the order people are likely to need them. Pick by demand. None
 - [ ] **26. The road to 1.0.** An outside security review, a written promise about what will not change between versions, and a clean uninstall command.
 - [x] **28. Apps that sleep when nobody visits.** *(Medium. Built, not in a release yet.)* More apps fit on a small server, because an app without visitors gives its memory back and wakes by itself on the next visit.
   - **Done when:** You can turn it on per app, "asleep" is never mixed up with "stopped", nothing sent to a sleeping app is lost while it wakes, and a visit can only wake that one app. Automatic tests prove it.
-  - **Do this before the next release:** try it once on a real server: let an app fall asleep, open its page, send it a webhook, and restart the server while it sleeps. So far this was tested with the real web server, but not with real Docker.
+  - **On real servers:** the robot of item 13 now lets an app fall asleep, opens its page, restarts the server while it sleeps and sends it a webhook. Look at its first green run before the next release.
 
 ### Helping others try it
 
@@ -161,7 +161,7 @@ Only if growing the number of users is a goal (see the questions below): screens
 
 1. **Is VPSAgent mainly for you, or for many people?** If for many, move "Helping others try it" up into **Next**.
 2. **Which "Later" items do you actually want?** Reorder them. An item nobody asks for should drop off the page.
-3. **Should a new install follow releases only (item 10)?** Recommended: yes. It is safer, and people who want the very latest can still choose it.
+3. ~~Should a new install follow releases only (item 10)?~~ Answered: yes, with the one-line install. People who want the very latest can still choose it.
 
 ---
 
@@ -187,7 +187,7 @@ Only if growing the number of users is a goal (see the questions below): screens
 - **7.** `MAX_ARCHIVE_BYTES` (100 MB) in `apps/api/src/scheduled-backups.ts`; `MAX_BACKUP_ARCHIVE_BYTES` (100 MB) and `MAX_BACKUP_STAGING_BYTES` (200 MB) in `runtime-bridge.py`. `apps/api/src/s3-client.ts` uploads with a single `PutObject`, so large backups need multipart upload.
 - **8.** `BackupScheduler.runAllAppsBackup` only loops over apps. `recovery_points` rows live only in the local SQLite file and `s3-client.ts` has no list call, so a fresh server cannot find old backups. The server backup (`create_core_backup`) is download-only, and its `RESTORE.txt` lists the contents but no steps. `.env` is excluded on purpose, so the recovery sheet must cover `VPSAGENT_ENCRYPTION_SECRET`.
 - **9.** See the "Rollout" note in [pull request #35](https://github.com/VPSAgent/vpsagent/pull/35).
-- **10.** `VPSAGENT_REPO_REF` defaults to `main` in `bootstrap/install.sh`, and the README one-liner fetches `main/bootstrap/install.sh`. The updater (`_run_core_update_release_worker`) checks `SHA256SUMS` or the GitHub asset digest, and applies an update that has no checksum without verifying it. `VPSAGENT_TEMPLATE_REPO_BRANCH` is `"main"` in `packages/shared/src/app-templates.ts`. Image tags float: `node:24-alpine`, `caddy:2-alpine`, `postgres:16-alpine`, `redis:7-alpine`. GitHub artifact attestations are one way to sign.
+- **10.** `choose_repo_ref` in `bootstrap/install.sh` picks the latest release, and `ensure_repo_checkout` hands over to that release's own installer. The README one-liner still fetches `main/bootstrap/install.sh`. The updater (`_run_core_update_release_worker`) checks `SHA256SUMS` or the GitHub asset digest, and applies an update that has no checksum without verifying it. `templateBranch` in `apps/api/src/template-apps.ts` picks the release tag for Git templates; `VPSAGENT_TEMPLATE_REPO_BRANCH` (`"main"`) is the fallback. Image tags float: `node:24-alpine`, `caddy:2-alpine`, `postgres:16-alpine`, `redis:7-alpine`. GitHub artifact attestations are one way to sign.
 - **11.** `RegistryStore.migrate()` in `packages/shared/src/store.ts` uses `CREATE TABLE IF NOT EXISTS` plus ad-hoc table rebuilds and has no schema version. The update worker snapshots Compose and Caddy files, not `registry.db`.
 - **12.** `mcp-gateway.ts` accepts `2025-11-25`, `2025-06-18` and `2025-03-26`. Revision `2026-07-28` removes the `initialize` handshake and `Mcp-Session-Id`, adds a required `server/discover` call and a required `resultType` on results, requires `Mcp-Method` / `Mcp-Name` headers, and adds `ttlMs` / `cacheScope` to list results.
 - **13.** `require_supported_os` in `install.sh`, `scripts/fresh-servers/`, `.github/workflows/fresh-servers.yml` (virtual servers on x86, GitHub's `*-arm` runners directly on arm64). Debian 13 and Ubuntu 26.04 mount `/tmp` as tmpfs, so the bridge uses `/var/lib/vpsagent/.bridge-tmp` there and empties it at every start (`keep_temp_files_on_disk`). An owner's own `TMPDIR` is used as it is and never emptied. Red Hat family: `dnf`, `firewalld` instead of `ufw`, and SELinux labels for the bind mounts and `runtime.sock` in `docker-compose.core.yml` and in every app's Compose file.
