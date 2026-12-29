@@ -2279,6 +2279,11 @@ class TestInstallScriptChoosesVersion(unittest.TestCase):
                     done = svc._run_repo_git(str(self.checkout), command, timeout=30)
                     self.assertEqual(done.returncode, 0, done.stderr)
                 self.assertEqual(svc._inspect_core_repo()["branch"], first)
+                nothing_new = {"status": "no_releases", "tag": None}
+                with mock.patch.object(svc, "_fetch_latest_github_release", return_value=nothing_new):
+                    status = svc.core_update_status(check_remote=True)
+                self.assertEqual(status["latestCommit"], status["currentCommit"])
+                self.assertFalse(status["updateAvailable"], status)
                 release = {
                     "status": "ok", "tag": "v9.0.0", "version": "9.0.0", "name": "v9.0.0", "htmlUrl": None,
                     "notes": None, "publishedAt": None, "prerelease": False, "assetName": None,

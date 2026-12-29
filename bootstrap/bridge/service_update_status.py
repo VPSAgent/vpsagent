@@ -996,7 +996,8 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
                     show_fut = self._net_pool.submit(
                         self._run_repo_git,
                         repo_dir,
-                        ["show", "-s", "--format=%H%n%s%n%cI", remote_ref],
+                        # A release tag can carry its own text, which would come before the commit.
+                        ["show", "-s", "--format=%H%n%s%n%cI", f"{remote_ref}^{{commit}}"],
                         timeout=10,
                     )
                     anc_fut = (

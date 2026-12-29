@@ -588,6 +588,30 @@ describe("built-in t3-code template", () => {
     }
   });
 
+  it("keeps a preview on the release it was made for, and records what a promotion builds", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-t3-"));
+    const store = new RegistryStore(":memory:", {
+      encryptionSecret: "t3-template-test-secret-32-bytes",
+    });
+    const { bridge, buildCalls } = createFakeBridge({
+      source: { installedFrom: "release", currentReleaseTag: "v0.4.0" },
+    });
+    const executor = makeExecutor(tmp, store, bridge);
+    try {
+      await executor.deployApp({ template: "t3-code", slug: "t3" }, "agent");
+      const { app } = await executor.createPreview({ parentSlug: "t3", branch: "v0.5.0-rc.1" }, "agent");
+      await executor.rebuildApp(app.slug, "user");
+      expect(buildCalls.at(-1)?.gitBranch).toBe("v0.5.0-rc.1");
+      expect(store.getApp(app.slug)?.gitBranch).toBe("v0.5.0-rc.1");
+
+      await executor.promotePreview(app.slug, undefined, "user");
+      expect(store.listDeployments({ slug: "t3", limit: 1 })[0]?.gitBranch).toBe("v0.5.0-rc.1");
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("waits up to 60 seconds for ordinary apps to become healthy by default", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-ready-"));
     const store = new RegistryStore(":memory:", {
@@ -693,6 +717,8 @@ describe("built-in t3-code template", () => {
         fake.source = { installedFrom: "release", currentReleaseTag: "v0.5.0" };
         await executor.deployApp({ template: "t3-code", slug: "t3", gitBranch: "try-out" }, "user");
         await executor.rebuildApp("t3", "user");
+        expect(built()).toBe("try-out");
+        await executor.deployApp({ template: "t3-code", slug: "t3" }, "user");
         expect(built()).toBe("try-out");
       } finally {
         store.close();

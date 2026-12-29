@@ -8,7 +8,7 @@ deploy_app({ "template": "t3-code", "slug": "t3" })
 
 VPSAgent builds this folder's `Dockerfile` with its normal Git build pipeline (it clones the public VPSAgent repository), then runs it in a Locked Apartment like every other app.
 
-The template is built from the VPSAgent release that your server runs. A server that follows the main copy uses the template from there. `rebuild_app` moves the app to the template of the release you run by then. Apps launched before this, or with a `gitBranch` of your own, stay on their branch.
+The template is built from the VPSAgent release that your server runs. A server that follows the main copy uses the template from there. `rebuild_app` moves the app to the template of the release you run by then. Apps launched before this, or with a branch of your own as `gitBranch`, stay on that branch. A release tag as `gitBranch` is only for that launch: the next `rebuild_app` moves on to the release you run.
 
 ## What you get
 

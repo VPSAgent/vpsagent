@@ -102,7 +102,10 @@ const bridge = () => ({
 
 const app = {
   notificationFetchFn: (async (_url: string, init: RequestInit) => {
-    if (channelIsDown) throw new Error("network down");
+    if (channelIsDown) {
+      clock += 5_000; // Giving up takes a while.
+      throw new Error("network down");
+    }
     sent.push(JSON.parse(String(init.body)));
     return new Response("ok");
   }) as unknown as typeof fetch,
@@ -132,7 +135,8 @@ function start({ store, notifier }: TestNode) {
   /** Measures and checks once a minute. */
   const pass = async (minutes = 1) => {
     for (let i = 0; i < minutes; i += 1) {
-      clock += MINUTE;
+      // On the minute, also when the round before took a while.
+      clock = (Math.floor(clock / MINUTE) + 1) * MINUTE;
       const stats = await host.getHostStats().catch(() => null);
       if (stats) telemetryCollector.recordFromStats(stats, { force: true, nowMs: clock });
       await warnings.checkNow();
@@ -366,6 +370,10 @@ describe("certificate warning", () => {
       slug: "blog",
       dashboardUrl: "https://vps.example.com/#/apps/blog/domain",
     });
+    // Once it is told, there is no hurry any more.
+    const checked = tlsChecks.length;
+    await pass(5 * 60);
+    expect(tlsChecks).toHaveLength(checked);
   });
 
   it("stays quiet without dates from an older bridge or without an answer", async () => {
@@ -437,6 +445,11 @@ describe("update warning", () => {
     await pass();
     update = { ...git, latestCommit: "b", checkedAt: iso(clock) };
     await pass(31);
+    // Git did not answer, which does not mean that the update was installed.
+    update = { ...git, updateAvailable: false, latestCommit: null, checkedAt: iso(clock) };
+    await pass(31);
+    update = { ...git, latestCommit: "b", checkedAt: iso(clock) };
+    await pass(31);
     expect(sent.map((m) => m.title)).toEqual(["VPSAgent: An update is ready to install"]);
   });
 });
@@ -493,6 +506,17 @@ describe("sending", () => {
     expect(sent).toEqual([]);
     await pass(10);
     expect(events()).toEqual(["disk_full"]);
+  });
+
+  it("tries again after half an hour, also for what is not looked at every minute", async () => {
+    const { pass } = await setUp();
+    tls["vps.example.com"] = { tlsStatus: "failed", tlsError: "certificate has expired" };
+    update = { checkedAt: iso(START), updateAvailable: true, releaseStatus: "available", latestVersion: "9.0.0" };
+    channelIsDown = true;
+    await pass();
+    channelIsDown = false;
+    await pass(32);
+    expect(events().sort()).toEqual(["certificate_problem", "update_waiting"]);
   });
 
   it("goes through the main server, whose switch counts", async () => {

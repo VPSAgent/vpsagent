@@ -108,8 +108,9 @@ function judgeUpdate(status: RuntimeCoreUpdateStatus): Omit<Finding, "key"> {
   const isUnknown =
     status.state === "updating" ||
     !status.checkedAt ||
+    // Also with an answer from Git: taking turns between the two would tell the same news twice.
     status.releaseStatus === "unavailable" ||
-    (!isGit && status.releaseStatus === "unchecked");
+    (isGit ? !status.latestCommit : status.releaseStatus === "unchecked");
   if (isUnknown) return { verdict: null };
   // An update by hand on the server leaves the last answer about the newest version behind.
   const isInstalled = !isGit && !!status.latestVersion && status.latestVersion === status.currentVersion;
@@ -282,8 +283,9 @@ export class EarlyWarnings {
         slug: slug ?? null,
       };
     });
-    if (!isSettled || this.certificateFailures.size > 0) {
-      this.nextCertificateCheckAt = nowMs + RETRY_MS;
+    const isUnsure = [...this.certificateFailures.values()].some((n) => n < CERTIFICATE_FAILURES);
+    if (!isSettled || isUnsure) {
+      this.nextCertificateCheckAt = this.now() + RETRY_MS;
     }
   }
 
@@ -343,12 +345,13 @@ export class EarlyWarnings {
     }
     const finding = judgeUpdate(status);
     const version = finding.about === "git" ? null : finding.about;
-    await this.settle("update_waiting", [{ key: "update", ...finding }], () => ({
+    const isSettled = await this.settle("update_waiting", [{ key: "update", ...finding }], () => ({
       title: version
         ? `VPSAgent: Version ${version.replace(/^v/i, "")} is ready to install`
         : "VPSAgent: An update is ready to install",
       body: "A new version of VPSAgent is available, often with fixes and security improvements. What to do: open Settings > Updates and click Update now. It takes 1 to 2 minutes and your apps keep running.",
     }));
+    if (!isSettled) this.nextUpdateCheckAt = this.now() + RETRY_MS;
   }
 
   /**

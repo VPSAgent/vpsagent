@@ -2081,7 +2081,7 @@ export class AppExecutor {
         });
       }
 
-      const ownBranch = await rebuildBranch(existing, this.bridge);
+      const targetBranch = options?.branchOverride ?? (await rebuildBranch(existing, this.bridge));
 
       const rebuildPreviewParent = existing.previewOfSlug
         ? this.store.getApp(existing.previewOfSlug)
@@ -2127,7 +2127,7 @@ export class AppExecutor {
         actorTokenId,
         sourceType: existing.sourceType,
         gitRepoUrl: safeRepo ?? existing.gitRepoUrl,
-        gitBranch: ownBranch,
+        gitBranch: targetBranch,
         domain: existing.domain,
         phaseDetail:
           existing.sourceType === "git"
@@ -2159,7 +2159,6 @@ export class AppExecutor {
         }
       }
 
-      const targetBranch = options?.branchOverride ?? ownBranch;
       const priorCommitSha = existing.lastCommitSha ?? null;
       const priorImage = existing.image ?? null;
       const previousMode: "preserve" | "save" =

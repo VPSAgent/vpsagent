@@ -51,9 +51,9 @@ class CommandTest(unittest.TestCase):
 
     def test_an_edited_part_fails_until_the_command_runs(self) -> None:
         part = self.parts / "service_logs.py"
-        lines = part.read_text().split("\n")
+        lines = part.read_text(encoding="utf-8").split("\n")
         lines[4] += "  # edited"
-        part.write_text("\n".join(lines))
+        part.write_text("\n".join(lines), encoding="utf-8")
 
         code, output = self.run_command("--check")
         self.assertEqual(code, 1)
@@ -62,19 +62,19 @@ class CommandTest(unittest.TestCase):
 
         self.assertEqual(self.run_command()[0], 0)
         self.assertEqual(self.run_command("--check")[0], 0)
-        self.assertIn("  # edited", self.bridge.read_text())
+        self.assertIn("  # edited", self.bridge.read_text(encoding="utf-8"))
 
     def test_an_edited_bridge_fails_and_check_does_not_touch_it(self) -> None:
-        edited = self.bridge.read_text() + "# edited\n"
-        self.bridge.write_text(edited)
+        edited = self.bridge.read_text(encoding="utf-8") + "# edited\n"
+        self.bridge.write_text(edited, encoding="utf-8")
         code, output = self.run_command("--check")
         self.assertEqual(code, 1)
         self.assertIn("bootstrap/bridge/command_line.py", output)
-        self.assertEqual(self.bridge.read_text(), edited)
+        self.assertEqual(self.bridge.read_text(encoding="utf-8"), edited)
 
     def test_a_part_that_is_missing_or_not_listed_stops_the_command(self) -> None:
         before = self.bridge.read_bytes()
-        (self.parts / "extra.py").write_text("")
+        (self.parts / "extra.py").write_text("", encoding="utf-8")
         code, output = self.run_command()
         self.assertEqual(code, 1)
         self.assertIn("extra.py", output)
@@ -88,7 +88,7 @@ class CommandTest(unittest.TestCase):
     def test_blank_lines_around_a_part_do_not_matter(self) -> None:
         for name in ("tailscale.py", "service_logs.py"):
             part = self.parts / name
-            part.write_text(part.read_text() + "\n\n")
+            part.write_text(part.read_text(encoding="utf-8") + "\n\n")
         self.assertEqual(self.run_command("--check")[0], 0)
 
 

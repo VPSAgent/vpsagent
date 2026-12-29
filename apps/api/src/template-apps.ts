@@ -79,14 +79,18 @@ export async function templateBranch(
   const isInstalled =
     existing?.runtimeOptions.template === template.id && existing.gitRepoUrl === source.repoUrl;
   const pinned = isInstalled && RELEASE_TAG.test(existing.gitBranch ?? "") ? existing.gitBranch : null;
-  if (isInstalled && !pinned) return source.branch;
+  if (isInstalled && !pinned) return existing.gitBranch ?? source.branch;
   return (await installedReleaseTag(bridge, source.repoUrl)) ?? pinned ?? source.branch;
 }
 
-/** A rebuild moves an app from the recipe of an older release to the one VPSAgent runs now. */
+/**
+ * A rebuild moves an app from the recipe of an older release to the one VPSAgent runs now.
+ * A preview shows the branch or tag it was made for, so it stays there.
+ */
 export async function rebuildBranch(app: AppRecord, bridge: RuntimeBridge): Promise<string | null> {
   const template = templateOf(app);
   const isPinned =
+    !app.previewOfSlug &&
     template?.source.type === "git" &&
     app.gitRepoUrl === template.source.repoUrl &&
     RELEASE_TAG.test(app.gitBranch ?? "");
