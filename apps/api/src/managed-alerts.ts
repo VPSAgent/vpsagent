@@ -1,5 +1,12 @@
-import { type RegistryStore, type RelayAlert, redactSecrets, sha256Base64Url } from "@vpsagent/shared";
+import {
+  type RegistryStore,
+  type RelayAlert,
+  isOwnWarning,
+  redactSecrets,
+  sha256Base64Url,
+} from "@vpsagent/shared";
 import { serverPageHash } from "./dashboard-links.js";
+import { warningPage } from "./early-warnings.js";
 import type { FleetService } from "./fleet-service.js";
 import type { NotificationMessageEvent, NotificationResult, NotificationService } from "./notifications.js";
 import { SlidingWindowRateLimiter } from "./rate-limiter.js";
@@ -270,6 +277,7 @@ function alertLink(serverId: string, { kind, slug }: RelayAlert): string {
   if (kind === "sign_in" || kind === "sign_in_failed") {
     return `/${serverPageHash(serverId, "overview")}`;
   }
+  if (isOwnWarning(kind)) return `/${serverPageHash(serverId, warningPage(kind, slug))}`;
   if (!slug) return `/${serverPageHash(serverId, "apps")}`;
   const section =
     kind === "deploy_failed"

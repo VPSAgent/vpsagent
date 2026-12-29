@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { OWN_WARNING_KINDS } from "./early-warnings.js";
 import {
   FleetServerIdSchema,
   canonicalJson,
@@ -165,6 +166,7 @@ export const RelayEventSchema = z.discriminatedUnion("type", [
         "task_recovered",
         "sign_in",
         "sign_in_failed",
+        ...OWN_WARNING_KINDS,
       ]),
       title: z.string().max(200),
       message: z.string().max(2000),

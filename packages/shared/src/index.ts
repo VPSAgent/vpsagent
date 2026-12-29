@@ -7,6 +7,7 @@ export * from "./backups.js";
 export * from "./big-backups.js";
 export * from "./capacity.js";
 export * from "./compose.js";
+export * from "./early-warnings.js";
 export * from "./fleet.js";
 export * from "./fleet-store.js";
 export * from "./mcp.js";

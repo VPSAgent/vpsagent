@@ -71,6 +71,8 @@ curl -fsSL https://raw.githubusercontent.com/VPSAgent/vpsagent/main/bootstrap/in
   | sudo bash -s -- --domain vps.yourdomain.com --email you@yourdomain.com
 ```
 
+This installs the latest [release](https://github.com/VPSAgent/vpsagent/releases/latest). Want the newest, less tested code instead? Put `VPSAGENT_REPO_REF=main` right after `sudo`. A Git clone, as in the options below, installs the code you cloned.
+
 <details>
 <summary><strong>More install options (Git clone, Tailscale private HTTPS, SSH tunnel)</strong></summary>
 

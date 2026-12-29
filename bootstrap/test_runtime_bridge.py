@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import calendar
 import contextlib
 import hashlib
 import http.server
@@ -754,6 +755,57 @@ sys.exit(0)
         with self.assertRaises(rb.BridgeRequestError) as ctx2:
             svc.route_core_domain({"domain": "blog.example.com"})
         self.assertEqual(ctx2.exception.status_code, 409)
+
+    def test_tls_check_reports_the_validity_of_a_working_certificate(self) -> None:
+        svc = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=self.caddy_dir,
+            caddy_container="vpsagent-caddy",
+            docker_bin="/bin/false",
+            allow_unauthenticated=True,
+        )
+        self.addCleanup(svc.close)
+        key, cert = (os.path.join(self.tmp, name) for name in ("key.pem", "cert.pem"))
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+             "-keyout", key, "-out", cert, "-days", "30", "-subj", "/CN=vps.example.com",
+             "-addext", "subjectAltName=DNS:vps.example.com"],
+            check=True, capture_output=True,
+        )
+        server_ctx = rb.ssl.SSLContext(rb.ssl.PROTOCOL_TLS_SERVER)
+        server_ctx.load_cert_chain(cert, key)
+        listener = socket.create_server(("127.0.0.1", 0))
+        listener.settimeout(20)
+        self.addCleanup(listener.close)
+        connect = socket.create_connection
+
+        def check(trusted: bool) -> dict[str, object]:
+            def answer() -> None:
+                with contextlib.suppress(OSError):
+                    conn, _ = listener.accept()
+                    with server_ctx.wrap_socket(conn, server_side=True) as tls:
+                        tls.recv(1)
+
+            client_ctx = rb.ssl.create_default_context(cafile=cert if trusted else None)
+            thread = threading.Thread(target=answer)
+            thread.start()
+            with mock.patch.object(rb.ssl, "create_default_context", return_value=client_ctx), mock.patch.object(
+                rb.socket, "create_connection", side_effect=lambda _addr, timeout: connect(listener.getsockname(), timeout)
+            ):
+                result = svc.check_core_tls({"domain": "vps.example.com"})
+            thread.join(20)
+            return result
+
+        good = check(trusted=True)
+        self.assertEqual((good["httpsActive"], good["tlsStatus"], good["tlsError"]), (True, "active", None))
+        parse = "%Y-%m-%dT%H:%M:%SZ"
+        issued, expires = (time.strptime(str(good[name]), parse) for name in ("issuedAt", "expiresAt"))
+        self.assertEqual(calendar.timegm(expires) - calendar.timegm(issued), 30 * 86400)
+        bad = check(trusted=False)
+        self.assertEqual((bad["httpsActive"], bad["tlsStatus"]), (False, "failed"))
+        self.assertNotIn("expiresAt", bad)
+        # A certificate without readable dates is not a problem of its own.
+        self.assertEqual(rb._certificate_validity({"notAfter": "soon"}), {"issuedAt": None, "expiresAt": None})
 
     def test_companion_volume_ownership_and_private_permissions(self) -> None:
         from unittest import mock
@@ -10305,6 +10357,11 @@ class GpuSupportTests(unittest.TestCase):
         )
         self.addCleanup(svc_none.close)
         svc_none._build_resource_limits_cache = True
+        reboot_file = os.path.join(self.tmp, "reboot-required")
+        with mock.patch.object(rb, "REBOOT_REQUIRED_FILE", reboot_file):
+            self.assertIs(svc_none.host_stats()["restartRequired"], False)
+            Path(reboot_file).touch()
+            self.assertIs(svc_none.host_stats()["restartRequired"], True)
         stats_none = svc_none.host_stats()
         self.assertFalse(stats_none["gpu"]["available"])
         self.assertFalse(stats_none["gpu"]["driverPresent"])

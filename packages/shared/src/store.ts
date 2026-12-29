@@ -13,6 +13,11 @@ import type {
 import type { PendingMultipartUpload, RecoveryPointDetails } from "./big-backups.js";
 import { AdmissionStore } from "./admission-store.js";
 import { BackupStore } from "./backup-store.js";
+import {
+  type EarlyWarningSwitches,
+  type EarlyWarningSwitchesInput,
+  earlyWarningSwitches,
+} from "./early-warnings.js";
 import { FleetStore } from "./fleet-store.js";
 import { AppPasswordStore } from "./app-passwords.js";
 import { parseRuntimeOptionsJson, runtimeOptionsToJson } from "./runtime-options-json.js";
@@ -3820,7 +3825,7 @@ export class RegistryStore {
   // Encrypted Alert / Notification Settings
   // ---------------------------------------------------------------------------
 
-  private readStoredNotificationSettings(): {
+  private readStoredNotificationSettings(): EarlyWarningSwitches & {
     enabled: boolean;
     channel: NotificationChannel;
     webhookUrlEnc: string | null;
@@ -3851,6 +3856,7 @@ export class RegistryStore {
         notifyOnDeployFailure: true,
         notifyOnTaskFailure: true,
         notifyOnSignIn: true,
+        ...earlyWarningSwitches({}),
         lastSentAt: null,
         lastError: null,
       };
@@ -3884,6 +3890,7 @@ export class RegistryStore {
           : true,
       notifyOnSignIn:
         typeof raw.notifyOnSignIn === "boolean" ? raw.notifyOnSignIn : true,
+      ...earlyWarningSwitches(raw),
       lastSentAt: typeof raw.lastSentAt === "string" ? raw.lastSentAt : null,
       lastError: typeof raw.lastError === "string" ? raw.lastError : null,
     };
@@ -3932,6 +3939,7 @@ export class RegistryStore {
       notifyOnDeployFailure: stored.notifyOnDeployFailure,
       notifyOnTaskFailure: stored.notifyOnTaskFailure,
       notifyOnSignIn: stored.notifyOnSignIn,
+      ...earlyWarningSwitches({ ...stored }),
       lastSentAt: stored.lastSentAt,
       lastError: stored.lastError,
     });
@@ -3955,6 +3963,7 @@ export class RegistryStore {
       notifyOnDeployFailure: stored.notifyOnDeployFailure,
       notifyOnTaskFailure: stored.notifyOnTaskFailure,
       notifyOnSignIn: stored.notifyOnSignIn,
+      ...earlyWarningSwitches({ ...stored }),
     };
   }
 
@@ -3969,7 +3978,7 @@ export class RegistryStore {
     notifyOnDeployFailure?: boolean;
     notifyOnTaskFailure?: boolean;
     notifyOnSignIn?: boolean;
-  }): NotificationSettings {
+  } & EarlyWarningSwitchesInput): NotificationSettings {
     const current = this.readStoredNotificationSettings();
     const nextChannel = input.channel ?? current.channel;
     const nextEnabled =
@@ -4021,6 +4030,7 @@ export class RegistryStore {
       notifyOnTaskFailure:
         input.notifyOnTaskFailure ?? current.notifyOnTaskFailure,
       notifyOnSignIn: input.notifyOnSignIn ?? current.notifyOnSignIn,
+      ...earlyWarningSwitches({ ...input }, current),
       lastSentAt: current.lastSentAt,
       lastError: null,
     });

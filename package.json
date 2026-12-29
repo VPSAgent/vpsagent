@@ -16,9 +16,7 @@
   },
   "pnpm": {
     "overrides": {
-      "vitest>vite": "^6.3.5",
-      "vite-node>vite": "^6.3.5",
-      "@vitest/mocker>vite": "^6.3.5"
+      "vitest>vite": "^6.3.5"
     }
   }
 }

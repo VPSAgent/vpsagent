@@ -68,6 +68,10 @@ When installing from a public repository:
 curl -fsSL https://raw.githubusercontent.com/VPSAgent/vpsagent/main/bootstrap/install.sh | sudo bash -s -- --domain vps.yourdomain.com --email you@yourdomain.com
 ```
 
+**Which version you get:** the latest [release](https://github.com/VPSAgent/vpsagent/releases/latest). If the installer cannot find out which one that is, it stops and changes nothing in VPSAgent. To choose a version yourself, put `VPSAGENT_REPO_REF` right after `sudo`, for example `sudo VPSAGENT_REPO_REF=main bash -s -- ...` for the newest, less tested code. Options A to C install the code you cloned, which is the main copy.
+
+**Running it again** on a server that already has VPSAgent is safe. It never goes back to an older version: a server that runs a release gets the latest one, and a server that follows the main copy stays on it. [More about this](06-api-and-operations.md#running-the-installer-again).
+
 ### ARM Servers
 
 Some hosting companies offer cheaper servers with an ARM chip (sold as "ARM", "Ampere" or "Graviton"). VPSAgent, its databases and all ready-made apps run on them. Projects from GitHub are built on the server itself, so most work without changes.

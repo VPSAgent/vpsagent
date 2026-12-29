@@ -312,7 +312,12 @@ class RealScreenTests(ScreensCase):
         while any("/short.mp4" in p for p in self.processes()) and time.monotonic() < deadline:
             time.sleep(0.1)
         os.mkdir(f"{self.folder}/locked", 0o500)
-        self.assertIn("did not start", agent.call("record", file=f"{self.folder}/locked/f.mp4")["content"][0]["text"])
+        # A program that ends loses its command line a moment before it counts as ended.
+        while "Already recording" in (
+            answer := agent.call("record", file=f"{self.folder}/locked/f.mp4")["content"][0]["text"]
+        ) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertIn("did not start", answer)
         self.assertIn("Nothing is being", agent.call("stop_recording")["content"][0]["text"])
         # A video that is still running is completed when the screen closes, and nothing keeps running.
         agent.do("record", file=f"{self.folder}/d.mp4")

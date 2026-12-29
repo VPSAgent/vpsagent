@@ -1,5 +1,5 @@
 # Installs VPSAgent on a fresh virtual server of every supported system, launches an app, backs it
-# up, installs again and restarts the server. See scripts/fresh-servers/run.sh.
+# up, installs again, lets an app sleep and wake, and restarts the server. See scripts/fresh-servers/run.sh.
 #
 # It downloads system images and packages from the internet, so a hiccup there can turn it red.
 # That is why it is separate from ci.yml. Look at it before publishing a release.
@@ -15,6 +15,9 @@ on:
       - bootstrap/docker-compose.core.yml
       - bootstrap/Dockerfile
       - apps/api/scripts/**
+      - apps/api/src/sleeping-apps.ts
+      - apps/api/src/wake-door.ts
+      - packages/shared/src/sleeping-apps.ts
   schedule:
     # Every Monday: systems and Docker change without a change here.
     - cron: "17 5 * * 1"
@@ -34,7 +37,7 @@ jobs:
   install-arm:
     name: ${{ matrix.system }} on ARM
     runs-on: ${{ matrix.system }}-arm
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -69,10 +72,14 @@ jobs:
       - name: Install, use and check
         run: sudo bash scripts/fresh-servers/check.sh install
 
+      # The virtual servers below do this after a restart, which is not possible here.
+      - name: Wake the sleeping app with a message
+        run: sudo bash scripts/fresh-servers/check.sh webhook
+
   install:
     name: ${{ matrix.system }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       # One broken system must not hide how the others are doing.
       fail-fast: false

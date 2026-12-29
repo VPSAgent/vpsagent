@@ -1,4 +1,8 @@
-import { NotificationChannelSchema, type RegistryStore } from "@vpsagent/shared";
+import {
+  EarlyWarningSwitchesInputSchema,
+  NotificationChannelSchema,
+  type RegistryStore,
+} from "@vpsagent/shared";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
 import { assertSecureTransport, type TransportContextOptions } from "./auth.js";
@@ -16,6 +20,7 @@ const UpdateNotificationsBodySchema = z.object({
   notifyOnDeployFailure: z.boolean().optional(),
   notifyOnTaskFailure: z.boolean().optional(),
   notifyOnSignIn: z.boolean().optional(),
+  ...EarlyWarningSwitchesInputSchema.shape,
 });
 
 export interface NotificationRoutesDeps {
@@ -138,6 +143,7 @@ export function registerNotificationRoutes(
         ...(body.notifyOnSignIn !== undefined
           ? { notifyOnSignIn: body.notifyOnSignIn }
           : {}),
+        ...EarlyWarningSwitchesInputSchema.parse(body),
       });
       store.recordAudit({
         actor: "user",

@@ -1,0 +1,46 @@
+# Weekly update pull requests, grouped so that only a few open at a time.
+# Small updates (minor and patch) come together; big ones (major) come separately,
+# because they can need code changes.
+version: 2
+
+updates:
+  # All packages in the pnpm workspace share one lockfile in the root folder.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      npm-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+      npm-major:
+        update-types:
+          - major
+    ignore:
+      # These types must match the Node.js version that VPSAgent runs on.
+      - dependency-name: "@types/node"
+        update-types:
+          - version-update:semver-major
+
+  # Actions are pinned by commit SHA with the version in a comment. Dependabot updates both.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: "ci(deps)"
+    groups:
+      actions-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+      actions-major:
+        update-types:
+          - major

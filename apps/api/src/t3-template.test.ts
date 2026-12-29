@@ -6,6 +6,7 @@ import {
   RegistryStore,
   type RuntimeBridge,
   type RuntimeBuildGitInput,
+  type RuntimeCoreUpdateStatus,
   T3_CODE_TEMPLATE,
   templateNextSteps,
   validateT3PairingLink,
@@ -23,6 +24,8 @@ function createFakeBridge(options?: {
   version?: string;
   failBuild?: boolean;
   noPairingOp?: boolean;
+  /** Where VPSAgent says it was installed from. Can be changed later; missing: it cannot say. */
+  source?: Partial<RuntimeCoreUpdateStatus>;
 }) {
   const buildCalls: RuntimeBuildGitInput[] = [];
   const execCommands: string[] = [];
@@ -41,6 +44,10 @@ function createFakeBridge(options?: {
   };
   const bridge = {
     ...(options?.noPairingOp ? {} : pairingOp),
+    async getCoreUpdateStatus() {
+      if (!options?.source) throw new Error("the bridge does not answer");
+      return { releaseRepo: "VPSAgent/vpsagent", currentReleaseTag: null, ...options.source };
+    },
     async execInApp(input: { command: string }) {
       execCommands.push(input.command);
       if (input.command === "/usr/local/bin/t3 --version") {
@@ -145,7 +152,6 @@ describe("built-in t3-code template", () => {
       name: "T3 Code",
       sourceType: "git",
       gitRepoUrl: T3_CODE_SOURCE.repoUrl,
-      gitBranch: "main",
       dockerfilePath: "templates/t3-code/Dockerfile",
       internalPort: 3773,
       cpuLimit: "2",
@@ -155,6 +161,8 @@ describe("built-in t3-code template", () => {
       dataMountTarget: "/home/dev",
       mountWorkspace: true,
     });
+    // The server picks the branch or release at the launch.
+    expect(parsed.gitBranch).toBeUndefined();
     // Limits are filled in later, so saved settings can win over template defaults.
     expect(parsed.pidsLimit).toBeUndefined();
     expect(parsed.shmSizeMb).toBeUndefined();
@@ -580,6 +588,30 @@ describe("built-in t3-code template", () => {
     }
   });
 
+  it("keeps a preview on the release it was made for, and records what a promotion builds", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-t3-"));
+    const store = new RegistryStore(":memory:", {
+      encryptionSecret: "t3-template-test-secret-32-bytes",
+    });
+    const { bridge, buildCalls } = createFakeBridge({
+      source: { installedFrom: "release", currentReleaseTag: "v0.4.0" },
+    });
+    const executor = makeExecutor(tmp, store, bridge);
+    try {
+      await executor.deployApp({ template: "t3-code", slug: "t3" }, "agent");
+      const { app } = await executor.createPreview({ parentSlug: "t3", branch: "v0.5.0-rc.1" }, "agent");
+      await executor.rebuildApp(app.slug, "user");
+      expect(buildCalls.at(-1)?.gitBranch).toBe("v0.5.0-rc.1");
+      expect(store.getApp(app.slug)?.gitBranch).toBe("v0.5.0-rc.1");
+
+      await executor.promotePreview(app.slug, undefined, "user");
+      expect(store.listDeployments({ slug: "t3", limit: 1 })[0]?.gitBranch).toBe("v0.5.0-rc.1");
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("waits up to 60 seconds for ordinary apps to become healthy by default", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-ready-"));
     const store = new RegistryStore(":memory:", {
@@ -637,6 +669,61 @@ describe("built-in t3-code template", () => {
     } finally {
       store.close();
       fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("builds a new T3 app from the release that VPSAgent runs, and follows it on a rebuild", async () => {
+    const cases: Array<[Partial<RuntimeCoreUpdateStatus> | undefined, string]> = [
+      [{ installedFrom: "release", branch: null, currentReleaseTag: "v0.4.0" }, "v0.4.0"],
+      // The one-line installer uses a Git checkout of the release.
+      [{ installedFrom: "git", branch: "v0.4.0" }, "v0.4.0"],
+      [{ installedFrom: "git", branch: "main" }, "main"],
+      [{ installedFrom: "git", branch: "feat/new-thing", currentReleaseTag: "v0.4.0" }, "main"],
+      [{ installedFrom: "unknown", branch: null }, "main"],
+      // The releases of a copy of VPSAgent are not in the template's repository.
+      [{ installedFrom: "release", currentReleaseTag: "v0.4.0", releaseRepo: "acme/copy" }, "main"],
+      [undefined, "main"],
+    ];
+    for (const [source, expected] of cases) {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-t3-"));
+      const store = new RegistryStore(":memory:", {
+        encryptionSecret: "t3-template-test-secret-32-bytes",
+      });
+      const fake: { source?: Partial<RuntimeCoreUpdateStatus> } = source ? { source } : {};
+      const { bridge, buildCalls } = createFakeBridge(fake);
+      const executor = makeExecutor(tmp, store, bridge);
+      const built = () => buildCalls.at(-1)?.gitBranch;
+      try {
+        await executor.deployApp({ template: "t3-code", slug: "t3" }, "agent");
+        expect(built()).toBe(expected);
+        expect(store.getApp("t3")?.gitBranch).toBe(expected);
+
+        // VPSAgent was updated. An app on main stays there; one on a release moves along.
+        fake.source = { installedFrom: "release", currentReleaseTag: "v0.5.0" };
+        const next = expected === "main" ? "main" : "v0.5.0";
+        await executor.rebuildApp("t3", "user");
+        expect(built()).toBe(next);
+        expect(store.getApp("t3")?.gitBranch).toBe(next);
+        expect(store.listDeployments({ slug: "t3", limit: 1 })[0]?.gitBranch).toBe(next);
+        await executor.deployApp({ template: "t3-code", slug: "t3" }, "agent");
+        expect(built()).toBe(next);
+
+        // Nobody can say which release runs: keep what worked.
+        delete fake.source;
+        await executor.rebuildApp("t3", "user");
+        expect(built()).toBe(next);
+
+        // A chosen branch wins, and a rebuild stays on it.
+        fake.source = { installedFrom: "release", currentReleaseTag: "v0.5.0" };
+        await executor.deployApp({ template: "t3-code", slug: "t3", gitBranch: "try-out" }, "user");
+        await executor.rebuildApp("t3", "user");
+        expect(built()).toBe("try-out");
+        await executor.deployApp({ template: "t3-code", slug: "t3" }, "user");
+        expect(built()).toBe("try-out");
+      } finally {
+        store.close();
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
     }
   });
 

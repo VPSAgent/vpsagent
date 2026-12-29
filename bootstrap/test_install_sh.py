@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -2051,11 +2053,246 @@ fi""",
         steps = INSTALL_SH.read_text(encoding="utf-8").split("\nmain() {", 1)[1]
         order = [
             "validate_join_options", "require_root", "check_join_possible", "ensure_packages",
+            # Before anything else changes: from here on the chosen version does the work itself.
+            "ensure_repo_checkout",
             "ensure_tailscale\n", "ensure_join_tailscale", "configure_firewall",
             "start_core_stack", "finish_install",
         ]
         positions = [steps.index(step) for step in order]
         self.assertEqual(positions, sorted(positions))
+
+
+class TestInstallScriptChoosesVersion(unittest.TestCase):
+    """Which version the one-line install gets, with real Git and a pretend GitHub."""
+
+    URL = "https://github.com/acme/vpsagent.git"
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="vpsagent-install-version-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.root = self.tmp / "root"
+        self.root.mkdir()
+        self.checkout = self.tmp / "opt"
+        self.github = self.tmp / "github"
+        self.latest = "v0.3.0"
+        (self.tmp / "gitconfig").write_text(
+            f'[url "file://{self.github}"]\n\tinsteadOf = {self.URL}\n'
+            "[user]\n\tname = Test\n\temail = test@example.com\n[advice]\n\tdetachedHead = false\n",
+            encoding="utf-8",
+        )
+        # Every version has its own installer, which tells that it ran and with what.
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.github)], check=True)
+        for tag in ("v0.2.0", "v0.3.0", "v0.4.0"):
+            self._publish(tag)
+            self._git(self.github, "tag", *(["-a", "-m", tag] if tag == "v0.4.0" else []), tag)
+        self._publish("main")
+        self._git(self.github, "branch", "try-out")
+
+    def _env(self, **extra: str) -> dict[str, str]:
+        return {
+            "PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}",
+            "HOME": str(self.tmp),
+            "GIT_CONFIG_GLOBAL": str(self.tmp / "gitconfig"),
+            **extra,
+        }
+
+    def _git(self, folder: Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(folder), *args], env=self._env(), check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    def _publish(self, name: str) -> None:
+        bootstrap = self.github / "bootstrap"
+        bootstrap.mkdir(exist_ok=True)
+        (bootstrap / "docker-compose.core.yml").write_text(f"# {name}\n", encoding="utf-8")
+        (bootstrap / "runtime-bridge.py").write_text(f"# {name}\n", encoding="utf-8")
+        (bootstrap / "install.sh").write_text(
+            f"echo 'INSTALLER {name}'\n"
+            'printf "ARG %s\\n" "$@"\n'
+            'echo "REF $VPSAGENT_REPO_REF"\n'
+            'echo "JOIN ${VPSAGENT_JOIN_CODE:-none}"\n',
+            encoding="utf-8",
+        )
+        self._git(self.github, "add", ".")
+        self._git(self.github, "commit", "-q", "--allow-empty", "-m", name)
+
+    def _install(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+        """Pipes the installer into bash, as the one-line command does, up to the download."""
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        curl = bin_dir / "curl"
+        answer = (
+            f"printf 'https://github.com/acme/vpsagent/releases/tag/{self.latest}'"
+            if self.latest
+            else "exit 6"
+        )
+        curl.write_text(f'#!/bin/bash\necho "$*" >> "{self.tmp}/curl.log"\n{answer}\n', encoding="utf-8")
+        curl.chmod(0o755)
+        text = INSTALL_SH.read_text(encoding="utf-8")
+        body, _, end = text.rpartition('  main "$@"\n')
+        self.assertEqual(end, "fi\n")
+        return subprocess.run(
+            ["bash", "-s", "--", *args],
+            input=f'{body}  parse_args "$@"\n  ensure_repo_checkout "$@"\n  echo CAME BACK\n{end}',
+            env=self._env(
+                VPSAGENT_ROOT=str(self.root), VPSAGENT_REPO_DIR=str(self.checkout),
+                VPSAGENT_REPO_URL=self.URL, **env,
+            ),
+            capture_output=True, text=True, check=False, timeout=60,
+        )
+
+    def _installed(self, folder: Path) -> None:
+        """This server already has a VPSAgent, which runs from `folder`."""
+        (self.root / ".env").write_text(f"VPSAGENT_REPO_DIR={folder}\n", encoding="utf-8")
+        (self.root / "active-source.json").write_text(json.dumps({"repoDir": str(folder)}), encoding="utf-8")
+
+    def _assert_version(self, proc: subprocess.CompletedProcess[str], name: str) -> None:
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn(f"INSTALLER {name}\n", proc.stdout)
+        self.assertIn(f"REF {name}\n", proc.stdout)
+        self.assertNotIn("CAME BACK", proc.stdout)
+
+    def test_a_new_server_gets_the_latest_release_and_its_own_installer(self) -> None:
+        proc = self._install("--domain", "vps.example.com", "--email", "a b@example.com")
+        self._assert_version(proc, "v0.3.0")
+        self.assertIn(
+            "ARG --domain\nARG vps.example.com\nARG --email\nARG a b@example.com\n", proc.stdout
+        )
+        self.assertIn("JOIN none", proc.stdout)
+        self.assertIn("https://github.com/acme/vpsagent/releases/latest", (self.tmp / "curl.log").read_text())
+
+    def test_a_join_code_from_the_environment_reaches_the_next_installer(self) -> None:
+        proc = self._install(VPSAGENT_JOIN_CODE="vpsjoin_example")
+        self._assert_version(proc, "v0.3.0")
+        self.assertIn("JOIN vpsjoin_example\n", proc.stdout)
+
+    def test_a_chosen_version_wins(self) -> None:
+        self._assert_version(self._install(VPSAGENT_REPO_REF="main"), "main")
+        self._assert_version(self._install(VPSAGENT_REPO_REF="v0.2.0"), "v0.2.0")
+        self.assertFalse((self.tmp / "curl.log").exists(), "nobody had to ask for the latest release")
+
+    def test_without_an_answer_nothing_is_installed(self) -> None:
+        for answer in ("", "v0.5.0-beta.1", "../../evil"):
+            self.latest = answer
+            proc = self._install()
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("VPSAGENT_REPO_REF=main", proc.stderr)
+            self.assertNotIn("INSTALLER", proc.stdout)
+            self.assertFalse(self.checkout.exists())
+
+    def test_a_server_on_a_branch_stays_on_it(self) -> None:
+        self._install(VPSAGENT_REPO_REF="main")
+        self._installed(self.checkout)
+        self._publish("main")
+        proc = self._install()
+        self._assert_version(proc, "main")
+        self.assertIn("follows the branch main", proc.stdout)
+        self.assertEqual(self._git(self.checkout, "rev-parse", "HEAD"), self._git(self.github, "rev-parse", "main"))
+
+        # Also when it is a clone in a home folder.
+        clone = self.tmp / "clone"
+        self._git(self.tmp, "clone", "-q", "-b", "try-out", self.URL, str(clone))
+        self._installed(clone)
+        self.assertIn("REF try-out\n", self._install().stdout)
+
+        # A branch that is not on GitHub: explain it, do not pick another version.
+        self._git(clone, "checkout", "-q", "-b", "only-here")
+        proc = self._install()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn('"only-here" could not be downloaded', proc.stderr)
+
+    def test_an_unknown_source_never_goes_back(self) -> None:
+        self._installed(self.tmp / "deleted")
+        self._assert_version(self._install(), "main")
+
+    def test_a_server_on_a_release_moves_to_the_latest_but_never_back(self) -> None:
+        self._install()
+        self._installed(self.checkout)
+        self.latest = "v0.4.0"
+        self._assert_version(self._install(), "v0.4.0")
+        self.latest = "v0.3.0"
+        proc = self._install()
+        self._assert_version(proc, "v0.4.0")
+        self.assertIn("newer than the latest release v0.3.0", proc.stdout)
+
+    def test_a_release_from_a_one_click_update_counts_not_the_old_checkout(self) -> None:
+        self._install(VPSAGENT_REPO_REF="main")
+        release = self.tmp / "release"
+        release.mkdir()
+        self._installed(release)
+        for installed, latest, expected in (
+            ("v0.2.0", "v0.3.0", "v0.3.0"),
+            ("v0.4.0", "v0.3.0", "v0.4.0"),
+            ("v0.4.0", "v0.4.0", "v0.4.0"),
+            # The numbers started again after 2.0.0-alpha.5.
+            ("v2.0.0-alpha.5", "v0.3.0", "v0.3.0"),
+        ):
+            with self.subTest(installed=installed, latest=latest):
+                (release / ".vpsagent-release.json").write_text(json.dumps({"tag": installed}), encoding="utf-8")
+                self.latest = latest
+                self._assert_version(self._install(), expected)
+
+    def test_versions_are_compared_as_numbers(self) -> None:
+        cases = {
+            ("v0.10.0", "v0.9.0"): "newer", ("v0.9.0", "v0.10.0"): "no", ("v1.0.0", "v1.0.0"): "no",
+            ("v0.5.0-beta.1", "v0.5.0"): "no", ("v0.5.0-beta.1", "v0.4.0"): "newer",
+            ("v2.0.0-alpha.5", "v0.0.1"): "no", ("v2.0.0", "v1.9.9"): "newer",
+        }
+        checks = "\n".join(f"release_is_newer {a} {b} && echo newer || echo no" for a, b in cases)
+        proc = subprocess.run(
+            ["bash", "-c", f'VPSAGENT_INSTALL_LIBRARY_ONLY=true; source "{INSTALL_SH}"\n{checks}'],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(proc.stdout.split(), list(cases.values()))
+
+    def test_the_prebuilt_image_belongs_to_the_release(self) -> None:
+        proc = subprocess.run(
+            ["bash", "-c", f'VPSAGENT_INSTALL_LIBRARY_ONLY=true; source "{INSTALL_SH}"; resolve_prebuilt_core_image'],
+            env=self._env(VPSAGENT_REPO_REF="v0.3.0"), capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(proc.stdout.strip(), "ghcr.io/vpsagent/vpsagent-core:v0.3.0")
+
+    def test_one_click_updates_work_from_a_release_checkout(self) -> None:
+        spec = importlib.util.spec_from_file_location("bridge_for_install", REPO_ROOT / "bootstrap" / "runtime-bridge.py")
+        assert spec and spec.loader
+        bridge = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = bridge
+        spec.loader.exec_module(bridge)
+        # v0.4.0 is an annotated tag. The second round comes from the main branch.
+        for first in ("v0.3.0", "v0.4.0", "main", "v0.3.0", "main"):
+            with self.subTest(ref=first), mock.patch.dict(os.environ, self._env()):
+                self._assert_version(self._install(VPSAGENT_REPO_REF=first), first)
+                self._installed(self.checkout)
+                # The bridge reads no Git settings of a user, so it needs the real address.
+                self._git(self.checkout, "remote", "set-url", "origin", f"file://{self.github}")
+                svc = bridge.RuntimeService(
+                    apps_root=str(self.tmp / "apps"), caddy_apps_dir=str(self.tmp / "apps.d"),
+                    caddy_container="caddy", vpsagent_root=str(self.root), repo_dir=str(self.checkout),
+                    release_repo="acme/vpsagent", runtime_token="install-version-test-token",
+                )
+                self.addCleanup(svc.close)
+                info = svc._inspect_core_repo()
+                self.assertEqual(info["branch"], first)
+                self.assertTrue(info["canGitUpdate"] and info["canReleaseUpdate"], info)
+                # What the update worker does without a newer release.
+                for command in (["fetch", "--prune", "origin", first], ["merge", "--ff-only", f"origin/{first}"]):
+                    done = svc._run_repo_git(str(self.checkout), command, timeout=30)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(svc._inspect_core_repo()["branch"], first)
+                nothing_new = {"status": "no_releases", "tag": None}
+                with mock.patch.object(svc, "_fetch_latest_github_release", return_value=nothing_new):
+                    status = svc.core_update_status(check_remote=True)
+                self.assertEqual(status["latestCommit"], status["currentCommit"])
+                self.assertFalse(status["updateAvailable"], status)
+                release = {
+                    "status": "ok", "tag": "v9.0.0", "version": "9.0.0", "name": "v9.0.0", "htmlUrl": None,
+                    "notes": None, "publishedAt": None, "prerelease": False, "assetName": None,
+                    "checksumAvailable": False, "downloadUrl": "https://github.com/x", "checksumUrl": None,
+                    "checksumAssetName": None, "assetDigestSha256": None,
+                }
+                with mock.patch.object(svc, "_fetch_latest_github_release", return_value=release):
+                    status = svc.core_update_status(check_remote=True)
+                self.assertEqual((status["updateSource"], status["canUpdate"]), ("release", True))
 
 
 if __name__ == "__main__":

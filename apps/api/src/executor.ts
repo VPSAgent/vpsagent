@@ -81,8 +81,10 @@ import {
   assertSafeFirstVisitorLaunch,
   firstPublicationAdminTemplate,
   hasConfirmedHostPassword,
+  rebuildBranch,
   runsTemplateImage,
   syncTemplateAddress,
+  templateBranch,
   templateSecretKeySet,
   templateSettingsConflict,
 } from "./template-apps.js";
@@ -1231,7 +1233,6 @@ export class AppExecutor {
           : input.sourceType === "git"
             ? "auto"
             : "Dockerfile";
-    const safeBranch = input.gitBranch ? validateGitBranch(input.gitBranch) : null;
     const initialPort = input.internalPort ?? 8080;
     const actorTokenId = options?.actorTokenId ?? null;
 
@@ -1242,6 +1243,12 @@ export class AppExecutor {
       const existing = this.store.getApp(slug);
       const priorCommitSha = existing?.lastCommitSha ?? null;
       const priorImage = existing?.image ?? null;
+      const branch =
+        input.gitBranch ??
+        (input.template
+          ? await templateBranch(getAppTemplate(input.template), existing, this.bridge)
+          : null);
+      const safeBranch = branch ? validateGitBranch(branch) : null;
       if (input.createOnly && existing) {
         throw new RuntimeBridgeError(
           409,
@@ -2074,6 +2081,8 @@ export class AppExecutor {
         });
       }
 
+      const targetBranch = options?.branchOverride ?? (await rebuildBranch(existing, this.bridge));
+
       const rebuildPreviewParent = existing.previewOfSlug
         ? this.store.getApp(existing.previewOfSlug)
         : null;
@@ -2118,7 +2127,7 @@ export class AppExecutor {
         actorTokenId,
         sourceType: existing.sourceType,
         gitRepoUrl: safeRepo ?? existing.gitRepoUrl,
-        gitBranch: existing.gitBranch,
+        gitBranch: targetBranch,
         domain: existing.domain,
         phaseDetail:
           existing.sourceType === "git"
@@ -2150,7 +2159,6 @@ export class AppExecutor {
         }
       }
 
-      const targetBranch = options?.branchOverride ?? existing.gitBranch;
       const priorCommitSha = existing.lastCommitSha ?? null;
       const priorImage = existing.image ?? null;
       const previousMode: "preserve" | "save" =

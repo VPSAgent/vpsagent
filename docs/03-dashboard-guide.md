@@ -435,6 +435,19 @@ You set up alerts once, on the main server. They cover all managed servers and s
 - a scheduled task starts to fail, or works again
 - someone signs in to the dashboard, or keeps entering a wrong password or code
 
+**Early warnings** tell you before something breaks. Each has its own switch, says what to do, and comes once, not again and again. All are on at first, also after an update from an older version.
+
+| Warning | You get it when | It can come again after |
+| :--- | :--- | :--- |
+| **The disk is almost full** | a disk is 90% full | it went down to 85% |
+| **Short on memory** | memory was at least 90% full for 15 minutes | it was at 85% or less for 15 minutes |
+| **A certificate was not renewed** | the certificate behind an `https://` address of your dashboard or an app has less than a week left, has expired or stopped working | there is a new, working one |
+| **A new version of VPSAgent is ready** | an update is waiting. While this is on, the server looks for one once a day | the next version is out |
+| **The server needs a restart** | Ubuntu or Debian asks for one, usually to finish security fixes | the server has restarted |
+| **One of my servers was blocked** | two servers used the same identity, usually because one was copied | you removed it or connected it again |
+
+Certificates that are made to last only a few days are reported when less than a sixth of their time is left. A new address that never had a working certificate is not reported here: its **Domain** page shows what is missing. If a value cannot be measured, for example while VPSAgent updates, nothing is sent and nothing is forgotten.
+
 If one server sends more than 30 alerts in 10 minutes, the rest are held back and you get one message about it. A scheduled task that keeps failing sends one alert, not one for every run. Wrong passwords send one alert after 5 tries in 15 minutes, and wrong codes after 3. After such an alert you hear nothing more about that kind of mistake for an hour. Click **Send test alert** after setting it up. Watch-only servers do not send their alerts here.
 
 ---
