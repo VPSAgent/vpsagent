@@ -18,6 +18,7 @@ VPSAgent builds this folder's `Dockerfile` with its normal Git build pipeline (i
 | Kept folders | `/home/dev` (settings, sign-ins, tools T3 downloads) and `/workspace` (your projects) survive restarts and rebuilds |
 | Limits | 2 CPUs, 4 GB RAM, 2048 processes, 512 MB shared memory (for headless Chrome) |
 | Network | private by default (no domain, no public port). You reach it through T3 Connect (step 1 below). Linked environments are switched on at first boot |
+| GPU (optional) | off by default; turn on `gpu: true` (or tick the NVIDIA GPU option in **Settings**) on a server with an NVIDIA GPU and the NVIDIA Container Toolkit to enable CUDA, `nvidia-smi`, and hardware video encoding (NVENC in `ffmpeg`) |
 | Safety | no root capabilities, no Docker socket, isolated network |
 
 ## Before the first deploy
@@ -44,4 +45,6 @@ Update VPSAgent first and make sure the new Runtime Bridge is running. Older bri
 - Backups include the home folder (it can contain sign-ins, so keep the archive private) but **not** `/workspace`. Keep your projects in Git.
 - Chrome's own sandbox is turned off because Locked Apartment containers drop the permissions it needs. The container is the security boundary.
 
-You can still change `name`, `gitBranch`, `cpuLimit`, `memoryLimitMb`, `pidsLimit`, `shmSizeMb`, `domain`/`noDomain` and `envVars` when deploying. The rest (repo, Dockerfile, port, user, kept folders) is fixed by the template.
+You can still change `name`, `gitBranch`, `cpuLimit`, `memoryLimitMb`, `pidsLimit`, `shmSizeMb`, `gpu`, `domain`/`noDomain` and `envVars` when deploying. The rest (repo, Dockerfile, port, user, kept folders) is fixed by the template.
+
+See [NVIDIA GPU Support](../../docs/06-api-and-operations.md#nvidia-gpu-support) for what must be installed on the host server before enabling GPU access.

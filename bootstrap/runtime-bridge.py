@@ -314,6 +314,7 @@ ALLOWED_SERVICE_KEYS = frozenset(
         "image",
         "container_name",
         "restart",
+        "runtime",
         "working_dir",
         "command",
         "user",
@@ -333,6 +334,15 @@ ALLOWED_SERVICE_KEYS = frozenset(
         "depends_on",
     }
 )
+ALLOWED_GPU_RUNTIME = "nvidia"
+ALLOWED_NVIDIA_VISIBLE_DEVICES = frozenset({"all"})
+ALLOWED_NVIDIA_DRIVER_CAPABILITIES = frozenset({"compute", "utility", "video"})
+DEFAULT_NVIDIA_VISIBLE_DEVICES = "all"
+DEFAULT_NVIDIA_DRIVER_CAPABILITIES = "compute,utility,video"
+GPU_MANAGED_ENV_KEYS = frozenset(
+    {"NVIDIA_VISIBLE_DEVICES", "NVIDIA_DRIVER_CAPABILITIES"}
+)
+GPU_PROBE_CACHE_TTL_S = 60.0
 DEFAULT_PIDS_LIMIT = 512
 MIN_PIDS_LIMIT = 16
 MAX_PIDS_LIMIT = 4096
@@ -366,9 +376,19 @@ ALLOWED_COMMAND_INTERPOLATION_VARS = frozenset(
     {"APP_SLUG", "APP_PORT", "REDIS_PASSWORD"}
 )
 
-DISALLOWED_ENV_PREFIXES = ("VPSAGENT_", "VPS_OS_", "DOCKER_", "LD_")
+DISALLOWED_ENV_PREFIXES = ("VPSAGENT_", "VPS_OS_", "DOCKER_", "LD_", "NVIDIA_REQUIRE_")
 DISALLOWED_ENV_EXACT = frozenset(
-    {"PATH", "HOME", "HOSTALIASES", "IFS", "ENV", "BASH_ENV"}
+    {
+        "PATH",
+        "HOME",
+        "HOSTALIASES",
+        "IFS",
+        "ENV",
+        "BASH_ENV",
+        "NVIDIA_VISIBLE_DEVICES",
+        "NVIDIA_DRIVER_CAPABILITIES",
+        "NVIDIA_DISABLE_REQUIRE",
+    }
 )
 BUILD_TIME_PUBLIC_ENV_PREFIXES = (
     "NEXT_PUBLIC_",
@@ -3985,6 +4005,34 @@ def _escape_compose_dollars(value: Any) -> Any:
     return value
 
 
+def _validate_gpu_env_value(key: str, raw: Any, svc_name: str) -> str:
+    if not isinstance(raw, str):
+        raise BridgeRequestError(
+            400, f'GPU setting "{key}" for service "{svc_name}" must be a string.'
+        )
+    value = raw.strip()
+    if key == "NVIDIA_VISIBLE_DEVICES":
+        if value not in ALLOWED_NVIDIA_VISIBLE_DEVICES:
+            raise BridgeRequestError(
+                400,
+                f'Unsupported NVIDIA_VISIBLE_DEVICES "{raw}" for service "{svc_name}".',
+            )
+        return value
+    if key == "NVIDIA_DRIVER_CAPABILITIES":
+        parts = [part.strip() for part in value.split(",")]
+        if (
+            not parts
+            or any(not part or part not in ALLOWED_NVIDIA_DRIVER_CAPABILITIES for part in parts)
+            or len(set(parts)) != len(parts)
+        ):
+            raise BridgeRequestError(
+                400,
+                f'Unsupported NVIDIA_DRIVER_CAPABILITIES "{raw}" for service "{svc_name}".',
+            )
+        return ",".join(parts)
+    raise BridgeRequestError(400, f'Forbidden Compose environment key "{key}".')
+
+
 def validate_and_render_compose(
     compose_text: str,
     slug: str,
@@ -3994,6 +4042,7 @@ def validate_and_render_compose(
     *,
     prepare_volumes: bool = False,
     recursive_chown: bool = True,
+    default_docker_runtime: str | None = None,
 ) -> dict[str, Any]:
     """
     Structurally validates every section of an app's docker-compose.yml against
@@ -4059,6 +4108,22 @@ def validate_and_render_compose(
             )
 
         out_svc: dict[str, Any] = dict(svc_cfg)
+
+        uses_nvidia_gpu = False
+        if "runtime" in svc_cfg:
+            raw_runtime = svc_cfg.get("runtime")
+            if svc_key != "app":
+                raise BridgeRequestError(
+                    400,
+                    f'Compose isolation policy rejected "{slug}": only the main "app" service may set runtime.',
+                )
+            if not isinstance(raw_runtime, str) or raw_runtime.strip() != ALLOWED_GPU_RUNTIME:
+                raise BridgeRequestError(
+                    400,
+                    f'Compose isolation policy rejected "{slug}": unsupported runtime "{raw_runtime}". Only "{ALLOWED_GPU_RUNTIME}" is allowed.',
+                )
+            out_svc["runtime"] = ALLOWED_GPU_RUNTIME
+            uses_nvidia_gpu = True
 
         raw_image = svc_cfg.get("image")
         if not isinstance(raw_image, str):
@@ -4247,6 +4312,9 @@ def validate_and_render_compose(
             if isinstance(env_section, dict):
                 for ek, ev in env_section.items():
                     ek_str = str(ek)
+                    if uses_nvidia_gpu and ek_str in GPU_MANAGED_ENV_KEYS:
+                        explicit_env[ek_str] = _validate_gpu_env_value(ek_str, ev, svc_key)
+                        continue
                     if ek_str in DISALLOWED_ENV_EXACT or ek_str.startswith(
                         DISALLOWED_ENV_PREFIXES
                     ):
@@ -4271,6 +4339,9 @@ def validate_and_render_compose(
                         )
                     k, v = item_str.split("=", 1)
                     k = k.strip()
+                    if uses_nvidia_gpu and k in GPU_MANAGED_ENV_KEYS:
+                        explicit_env[k] = _validate_gpu_env_value(k, v, svc_key)
+                        continue
                     if k in DISALLOWED_ENV_EXACT or k.startswith(
                         DISALLOWED_ENV_PREFIXES
                     ):
@@ -4287,6 +4358,17 @@ def validate_and_render_compose(
                 raise BridgeRequestError(
                     400, "environment must be a mapping or list."
                 )
+
+        if uses_nvidia_gpu:
+            explicit_env.setdefault("NVIDIA_VISIBLE_DEVICES", DEFAULT_NVIDIA_VISIBLE_DEVICES)
+            explicit_env.setdefault(
+                "NVIDIA_DRIVER_CAPABILITIES", DEFAULT_NVIDIA_DRIVER_CAPABILITIES
+            )
+        elif (default_docker_runtime or "").strip().lower() == ALLOWED_GPU_RUNTIME:
+            # When the host's default Docker runtime is "nvidia", images with
+            # NVIDIA_VISIBLE_DEVICES baked in must not silently inherit the GPU
+            # while this app's GPU setting is off.
+            explicit_env["NVIDIA_VISIBLE_DEVICES"] = "void"
 
         if uses_app_env_file or explicit_env:
             merged_env: dict[str, Any] = {}
@@ -8466,6 +8548,12 @@ class DockerSocketClient:
     def inspect_container(self, container: str, *, deadline: float) -> dict[str, Any] | None:
         return self._get_of_container(container, "json", {}, deadline)
 
+    def info(self, *, deadline: float) -> dict[str, Any] | None:
+        answer = self._get_json("/info", {}, deadline)
+        if answer is not None and not isinstance(answer, dict):
+            raise _DockerSocketError("The answer of Docker cannot be read.")
+        return answer
+
     def container_stats(self, container: str, *, deadline: float) -> dict[str, Any] | None:
         """One sample at once. Without `one-shot`, Docker takes two with a second in between."""
         return self._get_of_container(
@@ -8624,6 +8712,7 @@ class RuntimeService:
         git_bin: str = "git",
         systemctl_bin: str = "systemctl",
         tailscale_bin: str = "tailscale",
+        nvidia_smi_bin: str = "nvidia-smi",
         tailscale_target_url: str | None = None,
         tailscale_target_checker: Callable[[str, int], bool] | None = None,
         vpsagent_root: str | None = None,
@@ -8651,6 +8740,8 @@ class RuntimeService:
             raise ValueError("Invalid systemctl binary path.")
         if not tailscale_bin or any(ch.isspace() for ch in tailscale_bin):
             raise ValueError("Invalid tailscale binary path.")
+        if not nvidia_smi_bin or any(ch.isspace() for ch in nvidia_smi_bin):
+            raise ValueError("Invalid nvidia-smi binary path.")
         cleaned_token = (runtime_token or "").strip() or None
         if not cleaned_token and not allow_unauthenticated:
             raise ValueError(
@@ -8680,6 +8771,7 @@ class RuntimeService:
             raw_ts_target
         )
         self.tailscale_bin = tailscale_bin
+        self.nvidia_smi_bin = nvidia_smi_bin
         self.tailscale_target_url = normalized_ts_target
         self._tailscale_target_host = ts_host
         self._tailscale_target_port = ts_port
@@ -8812,6 +8904,8 @@ class RuntimeService:
         self._buildx_lock = threading.Lock()
         self._has_buildx_cache: bool | None = None
         self._build_resource_limits_cache: bool | None = None
+        self._gpu_lock = threading.Lock()
+        self._gpu_cache: tuple[float, dict[str, Any], str | None] | None = None
         self._heavy_jobs_lock = threading.Lock()
         self._active_heavy_jobs: dict[tuple[str, str | None], int] = {}
         self._task_slots = threading.BoundedSemaphore(MAX_TASKS_AT_ONCE)
@@ -9297,6 +9391,7 @@ class RuntimeService:
         *,
         prepare_volumes: bool = False,
         recursive_chown: bool = True,
+        require_gpu_if_requested: bool = False,
     ) -> Iterator[tuple[str, str]]:
         """
         Reads `.env` and `docker-compose.yml` with O_NOFOLLOW, structurally
@@ -9319,6 +9414,11 @@ class RuntimeService:
             )
             env_map = parse_and_validate_env_file(env_text, slug)
 
+        gpu_support: dict[str, Any] | None = None
+        default_docker_runtime: str | None = None
+        if require_gpu_if_requested:
+            gpu_support, default_docker_runtime = self.host_gpu_support()
+
         tmp_dir = tempfile.mkdtemp(prefix=f"vpsagent-{slug}-")
         os.chmod(tmp_dir, 0o700)
         try:
@@ -9330,7 +9430,24 @@ class RuntimeService:
                 None,
                 prepare_volumes=prepare_volumes,
                 recursive_chown=recursive_chown,
+                default_docker_runtime=default_docker_runtime,
             )
+            app_svc = rendered_doc.get("services", {}).get("app")
+            requests_gpu = (
+                isinstance(app_svc, dict)
+                and app_svc.get("runtime") == ALLOWED_GPU_RUNTIME
+            )
+            if requests_gpu and require_gpu_if_requested:
+                if not gpu_support or not gpu_support.get("available"):
+                    gpu_support, _ = self.host_gpu_support(force_refresh=True)
+                if not gpu_support.get("available"):
+                    raise BridgeRequestError(
+                        400,
+                        str(
+                            gpu_support.get("reason")
+                            or "NVIDIA GPU access is not available on this server."
+                        ),
+                    )
             tmp_compose_path = os.path.join(tmp_dir, "docker-compose.json")
             with open(tmp_compose_path, "w", encoding="utf-8") as fh:
                 json.dump(rendered_doc, fh, separators=(",", ":"))
@@ -9622,6 +9739,137 @@ class RuntimeService:
         finally:
             self._exit_heavy_job(action, slug)
 
+    def _read_docker_info(self) -> dict[str, Any] | None:
+        info = self._ask_docker_socket(
+            lambda docker: docker.info(deadline=time.monotonic() + 5.0)
+        )
+        if isinstance(info, dict):
+            return info
+        try:
+            proc = self._run_docker(
+                ["info", "--format", "{{json .}}"], timeout=5, check=False
+            )
+        except BridgeRequestError:
+            return None
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        try:
+            parsed = json.loads(proc.stdout)
+            return parsed if isinstance(parsed, dict) else None
+        except ValueError:
+            return None
+
+    def _probe_nvidia_smi(self) -> tuple[bool, list[dict[str, Any]], str | None]:
+        smi_path = (
+            self.nvidia_smi_bin
+            if os.path.sep in self.nvidia_smi_bin
+            else shutil.which(self.nvidia_smi_bin)
+        )
+        if not smi_path or not os.path.isfile(smi_path) or not os.access(smi_path, os.X_OK):
+            return False, [], None
+        try:
+            proc = subprocess.run(
+                [
+                    smi_path,
+                    "--query-gpu=name,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
+                shell=False,
+                env=_sanitized_subprocess_env(),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, [], redact_secrets(str(exc))[:240]
+        if proc.returncode != 0:
+            err = redact_secrets((proc.stderr or proc.stdout or "").strip())[:240]
+            return False, [], err or f"nvidia-smi exited with code {proc.returncode}"
+        devices: list[dict[str, Any]] = []
+        for raw_line in proc.stdout.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if "," in line:
+                name_part, mem_part = line.rsplit(",", 1)
+                name = name_part.strip()[:200]
+                mem_clean = mem_part.strip()
+                try:
+                    memory_mb: int | None = max(0, int(float(mem_clean)))
+                except ValueError:
+                    memory_mb = None
+            else:
+                name = line[:200]
+                memory_mb = None
+            if name:
+                devices.append({"name": name, "memoryMb": memory_mb})
+        if not devices:
+            return False, [], "No NVIDIA GPUs were reported by nvidia-smi."
+        return True, devices, None
+
+    def host_gpu_support(
+        self, *, force_refresh: bool = False
+    ) -> tuple[dict[str, Any], str | None]:
+        now = time.monotonic()
+        if not force_refresh:
+            with self._gpu_lock:
+                cached = self._gpu_cache
+            if cached is not None and (now - cached[0]) < GPU_PROBE_CACHE_TTL_S:
+                return dict(cached[1]), cached[2]
+
+        docker_info = self._read_docker_info()
+        runtimes_raw = (
+            docker_info.get("Runtimes") if isinstance(docker_info, dict) else None
+        )
+        runtime_names = (
+            {str(k).strip().lower() for k in runtimes_raw.keys()}
+            if isinstance(runtimes_raw, dict)
+            else set()
+        )
+        toolkit_configured = ALLOWED_GPU_RUNTIME in runtime_names
+        default_runtime = (
+            str(docker_info.get("DefaultRuntime") or "").strip()
+            if isinstance(docker_info, dict)
+            else ""
+        ) or None
+
+        driver_present, devices, smi_error = self._probe_nvidia_smi()
+        available = bool(driver_present and toolkit_configured and devices)
+        reason: str | None = None
+        if not available:
+            if driver_present and not toolkit_configured:
+                first_name = devices[0]["name"] if devices else "NVIDIA GPU"
+                reason = (
+                    f"Found {first_name} on this server, but the NVIDIA Container Toolkit "
+                    "is not configured for Docker yet. Install nvidia-container-toolkit, "
+                    "run 'sudo nvidia-ctk runtime configure --runtime=docker', and restart Docker."
+                )
+            elif toolkit_configured and not driver_present:
+                suffix = f" ({smi_error})" if smi_error else ""
+                reason = (
+                    "Docker has the NVIDIA runtime, but no working NVIDIA GPU was found on this server. "
+                    f"Check that the NVIDIA driver is installed and 'nvidia-smi' works on the host{suffix}."
+                )
+            else:
+                reason = (
+                    "This server does not have a usable NVIDIA GPU or the NVIDIA Container Toolkit installed."
+                )
+
+        support = {
+            "available": available,
+            "provider": "nvidia" if (driver_present or toolkit_configured) else None,
+            "driverPresent": driver_present,
+            "toolkitConfigured": toolkit_configured,
+            "devices": devices,
+            "reason": reason,
+        }
+        with self._gpu_lock:
+            self._gpu_cache = (time.monotonic(), support, default_runtime)
+        return dict(support), default_runtime
+
     def host_stats(self) -> dict[str, Any]:
         stats = self._telemetry_collector.collect("/")
         tmp_dir = tempfile.gettempdir()
@@ -9634,6 +9882,8 @@ class RuntimeService:
         if docker_root is not None:
             role_paths["docker"] = docker_root
         stats["filesystems"] = collect_host_filesystems(role_paths)
+        gpu_support, _ = self.host_gpu_support()
+        stats["gpu"] = gpu_support
         stats["buildResourceLimitsSupported"] = self._build_resource_limits_supported()
         with self._heavy_jobs_lock:
             stats["activeHeavyJobs"] = [
@@ -9794,6 +10044,7 @@ class RuntimeService:
                 "metrics": stats["metrics"],
                 "disk": stats["disk"],
                 "filesystems": stats.get("filesystems", []),
+                "gpu": stats.get("gpu"),
                 "containers": containers or [],
                 "topProcesses": top_processes,
                 "dockerStatsAvailable": containers is not None,
@@ -9817,6 +10068,9 @@ class RuntimeService:
                 slug,
                 prepare_volumes=(action == "start"),
                 recursive_chown=False,
+                require_gpu_if_requested=(
+                    action in ("start", "restart", "restart_unhealthy")
+                ),
             ) as (
                 compose_path,
                 project_dir,
@@ -11801,7 +12055,10 @@ class RuntimeService:
             app_dir = resolve_scoped_app_dir(self.apps_root, slug)
             try:
                 with self._validated_compose_context(
-                    app_dir, slug, prepare_volumes=True
+                    app_dir,
+                    slug,
+                    prepare_volumes=True,
+                    require_gpu_if_requested=True,
                 ) as (compose_path, project_dir):
                     base = self._compose_cmd_base(slug, project_dir, compose_path)
                     self._clear_host_health(slug)
@@ -13197,6 +13454,34 @@ class RuntimeService:
                 else None
             )
 
+            gpu_runtime = (
+                str(host_cfg.get("Runtime") or "").strip().lower()
+                == ALLOWED_GPU_RUNTIME
+            )
+            device_requests = host_cfg.get("DeviceRequests")
+            has_nvidia_device_request = isinstance(device_requests, list) and any(
+                isinstance(req, dict)
+                and str(req.get("Driver") or "").strip().lower() == ALLOWED_GPU_RUNTIME
+                for req in device_requests
+            )
+            env_list = config_obj.get("Env")
+            nvidia_visible: str | None = None
+            if isinstance(env_list, list):
+                for entry in env_list:
+                    if isinstance(entry, str) and entry.startswith(
+                        "NVIDIA_VISIBLE_DEVICES="
+                    ):
+                        nvidia_visible = entry.split("=", 1)[1].strip().lower()
+                        break
+            gpu_enabled = bool(
+                has_nvidia_device_request
+                or (
+                    gpu_runtime
+                    and nvidia_visible is not None
+                    and nvidia_visible not in ("void", "none", "")
+                )
+            )
+
             containers.append(
                 {
                     "id": str(item.get("Id") or "")[:12],
@@ -13211,6 +13496,7 @@ class RuntimeService:
                     "lastHealthOutput": last_health_output,
                     "networks": networks,
                     "ipAddress": ip_address,
+                    "gpuEnabled": gpu_enabled,
                     "security": {
                         "capDropAll": cap_drop_all,
                         "noNewPrivileges": no_new_privileges,

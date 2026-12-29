@@ -81,6 +81,8 @@ export const AppRuntimeOptionsSchema = z.object({
   pidsLimit: z.number().int().nullable().default(null),
   /** Shared memory (/dev/shm) size in MB, e.g. for headless Chrome (default Docker's 64 MB). */
   shmSizeMb: z.number().int().nullable().default(null),
+  /** Give the main app container access to the server's NVIDIA GPU (CUDA, utility, video/NVENC). */
+  gpu: z.boolean().default(false),
 });
 export type AppRuntimeOptions = z.infer<typeof AppRuntimeOptionsSchema>;
 
@@ -91,6 +93,7 @@ export const DEFAULT_APP_RUNTIME_OPTIONS: AppRuntimeOptions = Object.freeze({
   mountWorkspace: false,
   pidsLimit: null,
   shmSizeMb: null,
+  gpu: false,
 }) as AppRuntimeOptions;
 
 /** Most web addresses one app may have besides its main one. */
@@ -450,6 +453,24 @@ export const HostFilesystemMetricsSchema = z.object({
   freeInodes: z.number().int().nonnegative().nullable().default(null),
 });
 export type HostFilesystemMetrics = z.infer<typeof HostFilesystemMetricsSchema>;
+
+export const HostGpuDeviceSchema = z.object({
+  name: z.string().min(1).max(200),
+  memoryMb: z.number().int().nonnegative().nullable().default(null),
+});
+export type HostGpuDevice = z.infer<typeof HostGpuDeviceSchema>;
+
+export const HostGpuSupportSchema = z.object({
+  /** True only when the host has a working NVIDIA GPU and Docker's "nvidia" runtime. */
+  available: z.boolean(),
+  provider: z.literal("nvidia").nullable().default(null),
+  driverPresent: z.boolean(),
+  toolkitConfigured: z.boolean(),
+  devices: z.array(HostGpuDeviceSchema).default([]),
+  /** Plain-English reason when `available` is false; null when ready. */
+  reason: z.string().nullable().default(null),
+});
+export type HostGpuSupport = z.infer<typeof HostGpuSupportSchema>;
 
 export const ContainerResourceRoleSchema = z.enum([
   "app",

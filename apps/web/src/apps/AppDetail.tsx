@@ -3,6 +3,7 @@ import type {
   AppRecord,
   DeploymentRecord,
   GitCredentialRecord,
+  HostGpuSupport,
   InspectResult,
 } from "../api";
 import { AppIcon } from "../components/AppIcon";
@@ -75,6 +76,7 @@ interface AppDetailProps extends SectionProps {
   app: AppRecord;
   section: AppSection;
   appsBaseDomain: string | null;
+  gpu: HostGpuSupport | null;
   gitCredentials: GitCredentialRecord[];
   actions: AppActions;
   /** The deployment being followed, if it belongs to this app. */
@@ -87,6 +89,7 @@ export function AppDetail({
   app,
   section,
   appsBaseDomain,
+  gpu,
   gitCredentials,
   actions,
   tracked,
@@ -245,6 +248,7 @@ export function AppDetail({
           <div className="space-y-6">
             <SettingsSection
               app={app}
+              gpu={gpu}
               gitCredentials={gitCredentials}
               busy={isBusy}
               onRebuild={rebuild}
@@ -467,6 +471,8 @@ export function AppDetail({
             [
               "Limits",
               `${app.cpuLimit} CPU · ${app.memoryLimitMb} MB${
+                app.runtimeOptions?.gpu ? " · NVIDIA GPU" : ""
+              }${
                 app.companions.length > 0
                   ? ` · with ${app.companions.map((c) => (c.type === "postgres" ? "database" : "fast storage")).join(" and ")}`
                   : ""

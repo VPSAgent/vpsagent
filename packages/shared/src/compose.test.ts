@@ -3,12 +3,19 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  NVIDIA_DRIVER_CAPABILITIES_VALUE,
+  NVIDIA_GPU_RUNTIME,
+  NVIDIA_VISIBLE_DEVICES_VALUE,
+  blueprintRuntimeFields,
   generateApartmentBlueprint,
   getAppContainerName,
   getAppNetworkName,
   getBuiltGitImageTag,
+  normalizeAppRuntimeOptions,
   writeApartmentBlueprint,
 } from "./compose.js";
+import { parseRuntimeOptionsJson, runtimeOptionsToJson } from "./runtime-options-json.js";
+import { isForbiddenAppEnvKey } from "./safety.js";
 
 describe("Locked Apartment Blueprint generator", () => {
   it("generates a hardened Compose blueprint for prebuilt images with literal-quoted .env", () => {
@@ -252,5 +259,109 @@ describe("Locked Apartment Blueprint generator", () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("adds NVIDIA GPU runtime and CUDA/utility/NVENC capabilities only to the app service when enabled", () => {
+    const bpOff = generateApartmentBlueprint({
+      slug: "cpu-only",
+      sourceType: "image",
+      image: "nginxinc/nginx-unprivileged:alpine",
+      internalPort: 8080,
+      companions: [{ type: "postgres" }],
+    });
+    expect(bpOff.composeYaml).not.toContain('runtime: "nvidia"');
+    expect(bpOff.composeYaml).not.toContain("NVIDIA_VISIBLE_DEVICES");
+    expect(bpOff.composeYaml).not.toContain("NVIDIA_DRIVER_CAPABILITIES");
+
+    const bpOn = generateApartmentBlueprint({
+      slug: "gpu-app",
+      sourceType: "image",
+      image: "nginxinc/nginx-unprivileged:alpine",
+      internalPort: 8080,
+      runAsUser: "1000:1000",
+      gpu: true,
+      companions: [{ type: "postgres" }, { type: "redis" }],
+    });
+
+    // Main app gets nvidia runtime and explicit CUDA + utility + video (NVENC) capabilities.
+    expect(bpOn.composeYaml).toContain(`    runtime: "${NVIDIA_GPU_RUNTIME}"`);
+    expect(bpOn.composeYaml).toContain(
+      `      NVIDIA_VISIBLE_DEVICES: "${NVIDIA_VISIBLE_DEVICES_VALUE}"`,
+    );
+    expect(bpOn.composeYaml).toContain(
+      `      NVIDIA_DRIVER_CAPABILITIES: "${NVIDIA_DRIVER_CAPABILITIES_VALUE}"`,
+    );
+    // Locked Apartment invariants remain strictly intact.
+    expect(bpOn.composeYaml).toContain('    user: "1000:1000"');
+    expect(bpOn.composeYaml).toContain("    cap_drop:\n      - ALL");
+    expect(bpOn.composeYaml).toContain("    security_opt:\n      - no-new-privileges:true");
+    expect(bpOn.composeYaml).not.toContain("docker.sock");
+    expect(bpOn.composeYaml).not.toMatch(/^\s*privileged:/m);
+    expect(bpOn.composeYaml).not.toMatch(/^\s*devices:/m);
+    // GPU env vars are managed in compose.yml, never saved into user .env.
+    expect(bpOn.envFile).not.toContain("NVIDIA_VISIBLE_DEVICES");
+    expect(bpOn.envFile).not.toContain("NVIDIA_DRIVER_CAPABILITIES");
+    // Only the app service (not postgres or redis) gets runtime: "nvidia".
+    expect(bpOn.composeYaml.match(/runtime: "nvidia"/g)).toHaveLength(1);
+    const postgresSection = bpOn.composeYaml.split("  postgres:")[1] ?? "";
+    expect(postgresSection).not.toContain("runtime:");
+    expect(postgresSection).not.toContain("NVIDIA_");
+  });
+
+  it("blocks user-supplied NVIDIA toolkit control env vars while allowing unrelated NVIDIA_API_KEY", () => {
+    for (const forbidden of [
+      "NVIDIA_VISIBLE_DEVICES",
+      "NVIDIA_DRIVER_CAPABILITIES",
+      "NVIDIA_DISABLE_REQUIRE",
+      "NVIDIA_REQUIRE_CUDA",
+    ]) {
+      expect(isForbiddenAppEnvKey(forbidden)).toBe(true);
+      expect(() =>
+        generateApartmentBlueprint({
+          slug: "sneaky-gpu",
+          sourceType: "image",
+          image: "nginxinc/nginx-unprivileged:alpine",
+          envVars: { [forbidden]: "all" },
+        }),
+      ).toThrow(/reserved/i);
+    }
+
+    expect(isForbiddenAppEnvKey("NVIDIA_API_KEY")).toBe(false);
+    const bp = generateApartmentBlueprint({
+      slug: "nim-client",
+      sourceType: "image",
+      image: "nginxinc/nginx-unprivileged:alpine",
+      envVars: { NVIDIA_API_KEY: "nvapi-example" },
+    });
+    expect(bp.envFile).toContain("NVIDIA_API_KEY='nvapi-example'");
+  });
+
+  it("preserves gpu in runtimeOptions normalization, blueprintRuntimeFields, and JSON storage", () => {
+    const enabled = normalizeAppRuntimeOptions({
+      template: "t3-code",
+      runAsUser: "1000:1000",
+      dataMountTarget: "/home/dev",
+      mountWorkspace: true,
+      pidsLimit: 2048,
+      shmSizeMb: 512,
+      gpu: true,
+    });
+    expect(enabled.gpu).toBe(true);
+    expect(blueprintRuntimeFields(enabled).gpu).toBe(true);
+    expect(blueprintRuntimeFields(null).gpu).toBe(false);
+
+    const encoded = runtimeOptionsToJson(enabled);
+    expect(parseRuntimeOptionsJson(encoded)).toEqual(enabled);
+
+    // Older rows saved before gpu existed default cleanly to false.
+    const legacyJson = JSON.stringify({
+      template: "t3-code",
+      runAsUser: "1000:1000",
+      dataMountTarget: "/home/dev",
+      mountWorkspace: true,
+      pidsLimit: 2048,
+      shmSizeMb: 512,
+    });
+    expect(parseRuntimeOptionsJson(legacyJson).gpu).toBe(false);
   });
 });

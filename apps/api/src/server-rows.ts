@@ -90,6 +90,7 @@ const AppRow = z.object({
       mountWorkspace: z.boolean().default(false),
       pidsLimit: z.number().nullable().default(null),
       shmSizeMb: z.number().nullable().default(null),
+      gpu: z.boolean().default(false),
     })
     .optional(),
   createdAt: text(40),

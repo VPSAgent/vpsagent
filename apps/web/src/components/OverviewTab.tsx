@@ -6,6 +6,7 @@ import type {
   TelemetryRange,
 } from "../api";
 import { formatFullTime, formatMb, formatRelativeTime } from "../format";
+import { formatGpuDevices } from "../apps/gpu";
 import {
   mapServerTelemetryToResourceSamples,
   resolveCpuPercent,
@@ -208,6 +209,12 @@ export function OverviewTab({
               <span>{formatMb(metrics.memoryTotalMb)} memory</span>
               <span className="max-sm:hidden h-[3px] w-[3px] rounded-full bg-[#666a72]" aria-hidden="true" />
               <span>{disk.totalGb} GB disk</span>
+              {data.gpu?.available && data.gpu.devices.length > 0 && (
+                <>
+                  <span className="max-sm:hidden h-[3px] w-[3px] rounded-full bg-[#666a72]" aria-hidden="true" />
+                  <span>{formatGpuDevices(data.gpu)}</span>
+                </>
+              )}
               <span className="max-sm:hidden h-[3px] w-[3px] rounded-full bg-[#666a72]" aria-hidden="true" />
               <span className="inline-flex items-center gap-1.5">
                 <Clock3 className="h-4 w-4 text-muted" />

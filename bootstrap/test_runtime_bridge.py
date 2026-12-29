@@ -9625,6 +9625,10 @@ class _FakeDockerSocket:
         self.inspects: dict[str, dict[str, Any]] = {}
         self.stats: dict[str, dict[str, Any]] = {}
         self.logs: dict[str, bytes] = {}
+        self.info: dict[str, Any] = {
+            "Runtimes": {"runc": {"path": "runc"}},
+            "DefaultRuntime": "runc",
+        }
         self.fail_with: int | None = None
         self.hold: threading.Barrier | None = None
         self.delay_s = 0.0
@@ -9647,6 +9651,8 @@ class _FakeDockerSocket:
                 time.sleep(fake.delay_s)
                 if fake.fail_with is not None:
                     return self.answer({"message": "broken"}, fake.fail_with)
+                if url.path == "/info":
+                    return self.answer(fake.info)
                 if url.path == "/containers/json":
                     return self.answer(fake.listed(query))
                 _, _, ref, what = url.path.split("/")
@@ -10082,6 +10088,267 @@ class BridgeConcurrencyTests(unittest.TestCase):
                 for client in clients:
                     client.close()
                 server.server_close()
+
+
+class GpuSupportTests(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory(prefix="vpsagent-gpu-")
+        self.addCleanup(folder.cleanup)
+        self.tmp = os.path.realpath(folder.name)
+        self.apps_root = os.path.join(self.tmp, "apps")
+        self.caddy_dir = os.path.join(self.tmp, "caddy")
+        os.makedirs(self.apps_root)
+        os.makedirs(self.caddy_dir)
+
+    def _write_exe(self, name: str, body: str) -> str:
+        exe = os.path.join(self.tmp, name)
+        with open(exe, "w", encoding="utf-8") as fh:
+            fh.write(f"#!/bin/sh\n{body}\n")
+        os.chmod(exe, 0o755)
+        return exe
+
+    def _make_app(self, slug: str, compose_text: str, env_text: str = "") -> str:
+        app_dir = os.path.join(self.apps_root, slug)
+        os.makedirs(app_dir, exist_ok=True)
+        with open(os.path.join(app_dir, "docker-compose.yml"), "w", encoding="utf-8") as fh:
+            fh.write(compose_text)
+        if env_text:
+            with open(os.path.join(app_dir, ".env"), "w", encoding="utf-8") as fh:
+                fh.write(env_text)
+        return app_dir
+
+    def _gpu_compose(self, slug: str, *, runtime: str | None = "nvidia", caps: str = "compute,utility,video") -> str:
+        runtime_line = f'    runtime: "{runtime}"\n' if runtime else ""
+        env_block = (
+            "    environment:\n"
+            '      NVIDIA_VISIBLE_DEVICES: "all"\n'
+            f'      NVIDIA_DRIVER_CAPABILITIES: "{caps}"\n'
+            if runtime
+            else ""
+        )
+        return (
+            "services:\n"
+            "  app:\n"
+            '    image: "ubuntu:24.04"\n'
+            f'    container_name: "vpsagent-app-{slug}"\n'
+            "    restart: unless-stopped\n"
+            "    init: true\n"
+            f"{runtime_line}"
+            '    user: "1000:1000"\n'
+            "    env_file:\n"
+            "      - .env\n"
+            f"{env_block}"
+            '    cpus: "2"\n'
+            '    mem_limit: "4096m"\n'
+            "    pids_limit: 2048\n"
+            "    cap_drop:\n"
+            "      - ALL\n"
+            "    security_opt:\n"
+            "      - no-new-privileges:true\n"
+            "    networks:\n"
+            "      - app_net\n"
+            "networks:\n"
+            "  app_net:\n"
+            "    driver: bridge\n"
+        )
+
+    def test_validate_compose_allows_locked_nvidia_gpu_and_blocks_unsafe_variants(self) -> None:
+        app_dir = self._make_app("t3", self._gpu_compose("t3"))
+        rendered = rb.validate_and_render_compose(
+            self._gpu_compose("t3"),
+            "t3",
+            app_dir,
+            {"APP_SLUG": "t3", "NVIDIA_API_KEY": "ok-key"},
+            None,
+        )
+        app_svc = rendered["services"]["app"]
+        self.assertEqual(app_svc["runtime"], "nvidia")
+        self.assertEqual(app_svc["user"], "1000:1000")
+        self.assertEqual(app_svc["cap_drop"], ["ALL"])
+        self.assertEqual(app_svc["security_opt"], ["no-new-privileges:true"])
+        self.assertEqual(app_svc["environment"]["NVIDIA_VISIBLE_DEVICES"], "all")
+        self.assertEqual(
+            app_svc["environment"]["NVIDIA_DRIVER_CAPABILITIES"],
+            "compute,utility,video",
+        )
+        self.assertEqual(app_svc["environment"]["NVIDIA_API_KEY"], "ok-key")
+
+        # Reject any runtime other than nvidia.
+        with self.assertRaises(rb.BridgeRequestError) as ctx:
+            rb.validate_and_render_compose(
+                self._gpu_compose("t3", runtime="sysbox-runc"), "t3", app_dir, {}, None
+            )
+        self.assertEqual(ctx.exception.status_code, 400)
+
+        # Reject unsupported capabilities or duplicates.
+        for bad_caps in ("all", "compute,graphics", "compute,compute", ""):
+            with self.assertRaises(rb.BridgeRequestError):
+                rb.validate_and_render_compose(
+                    self._gpu_compose("t3", caps=bad_caps), "t3", app_dir, {}, None
+                )
+
+        # Reject runtime on companion services.
+        bad_companion = self._gpu_compose("t3", runtime=None).replace(
+            "networks:\n  app_net:",
+            '  postgres:\n'
+            '    image: "postgres:16-alpine"\n'
+            '    runtime: "nvidia"\n'
+            '    user: "70:70"\n'
+            '    cpus: "0.5"\n'
+            '    mem_limit: "256m"\n'
+            "    cap_drop:\n      - ALL\n"
+            "    security_opt:\n      - no-new-privileges:true\n"
+            "    networks:\n      - app_net\n"
+            "networks:\n  app_net:",
+        )
+        with self.assertRaises(rb.BridgeRequestError) as ctx:
+            rb.validate_and_render_compose(bad_companion, "t3", app_dir, {}, None)
+        self.assertIn('only the main "app" service', str(ctx.exception))
+
+        # Reject NVIDIA toolkit control keys in .env or non-GPU service environment.
+        for key in (
+            "NVIDIA_VISIBLE_DEVICES",
+            "NVIDIA_DRIVER_CAPABILITIES",
+            "NVIDIA_DISABLE_REQUIRE",
+            "NVIDIA_REQUIRE_CUDA",
+        ):
+            with self.assertRaises(rb.BridgeRequestError):
+                rb.parse_and_validate_env_file(f"{key}='all'\n", "t3")
+
+        # When Docker's default runtime is "nvidia", non-GPU services get NVIDIA_VISIBLE_DEVICES=void.
+        rendered_off = rb.validate_and_render_compose(
+            self._gpu_compose("t3", runtime=None),
+            "t3",
+            app_dir,
+            {"APP_SLUG": "t3"},
+            None,
+            default_docker_runtime="nvidia",
+        )
+        self.assertNotIn("runtime", rendered_off["services"]["app"])
+        self.assertEqual(
+            rendered_off["services"]["app"]["environment"]["NVIDIA_VISIBLE_DEVICES"],
+            "void",
+        )
+
+    def test_host_gpu_detection_and_lifecycle_enforcement(self) -> None:
+        socket_path = os.path.join(self.tmp, "docker.sock")
+        docker = _FakeDockerSocket(socket_path)
+        self.addCleanup(docker.close)
+        fake_docker = self._write_exe(
+            "fake-docker",
+            'if [ "$1" = "compose" ] && echo "$*" | grep -q " ps "; then\n'
+            '  echo \'{"Service":"app","State":"running","Health":"","ExitCode":0}\'\n'
+            "fi\n"
+            "exit 0",
+        )
+        fake_smi_ok = self._write_exe(
+            "fake-nvidia-smi",
+            'echo "NVIDIA GeForce RTX 4060, 8192"',
+        )
+        fake_smi_missing = os.path.join(self.tmp, "no-such-nvidia-smi")
+
+        # Case 1: Working NVIDIA GPU + "nvidia" runtime registered (with default runtime "runc")
+        docker.info = {
+            "Runtimes": {"nvidia": {"path": "nvidia-container-runtime"}, "runc": {}},
+            "DefaultRuntime": "runc",
+        }
+        svc_ok = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=self.caddy_dir,
+            caddy_container="vpsagent-caddy",
+            docker_bin=fake_docker,
+            docker_socket=socket_path,
+            nvidia_smi_bin=fake_smi_ok,
+            allow_unauthenticated=True,
+        )
+        self.addCleanup(svc_ok.close)
+        svc_ok._build_resource_limits_cache = True
+        stats_ok = svc_ok.host_stats()
+        self.assertTrue(stats_ok["gpu"]["available"])
+        self.assertEqual(stats_ok["gpu"]["provider"], "nvidia")
+        self.assertEqual(
+            stats_ok["gpu"]["devices"],
+            [{"name": "NVIDIA GeForce RTX 4060", "memoryMb": 8192}],
+        )
+        self.assertIsNone(stats_ok["gpu"]["reason"])
+
+        self._make_app("t3", self._gpu_compose("t3"))
+        started = svc_ok.lifecycle({"slug": "t3", "action": "start"})
+        self.assertEqual(started["status"], "running")
+
+        # Case 2: GPU present, but NVIDIA Container Toolkit NOT registered in Docker
+        docker.info = {"Runtimes": {"runc": {}}, "DefaultRuntime": "runc"}
+        gpu_no_toolkit, _ = svc_ok.host_gpu_support(force_refresh=True)
+        self.assertFalse(gpu_no_toolkit["available"])
+        self.assertTrue(gpu_no_toolkit["driverPresent"])
+        self.assertFalse(gpu_no_toolkit["toolkitConfigured"])
+        self.assertIn("NVIDIA Container Toolkit", gpu_no_toolkit["reason"])
+
+        # Starting a GPU app fails clearly with 400; stopping it still succeeds!
+        with self.assertRaises(rb.BridgeRequestError) as ctx:
+            svc_ok.lifecycle({"slug": "t3", "action": "start"})
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertIn("NVIDIA Container Toolkit", str(ctx.exception))
+
+        stopped = svc_ok.lifecycle({"slug": "t3", "action": "stop"})
+        self.assertIn(stopped["status"], ("running", "stopped"))
+
+        # Case 3: Small VPS with neither NVIDIA driver nor toolkit
+        svc_none = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=self.caddy_dir,
+            caddy_container="vpsagent-caddy",
+            docker_bin=fake_docker,
+            docker_socket=socket_path,
+            nvidia_smi_bin=fake_smi_missing,
+            allow_unauthenticated=True,
+        )
+        self.addCleanup(svc_none.close)
+        svc_none._build_resource_limits_cache = True
+        stats_none = svc_none.host_stats()
+        self.assertFalse(stats_none["gpu"]["available"])
+        self.assertFalse(stats_none["gpu"]["driverPresent"])
+        self.assertFalse(stats_none["gpu"]["toolkitConfigured"])
+        self.assertIn("usable NVIDIA GPU", stats_none["gpu"]["reason"])
+
+        # Case 4: inspect_workload reports gpuEnabled=True while staying lockedApartmentCompliant
+        docker.containers = [
+            {
+                "Id": APP_ID,
+                "Names": ["/vpsagent-app-t3"],
+                "Labels": {
+                    "com.docker.compose.project": "vpsagent-t3",
+                    "com.docker.compose.service": "app",
+                },
+                "State": "running",
+                "Status": "Up 1 minute",
+            }
+        ]
+        docker.inspects[APP_ID] = {
+            "Id": APP_ID,
+            "Name": "/vpsagent-app-t3",
+            "RestartCount": 0,
+            "State": {"Status": "running", "Running": True, "ExitCode": 0},
+            "HostConfig": {
+                "Runtime": "nvidia",
+                "CapDrop": ["ALL"],
+                "SecurityOpt": ["no-new-privileges:true"],
+                "Memory": 4096 * 1024 * 1024,
+            },
+            "Config": {
+                "Image": "vpsagent-app-t3:latest",
+                "Env": [
+                    "NVIDIA_VISIBLE_DEVICES=all",
+                    "NVIDIA_DRIVER_CAPABILITIES=compute,utility,video",
+                ],
+            },
+            "NetworkSettings": {
+                "Networks": {"vpsagent-t3_app_net": {"IPAddress": "172.20.0.2"}}
+            },
+        }
+        inspected = svc_ok.inspect_workload({"slug": "t3"})
+        self.assertTrue(inspected["lockedApartmentCompliant"])
+        self.assertTrue(inspected["containers"][0]["gpuEnabled"])
 
 
 if __name__ == "__main__":

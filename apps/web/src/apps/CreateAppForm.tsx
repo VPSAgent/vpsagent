@@ -6,6 +6,7 @@ import type {
   GitCredentialRecord,
   GitInspectResult,
   GithubRepoSummary,
+  HostGpuSupport,
 } from "../api";
 import { Loader2, RefreshCw } from "../components/Icons";
 import { buttonPrimary, buttonSecondary } from "../components/PageHeader";
@@ -14,6 +15,7 @@ import { parseEnvBlock } from "../env-utils";
 import { errorMessage } from "../errors";
 import { ActionGate, useServerScope } from "../server/ServerScope";
 import { pickUnusedSlug } from "./app-slugs";
+import { formatGpuDevices } from "./gpu";
 import { GithubAccessOffer } from "./GithubAccessOffer";
 import { EMPTY_DRAFT } from "./ready-made";
 import { ReadyMadeAppForm } from "./ReadyMadeAppForm";
@@ -23,6 +25,7 @@ interface CreateAppFormProps {
   open: boolean;
   apps: AppRecord[];
   appsBaseDomain: string | null;
+  gpu?: HostGpuSupport | null;
   git: {
     credentials: GitCredentialRecord[];
     loaded: boolean;
@@ -39,6 +42,7 @@ export function CreateAppForm({
   open,
   apps,
   appsBaseDomain,
+  gpu,
   git,
   onClose,
   onLaunched,
@@ -68,6 +72,7 @@ export function CreateAppForm({
   const [noDomain, setNoDomain] = useState(false);
   const [withPostgres, setWithPostgres] = useState(false);
   const [withRedis, setWithRedis] = useState(false);
+  const [withGpu, setWithGpu] = useState(false);
   const [envText, setEnvText] = useState("");
   const [inspectingGit, setInspectingGit] = useState(false);
   const [gitPreview, setGitPreview] = useState<GitInspectResult | null>(null);
@@ -255,6 +260,7 @@ export function CreateAppForm({
           memoryLimitMb: 512,
           companions,
           envVars: parsedEnv,
+          ...(withGpu ? { gpu: true } : {}),
           createOnly: true,
         },
         true,
@@ -274,6 +280,7 @@ export function CreateAppForm({
       setNoDomain(false);
       setWithPostgres(false);
       setWithRedis(false);
+      setWithGpu(false);
       setEnvText("");
 
       onLaunched(res.deployment ?? null);
@@ -704,6 +711,17 @@ export function CreateAppForm({
             />
             Add fast temporary storage (Redis)
           </label>
+          {gpu?.available && (
+            <label className="inline-flex items-center gap-2 text-sm text-fg-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={withGpu}
+                onChange={(e) => setWithGpu(e.target.checked)}
+                className="tick"
+              />
+              Use the NVIDIA graphics card ({formatGpuDevices(gpu)})
+            </label>
+          )}
         </div>
 
         <div>

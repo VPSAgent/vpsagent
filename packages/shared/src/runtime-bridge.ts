@@ -41,6 +41,7 @@ import {
   ExtraDomainsSchema,
   MAX_EXTRA_DOMAINS,
   HostFilesystemMetricsSchema,
+  HostGpuSupportSchema,
   HostProcessStatSchema,
   SystemMetricsSchema,
   TlsStatusSchema,
@@ -215,6 +216,7 @@ export const RuntimeHostStatsResultSchema = z.object({
   metrics: SystemMetricsSchema,
   disk: DiskMetricsSchema,
   filesystems: z.array(HostFilesystemMetricsSchema).optional(),
+  gpu: HostGpuSupportSchema.optional(),
   buildResourceLimitsSupported: z.boolean().optional(),
   activeHeavyJobs: z
     .array(
@@ -233,6 +235,7 @@ export const RuntimeHostPerformanceResultSchema = z.object({
   metrics: SystemMetricsSchema,
   disk: DiskMetricsSchema,
   filesystems: z.array(HostFilesystemMetricsSchema).optional(),
+  gpu: HostGpuSupportSchema.optional(),
   containers: z.array(ContainerResourceStatSchema).default([]),
   topProcesses: z.array(HostProcessStatSchema).default([]),
   dockerStatsAvailable: z.boolean().default(true),
@@ -452,6 +455,7 @@ export const InspectedContainerSchema = z.object({
   lastHealthOutput: z.string().nullable(),
   networks: z.array(z.string()),
   ipAddress: z.string().nullable(),
+  gpuEnabled: z.boolean().optional(),
   security: ContainerSecurityAuditSchema,
 });
 export type InspectedContainer = z.infer<typeof InspectedContainerSchema>;

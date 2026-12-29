@@ -107,6 +107,7 @@ Every app deployed through VPSAgent (whether from a Docker image or a GitHub rep
 | **Non-root auto-builds** | `USER appuser` (`uid 10001`) | Auto-generated Dockerfiles for Node, Python, Next.js, Vite, and Static sites run as an unprivileged user. |
 | **Persistent app storage** | `/var/lib/vpsagent/apps/<slug>/data` → `/app/data` | App data survives rebuilds without touching the rest of the host. |
 | **Private companion DBs** | Postgres 16 / Redis 7 on `app_net` | Databases are never exposed to the public internet and get auto-generated random passwords. |
+| **Opt-in NVIDIA GPU** | Off by default (`runtime: nvidia`, `compute,utility,video`) | Only the main `app` container gets the host GPU when explicitly enabled, while keeping `cap_drop: [ALL]`, `no-new-privileges:true`, and non-root execution. Companion databases never receive GPU access. When Docker's default runtime is `nvidia`, apps with GPU off receive `NVIDIA_VISIBLE_DEVICES=void` so images cannot silently grab the GPU, and apps cannot set `NVIDIA_VISIBLE_DEVICES` or `NVIDIA_DRIVER_CAPABILITIES` in `.env`. |
 
 ---
 

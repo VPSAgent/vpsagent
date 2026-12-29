@@ -229,6 +229,7 @@ describe("built-in t3-code template", () => {
         mountWorkspace: true,
         pidsLimit: 2048,
         shmSizeMb: 512,
+        gpu: false,
       });
 
       expect(buildCalls).toHaveLength(1);

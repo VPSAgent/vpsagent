@@ -128,6 +128,7 @@ export const T3_CODE_TEMPLATE: AppTemplateDefinition = {
     mountWorkspace: true,
     pidsLimit: 2048,
     shmSizeMb: 512,
+    gpu: false,
   },
   companions: [],
   fixedEnv: {},
@@ -146,6 +147,7 @@ export const T3_CODE_TEMPLATE: AppTemplateDefinition = {
     "3. For keys such as GH_TOKEN or provider API keys, call request_app_env and share the returned dashboard link. Never ask for secrets in chat.",
     "4. Files in /home/dev (settings, downloaded tools, sign-ins) and /workspace (projects) are kept across restarts and rebuilds. To update T3 Code, the owner clicks Update in their T3 Code app, or you call rebuild_app (which reports the installed T3 version).",
     "5. Private agent screens (optional): the default 4 GB is too little, so they start switched off. With memoryLimitMb 6144 or more they switch on by themselves (1 screen at 6 GB, 2 at 8 GB, up to 4). The owner can set the variable T3_SCREENS to a number from 0 (off) to 8 instead.",
+    "6. NVIDIA GPU (optional, off by default): on a server with an NVIDIA GPU and the NVIDIA Container Toolkit, passing gpu: true (or turning it on in the app's Settings) gives T3 Code the GPU with CUDA, nvidia-smi, and NVENC video encoding while keeping all container locks.",
   ],
 };
 

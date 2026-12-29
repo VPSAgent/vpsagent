@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { AppRecord, GitCredentialRecord, InspectResult } from "../api";
+import type { AppRecord, GitCredentialRecord, HostGpuSupport, InspectResult } from "../api";
 import { EmptyState } from "../components/EmptyState";
 import { ArrowRight } from "../components/Icons";
 import { PageHeader, buttonPrimary, buttonSecondary } from "../components/PageHeader";
@@ -34,6 +34,7 @@ interface AppsTabProps {
   /** True while the first list is loading. */
   loading: boolean;
   appsBaseDomain: string | null;
+  gpu: HostGpuSupport | null;
   git: {
     credentials: GitCredentialRecord[];
     loaded: boolean;
@@ -50,6 +51,7 @@ export function AppsTab({
   appsLoaded,
   loading,
   appsBaseDomain,
+  gpu,
   git,
   onRefresh,
   onInspectSync,
@@ -156,6 +158,7 @@ export function AppsTab({
           app={openApp}
           section={route.app?.section ?? "deployments"}
           appsBaseDomain={appsBaseDomain}
+          gpu={gpu}
           gitCredentials={git.credentials}
           actions={actions}
           tracked={tracked?.slug === openApp.slug ? tracked : null}
@@ -256,6 +259,7 @@ export function AppsTab({
         open={formOpen}
         apps={apps}
         appsBaseDomain={appsBaseDomain}
+        gpu={gpu}
         git={git}
         onClose={closeForm}
         onLaunched={(deployment, readyMade) => {

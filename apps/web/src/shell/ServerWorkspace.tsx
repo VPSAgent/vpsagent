@@ -178,6 +178,7 @@ function WorkspacePages({
             appsLoaded={main.appsLoaded}
             loading={main.loading}
             appsBaseDomain={setup?.appsBaseDomain ?? null}
+            gpu={overview?.gpu ?? null}
             git={git}
             onRefresh={refreshOverview}
             onInspectSync={main.syncInspect}

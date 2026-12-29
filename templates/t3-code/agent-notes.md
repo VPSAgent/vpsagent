@@ -10,3 +10,4 @@ You run inside a T3 Code app on the user's VPSAgent server: a locked container, 
 - Browsers need `--no-sandbox` here. The `chromium` command adds it.
 - Other agents work in this container too, with the same files and sign-ins. Do not stop processes that you did not start.
 - Memory is limited. Before a large build, check `cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current`, and run one build at a time.
+- GPU access is off by default. If the user turned on NVIDIA GPU access for this app in VPSAgent, `nvidia-smi` lists the GPU and CUDA compute plus hardware video encoding (NVENC in `ffmpeg`) are available. If `nvidia-smi` is missing or fails, this app has no GPU access.

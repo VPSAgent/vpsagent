@@ -294,6 +294,15 @@ Good to know:
 - Turning sleep on or off briefly cuts the live connections of all apps on that server, as changing an address does. They normally connect again by themselves. Falling asleep and waking up do not do that.
 - After a restart of the server, sleeping apps stay asleep.
 
+#### NVIDIA Graphics Card (GPU)
+
+If your server has a working NVIDIA graphics card and the NVIDIA Container Toolkit set up for Docker, you can give individual apps access to it. On servers without a GPU (such as a small cloud VPS), this option stays hidden so it never gets in the way.
+
+- **Off by default:** Each app chooses whether it may use the GPU. Turn it on when creating a new app, or later under **App → Settings → Use the server's NVIDIA graphics card**.
+- **Survives updates:** The setting stays on across restarts, rebuilds, updates, and rollbacks.
+- **CUDA & video encoding included:** Turning it on gives the app CUDA compute, `nvidia-smi`, and hardware video encoding/decoding (NVENC/NVDEC, for example in `ffmpeg` inside a T3 Code app) while keeping every container lock in place.
+- **Host setup:** See [NVIDIA GPU Support](06-api-and-operations.md#nvidia-gpu-support) for the driver and toolkit packages required on the server itself.
+
 ---
 
 ## 4. Approvals

@@ -66,6 +66,8 @@ export const ApartmentBlueprintInputSchema = z.object({
   mountWorkspace: z.boolean().default(false),
   pidsLimit: z.number().int().nullable().optional(),
   shmSizeMb: z.number().int().nullable().optional(),
+  /** Expose the host NVIDIA GPU to the main app container (CUDA, utility, video/NVENC). */
+  gpu: z.boolean().default(false),
   /** Only set by built-in templates: the image's own health check, looked at sooner. */
   healthcheck: z
     .object({
@@ -181,6 +183,9 @@ export const MIN_APP_SHM_SIZE_MB = 16;
 export const MAX_APP_SHM_SIZE_MB = 1024;
 export const DEFAULT_DATA_MOUNT_TARGET = "/app/data";
 export const WORKSPACE_MOUNT_TARGET = "/workspace";
+export const NVIDIA_GPU_RUNTIME = "nvidia";
+export const NVIDIA_VISIBLE_DEVICES_VALUE = "all";
+export const NVIDIA_DRIVER_CAPABILITIES_VALUE = "compute,utility,video";
 const MAX_RUN_AS_ID = 65534;
 const RUN_AS_USER_PATTERN = /^(\d{1,5})(?::(\d{1,5}))?$/;
 const HOME_MOUNT_TARGET_PATTERN = /^\/home\/[a-z_][a-z0-9_-]{0,31}$/;
@@ -274,6 +279,7 @@ export function normalizeAppRuntimeOptions(
     raw.shmSizeMb === null || raw.shmSizeMb === undefined
       ? null
       : validateShmSizeMb(raw.shmSizeMb);
+  out.gpu = raw.gpu === true;
   if (
     out.dataMountTarget?.startsWith("/home/") &&
     out.runAsUser === null
@@ -295,6 +301,7 @@ export function blueprintRuntimeFields(
   | "mountWorkspace"
   | "pidsLimit"
   | "shmSizeMb"
+  | "gpu"
   | "healthcheck"
 > {
   const opts = options ?? DEFAULT_APP_RUNTIME_OPTIONS;
@@ -304,6 +311,7 @@ export function blueprintRuntimeFields(
     mountWorkspace: opts.mountWorkspace,
     pidsLimit: opts.pidsLimit,
     shmSizeMb: opts.shmSizeMb,
+    gpu: opts.gpu === true,
     healthcheck: opts.template ? getAppTemplate(opts.template).healthcheck : null,
   };
 }
@@ -442,6 +450,10 @@ export function generateApartmentBlueprint(
     "    init: true",
   ];
 
+  if (input.gpu) {
+    lines.push(`    runtime: ${yamlQuote(NVIDIA_GPU_RUNTIME)}`);
+  }
+
   if (runAsUser) {
     lines.push(`    user: ${yamlQuote(runAsUser)}`);
   }
@@ -455,6 +467,14 @@ export function generateApartmentBlueprint(
   }
 
   lines.push("    env_file:", "      - .env");
+
+  if (input.gpu) {
+    lines.push(
+      "    environment:",
+      `      NVIDIA_VISIBLE_DEVICES: ${yamlQuote(NVIDIA_VISIBLE_DEVICES_VALUE)}`,
+      `      NVIDIA_DRIVER_CAPABILITIES: ${yamlQuote(NVIDIA_DRIVER_CAPABILITIES_VALUE)}`,
+    );
+  }
 
   if (input.mountDataDir || input.mountWorkspace) {
     lines.push("    volumes:");
