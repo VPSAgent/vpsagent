@@ -20,4 +20,5 @@
 ## Running Checks
 - **Full check:** `pnpm verify` (lint, build, typecheck, tests). If `pnpm` is not on your PATH, run the steps through Corepack: `corepack pnpm -r --if-present lint`, then the same with `build`, `typecheck` and `test`.
 - **Runtime Bridge and installer tests** are separate and not part of `pnpm verify`: `python3 -m unittest discover -s bootstrap -p "test_*.py"`.
+- **Editing the Runtime Bridge:** `bootstrap/runtime-bridge.py` is a joined file, never edit it by hand. Edit its parts in `bootstrap/bridge/`, run `python3 bootstrap/build_bridge.py`, and commit both.
 - **Tests need Linux** (Unix sockets, file permissions, symlinks, `python3`). On Windows, expect failures in `packages/shared`, `apps/api` and `bootstrap`; report them plainly instead of claiming a pass.

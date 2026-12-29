@@ -1,2 +1,5 @@
 # Template files run inside Linux containers: always keep Unix line endings.
 templates/** text eol=lf
+# The Runtime Bridge is compared byte by byte with its parts, and runs on Linux.
+bootstrap/bridge/*.py text eol=lf
+bootstrap/runtime-bridge.py text eol=lf

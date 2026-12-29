@@ -39,12 +39,24 @@ python3 -m unittest discover -s bootstrap -p "test_*.py"
 
 The test suite assumes Linux (Unix sockets, file permissions, symlinks and a `python3` command), so some tests fail on Windows. That is expected; GitHub runs everything on Linux for you.
 
+## Changing the Runtime Bridge
+
+Servers install the Runtime Bridge as one file, `bootstrap/runtime-bridge.py`. **Do not edit that file by hand.** It is joined from the smaller files in [`bootstrap/bridge/`](bootstrap/bridge):
+
+1. Edit the part in `bootstrap/bridge/`. The list in [`bootstrap/build_bridge.py`](bootstrap/build_bridge.py) says what each part is about.
+2. Run `python3 bootstrap/build_bridge.py` to write `runtime-bridge.py` again.
+3. Commit both. `python3 bootstrap/build_bridge.py --check` tells you whether they match, and the Python tests fail when they do not.
+
+The parts are joined as plain text, in the order of that list. They share one set of names, so do not import one from another. The `RuntimeService` class is spread over the `service_*.py` parts: each one after `service_core.py` starts with the line `class RuntimeService:  # continued ...`, which is left out of the joined file. Add a new part to the list, or the command stops and says so.
+
+If a merge changed `runtime-bridge.py` but not the parts, make the same change in the parts before you run the command, because it replaces the whole file.
+
 ## Automatic Checks (CI)
 
 GitHub runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on Ubuntu for every pull request and every push to `main`:
 
 - `pnpm install --frozen-lockfile`, then `pnpm verify` (code checker, build, typecheck and the JavaScript tests)
-- the Python Runtime Bridge and installer tests
+- the Python Runtime Bridge and installer tests, which also check that `runtime-bridge.py` matches its parts
 - [ShellCheck](https://www.shellcheck.net) on `bootstrap/install.sh`, `templates/t3-code/*.sh` and `scripts/fresh-servers/*.sh`
 
 The **All checks passed** job only succeeds when every check above passes. The release workflow runs the same checks on the exact commit being released and publishes nothing if any of them fail.
