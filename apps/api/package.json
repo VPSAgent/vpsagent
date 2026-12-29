@@ -11,7 +11,7 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
-    "@hono/node-server": "^1.19.1",
+    "@hono/node-server": "^2.1.6",
     "@vpsagent/shared": "workspace:*",
     "hono": "^4.10.3",
     "ws": "^8.18.3",
