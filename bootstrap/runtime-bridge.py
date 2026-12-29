@@ -8906,6 +8906,7 @@ class RuntimeService:
         self._build_resource_limits_cache: bool | None = None
         self._gpu_lock = threading.Lock()
         self._gpu_cache: tuple[float, dict[str, Any], str | None] | None = None
+        self._default_runtime_cache: tuple[float, str | None] | None = None
         self._heavy_jobs_lock = threading.Lock()
         self._active_heavy_jobs: dict[tuple[str, str | None], int] = {}
         self._task_slots = threading.BoundedSemaphore(MAX_TASKS_AT_ONCE)
@@ -9414,10 +9415,7 @@ class RuntimeService:
             )
             env_map = parse_and_validate_env_file(env_text, slug)
 
-        gpu_support: dict[str, Any] | None = None
-        default_docker_runtime: str | None = None
-        if require_gpu_if_requested:
-            gpu_support, default_docker_runtime = self.host_gpu_support()
+        default_docker_runtime = self._default_docker_runtime()
 
         tmp_dir = tempfile.mkdtemp(prefix=f"vpsagent-{slug}-")
         os.chmod(tmp_dir, 0o700)
@@ -9438,7 +9436,8 @@ class RuntimeService:
                 and app_svc.get("runtime") == ALLOWED_GPU_RUNTIME
             )
             if requests_gpu and require_gpu_if_requested:
-                if not gpu_support or not gpu_support.get("available"):
+                gpu_support, _ = self.host_gpu_support()
+                if not gpu_support.get("available"):
                     gpu_support, _ = self.host_gpu_support(force_refresh=True)
                 if not gpu_support.get("available"):
                     raise BridgeRequestError(
@@ -9810,6 +9809,26 @@ class RuntimeService:
             return False, [], "No NVIDIA GPUs were reported by nvidia-smi."
         return True, devices, None
 
+    def _default_docker_runtime(self, *, force_refresh: bool = False) -> str | None:
+        now = time.monotonic()
+        if not force_refresh:
+            with self._gpu_lock:
+                cached_gpu = self._gpu_cache
+                cached_rt = self._default_runtime_cache
+            if cached_gpu is not None and (now - cached_gpu[0]) < GPU_PROBE_CACHE_TTL_S:
+                return cached_gpu[2]
+            if cached_rt is not None and (now - cached_rt[0]) < GPU_PROBE_CACHE_TTL_S:
+                return cached_rt[1]
+        docker_info = self._read_docker_info()
+        default_runtime = (
+            str(docker_info.get("DefaultRuntime") or "").strip()
+            if isinstance(docker_info, dict)
+            else ""
+        ) or None
+        with self._gpu_lock:
+            self._default_runtime_cache = (time.monotonic(), default_runtime)
+        return default_runtime
+
     def host_gpu_support(
         self, *, force_refresh: bool = False
     ) -> tuple[dict[str, Any], str | None]:
@@ -9867,7 +9886,9 @@ class RuntimeService:
             "reason": reason,
         }
         with self._gpu_lock:
-            self._gpu_cache = (time.monotonic(), support, default_runtime)
+            ts = time.monotonic()
+            self._gpu_cache = (ts, support, default_runtime)
+            self._default_runtime_cache = (ts, default_runtime)
         return dict(support), default_runtime
 
     def host_stats(self) -> dict[str, Any]:

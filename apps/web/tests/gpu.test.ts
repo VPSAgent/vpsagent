@@ -44,6 +44,27 @@ describe("dashboard GPU control visibility and formatting", () => {
       }),
       "2× NVIDIA L4 (24 GB)",
     );
+    assert.equal(
+      formatGpuDevices({
+        ...RTX_4060,
+        devices: [
+          { name: "NVIDIA L4", memoryMb: 24576 },
+          { name: "NVIDIA GeForce RTX 4060", memoryMb: 8192 },
+        ],
+      }),
+      "NVIDIA L4 (24 GB) + NVIDIA GeForce RTX 4060 (8 GB)",
+    );
+    assert.equal(
+      formatGpuDevices({
+        ...RTX_4060,
+        devices: [
+          { name: "NVIDIA L4", memoryMb: 24576 },
+          { name: "NVIDIA GeForce RTX 4060", memoryMb: 8192 },
+          { name: "NVIDIA L4", memoryMb: 24576 },
+        ],
+      }),
+      "2× NVIDIA L4 (24 GB) + NVIDIA GeForce RTX 4060 (8 GB)",
+    );
     assert.equal(formatGpuDevices({ ...RTX_4060, devices: [] }), "NVIDIA GPU");
     assert.equal(formatGpuDevices(null), "NVIDIA GPU");
   });

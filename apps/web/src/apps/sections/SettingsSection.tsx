@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type {
   AppRecord,
   CompanionService,
@@ -55,10 +55,17 @@ export function SettingsSection({
   // Version, port and database belong to the ready-made app; the server refuses changes.
   const fixed = isReadyMade(app);
   const currentGpu = Boolean(app.runtimeOptions?.gpu);
+  const [gpuEdited, setGpuEdited] = useState(false);
   const gpuState = gpuControlState(gpu, currentGpu);
   const [needsRebuildBanner, setNeedsRebuildBanner] = useState(false);
   const change = (fields: Partial<SettingsForm>) =>
     setForm((prev) => ({ ...prev, ...fields }));
+
+  useEffect(() => {
+    if (!gpuEdited) {
+      setForm((prev) => (prev.gpu === currentGpu ? prev : { ...prev, gpu: currentGpu }));
+    }
+  }, [currentGpu, gpuEdited]);
 
   const save = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -100,7 +107,7 @@ export function SettingsSection({
         probeHttp: form.probeHttp,
         probePath: form.probePath.trim() || "/",
         companions,
-        ...(form.gpu !== currentGpu ? { gpu: form.gpu } : {}),
+        ...(gpuEdited && form.gpu !== currentGpu ? { gpu: form.gpu } : {}),
         ...(app.sourceType === "image"
           ? { image: form.image.trim() }
           : {
@@ -110,6 +117,7 @@ export function SettingsSection({
             }),
       });
       setForm(toForm(res.app));
+      setGpuEdited(false);
       setNeedsRebuildBanner(res.needsRebuild);
       setNotice(
         res.needsRebuild && res.needsStart
@@ -346,7 +354,10 @@ export function SettingsSection({
               <input
                 type="checkbox"
                 checked={form.gpu}
-                onChange={(e) => change({ gpu: e.target.checked })}
+                onChange={(e) => {
+                  setGpuEdited(true);
+                  change({ gpu: e.target.checked });
+                }}
                 className="tick"
               />
               Use the server’s NVIDIA graphics card ({gpuState.label})
@@ -364,7 +375,10 @@ export function SettingsSection({
               <input
                 type="checkbox"
                 checked={form.gpu}
-                onChange={(e) => change({ gpu: e.target.checked })}
+                onChange={(e) => {
+                  setGpuEdited(true);
+                  change({ gpu: e.target.checked });
+                }}
                 className="tick"
               />
               Use the server’s NVIDIA graphics card (GPU)

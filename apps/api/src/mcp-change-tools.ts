@@ -241,8 +241,10 @@ export function createChangeTools(context: McpContext): McpToolHandler {
           );
           break;
         }
+        const visibleExisting = visibleApp(token, slug);
         if (
           settingsInput.gpu === true &&
+          !visibleExisting?.runtimeOptions.gpu &&
           canScopeMutate(token.scope) &&
           isSlugAllowedForToken(token, slug)
         ) {

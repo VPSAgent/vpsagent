@@ -303,9 +303,20 @@ describe("Locked Apartment Blueprint generator", () => {
     expect(bpOn.envFile).not.toContain("NVIDIA_DRIVER_CAPABILITIES");
     // Only the app service (not postgres or redis) gets runtime: "nvidia".
     expect(bpOn.composeYaml.match(/runtime: "nvidia"/g)).toHaveLength(1);
-    const postgresSection = bpOn.composeYaml.split("  postgres:")[1] ?? "";
-    expect(postgresSection).not.toContain("runtime:");
-    expect(postgresSection).not.toContain("NVIDIA_");
+    const postgresIdx = bpOn.composeYaml.indexOf("\n  postgres:\n");
+    const redisIdx = bpOn.composeYaml.indexOf("\n  redis:\n");
+    const networksIdx = bpOn.composeYaml.indexOf("\nnetworks:\n");
+    expect(postgresIdx).toBeGreaterThan(0);
+    expect(redisIdx).toBeGreaterThan(postgresIdx);
+    expect(networksIdx).toBeGreaterThan(redisIdx);
+    const postgresService = bpOn.composeYaml.slice(postgresIdx, redisIdx);
+    const redisService = bpOn.composeYaml.slice(redisIdx, networksIdx);
+    expect(postgresService).toContain('image: "postgres:');
+    expect(postgresService).not.toContain("runtime:");
+    expect(postgresService).not.toContain("NVIDIA_");
+    expect(redisService).toContain('image: "redis:');
+    expect(redisService).not.toContain("runtime:");
+    expect(redisService).not.toContain("NVIDIA_");
   });
 
   it("blocks user-supplied NVIDIA toolkit control env vars while allowing unrelated NVIDIA_API_KEY", () => {

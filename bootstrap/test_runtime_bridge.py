@@ -10350,6 +10350,42 @@ class GpuSupportTests(unittest.TestCase):
         self.assertTrue(inspected["lockedApartmentCompliant"])
         self.assertTrue(inspected["containers"][0]["gpuEnabled"])
 
+        # Case 5: Restore contexts (prepare_volumes=True without require_gpu_if_requested)
+        # still mask GPU-off apps with NVIDIA_VISIBLE_DEVICES=void on default-nvidia hosts,
+        # without blocking GPU-on apps on hosts whose GPU is currently unavailable.
+        docker.info = {
+            "Runtimes": {"nvidia": {"path": "nvidia-container-runtime"}, "runc": {}},
+            "DefaultRuntime": "nvidia",
+        }
+        svc_default_nv = rb.RuntimeService(
+            apps_root=self.apps_root,
+            caddy_apps_dir=self.caddy_dir,
+            caddy_container="vpsagent-caddy",
+            docker_bin=fake_docker,
+            docker_socket=socket_path,
+            nvidia_smi_bin=fake_smi_missing,
+            allow_unauthenticated=True,
+        )
+        self.addCleanup(svc_default_nv.close)
+        off_dir = self._make_app("cpu-app", self._gpu_compose("cpu-app", runtime=None))
+        with svc_default_nv._validated_compose_context(
+            off_dir, "cpu-app", prepare_volumes=True
+        ) as (compose_json, _tmp_dir):
+            with open(compose_json, encoding="utf-8") as fh:
+                rendered_off = json.load(fh)
+        self.assertEqual(
+            rendered_off["services"]["app"]["environment"]["NVIDIA_VISIBLE_DEVICES"],
+            "void",
+        )
+        # And a GPU-on app's restore context does not raise the availability refusal.
+        on_dir = os.path.join(self.apps_root, "t3")
+        with svc_default_nv._validated_compose_context(
+            on_dir, "t3", prepare_volumes=True
+        ) as (compose_json, _tmp_dir):
+            with open(compose_json, encoding="utf-8") as fh:
+                rendered_on = json.load(fh)
+        self.assertEqual(rendered_on["services"]["app"]["runtime"], "nvidia")
+
 
 if __name__ == "__main__":
     unittest.main()

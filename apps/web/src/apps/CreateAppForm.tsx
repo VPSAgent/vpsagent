@@ -15,7 +15,7 @@ import { parseEnvBlock } from "../env-utils";
 import { errorMessage } from "../errors";
 import { ActionGate, useServerScope } from "../server/ServerScope";
 import { pickUnusedSlug } from "./app-slugs";
-import { formatGpuDevices } from "./gpu";
+import { gpuControlState } from "./gpu";
 import { GithubAccessOffer } from "./GithubAccessOffer";
 import { EMPTY_DRAFT } from "./ready-made";
 import { ReadyMadeAppForm } from "./ReadyMadeAppForm";
@@ -73,6 +73,7 @@ export function CreateAppForm({
   const [withPostgres, setWithPostgres] = useState(false);
   const [withRedis, setWithRedis] = useState(false);
   const [withGpu, setWithGpu] = useState(false);
+  const gpuState = gpuControlState(gpu, withGpu);
   const [envText, setEnvText] = useState("");
   const [inspectingGit, setInspectingGit] = useState(false);
   const [gitPreview, setGitPreview] = useState<GitInspectResult | null>(null);
@@ -711,7 +712,7 @@ export function CreateAppForm({
             />
             Add fast temporary storage (Redis)
           </label>
-          {gpu?.available && (
+          {gpuState.kind === "ready" && (
             <label className="inline-flex items-center gap-2 text-sm text-fg-2 cursor-pointer">
               <input
                 type="checkbox"
@@ -719,10 +720,25 @@ export function CreateAppForm({
                 onChange={(e) => setWithGpu(e.target.checked)}
                 className="tick"
               />
-              Use the NVIDIA graphics card ({formatGpuDevices(gpu)})
+              Use the NVIDIA graphics card ({gpuState.label})
             </label>
           )}
         </div>
+
+        {gpuState.kind === "enabled-unavailable" && (
+          <div className="rounded-lg border border-warn-line bg-warn-soft px-4 py-3 space-y-1">
+            <label className="inline-flex items-center gap-2 text-sm text-fg cursor-pointer">
+              <input
+                type="checkbox"
+                checked={withGpu}
+                onChange={(e) => setWithGpu(e.target.checked)}
+                className="tick"
+              />
+              Use the server’s NVIDIA graphics card (GPU)
+            </label>
+            <p className="text-[12px] text-warn pl-6">{gpuState.reason}</p>
+          </div>
+        )}
 
         <div>
           <label htmlFor="create-settings-and-secrets" className="field-label">

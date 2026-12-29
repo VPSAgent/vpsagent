@@ -273,6 +273,12 @@ describe("Per-app NVIDIA GPU support", () => {
       expect(renamed.app.name).toBe("Home T3");
       expect(renamed.app.runtimeOptions.gpu).toBe(true);
 
+      // 6b. Creating a brand-new preview while GPU is unavailable cleans up the preview row
+      await expect(
+        executor.createPreview({ parentSlug: "t3", branch: "feat-gpu-test" }, "user"),
+      ).rejects.toThrow(/usable NVIDIA GPU/i);
+      expect(store.listPreviewsForApp("t3")).toHaveLength(0);
+
       // 7. Turning GPU OFF works even when the host GPU is currently unavailable
       const disabled = await executor.updateAppSettings("t3", { gpu: false }, "user");
       expect(disabled.app.runtimeOptions.gpu).toBe(false);
@@ -513,6 +519,16 @@ describe("Per-app NVIDIA GPU support", () => {
       expect(denied.isError).toBe(true);
       expect(denied.text).toMatch(/usable NVIDIA GPU/i);
       expect(store.listApprovals({ status: "pending" })).toHaveLength(0);
+
+      // 4b. Renaming an already GPU-enabled app with unchanged gpu: true still succeeds even when GPU is offline
+      const renamedKeepGpu = await mcpCall(app, autoToken, "update_app_settings", {
+        slug: "t3-gpu",
+        name: "T3 GPU Renamed",
+        gpu: true,
+      });
+      expect(renamedKeepGpu.isError).toBe(false);
+      expect(store.getApp("t3-gpu")?.name).toBe("T3 GPU Renamed");
+      expect(store.getApp("t3-gpu")?.runtimeOptions.gpu).toBe(true);
 
       // 5. Multi-server app list parsing preserves runtimeOptions.gpu
       const appRow = store.getApp("t3-gpu")!;

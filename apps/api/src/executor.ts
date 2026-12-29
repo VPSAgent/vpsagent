@@ -3780,10 +3780,10 @@ export class AppExecutor {
         actorTokenId,
         {
           ...(preAcquiredPreviewHoldId
-            ? {
-                preAcquiredAdmissionHoldId: preAcquiredPreviewHoldId,
-                deleteAppOnPreDispatchFailure: true,
-              }
+            ? { preAcquiredAdmissionHoldId: preAcquiredPreviewHoldId }
+            : {}),
+          ...(insertedNewPreview
+            ? { deleteAppOnPreDispatchFailure: true }
             : {}),
           buildMemoryLimitMb: previewBuildMemoryMb,
         },
