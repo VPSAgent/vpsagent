@@ -40,6 +40,7 @@ export type {
   ContainerResourceStat,
   CpuBreakdown,
   DeploymentRecord,
+  EarlyWarningSwitches,
   ExtraDomain,
   FleetManagementMode,
   GitCredentialRecord,

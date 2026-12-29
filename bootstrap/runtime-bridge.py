@@ -783,21 +783,35 @@ def print_tailscale_info() -> int:
 
 
 DnsResolver = Callable[[str, int], list[str]]
-TlsChecker = Callable[[str, float], tuple[bool, str, str | None]]
+# Active, state, error, and then the validity of a working certificate if it is known.
+TlsChecker = Callable[[str, float], tuple[Any, ...]]
+REBOOT_REQUIRED_FILE = "/var/run/reboot-required"
+
+
+def _certificate_validity(cert: dict[str, Any] | None) -> dict[str, str | None]:
+    def to_iso(name: str) -> str | None:
+        try:
+            seconds = ssl.cert_time_to_seconds(str((cert or {})[name]))
+        except (KeyError, ValueError):
+            return None
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
+
+    return {"issuedAt": to_iso("notBefore"), "expiresAt": to_iso("notAfter")}
 
 
 def default_tls_checker(
     domain: str, timeout_s: float = 4.0
-) -> tuple[bool, str, str | None]:
+) -> tuple[Any, ...]:
     """
     Verifies a live TLS certificate handshake against `(domain, 443)` with full
-    hostname verification. Returns `(https_active, tls_status, tls_error)`.
+    hostname verification. Returns `(https_active, tls_status, tls_error)`, and for a
+    working certificate also `{"issuedAt": ..., "expiresAt": ...}`.
     """
     ctx = ssl.create_default_context()
     try:
         with socket.create_connection((domain, 443), timeout=timeout_s) as raw_sock:
-            with ctx.wrap_socket(raw_sock, server_hostname=domain):
-                return True, "active", None
+            with ctx.wrap_socket(raw_sock, server_hostname=domain) as tls_sock:
+                return True, "active", None, _certificate_validity(tls_sock.getpeercert())
     except ssl.SSLError as exc:
         return False, "failed", redact_secrets(f"TLS handshake failed: {exc}")
     except OSError as exc:
@@ -9906,6 +9920,7 @@ class RuntimeService:
         gpu_support, _ = self.host_gpu_support()
         stats["gpu"] = gpu_support
         stats["buildResourceLimitsSupported"] = self._build_resource_limits_supported()
+        stats["restartRequired"] = os.path.exists(REBOOT_REQUIRED_FILE)
         with self._heavy_jobs_lock:
             stats["activeHeavyJobs"] = [
                 {"action": action, "slug": slug}
@@ -11337,7 +11352,7 @@ class RuntimeService:
                     "tlsError": None,
                 }
 
-            https_active, tls_status, tls_error = self.tls_checker(domain, 4.0)
+            https_active, tls_status, tls_error, *_ = self.tls_checker(domain, 4.0)
             return {
                 "ok": True,
                 "domain": domain,
@@ -11349,12 +11364,13 @@ class RuntimeService:
 
     def check_core_tls(self, payload: dict[str, Any]) -> dict[str, Any]:
         domain = validate_domain(payload.get("domain"))
-        https_active, tls_status, tls_error = self.tls_checker(domain, 4.0)
+        https_active, tls_status, tls_error, *validity = self.tls_checker(domain, 4.0)
         return {
             "domain": domain,
             "httpsActive": https_active,
             "tlsStatus": tls_status,
             "tlsError": tls_error,
+            **(validity[0] if validity else {}),
         }
 
     def route_caddy(self, payload: dict[str, Any]) -> dict[str, Any]:

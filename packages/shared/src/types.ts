@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { type EarlyWarningSwitches, EarlyWarningSwitchesSchema } from "./early-warnings.js";
 import { McpTokenScopeSchema } from "./mcp.js";
 
 export const AppSourceTypeSchema = z.enum(["image", "git"]);
@@ -617,12 +618,13 @@ export const NotificationSettingsSchema = z.object({
   notifyOnDeployFailure: z.boolean().default(true),
   notifyOnTaskFailure: z.boolean().default(true),
   notifyOnSignIn: z.boolean().default(true),
+  ...EarlyWarningSwitchesSchema.shape,
   lastSentAt: z.string().nullable().default(null),
   lastError: z.string().nullable().default(null),
 });
 export type NotificationSettings = z.infer<typeof NotificationSettingsSchema>;
 
-export interface NotificationRuntimeConfig {
+export interface NotificationRuntimeConfig extends EarlyWarningSwitches {
   enabled: boolean;
   channel: NotificationChannel;
   webhookUrl: string | null;

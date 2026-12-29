@@ -262,6 +262,14 @@ breaks links and mentions; Discord and Slack markup is shown as plain text.
 An alert that a server cannot be reached, or was blocked for safety, is tried
 again every 5 minutes until it could be sent once.
 
+Each server looks for its own early warnings (disk, memory, certificates, update,
+restart) and sends them the same way. The switches of the main server decide. A
+warning that main has passed on, or that is switched off there, counts as told
+until its cause is gone, and this is kept across a restart. If nobody could take
+it, the server tries again after half an hour. A main server from before these
+warnings gets them as an alert about an app. A Runtime Bridge that does not
+report a value yet neither starts nor ends a warning.
+
 ## Mixed versions
 
 - **Main server updated first:** a 0.1.0 server keeps reporting. Remote restart

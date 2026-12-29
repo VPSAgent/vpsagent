@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { NotificationChannel, NotificationSettings } from "../api";
+import type { EarlyWarningSwitches, NotificationChannel, NotificationSettings } from "../api";
 import { Loader2 } from "../components/Icons";
 import { LoadFailed } from "../components/LoadFailed";
 import { Notice } from "../components/Notice";
@@ -42,6 +42,38 @@ const LINK_FIELDS: Partial<
   },
 };
 
+/** In the order they are shown. */
+const WARNINGS: Record<keyof EarlyWarningSwitches, { label: string; hint: string }> = {
+  notifyOnDiskFull: {
+    label: "The disk is almost full",
+    hint: "From 90% full.",
+  },
+  notifyOnMemoryLow: {
+    label: "The server is short on memory for a long time",
+    hint: "At least 90% full for 15 minutes.",
+  },
+  notifyOnCertificateProblem: {
+    label: "A certificate was not renewed",
+    hint: "Without a valid one, https:// addresses show a warning in the browser.",
+  },
+  notifyOnUpdateWaiting: {
+    label: "A new version of VPSAgent is ready",
+    hint: "Looks for one once a day.",
+  },
+  notifyOnRestartNeeded: {
+    label: "The server needs a restart",
+    hint: "To finish installing security fixes of the operating system.",
+  },
+  notifyOnServerBlocked: {
+    label: "One of my servers was blocked",
+    hint: "Usually because it was copied.",
+  },
+};
+const WARNING_NAMES = Object.keys(WARNINGS) as (keyof EarlyWarningSwitches)[];
+
+const warningSwitches = (from: EarlyWarningSwitches) =>
+  Object.fromEntries(WARNING_NAMES.map((name) => [name, from[name]])) as EarlyWarningSwitches;
+
 export function AlertsPane(props: PaneProps) {
   const { settings, error, refresh } = useAlertSettings(true);
   if (settings) return <AlertsForm settings={settings} {...props} />;
@@ -60,6 +92,7 @@ const toForm = (s: NotificationSettings) => ({
   notifyOnDeployFailure: s.notifyOnDeployFailure,
   notifyOnTaskFailure: s.notifyOnTaskFailure,
   notifyOnSignIn: s.notifyOnSignIn,
+  ...warningSwitches(s),
 });
 
 function AlertsForm({
@@ -106,6 +139,7 @@ function AlertsForm({
         notifyOnDeployFailure: form.notifyOnDeployFailure,
         notifyOnTaskFailure: form.notifyOnTaskFailure,
         notifyOnSignIn: form.notifyOnSignIn,
+        ...warningSwitches(form),
         ...(channel === "telegram"
           ? {
               ...(token ? { telegramBotToken: token } : {}),
@@ -279,6 +313,22 @@ function AlertsForm({
             />
           </fieldset>
         )}
+        {channel !== "none" && (
+          <fieldset className="space-y-1">
+            <legend className="text-[15px] font-medium text-fg">Warn me early when</legend>
+            <p className="pb-1 text-[13px] text-muted">
+              Each message says what to do. You get it once, not again and again.
+            </p>
+            {WARNING_NAMES.map((name) => (
+              <Choice
+                key={name}
+                {...WARNINGS[name]}
+                checked={form[name]}
+                onChange={(checked) => change({ [name]: checked })}
+              />
+            ))}
+          </fieldset>
+        )}
         {settings.lastSentAt && (
           <p className="text-[13px] text-muted">
             Last alert sent: {formatFullTime(settings.lastSentAt)}
@@ -298,10 +348,12 @@ function AlertsForm({
 
 function Choice({
   label,
+  hint,
   checked,
   onChange,
 }: {
   label: string;
+  hint?: string;
   checked: boolean;
   onChange: (checked: boolean) => void;
 }) {
@@ -311,9 +363,12 @@ function Choice({
         type="checkbox"
         checked={checked}
         onChange={(e) => onChange(e.target.checked)}
-        className="tick"
+        className="tick shrink-0"
       />
-      {label}
+      <span>
+        {label}
+        {hint && <span className="block text-[13px] text-muted">{hint}</span>}
+      </span>
     </label>
   );
 }

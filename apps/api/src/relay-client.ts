@@ -26,6 +26,7 @@ import {
   decodeRelayHubHeader,
   encodeRelayResponse,
   generateRandomNonce,
+  isOwnWarning,
   readRelayRequestId,
   relayEnvelopeDigest,
   sha256Base64Url,
@@ -87,12 +88,12 @@ class RelayCallError extends Error {
 }
 
 /**
- * A main server from before scheduled tasks refuses their alerts. It gets them
- * as an alert about the app, which every version passes on.
+ * A main server from before scheduled tasks or early warnings refuses their alerts.
+ * It gets them as an alert about an app, which every version passes on.
  */
 function olderAlert(refusal: string, alert: RelayAlert): RelayAlert | null {
   if (refusal !== "invalid_body") return null;
-  if (alert.kind === "task_failed") return { ...alert, kind: "app_down" };
+  if (alert.kind === "task_failed" || isOwnWarning(alert.kind)) return { ...alert, kind: "app_down" };
   if (alert.kind === "task_recovered") return { ...alert, kind: "app_recovered" };
   return null;
 }

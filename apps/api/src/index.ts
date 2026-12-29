@@ -8,6 +8,7 @@ import {
   createRuntimeBridgeFromEnv,
 } from "@vpsagent/shared";
 import { createVpsAgentApp } from "./app.js";
+import { EarlyWarnings } from "./early-warnings.js";
 import { closeServers } from "./shutdown.js";
 import { createWakeDoor } from "./wake-door.js";
 import { handleWebSocketUpgrades, webSocketServerOptions } from "./web-sockets.js";
@@ -17,6 +18,7 @@ export * from "./app.js";
 export * from "./auth.js";
 export * from "./capacity-summary.js";
 export * from "./dashboard-links.js";
+export * from "./early-warnings.js";
 export * from "./executor.js";
 export * from "./fleet-service.js";
 export * from "./github.js";
@@ -144,6 +146,7 @@ function startServerFromEnv(): void {
     isLocalListener: false,
   });
 
+  const earlyWarnings = new EarlyWarnings({ store, bridge, notifier, telemetryCollector });
   executor.restartRecovery.resume();
   void admissionController.reconcileOnStartup().catch(() => {});
   fleetService.markHubRestartStale();
@@ -155,6 +158,7 @@ function startServerFromEnv(): void {
   managedAlerts?.start();
   if (process.env.VPSAGENT_ALERT_POLL_MS !== "0") {
     healthAlerter.start();
+    earlyWarnings.start();
   }
   if (process.env.VPSAGENT_TELEMETRY_POLL_MS !== "0") {
     telemetryCollector.start();
@@ -253,6 +257,7 @@ function startServerFromEnv(): void {
     fleetService.stopMemberReporter();
     telemetryCollector.stop();
     healthAlerter.stop();
+    earlyWarnings.stop();
     previewSweeper.stop();
     backupScheduler.stop();
     wakeDoor.close();

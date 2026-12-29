@@ -158,6 +158,9 @@ export const RuntimeTlsCheckResultSchema = z.object({
   httpsActive: z.boolean(),
   tlsStatus: TlsStatusSchema,
   tlsError: z.string().nullable(),
+  /** Validity of a working certificate. Missing on older bridges. */
+  issuedAt: z.string().nullish(),
+  expiresAt: z.string().nullish(),
 });
 export type RuntimeTlsCheckResult = z.infer<typeof RuntimeTlsCheckResultSchema>;
 
@@ -218,6 +221,8 @@ export const RuntimeHostStatsResultSchema = z.object({
   filesystems: z.array(HostFilesystemMetricsSchema).optional(),
   gpu: HostGpuSupportSchema.optional(),
   buildResourceLimitsSupported: z.boolean().optional(),
+  /** The operating system asks for a restart. Missing on older bridges. */
+  restartRequired: z.boolean().optional(),
   activeHeavyJobs: z
     .array(
       z.object({

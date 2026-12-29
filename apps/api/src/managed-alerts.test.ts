@@ -328,6 +328,18 @@ describe("alerts from managed servers", () => {
     await waitFor(() => onMain.sent.length === 2);
   });
 
+  it("say nothing about a blocked server when that switch is off", async () => {
+    const onMain = recorder();
+    const main = await startMain(onMain.app);
+    enable(main);
+    const { id } = await addServer(main, "London");
+    main.store.updateNotificationSettings({ notifyOnServerBlocked: false });
+    main.store.fleet.quarantineMember(id, "clone_detected", "test");
+    main.managedAlerts!.start();
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(onMain.sent).toEqual([]);
+  });
+
   it("cannot carry links, extra lines, pings or formatting from a hacked server", async () => {
     const onMain = recorder();
     const main = await startMain(onMain.app);

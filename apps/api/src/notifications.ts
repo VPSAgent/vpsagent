@@ -5,8 +5,10 @@ import {
   type AppStatus,
   type ApprovalRequest,
   type DeploymentRecord,
+  EARLY_WARNING_SWITCH,
   type HostLookupFn,
   type NotificationChannel,
+  type OwnWarningKind,
   type RegistryStore,
   type RelayAlert,
   type RuntimeBridge,
@@ -54,6 +56,7 @@ export interface NotificationMessageEvent {
     | "server_offline"
     | "server_back"
     | "server_blocked"
+    | OwnWarningKind
     | "alerts_held_back";
   title: string;
   body: string;
@@ -345,6 +348,10 @@ export class NotificationService {
         !cfg.notifyOnSignIn
       ) {
         return muted("Sign-in alerts are disabled.");
+      }
+      if (event.kind in EARLY_WARNING_SWITCH) {
+        const name = EARLY_WARNING_SWITCH[event.kind as keyof typeof EARLY_WARNING_SWITCH];
+        if (!cfg[name]) return muted("This warning is switched off.");
       }
       if (
         event.kind === "backup_failed" &&

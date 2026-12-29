@@ -24,6 +24,7 @@ import type {
   CapacityAdmissionStatusResponse,
   CompanionService,
   DeploymentRecord,
+  EarlyWarningSwitches,
   ExtraDomain,
   FleetManagementMode,
   FleetRecommendRequest,
@@ -356,7 +357,7 @@ const serverCalls = (send: Send, remote: boolean) => ({
     notifyOnDeployFailure?: boolean;
     notifyOnTaskFailure?: boolean;
     notifyOnSignIn?: boolean;
-  }) =>
+  } & Partial<EarlyWarningSwitches>) =>
     send<{ settings: NotificationSettings }>("/api/notifications", {
       method: "PUT",
       body: JSON.stringify(payload),

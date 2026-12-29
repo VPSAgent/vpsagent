@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { EARLY_WARNING_SWITCH } from "./early-warnings.js";
 import { RegistryStore, TASK_PASS_REVOKED_NOTE } from "./store.js";
 import { TaskConflictError } from "./task-store.js";
 import {
@@ -255,4 +256,28 @@ it("has its own switch for alerts, on by default", () => {
   expect(
     store.updateNotificationSettings({ notifyOnAppDown: false }).notifyOnTaskFailure,
   ).toBe(false);
+});
+
+it("switches early warnings on for settings saved by an older version, and keeps a choice", () => {
+  const names = Object.values(EARLY_WARNING_SWITCH);
+  store.setSetting("notification_settings", {
+    enabled: true,
+    channel: "webhook",
+    notifyOnApproval: false,
+    notifyOnDiskFull: "broken",
+  });
+  const old = store.getNotificationSettings();
+  expect(old).toMatchObject({ enabled: true, channel: "webhook", notifyOnApproval: false });
+  expect(names.map((name) => old[name])).toEqual(names.map(() => true));
+
+  for (const name of names) {
+    store.updateNotificationSettings({ [name]: false });
+    // Neither saving something else nor sending an alert changes it.
+    store.updateNotificationSettings({ notifyOnSignIn: false });
+    store.recordNotificationDelivery(true);
+    const { [name]: isOn, ...others } = store.getNotificationConfigForRuntime();
+    expect(isOn).toBe(false);
+    expect(names.filter((n) => n !== name).every((n) => others[n as keyof typeof others])).toBe(true);
+    store.updateNotificationSettings({ [name]: true });
+  }
 });

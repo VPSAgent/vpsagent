@@ -357,7 +357,7 @@ All `/api/*` endpoints require an authenticated dashboard session cookie, except
 | | `GET` / `POST /api/mcp/tokens`, `DELETE /api/mcp/tokens/:id` | List, create, or revoke AI Visitor Passes. `serverAccess` is `"main"` (default), `"all"` or a list of server ids |
 | | `GET /api/mcp/snippets` | Get Claude Code, Cursor, and Codex snippets |
 | | `POST /api/mcp/test` | Run a live MCP connection test |
-| **Alerts & Backups** | `GET` / `PUT /api/notifications` | Read or update instant alert settings |
+| **Alerts & Backups** | `GET` / `PUT /api/notifications` | Read or update instant alert settings, with one `notifyOn…` switch for each kind |
 | | `POST /api/notifications/test` | Send a test notification |
 | | `POST /api/system/backup` | Download server-wide `.tar.gz` backup (excludes `.env` secrets) |
 | **Tailscale** | `GET /api/tailscale/status` | Check Tailscale daemon, IP, and Serve status |
