@@ -2,8 +2,11 @@
 # Runs as root INSIDE a fresh throwaway server and uses VPSAgent like an owner would.
 # Never run it on a server you use: it installs VPSAgent and sets a random password.
 #
-#   check.sh install        install, set a password, launch an app, back it up, install again
-#   check.sh after-restart  check that everything came back by itself
+#   check.sh install        install, set a password, launch an app, back it up, install again,
+#                           wake a sleeping app by opening its page, and leave it asleep
+#   check.sh after-restart  check that everything came back by itself and the sleeping app still
+#                           sleeps, then do the same as webhook
+#   check.sh webhook        send the sleeping app a message, then stop it for good
 #
 # See run.sh, which starts the server and calls this script.
 set -euo pipefail
@@ -15,8 +18,13 @@ API="http://127.0.0.1:3002"
 SLUG="sample"
 # GitHub's own sample project: one web page.
 SAMPLE_REPO="https://github.com/octocat/Spoon-Knife"
-COOKIES="$(mktemp)"
-trap 'rm -f "${COOKIES}"' EXIT
+# An app that sleeps. It answers every request with a copy of it (Intel/AMD and ARM, no root).
+NAP="napper"
+NAP_IMAGE="mendhak/http-https-echo:37@sha256:f55000d9196bd3c853d384af7315f509d21ffb85de315c26e9874033b9f83e15"
+# Caddy makes its own certificate for a name that ends like this. Nothing outside is asked.
+NAP_DOMAIN="napper.internal"
+# Kept, so that the check after the restart is still signed in. The server is thrown away.
+COOKIES="/root/vpsagent-check-cookies"
 
 # What uses the two web ports, which VPSAgent needs for itself.
 web_ports() { ss -tanp '( sport = :80 or sport = :443 )' || true; }
@@ -26,6 +34,7 @@ fail() {
   printf '\n[check] FAILED: %s\n' "$1" >&2
   systemctl status vpsagent-runtime --no-pager -n 30 >&2 || true
   docker ps -a >&2 || true
+  docker logs --tail 30 vpsagent-core >&2 || true
   web_ports >&2
   exit 1
 }
@@ -92,6 +101,92 @@ api() {
     -H "Origin: ${API}" -H "Content-Type: application/json" ${3:+--data "$3"} "${API}$2"
 }
 
+# visit <path> [curl option...]: comes from outside, through Caddy and https.
+visit() {
+  local path="$1" address
+  shift
+  address="$(ip -4 route get 1.1.1.1 | sed -nE 's/.* src ([0-9.]+).*/\1/p')"
+  curl -sSk --max-time 90 --resolve "${NAP_DOMAIN}:443:${address}" "$@" "https://${NAP_DOMAIN}${path}"
+}
+
+# "asleep" when VPSAgent stopped the app for lack of visitors, else the plain status. An app that
+# somebody stopped has the status "stopped", and no visit may start it.
+nap_state() {
+  api GET "/api/apps/${NAP}" | python3 -I -c '
+import json, sys
+app = json.load(sys.stdin)["app"]
+asleep = app["status"] == "stopped" and (app.get("sleep") or {}).get("asleepSince")
+print("asleep" if asleep else app["status"])'
+}
+nap_is() { [[ "$(nap_state)" == "$1" ]]; }
+nap_runs() { [[ "$(docker inspect -f '{{.State.Running}}' "vpsagent-app-${NAP}")" == "true" ]]; }
+nap_answers() { visit / --fail | grep '"method": "GET"'; }
+caddy_answers() { visit /.well-known/vpsagent-check/ready; }
+
+# The shortest nap starts after an hour without visitors, which is too long to wait here. So this
+# moves the last visit two hours back, in VPSAgent's database and in Caddy's notes about visits.
+# VPSAgent then finds out by itself: it looks every 5 minutes, but not right after a wake-up.
+fall_asleep() {
+  sleep 2 # Caddy writes a visit down when it is over.
+  # shellcheck disable=SC2016 # The container fills in $1.
+  docker exec vpsagent-caddy sh -c 'for f in "$1".log "$1"-*.log; do [ ! -e "$f" ] || : > "$f"; done' \
+    sh "/data/vpsagent-visits/${NAP}"
+  python3 -I - "${ROOT}/data/registry.db" "${NAP}" <<'PY'
+import sqlite3, sys, time
+db = sqlite3.connect(sys.argv[1], timeout=30)
+with db:
+    changed = db.execute(
+        "UPDATE app_sleep SET active_at = ? WHERE slug = ? AND after_hours = 1",
+        (int(time.time() * 1000) - 2 * 3600 * 1000, sys.argv[2]),
+    ).rowcount
+db.close()
+sys.exit(0 if changed == 1 else "The app has no saved nap of 1 hour.")
+PY
+  wait_for 660 "the app falling asleep" nap_is asleep
+  ! nap_runs || fail "the app is called asleep, but it still runs"
+}
+
+sleep_and_open() {
+  step "Launch an app that sleeps when nobody visits"
+  api POST /api/apps "{\"slug\":\"${NAP}\",\"name\":\"Napper\",\"sourceType\":\"image\",\"image\":\"${NAP_IMAGE}\",\"domain\":\"${NAP_DOMAIN}\",\"internalPort\":8080,\"memoryLimitMb\":128}" \
+    > /tmp/deploy.json || { cat /tmp/deploy.json; fail "the app that sleeps did not launch"; }
+  api PATCH "/api/apps/${NAP}" '{"sleepAfterHours":1}' >/dev/null || fail "sleeping could not be turned on"
+  wait_for 120 "the web address of the app answering" nap_answers
+
+  step "Let it fall asleep and open its page"
+  fall_asleep
+  visit / -H "Accept: text/html" | grep "This app is waking up" >/dev/null || fail "the visitor did not see that the app wakes up"
+  wait_for 90 "the page opening after the nap" nap_answers
+  wait_for 10 "the app being called running again" nap_is running
+
+  step "Let it fall asleep again"
+  fall_asleep
+}
+
+send_webhook() {
+  step "Send the sleeping app a message, as other websites do"
+  nap_is asleep || fail "the app is not asleep before the message"
+  local secret answer
+  secret="$(openssl rand -hex 16)"
+  # Once only: whoever sends it does not try again.
+  answer="$(visit /hook --fail -X POST -H "Content-Type: application/json" --data "{\"word\":\"${secret}\"}")" \
+    || fail "the message to the sleeping app did not arrive"
+  printf '%s' "${answer}" | python3 -I -c '
+import json, sys
+seen = json.load(sys.stdin)
+wanted = ("POST", "/hook", json.dumps({"word": sys.argv[1]}, separators=(",", ":")))
+sys.exit((seen["method"], seen["path"], seen["body"]) != wanted)' "${secret}" \
+    || fail "the message arrived changed or without its content"
+  wait_for 10 "the app being called running again" nap_is running
+
+  step "Stop the app: that is not the same as asleep"
+  api POST "/api/apps/${NAP}/stop" >/dev/null || fail "the app could not be stopped"
+  nap_is stopped || fail "the stopped app is not called stopped"
+  if visit / --fail >/dev/null 2>&1; then fail "the stopped app answered a visit"; fi
+  sleep 5
+  if nap_runs || ! nap_is stopped; then fail "a visit started an app that was stopped on purpose"; fi
+}
+
 install_and_use() {
   step "Look at the web ports before the install"
   web_ports
@@ -124,6 +219,8 @@ install_and_use() {
   check_running
   api GET "/api/apps/${SLUG}" >/dev/null || fail "installing again lost the app or the password"
   wait_for 60 "the app answering after installing again" app_answers
+
+  sleep_and_open
 }
 
 case "${1:-}" in
@@ -132,7 +229,11 @@ case "${1:-}" in
     step "Check that everything came back after a restart"
     check_running
     wait_for 180 "the app answering after a restart" app_answers
+    wait_for 60 "the web server answering after a restart" caddy_answers
+    if nap_runs || ! nap_is asleep; then fail "the sleeping app did not stay asleep during the restart"; fi
+    send_webhook
     ;;
-  *) echo "Usage: check.sh install | after-restart" >&2; exit 2 ;;
+  webhook) send_webhook ;;
+  *) echo "Usage: check.sh install | after-restart | webhook" >&2; exit 2 ;;
 esac
 step "OK"
