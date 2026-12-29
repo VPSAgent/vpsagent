@@ -13,14 +13,14 @@
   "dependencies": {
     "@hono/node-server": "^2.1.13",
     "@vpsagent/shared": "workspace:*",
-    "hono": "^4.13.28",
+    "hono": "^5.0.6",
     "ws": "^8.18.3",
     "zod": "^4.3.6"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
     "@types/ws": "^8.18.2",
-    "typescript": "^5.9.3",
-    "vitest": "^4.1.12"
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
   }
 }

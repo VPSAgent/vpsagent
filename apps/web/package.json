@@ -20,10 +20,10 @@
     "@types/novnc__novnc": "^1.7.0",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
-    "@vitejs/plugin-react": "^4.5.0",
+    "@vitejs/plugin-react": "^6.4.0",
     "@vpsagent/shared": "workspace:*",
     "tailwindcss": "^4.1.7",
-    "typescript": "^5.9.3",
-    "vite": "^6.3.5"
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6"
   }
 }
