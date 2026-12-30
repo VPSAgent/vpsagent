@@ -128,6 +128,10 @@ function createTestHarness() {
       hostOpsCalled += 1;
       return { scheduled: true, delaySeconds: 10 };
     },
+    async shutdownVps() {
+      hostOpsCalled += 1;
+      return { scheduled: true, delaySeconds: 10 };
+    },
     async dockerCleanup() {
       hostOpsCalled += 1;
       return { ok: true, output: "", reclaimedSummary: "0B" };
@@ -212,6 +216,7 @@ describe("Fix 2: read-only & app-locked scope boundaries", () => {
         ["manage_service", { service: "nginx", action: "status" }],
         ["docker_cleanup", {}],
         ["restart_vps", { confirm: true }],
+        ["shutdown_vps", { confirm: true }],
         ["list_services", {}],
       ];
 
@@ -235,17 +240,17 @@ describe("Fix 2: read-only & app-locked scope boundaries", () => {
     }
   });
 
-  it("requires confirmation and reserves immediate VPS restart for full admins", async () => {
+  it.each(["restart_vps", "shutdown_vps"])("requires confirmation and reserves immediate %s for full admins", async (tool) => {
     const h = createTestHarness();
     try {
       const call = (scope: "host-admin" | "auto-approve" | "read-only", confirm: boolean) => {
         const { rawToken } = h.store.createMcpToken({ name: scope, scope });
-        return mcpCall(h.app, rawToken, "restart_vps", { confirm });
+        return mcpCall(h.app, rawToken, tool, { confirm });
       };
       expect((await call("read-only", true)).isError).toBe(true);
       expect((await call("host-admin", false)).isError).toBe(true);
       expect((await call("auto-approve", true)).text).toContain("pending_approval");
-      expect(h.store.listApprovals()).toMatchObject([{ action: "restart_vps", riskLevel: "high" }]);
+      expect(h.store.listApprovals()).toMatchObject([{ action: tool, riskLevel: "high" }]);
       expect(h.getHostOpsCalled()).toBe(0);
       const approvalId = h.store.listApprovals()[0]!.id;
       h.store.decideApproval(approvalId, "approved", "owner");
@@ -256,7 +261,7 @@ describe("Fix 2: read-only & app-locked scope boundaries", () => {
       await h.executor.restartRecovery.check();
       expect((await call("host-admin", true)).text).toContain("scheduled");
       expect(h.getHostOpsCalled()).toBe(2);
-      expect(h.store.listAuditEvents().some(event => event.action === "restart_vps")).toBe(true);
+      expect(h.store.listAuditEvents().some(event => event.action === tool)).toBe(true);
     } finally {
       h.executor.restartRecovery.stop();
       h.store.close();

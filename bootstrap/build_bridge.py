@@ -36,6 +36,7 @@ PARTS = (
     "network.py",  # safe Git addresses, the pinned Git connection, HTTP probes
     "compose.py",  # reading .env and Compose files, and the locked-down Compose output
     "app_routes.py",  # app folders and status, Caddy routes, web address checks
+    "wake_on_lan.py",  # turning on a server on the same local network
     "telemetry.py",  # processor, memory, disk and network numbers
     "releases.py",  # version numbers, release archives, the pinned HTTPS connection
     "backup_worker.py",  # the program that runs inside a backup container; keep its markers

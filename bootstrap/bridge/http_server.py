@@ -201,6 +201,10 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                 except OSError:
                     self._send_json(503, {"error": "Cannot identify the current host boot."})
                 return
+            if self.path == "/v1/host/wake-card":
+                if self._require_auth():
+                    self._send_json(200, {"card": wake_card()})
+                return
             if self.path == "/v1/host/stats":
                 if not self._require_auth():
                     return
@@ -344,6 +348,12 @@ def make_handler(service: RuntimeService) -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, service.manage_service(payload))
                 elif self.path == "/v1/host/restart":
                     self._send_json(200, service.restart_vps(payload))
+                elif self.path == "/v1/host/shutdown":
+                    self._send_json(200, service.shutdown_vps(payload))
+                elif self.path == "/v1/host/wake/nearby":
+                    self._send_json(200, wake_target_nearby(payload))
+                elif self.path == "/v1/host/wake":
+                    self._send_json(200, send_wake_signal(payload))
                 elif self.path == "/v1/host/docker/cleanup":
                     self._send_json(200, service.docker_cleanup(payload))
                 elif self.path == "/v1/host/tailscale/serve":

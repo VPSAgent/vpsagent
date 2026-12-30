@@ -30,9 +30,13 @@ function createHarness() {
       return { ok: true, hostAdminEnabled: true };
     },
     async getVpsBootId() {
+      if (!bootId) throw new Error("bridge not started yet");
       return bootId;
     },
     async restartVps() {
+      return { scheduled: true as const, delaySeconds: 10 };
+    },
+    async shutdownVps() {
       return { scheduled: true as const, delaySeconds: 10 };
     },
     async getStatuses(slugs: string[]) {
@@ -159,6 +163,36 @@ function createHarness() {
 describe("Autonomy & reliability features (1, 5, 6)", () => {
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("follows a shutdown until the owner turns the server on, however long that takes", async () => {
+    const h = createHarness();
+    try {
+      await h.executor.restartRecovery.schedule("shutdown");
+      await expect(h.executor.restartRecovery.schedule("restart")).rejects.toThrow(
+        /A shutdown is already being checked/,
+      );
+
+      // Two days later the server is on again, but the bridge starts a little later.
+      vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 2 * 24 * 60 * 60_000 });
+      h.setBootId("");
+      await h.executor.restartRecovery.check();
+      expect(h.executor.restartRecovery.status()).toMatchObject({
+        kind: "shutdown",
+        phase: "scheduled",
+      });
+      h.setBootId("00000000-0000-4000-8000-000000000002");
+      await h.executor.restartRecovery.check();
+      expect(h.executor.restartRecovery.status()?.phase).toBe("recovered");
+
+      // A server that is still on after the time limit never shut down.
+      await h.executor.restartRecovery.schedule("shutdown");
+      vi.setSystemTime(Date.now() + 11 * 60_000);
+      await h.executor.restartRecovery.check();
+      expect(h.executor.restartRecovery.status()?.phase).toBe("unconfirmed");
+    } finally {
+      h.cleanup();
+    }
   });
 
   it("Feature 1: Smart Restart Recovery tracks boot confirmation, app health, and app-locked MCP filtering", async () => {

@@ -422,6 +422,7 @@ describe("Host administration off by default (real Python Runtime Bridge + API +
         ["manage_service", { service: "nginx", action: "restart" }],
         ["docker_cleanup", { pruneImages: true }],
         ["restart_vps", { confirm: true }],
+        ["shutdown_vps", { confirm: true }],
       ];
       for (const rawTok of [askFirst.rawToken, existingHostAdmin.rawToken]) {
         for (const [tool, args] of hostToolCalls) {
@@ -494,16 +495,16 @@ describe("Host administration off by default (real Python Runtime Bridge + API +
     }
   }, 120_000);
 
-  it("requires an owner session, matching origin and confirmation for dashboard restarts", async () => {
+  it.each(["restart", "shutdown"] as const)("requires an owner session, matching origin and confirmation for a dashboard %s", async (action) => {
     const h = await createHarness(true);
     try {
       let requests = 0;
-      h.bridge.restartVps = async () => {
+      h.bridge[`${action}Vps`] = async () => {
         requests++;
         return { scheduled: true, delaySeconds: 10 };
       };
       const restart = (confirm: boolean, cookie = h.cookie, origin = "https://vps.example.com") =>
-        h.app.request("https://vps.example.com/api/system/restart", {
+        h.app.request(`https://vps.example.com/api/system/${action}`, {
           method: "POST",
           headers: { cookie, origin, host: "vps.example.com", "x-forwarded-proto": "https", "content-type": "application/json" },
           body: JSON.stringify({ confirm }),
@@ -514,6 +515,21 @@ describe("Host administration off by default (real Python Runtime Bridge + API +
       expect(requests).toBe(0);
       expect((await restart(true)).status).toBe(202);
       expect(requests).toBe(1);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("refuses a dashboard shutdown while host administration is off", async () => {
+    const h = await createHarness(false);
+    try {
+      const res = await h.app.request("https://vps.example.com/api/system/shutdown", {
+        method: "POST",
+        headers: { cookie: h.cookie, origin: "https://vps.example.com", host: "vps.example.com", "x-forwarded-proto": "https", "content-type": "application/json" },
+        body: JSON.stringify({ confirm: true }),
+      });
+      expect(res.status).toBe(403);
+      expect(await res.text()).toMatch(/Host administration is turned off/i);
     } finally {
       await h.close();
     }

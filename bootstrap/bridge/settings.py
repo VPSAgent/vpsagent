@@ -34,8 +34,13 @@ from concurrent.futures import (
     wait as wait_futures,
 )
 from contextlib import ExitStack, contextmanager
+import ctypes
 from datetime import datetime, timedelta, timezone
 import errno
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
 import getpass
 import hashlib
 import heapq
@@ -61,6 +66,7 @@ import socketserver
 import sqlite3
 import ssl
 import stat
+import struct
 import subprocess
 import sys
 import tarfile

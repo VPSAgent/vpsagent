@@ -930,6 +930,12 @@ export interface RuntimeTailscaleConnectInput {
 }
 
 /** Narrow, allowlisted runtime bridge interface between core services and host Docker/Caddy. */
+export const WakeCardSchema = z.object({
+  mac: z.string().regex(/^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/),
+  ip: z.ipv4(),
+});
+export type WakeCard = z.infer<typeof WakeCardSchema>;
+
 export interface RuntimeBridge {
   health(): Promise<RuntimeHealthResult>;
   getHostStats(): Promise<RuntimeHostStatsResult>;
@@ -1015,6 +1021,12 @@ export interface RuntimeBridge {
   ): Promise<RuntimeManageServiceResult>;
   getVpsBootId?(): Promise<string>;
   restartVps?(): Promise<{ scheduled: true; delaySeconds: number }>;
+  shutdownVps?(): Promise<{ scheduled: true; delaySeconds: number }>;
+  /** This server's network card, or null when no other machine can wake the server. */
+  getWakeCard?(): Promise<WakeCard | null>;
+  /** Whether that server, on right now, is on the same local network as this one. */
+  isWakeTargetNearby?(card: WakeCard): Promise<boolean>;
+  sendWakeSignal?(card: WakeCard): Promise<void>;
   dockerCleanup(
     input?: RuntimeDockerCleanupInput,
   ): Promise<RuntimeDockerCleanupResult>;
@@ -1995,9 +2007,31 @@ export class HttpRuntimeBridgeClient implements RuntimeBridge {
   }
 
   async restartVps() {
+    return this.schedulePowerAction("/v1/host/restart");
+  }
+
+  async shutdownVps() {
+    return this.schedulePowerAction("/v1/host/shutdown");
+  }
+
+  async getWakeCard(): Promise<WakeCard | null> {
+    const raw = await this.requestJson("GET", "/v1/host/wake-card", undefined, SHORT_TIMEOUT_MS);
+    return z.object({ card: WakeCardSchema.nullable() }).parse(raw).card;
+  }
+
+  async isWakeTargetNearby(card: WakeCard): Promise<boolean> {
+    const raw = await this.requestJson("POST", "/v1/host/wake/nearby", card, SHORT_TIMEOUT_MS);
+    return z.object({ nearby: z.boolean() }).parse(raw).nearby;
+  }
+
+  async sendWakeSignal(card: WakeCard): Promise<void> {
+    await this.requestJson("POST", "/v1/host/wake", card, SHORT_TIMEOUT_MS);
+  }
+
+  private async schedulePowerAction(path: "/v1/host/restart" | "/v1/host/shutdown") {
     const raw = await this.requestJson(
       "POST",
-      "/v1/host/restart",
+      path,
       { confirm: true },
       this.defaultTimeoutMs,
     );

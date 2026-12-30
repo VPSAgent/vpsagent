@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { buttonDanger } from "../components/PageHeader";
-import { ApiHttpError, type RestartStatus } from "../api";
+import { buttonDanger, buttonSecondary } from "../components/PageHeader";
+import { ApiHttpError, type PowerAction, type RestartStatus } from "../api";
 import { useConfirm } from "../components/ConfirmDialog";
 import { Check, Loader2 } from "../components/Icons";
+import { useMainApi } from "../server/ServersProvider";
 import { useServerScope } from "../server/ServerScope";
 import { SettingsCard } from "./SettingsCard";
 
-export function RestartServerCard({
+export function ServerPowerCard({
   hostname,
   hostAdminEnabled,
   onRefresh,
@@ -18,7 +19,9 @@ export function RestartServerCard({
   setError: (message: string | null) => void;
 }) {
   const { api, server } = useServerScope();
+  const mainApi = useMainApi();
   const confirm = useConfirm();
+  const [action, setAction] = useState<PowerAction>("restart");
   const [restartState, setRestartState] = useState<
     "idle" | "sending" | "scheduled" | "uncertain"
   >("idle");
@@ -36,6 +39,7 @@ export function RestartServerCard({
       .then((res) => {
         if (cancelled || restartAttemptStartedRef.current || !res.status) return;
         setRestartStatus(res.status);
+        setAction(res.status.kind ?? "restart");
         if (res.status.finishedAt === null) {
           restartActiveIdRef.current = res.status.id;
           restartPrevIdRef.current = null;
@@ -71,6 +75,7 @@ export function RestartServerCard({
           uncorrelatedPolls = 0;
           restartActiveIdRef.current = st.id;
           setRestartStatus(st);
+          setAction(st.kind ?? "restart");
           if (st.finishedAt !== null) {
             setRestartPolling(false);
             setRestartState("idle");
@@ -87,7 +92,7 @@ export function RestartServerCard({
             setRestartState("idle");
             restartActiveIdRef.current = null;
             setError(
-              "Could not confirm a new VPS restart on the server. Check server status before trying again.",
+              "Could not confirm that the server received this. Check the server before trying again.",
             );
             return;
           }
@@ -112,16 +117,31 @@ export function RestartServerCard({
     };
   }, [api, restartPolling, onRefresh, setError]);
 
-  async function handleRestartVps() {
+  async function handlePower(kind: PowerAction) {
     if (!hostAdminEnabled || restartState !== "idle" || restartPolling) return;
-    const ok = await confirm({
-      title: `Restart ${hostname || "the entire VPS"} in 10 seconds?`,
-      message:
-        "All apps, the dashboard and the AI connection stop for a moment. Running jobs may be interrupted.",
-      confirmLabel: "Restart now",
-      danger: true,
-    });
+    const name = hostname || "the entire VPS";
+    const canWake =
+      kind === "shutdown" &&
+      !server.isMain &&
+      (await mainApi.getServerWake(server.id).catch(() => null))?.canWake === true;
+    const ok = await confirm(
+      kind === "restart"
+        ? {
+            title: `Restart ${name} in 10 seconds?`,
+            message:
+              "All apps, the dashboard and the AI connection stop for a moment. Running jobs may be interrupted.",
+            confirmLabel: "Restart now",
+            danger: true,
+          }
+        : {
+            title: `Shut down ${name} in 10 seconds?`,
+            message: shutdownWarning(server.isMain, canWake),
+            confirmLabel: "Shut down now",
+            danger: true,
+          },
+    );
     if (!ok) return;
+    setAction(kind);
     setError(null);
     setRestartOfflineSeen(false);
     restartAttemptStartedRef.current = true;
@@ -129,11 +149,12 @@ export function RestartServerCard({
     restartActiveIdRef.current = null;
     setRestartState("sending");
     try {
-      const res = await api.restartVps();
+      const res = await api.powerVps(kind);
       restartActiveIdRef.current = res.restartId;
       restartPrevIdRef.current = null;
       setRestartStatus({
         id: res.restartId,
+        kind,
         requestedAt: new Date().toISOString(),
         bootConfirmedAt: null,
         finishedAt: null,
@@ -151,6 +172,7 @@ export function RestartServerCard({
               restartActiveIdRef.current = latest.status.id;
               restartPrevIdRef.current = null;
               setRestartStatus(latest.status);
+              setAction(latest.status.kind ?? "restart");
               setRestartState(
                 latest.status.phase === "uncertain" ? "uncertain" : "scheduled",
               );
@@ -173,7 +195,7 @@ export function RestartServerCard({
         setRestartOfflineSeen(true);
         setRestartPolling(true);
         setError(
-          "Connection interrupted while scheduling the restart. Watching for the server to reconnect...",
+          `Connection interrupted while scheduling the ${kind}. Watching the server...`,
         );
       }
     }
@@ -181,29 +203,45 @@ export function RestartServerCard({
 
   return (
     <SettingsCard
-      title="Restart server"
+      title="Restart or shut down"
       status={hostAdminEnabled ? null : { tone: "muted", label: "Not allowed from here" }}
       description={
         <span role="status">
           {restartPolling
-            ? "Restarting your server. This page will reconnect automatically and verify your apps."
-            : `Turns the whole server off and on again. All its apps${server.isMain ? ", this dashboard and the AI connection" : ""} are offline for a few minutes.`}
+            ? action === "shutdown"
+              ? "This page reconnects by itself after you turn the server on again."
+              : "Restarting your server. This page will reconnect automatically and verify your apps."
+            : `Restarting turns the whole server off and on again. All its apps${server.isMain ? ", this dashboard and the AI connection" : ""} are offline for a few minutes. After a shutdown they stay offline until you turn the server on again.`}
         </span>
       }
       action={
         hostAdminEnabled && (
-          <button
-            type="button"
-            className={buttonDanger}
-            disabled={restartState !== "idle" || restartPolling}
-            onClick={() => void handleRestartVps()}
-          >
-            {restartState === "sending"
-              ? "Scheduling…"
-              : restartPolling
-                ? "Restarting…"
-                : "Restart server"}
-          </button>
+          <>
+            <button
+              type="button"
+              className={buttonSecondary}
+              disabled={restartState !== "idle" || restartPolling}
+              onClick={() => void handlePower("restart")}
+            >
+              {action !== "restart" || (restartState === "idle" && !restartPolling)
+                ? "Restart server"
+                : restartState === "sending"
+                  ? "Scheduling…"
+                  : "Restarting…"}
+            </button>
+            <button
+              type="button"
+              className={buttonDanger}
+              disabled={restartState !== "idle" || restartPolling}
+              onClick={() => void handlePower("shutdown")}
+            >
+              {action !== "shutdown" || restartOfflineSeen || (restartState === "idle" && !restartPolling)
+                ? "Shut down"
+                : restartState === "sending"
+                  ? "Scheduling…"
+                  : "Shutting down…"}
+            </button>
+          </>
         )
       }
     >
@@ -233,6 +271,17 @@ export function RestartServerCard({
   );
 }
 
+/** Unlike after a restart, nothing brings the server back by itself. */
+function shutdownWarning(isMain: boolean, canWake: boolean): string {
+  const effect = isMain
+    ? "All apps, this dashboard and the AI connection go offline and stay offline. Running jobs may be interrupted."
+    : "All its apps go offline and stay offline. Running jobs may be interrupted.";
+  const turnOn = canWake
+    ? "It is on the same local network as your main server, so this dashboard can send it a signal to turn on again. Not every computer reacts to that, so make sure you can also reach its power button."
+    : `VPSAgent cannot turn it on again${isMain ? ", also not over Tailscale" : ""}. You must do that yourself in your hosting provider's control panel, or with its power button. Make sure you can sign in there first. Most hosting providers keep charging for a server that is off.`;
+  return `${effect}\n\n${turnOn}`;
+}
+
 function RestartProgress({
   status,
   offlineSeen,
@@ -243,6 +292,7 @@ function RestartProgress({
   onDismiss: () => void;
 }) {
   const isActive = status.finishedAt === null;
+  const isShutdown = status.kind === "shutdown";
   const bootConfirmed = Boolean(status.bootConfirmedAt);
   const wentOffline = offlineSeen || bootConfirmed;
   const totalApps = status.apps.length;
@@ -265,7 +315,7 @@ function RestartProgress({
       : null;
   const steps = [
     {
-      label: "Restart requested",
+      label: isShutdown ? "Shutdown requested" : "Restart requested",
       done: true,
       active: false,
     },
@@ -275,9 +325,10 @@ function RestartProgress({
       active: isActive && !wentOffline,
     },
     {
-      label: "Server is back online",
+      label: isShutdown ? "Server was turned on again" : "Server is back online",
       done: bootConfirmed,
-      active: isActive && wentOffline && !bootConfirmed,
+      // After a shutdown this waits for the owner, so nothing is in progress.
+      active: isActive && wentOffline && !bootConfirmed && !isShutdown,
     },
     {
       label: "VPSAgent reconnected",
@@ -302,14 +353,24 @@ function RestartProgress({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="text-[13px] font-medium text-fg">
           {isActive
-            ? "Restarting your server…"
+            ? !isShutdown
+              ? "Restarting your server…"
+              : bootConfirmed
+                ? "Your server is on again. Checking its apps…"
+                : wentOffline
+                  ? "Your server is no longer answering. To use it again, turn it on in your hosting provider's control panel or with its power button."
+                  : "Shutting down your server…"
             : status.phase === "recovered"
-              ? durationSec
+              ? durationSec && !isShutdown
                 ? `Your server successfully restarted in ${durationSec} seconds.`
-                : "Your server restarted and recovered."
+                : isShutdown
+                  ? "Your server was shut down, is on again and recovered."
+                  : "Your server restarted and recovered."
               : status.phase === "incomplete"
                 ? "Your server is back online, but some apps still need attention."
-                : "Restart recovery did not confirm a new server boot."}
+                : isShutdown
+                  ? "Your server did not shut down. It has been on the whole time."
+                  : "Restart recovery did not confirm a new server boot."}
         </p>
         {!isActive && (
           <button

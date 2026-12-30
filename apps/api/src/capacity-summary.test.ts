@@ -508,6 +508,7 @@ describe("PR 2: local read-only capacity summary", () => {
         restartRecovery: {
           status: () => ({
             id: "r1",
+            kind: "restart",
             requestedAt: new Date(baseMs).toISOString(),
             bootConfirmedAt: null,
             finishedAt: null,
@@ -529,6 +530,7 @@ describe("PR 2: local read-only capacity summary", () => {
         restartRecovery: {
           status: () => ({
             id: "r1",
+            kind: "restart",
             requestedAt: new Date(baseMs).toISOString(),
             bootConfirmedAt: new Date(baseMs + 30_000).toISOString(),
             finishedAt: null,

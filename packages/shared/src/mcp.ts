@@ -20,6 +20,7 @@ export const HOST_ADMIN_ACTIONS = new Set([
   "manage_service",
   "docker_cleanup",
   "restart_vps",
+  "shutdown_vps",
 ]);
 
 export const HOST_ADMIN_ENABLE_COMMAND =

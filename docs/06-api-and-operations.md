@@ -109,7 +109,7 @@ The script itself always comes from the main copy. After downloading the chosen 
 
 ### Turning Host Administration On or Off
 
-For safety, host-level administration (`run_host_command`, `write_file`, `delete_file`, changing systemd services with `manage_service`, and `docker_cleanup`) is **turned off by default** inside the host Runtime Bridge (`vpsagent-runtime.service`). The web container cannot flip this switch — only you can change it from the server itself over SSH.
+For safety, host-level administration (`run_host_command`, `write_file`, `delete_file`, changing systemd services with `manage_service`, `docker_cleanup`, `restart_vps`, and `shutdown_vps`) is **turned off by default** inside the host Runtime Bridge (`vpsagent-runtime.service`). The web container cannot flip this switch — only you can change it from the server itself over SSH.
 
 - **Turn host administration ON (works on every install — one-line, Git clone, or one-click release):**
   ```bash
@@ -363,6 +363,8 @@ All `/api/*` endpoints require an authenticated dashboard session cookie, except
 | **Tailscale** | `GET /api/tailscale/status` | Check Tailscale daemon, IP, and Serve status |
 | | `POST /api/tailscale/serve` | Enable or disable Tailscale private HTTPS |
 | | `POST /api/tailscale/connect` | Start Tailscale login or auth-key sign-in |
+| **Power** | `POST /api/system/restart`, `POST /api/system/shutdown` | Restart or shut down the server in 10 seconds (`{"confirm": true}`; needs host administration) |
+| | `GET /api/system/restart/status` | Progress of the latest restart or shutdown |
 | **Updates** | `GET /api/system/update/status` | Current version & update check status |
 | | `POST /api/system/update/check` | Check GitHub Releases / branch for updates |
 | | `POST /api/system/update/apply` | Download, verify SHA-256, and apply update |
@@ -385,6 +387,7 @@ These run on the main server:
 | `POST /api/fleet/members/:serverId/{pause,resume}`, `POST /api/fleet/local/{pause,resume}` | Pause or allow new apps on a managed server, or on the main server |
 | `POST /api/fleet/members/:serverId/revoke` | Disconnect a server. Needs the password |
 | `POST /api/fleet/members/:serverId/git-credentials` | Copy a saved GitHub access to a server |
+| `GET` / `POST /api/fleet/members/:serverId/wake` | Whether a server that is off can be turned on from here, and send it the signal. Only on the same local network |
 
 These run on a managed server, in its own dashboard:
 
