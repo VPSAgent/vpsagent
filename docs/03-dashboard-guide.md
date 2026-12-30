@@ -382,12 +382,20 @@ Choose a group of settings in the row at the top of the page. With one server, t
 | **Account** | Password, two-step login (2FA), sign out all devices | All servers |
 | **Alerts** | Messages through Discord, Slack, Telegram or a webhook | All servers |
 | **GitHub** | Access to private projects | All servers, plus a copy on each server that needs it |
-| **General** | Overload protection, restart the server, look of the Overview page | Each server |
+| **General** | Overload protection, restart or shut down the server, look of the Overview page | Each server |
 | **Web address** | Address of the dashboard, Tailscale, base domain for apps | Each server. On managed servers only the base domain for apps |
 | **Backups** | Daily encrypted backups to your own storage | Each server. The download of a whole-server backup is on the main server only |
 | **Updates** | New versions of VPSAgent | Each server |
 
-**Restart server** only works when host administration is switched on for that server over SSH.
+**Restart server** and **Shut down** only work when host administration is switched on for that server over SSH.
+
+#### Shutting a server down, and turning it on again
+
+After **Shut down**, the server and all its apps stay offline until someone turns the server on again. Its apps then start by themselves, and the dashboard shows whether they are all back.
+
+- **Rented servers:** turn it on in the control panel of your hosting provider. Make sure you can sign in there *before* you shut down. Most providers keep charging for a server that is off.
+- **Your own computers:** use the power button. If the server is managed from a main server **on the same local network**, open its page in the main dashboard and click **Turn server on**. This works from anywhere you can open that dashboard, also over Tailscale. The button only appears if the network card supports it (cable, not Wi-Fi), and some computers also need "Wake on LAN" switched on in their BIOS settings.
+- **Tailscale alone cannot turn on a server.** Tailscale is a program on the server, so it is off too. For the same reason the main server cannot turn itself on.
 
 ### Signing In, Two-Step Login (2FA) & Signing Out
 

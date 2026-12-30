@@ -396,6 +396,7 @@ export type ManageHostServiceInput = z.input<
 >;
 
 export const RestartVpsInputSchema = z.object({ confirm: z.literal(true) }).strict();
+export const ShutdownVpsInputSchema = RestartVpsInputSchema;
 
 export const DockerCleanupInputSchema = z.object({
   pruneImages: z.boolean().default(true),
@@ -4193,6 +4194,21 @@ export class AppExecutor {
     return { ...result, summary };
   }
 
+  async shutdownVps(rawInput: unknown, actor: Actor, actorTokenId?: string | null) {
+    ShutdownVpsInputSchema.parse(rawInput);
+    const result = await this.restartRecovery.schedule("shutdown");
+    const summary = `VPS shutdown scheduled in ${result.delaySeconds} seconds. All apps, the dashboard and MCP stay offline until someone turns the server on again from outside, such as in the hosting provider's control panel.`;
+    this.store.recordAudit({
+      actor,
+      actorTokenId: actorTokenId ?? null,
+      action: "shutdown_vps",
+      targetSlug: null,
+      summary,
+      riskLevel: "high",
+    });
+    return { ...result, summary };
+  }
+
   async dockerCleanup(
     rawInput: DockerCleanupInput,
     actor: Actor,
@@ -4535,6 +4551,12 @@ export class AppExecutor {
         }
         case "restart_vps": {
           const result = await this.restartVps(execPayload, "agent", tokenId);
+          data = result;
+          summary = result.summary;
+          break;
+        }
+        case "shutdown_vps": {
+          const result = await this.shutdownVps(execPayload, "agent", tokenId);
           data = result;
           summary = result.summary;
           break;

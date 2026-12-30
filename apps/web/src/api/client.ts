@@ -45,6 +45,7 @@ import type {
   OverviewResponse,
   PerformanceResponse,
   RecoveryPointRecord,
+  PowerAction,
   RestartStatus,
   ServerAccess,
   SelfHealingStatus,
@@ -661,8 +662,8 @@ const serverCalls = (send: Send, remote: boolean) => ({
       signal: AbortSignal.timeout(remote ? 15_000 : 5_000),
       cache: "no-store",
     }),
-  restartVps: () =>
-    send<{ scheduled: true; delaySeconds: number; restartId: string }>("/api/system/restart", {
+  powerVps: (action: PowerAction) =>
+    send<{ scheduled: true; delaySeconds: number; restartId: string }>(`/api/system/${action}`, {
       method: "POST",
       body: JSON.stringify({ confirm: true }),
       signal: AbortSignal.timeout(30_000),
@@ -883,6 +884,15 @@ const mainOnlyCalls = (send: Send) => ({
         body: JSON.stringify(params),
       },
     ),
+  /** Whether the main server can turn this server on when it is off. */
+  getServerWake: (serverId: string) =>
+    send<{ canWake: boolean }>(`/api/fleet/members/${encodeURIComponent(serverId)}/wake`, {
+      cache: "no-store",
+    }),
+  wakeServer: (serverId: string) =>
+    send<{ sent: true }>(`/api/fleet/members/${encodeURIComponent(serverId)}/wake`, {
+      method: "POST",
+    }),
   pauseFleetMember: (serverId: string) =>
     send<{ member: { serverId: string } }>(
       `/api/fleet/members/${encodeURIComponent(serverId)}/pause`,

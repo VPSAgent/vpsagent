@@ -16,6 +16,8 @@ describe("relay policy", () => {
     ["GET", "/api/git/repos"],
     ["PUT", "/api/system/backups/settings"],
     ["POST", "/api/system/restart"],
+    ["POST", "/api/system/shutdown"],
+    ["GET", "/api/system/wake-card"],
     ["GET", "/api/tailscale/status"],
   ])("allows %s %s", (method, path) => {
     expect(isRelayAllowed(method, path)).toBe(true);

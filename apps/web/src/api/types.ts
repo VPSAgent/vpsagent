@@ -550,8 +550,12 @@ export interface McpConnectionTestResult {
   message: string;
 }
 
+export type PowerAction = "restart" | "shutdown";
+
 export interface RestartStatus {
   id: string;
+  /** Missing on servers with an older version, which can only restart. */
+  kind?: PowerAction;
   requestedAt: string;
   bootConfirmedAt: string | null;
   finishedAt: string | null;

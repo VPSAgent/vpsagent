@@ -1,7 +1,9 @@
+import { useEffect, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
 import { ExternalLink } from "../components/Icons";
 import { buttonPrimary, buttonSecondary } from "../components/PageHeader";
 import { formatLastContactAge, getVerifiedOpenServerUrl } from "../fleet-display";
+import { useMainApi } from "../server/ServersProvider";
 import type { DashboardServer } from "../server/server-list";
 
 /** Shown above every page of a server that cannot be reached. Nothing is blocked. */
@@ -27,6 +29,67 @@ export function OfflineBanner({
       <span className="mt-0.5 block text-[13px] text-fg-2">
         Last contact: {formatLastContactAge(server.lastContactAgeSeconds).toLowerCase()}. Changes are
         switched off until it is back. This page updates by itself.
+      </span>
+      <TurnOnServer server={server} />
+    </div>
+  );
+}
+
+/** Only for a server on the same local network as the main server, which sends the signal. */
+function TurnOnServer({ server }: { server: DashboardServer }) {
+  const mainApi = useMainApi();
+  const [canWake, setCanWake] = useState(false);
+  const [state, setState] = useState<"idle" | "sending" | "sent">("idle");
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer: number | undefined;
+    const load = () => {
+      mainApi
+        .getServerWake(server.id)
+        .then((res) => {
+          if (!cancelled) setCanWake(res.canWake);
+        })
+        .catch(() => {
+          if (!cancelled) timer = window.setTimeout(load, 5_000);
+        });
+    };
+    load();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [mainApi, server.id]);
+
+  async function turnOn() {
+    setState("sending");
+    setError(null);
+    try {
+      await mainApi.wakeServer(server.id);
+      setState("sent");
+    } catch (err) {
+      setState("idle");
+      setError(err instanceof Error ? err.message : "Could not send the signal.");
+    }
+  }
+
+  if (!canWake) return null;
+  return (
+    <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-2 text-[13px] text-fg-2">
+      <button
+        type="button"
+        className={buttonSecondary}
+        disabled={state === "sending"}
+        onClick={() => void turnOn()}
+      >
+        {state === "sending" ? "Sending…" : state === "sent" ? "Send again" : "Turn server on"}
+      </button>
+      <span className="min-w-0 flex-1">
+        {error ??
+          (state === "sent"
+            ? "Signal sent. If the server reacts, it is back in a few minutes. If not, use its power button."
+            : "If it is switched off, your main server can send it a signal to turn on.")}
       </span>
     </div>
   );

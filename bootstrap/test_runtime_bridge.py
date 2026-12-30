@@ -6254,6 +6254,77 @@ sys.exit(0)
                 label="Schedule VPS restart", timeout=5,
             )
 
+    def test_shutdown_vps_requires_confirmation_and_schedules_fixed_poweroff(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(self.svc, "_run_cmd") as run, mock.patch.object(
+            rb, "allow_wake_up"
+        ) as allow_wake_up:
+            for payload in ({}, {"confirm": 1}, {"confirm": True, "command": "other"}):
+                with self.assertRaises(rb.BridgeRequestError):
+                    self.svc.shutdown_vps(payload)
+            run.assert_not_called()
+            allow_wake_up.assert_not_called()
+            result = self.svc.shutdown_vps({"confirm": True})
+            self.assertEqual(result, {"scheduled": True, "delaySeconds": 10})
+            run.assert_called_once_with(
+                ["systemd-run", "--unit=vpsagent-shutdown-vps", "--on-active=10s",
+                 "--timer-property=AccuracySec=1s", self.svc.systemctl_bin, "poweroff"],
+                label="Schedule VPS shutdown", timeout=5,
+            )
+
+    def test_wake_signal_goes_only_to_one_card_on_a_local_network(self) -> None:
+        from unittest import mock
+
+        good = {"mac": "52:54:00:12:34:56", "ip": "192.168.1.20"}
+        for change in (
+            {"mac": "ff:ff:ff:ff:ff:ff"},
+            {"mac": "52:54:00:12:34"},
+            {"ip": "8.8.8.8"},
+            {"ip": "100.100.1.1"},  # Tailscale
+            {"ip": "127.0.0.1"},
+            {"extra": 1},
+        ):
+            for action in (rb.send_wake_signal, rb.wake_target_nearby):
+                with self.assertRaises(rb.BridgeRequestError):
+                    action({**good, **change})
+
+        with mock.patch.object(rb.socket, "socket") as make_socket:
+            sock = make_socket.return_value.__enter__.return_value
+            sock.getsockname.return_value = ("192.168.1.10", 40000)
+            self.assertEqual(rb.send_wake_signal(good), {"sent": True})
+            sock.bind.assert_called_once_with(("192.168.1.10", 0))
+            packet = b"\xff" * 6 + bytes.fromhex("525400123456") * 16
+            sock.sendto.assert_called_with(packet, ("255.255.255.255", 9))
+
+            arp = (
+                "IP address       HW type     Flags       HW address            Mask     Device\n"
+                "192.168.1.20     0x1         0x2         52:54:00:12:34:56     *        eth0\n"
+            )
+            with mock.patch.object(rb, "open", mock.mock_open(read_data=arp), create=True):
+                self.assertEqual(rb.wake_target_nearby(good), {"nearby": True})
+                with mock.patch.object(rb.time, "sleep"):
+                    self.assertEqual(
+                        rb.wake_target_nearby({**good, "mac": "52:54:00:12:34:57"}),
+                        {"nearby": False},
+                    )
+
+    def test_shutdown_lets_the_network_card_wake_the_server(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(rb, "_default_route_device", return_value="eth0"):
+            with mock.patch.object(rb, "_wol_ioctl", return_value=(rb.WAKE_MAGIC, 0)) as ioctl:
+                rb.allow_wake_up()
+                ioctl.assert_called_with("eth0", rb.ETHTOOL_SWOL, rb.WAKE_MAGIC)
+            with mock.patch.object(rb, "_wol_ioctl", return_value=(0, 0)) as ioctl:
+                rb.allow_wake_up()
+                ioctl.assert_called_once_with("eth0", rb.ETHTOOL_GWOL)
+                self.assertIsNone(rb.wake_card())
+            # A shutdown must never fail because of this.
+            with mock.patch.object(rb, "_wol_ioctl", side_effect=OSError("not supported")):
+                rb.allow_wake_up()
+                self.assertIsNone(rb.wake_card())
+
     def test_host_admin_disabled_by_default_blocks_mutations_and_keeps_readonly_working(
         self,
     ) -> None:
@@ -6338,6 +6409,7 @@ sys.exit(0)
                     ("/v1/host/services/manage", {"service": "nginx", "action": "disable"}),
                     ("/v1/host/docker/cleanup", {"pruneImages": True}),
                     ("/v1/host/restart", {"confirm": True}),
+                    ("/v1/host/shutdown", {"confirm": True}),
                 ]
                 for route, payload in blocked_calls:
                     status, data = req("POST", route, payload)

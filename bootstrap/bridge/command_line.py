@@ -305,7 +305,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--enable-host-admin",
         action=argparse.BooleanOptionalAction,
         default=parse_bool_env(os.environ.get("VPSAGENT_ENABLE_HOST_ADMIN")),
-        help="Allow host-level administration endpoints (run_host_command, write_file, delete_file, manage_service mutations, docker_cleanup, restart_vps). Off by default.",
+        help="Allow host-level administration endpoints (run_host_command, write_file, delete_file, manage_service mutations, docker_cleanup, restart_vps, shutdown_vps). Off by default.",
     )
     parser.add_argument(
         "--status-deadline",

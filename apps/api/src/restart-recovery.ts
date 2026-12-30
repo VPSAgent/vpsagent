@@ -13,8 +13,12 @@ const APP_TIMEOUT_MS = 5 * 60_000;
 
 type AppCheck = "pending" | "stopped" | "unhealthy" | "unknown" | "running" | "healthy";
 
+export type PowerAction = "restart" | "shutdown";
+
 interface RestartRecord {
   id: string;
+  /** Missing on records saved before shutting down was possible: those are restarts. */
+  kind?: PowerAction;
   previousBootId: string;
   scheduled: boolean;
   requestedAt: string;
@@ -27,6 +31,10 @@ function recovered(app: RestartRecord["apps"][number]): boolean {
   return app.status === "healthy" || app.status === "running";
 }
 
+/**
+ * Follows one restart or shutdown at a time, until the server has started again and its apps
+ * are back. After a shutdown that is whenever the owner turns the server on.
+ */
 export class RestartRecovery {
   private scheduling = false;
   private monitoring = false;
@@ -60,6 +68,7 @@ export class RestartRecovery {
       : apps.every(recovered) ? "recovered" : record.finishedAt ? "incomplete" : "checking";
     return {
       id: record.id,
+      kind: record.kind ?? "restart",
       requestedAt: record.requestedAt,
       bootConfirmedAt: record.bootConfirmedAt,
       ...(token?.allowedSlugs.length ? {} : { finishedAt: record.finishedAt }),
@@ -68,23 +77,40 @@ export class RestartRecovery {
     };
   }
 
-  async schedule() {
-    if (!this.bridge.restartVps || !this.bridge.getVpsBootId) {
-      throw new RuntimeBridgeError(501, "Update the Runtime Bridge before restarting the VPS.");
+  private assertNonePending() {
+    const record = this.read();
+    if (record?.finishedAt === null) {
+      throw new RuntimeBridgeError(
+        409,
+        `A ${record.kind ?? "restart"} is already being checked. Do not retry.`,
+      );
     }
-    if (this.scheduling || this.read()?.finishedAt === null) {
-      throw new RuntimeBridgeError(409, "A restart is already being checked. Do not retry.");
+    return record;
+  }
+
+  async schedule(kind: PowerAction = "restart") {
+    const supported = kind === "shutdown" ? this.bridge.shutdownVps : this.bridge.restartVps;
+    if (!supported || !this.bridge.getVpsBootId) {
+      throw new RuntimeBridgeError(
+        501,
+        `Update the Runtime Bridge before ${kind === "shutdown" ? "shutting down" : "restarting"} the VPS.`,
+      );
     }
+    if (this.scheduling) {
+      throw new RuntimeBridgeError(409, "A restart or shutdown is already being checked. Do not retry.");
+    }
+    this.assertNonePending();
     this.scheduling = true;
     try {
       const slugs = this.store.listApps().map(app => app.slug);
       const previousBootId = await this.bridge.getVpsBootId();
       const states = await this.bridge.getStatuses(slugs);
       if (!previousBootId || slugs.some(slug => !states[slug])) {
-        throw new RuntimeBridgeError(409, "Could not check the server. No restart was requested.");
+        throw new RuntimeBridgeError(409, `Could not check the server. No ${kind} was requested.`);
       }
       const record: RestartRecord = {
         id: randomUUID(),
+        kind,
         previousBootId,
         scheduled: false,
         requestedAt: new Date().toISOString(),
@@ -92,13 +118,10 @@ export class RestartRecovery {
         finishedAt: null,
         apps: slugs.filter(slug => states[slug] === "running").map(slug => ({ slug, status: "pending" })),
       };
-      const previous = this.read();
-      if (previous?.finishedAt === null) {
-        throw new RuntimeBridgeError(409, "A restart is already being checked. Do not retry.");
-      }
+      const previous = this.assertNonePending();
       this.store.setSetting(SETTING, record);
       try {
-        const result = await this.bridge.restartVps();
+        const result = await supported.call(this.bridge);
         record.scheduled = true;
         this.store.setSetting(SETTING, record);
         return { ...result, restartId: record.id };
@@ -107,7 +130,7 @@ export class RestartRecovery {
           this.store.setSetting(SETTING, previous);
           throw error;
         }
-        throw new RuntimeBridgeError(503, "The restart could not be confirmed. Check restart status before trying again.");
+        throw new RuntimeBridgeError(503, `The ${kind} could not be confirmed. Check restart status before trying again.`);
       }
     } finally {
       this.scheduling = false;
@@ -170,12 +193,15 @@ export class RestartRecovery {
     const record = this.read();
     if (!record || record.finishedAt || this.scheduling) return;
     if (!record.bootConfirmedAt) {
-      const bootId = await this.bridge.getVpsBootId?.().catch(() => null);
+      const bootId = (await this.bridge.getVpsBootId?.().catch(() => null)) ?? null;
       if (bootId && bootId !== record.previousBootId) {
         record.bootConfirmedAt = new Date().toISOString();
         this.store.setSetting(SETTING, record);
       } else {
-        if (Date.now() - Date.parse(record.requestedAt) >= BOOT_TIMEOUT_MS) {
+        // After hours switched off, the bridge may start a little later than this. Only its answer
+        // proves that a shutdown never happened.
+        const isKnown = bootId !== null || record.kind !== "shutdown";
+        if (isKnown && Date.now() - Date.parse(record.requestedAt) >= BOOT_TIMEOUT_MS) {
           record.finishedAt = new Date().toISOString();
           this.store.setSetting(SETTING, record);
         }

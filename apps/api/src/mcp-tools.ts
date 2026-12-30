@@ -257,6 +257,13 @@ const TOOL_ANNOTATIONS: Record<string, McpToolAnnotations> = {
     idempotentHint: false,
     openWorldHint: false,
   },
+  shutdown_vps: {
+    title: "Shut Down Entire VPS",
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: false,
+  },
   get_server_info: {
     title: "Get Server Info",
     readOnlyHint: true,
@@ -1187,13 +1194,24 @@ const RAW_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "get_vps_restart_status",
     description:
-      "Check the latest VPS restart, whether a new host boot was confirmed, and recovery of previously running apps visible to this pass. A running app without a health check is not marked healthy. Null means no restart on record. Never retries a restart.",
+      "Check the latest VPS restart or shutdown (see kind), whether a new host boot was confirmed, and recovery of previously running apps visible to this pass. A running app without a health check is not marked healthy. Null means neither is on record. Never retries either one.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
     name: "restart_vps",
     description:
       "Restart the entire VPS, not just one app. All apps, the dashboard and MCP will disconnect. Only call after explicit user confirmation. Do not retry on disconnect. Use get_vps_restart_status after reconnecting.",
+    inputSchema: {
+      type: "object",
+      properties: { confirm: { type: "boolean", const: true } },
+      required: ["confirm"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "shutdown_vps",
+    description:
+      "Shut down (power off) the entire VPS. Unlike restart_vps it does NOT come back by itself: all apps, the dashboard and MCP stay offline, and you cannot turn it on again. The owner must do that from outside, such as in the hosting provider's control panel. Only call after the user explicitly asked for a shutdown and confirmed they can turn the server on again. Use restart_vps for a reboot. Do not retry on disconnect.",
     inputSchema: {
       type: "object",
       properties: { confirm: { type: "boolean", const: true } },

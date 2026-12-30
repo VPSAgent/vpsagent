@@ -23,6 +23,7 @@ import { RELAY_WEBHOOK_HEADERS } from "./relay-executor.js";
 import type { RelayHub, RelayOutcome } from "./relay-hub.js";
 import { isRelayAllowed } from "./relay-policy.js";
 import type { ServerDirectory } from "./server-directory.js";
+import type { ServerWaker } from "./server-waker.js";
 
 const READ_TIMEOUT_MS = 30_000;
 const CHANGE_TIMEOUT_MS = 10 * 60_000;
@@ -41,6 +42,7 @@ export interface RelayRouteDeps {
   hub: RelayHub;
   directory: ServerDirectory;
   passSync: PassSync;
+  waker: ServerWaker;
   transportOptions: TransportContextOptions;
   requireStepUp: StepUpCheck;
   handleFleetError: FleetErrorHandler;
@@ -148,6 +150,31 @@ export function registerRelayRoutes(app: Hono, deps: RelayRouteDeps): void {
       return toResponse(c, outcome, isRead);
     },
   );
+
+  app.get("/api/fleet/members/:serverId/wake", (c) => {
+    const serverId = c.req.param("serverId");
+    c.header("Cache-Control", "no-store");
+    return refuseUnmanaged(c, serverId) ?? c.json({ canWake: deps.waker.canWake(serverId) });
+  });
+
+  app.post("/api/fleet/members/:serverId/wake", async (c) => {
+    const serverId = c.req.param("serverId");
+    const blocked = refuseUnmanaged(c, serverId);
+    if (blocked) return blocked;
+    if (hub.isConnected(serverId)) return c.json({ error: "This server is already on." }, 409);
+    try {
+      await deps.waker.wake(serverId);
+    } catch (err) {
+      return deps.handleFleetError(c, err);
+    }
+    store.recordAudit({
+      actor: "user",
+      action: "server.wake",
+      summary: `Sent a signal to turn on server "${store.fleet.getMemberAuth(serverId)?.label ?? serverId}"`,
+      riskLevel: "medium",
+    });
+    return c.json({ sent: true }, 202);
+  });
 
   app.post("/api/fleet/members/:serverId/git-credentials", async (c) => {
     const serverId = c.req.param("serverId");

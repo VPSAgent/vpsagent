@@ -22,6 +22,7 @@ import {
   ManageHostServiceInputSchema,
   PromotePreviewInputSchema,
   RestartVpsInputSchema,
+  ShutdownVpsInputSchema,
   RunHostCommandInputSchema,
   UpdateAppEnvInputSchema,
   UpdateAppSettingsInputSchema,
@@ -672,6 +673,20 @@ export function createChangeTools(context: McpContext): McpToolHandler {
           payload: input,
           riskLevel: "high",
           run: () => executor.restartVps(input, "agent", token.id),
+        });
+        break;
+      }
+
+      case "shutdown_vps": {
+        const input = ShutdownVpsInputSchema.parse(args);
+        callResult = await handleMutation(token, {
+          action: "shutdown_vps",
+          targetSlug: null,
+          summary:
+            "Shut down (power off) the entire VPS. All apps, the dashboard and MCP stay offline until someone turns the server on again from outside, such as in the hosting provider's control panel.",
+          payload: input,
+          riskLevel: "high",
+          run: () => executor.shutdownVps(input, "agent", token.id),
         });
         break;
       }

@@ -1,8 +1,8 @@
 # Complete MCP Tools & Resources Reference
 
-VPSAgent exposes **49 MCP tools** and **4 MCP resources** over Streamable HTTP at `POST /mcp`. Every tool respects your Visitor Pass scope (`read-only`, `approval-required`, `safe-auto-deploy`, `auto-approve`, `host-admin`), its optional `allowedSlugs` restriction, and the servers it covers.
+VPSAgent exposes **50 MCP tools** and **4 MCP resources** over Streamable HTTP at `POST /mcp`. Every tool respects your Visitor Pass scope (`read-only`, `approval-required`, `safe-auto-deploy`, `auto-approve`, `host-admin`), its optional `allowedSlugs` restriction, and the servers it covers.
 
-47 tools work on one server. The other two, `list_servers` and `find_room`, appear only for passes that cover something other than the main server alone (see [Working with several servers](#6-working-with-several-servers)).
+48 tools work on one server. The other two, `list_servers` and `find_room`, appear only for passes that cover something other than the main server alone (see [Working with several servers](#6-working-with-several-servers)).
 
 ---
 
@@ -30,7 +30,7 @@ All 22 tools below are available to **every** Visitor Pass scope, including `rea
 | `get_host_health` | Live server CPU, memory, uptime, disk space, and running app counts. | *(none)* |
 | `get_host_performance` | Detailed live performance report: CPU breakdown, memory and swap, stalls, disk and network speed, use per container, top processes, and what is slowing the server down. | `range?: "15m" \| "1h" \| "6h" \| "24h"` (default `"1h"`) |
 | `get_telemetry_history` | Saved performance samples over time with min/avg/p95/max, for slowdowns that come and go. | `range?: "15m" \| "1h" \| "6h" \| "24h"` (default `"1h"`), `maxPoints?: integer` (`10..120`, default `60`) |
-| `get_vps_restart_status` | Whether the latest server restart finished and which apps came back. Never retries a restart. | *(none)* |
+| `get_vps_restart_status` | Whether the latest server restart or shutdown (`kind`) finished with a new start, and which apps came back. Never retries either one. | *(none)* |
 | `get_setup_status` | Configured domain, HTTPS/TLS certificate status, and Tailscale status. | `recheckTls?: boolean` (default `false`) |
 | `list_github_repos` | List public and private GitHub repos accessible via saved GitHub tokens (never exposes raw tokens). | `query?: string`, `credentialId?: string`, `limit?: integer` (`1..100`, default `30`) |
 | `inspect_git_repo` | Inspect a public/private GitHub repo before deploying: detects `Dockerfile` or auto-build runtime (`nextjs`, `vite-static`, `node`, `python`, `go`, `rust`, `php`, `ruby`, `bun`, `deno`, `static`), suggested port, slug, DB hints, preview domain, and `.env.example` key names. When it cannot tell how to start the project, `detectedRuntime` is `"unknown"` and `buildPlanSummary` says what to add. | `gitRepoUrl: string` *(required)*, `gitBranch?: string`, `gitCredentialId?: string`, `dockerfilePath?: string` |
@@ -196,9 +196,9 @@ Temporary copies of a GitHub app, built from a branch. They follow the same perm
 
 ---
 
-## 5. Host Administration Tools (6 Tools)
+## 5. Host Administration Tools (7 Tools)
 
-These tools operate directly on the VPS host. **Host administration is OFF by default** in the host Runtime Bridge (`VPSAGENT_ENABLE_HOST_ADMIN=false`), so all six mutating host actions below — including `docker_cleanup` and any `manage_service` action other than `"status"` — are **refused with a clear error** (never queued for approval) until the owner turns host administration on from the server itself over SSH (`sudo python3 /var/lib/vpsagent/runtime-bridge.py --set-host-admin on && sudo systemctl restart vpsagent-runtime`, or `install.sh --enable-host-admin`). Read-only host inspection (`list_files`, `read_file`, `list_services`, and `manage_service` with `action: "status"`) keeps working when host administration is off.
+These tools operate directly on the VPS host. **Host administration is OFF by default** in the host Runtime Bridge (`VPSAGENT_ENABLE_HOST_ADMIN=false`), so all seven mutating host actions below — including `docker_cleanup` and any `manage_service` action other than `"status"` — are **refused with a clear error** (never queued for approval) until the owner turns host administration on from the server itself over SSH (`sudo python3 /var/lib/vpsagent/runtime-bridge.py --set-host-admin on && sudo systemctl restart vpsagent-runtime`, or `install.sh --enable-host-admin`). Read-only host inspection (`list_files`, `read_file`, `list_services`, and `manage_service` with `action: "status"`) keeps working when host administration is off.
 
 When host administration is **enabled** on the server, these tools are still **always blocked for app-locked passes** (`allowedSlugs` non-empty) regardless of scope, blocked for `read-only`, **require human approval** for `approval-required`, `safe-auto-deploy`, and `auto-approve`, and run immediately **only** with an unlocked `host-admin` Visitor Pass.
 
@@ -209,6 +209,7 @@ When host administration is **enabled** on the server, these tools are still **a
 | `delete_file` | Delete a file or directory on the host (blocked while host admin is off; critical system directories and secret files protected). | `path: string` *(required)*, `recursive?: boolean` (default `false`) |
 | `manage_service` | Control a systemd service on the host (`action: "status"` stays available while host admin is off; all other actions require host admin to be enabled; `stop`/`disable` on critical services like `ssh`, `docker`, `tailscaled`, `ufw`, and `vpsagent-runtime` are always blocked). | `service: string` *(required)*, `action: "start" \| "stop" \| "restart" \| "reload" \| "enable" \| "disable" \| "status"` *(required)* |
 | `restart_vps` | Schedule a full VPS reboot in 10 seconds. All apps, the dashboard and MCP disconnect temporarily. Confirm with the owner first. A scheduled response does not mean the VPS is back online. Do not retry on disconnect. The dashboard equivalent is **Settings → General → Restart server**. | `confirm: true` *(required)* |
+| `shutdown_vps` | Shut down (power off) the whole VPS in 10 seconds. Unlike `restart_vps` it does **not** come back by itself: someone must turn it on from outside, such as in the hosting provider's control panel. No AI tool can turn it on again. Confirm with the owner first. The dashboard equivalent is **Settings → General → Shut down**. | `confirm: true` *(required)* |
 | `docker_cleanup` | Prune stopped containers and unused Docker images, build cache, or volumes (blocked while host admin is off). | `pruneImages?: boolean` (default `true`), `pruneBuildCache?: boolean` (default `true`), `pruneVolumes?: boolean` (default `false`) |
 
 ---

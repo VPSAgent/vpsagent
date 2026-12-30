@@ -10,7 +10,7 @@ import { OverloadProtection } from "../servers/OverloadProtection";
 import { AppsDomainForm } from "./AppsDomainForm";
 import { AccountPane, AlertsPane, GithubPane } from "./panes";
 import { ResourceDisplayCard } from "./ResourceDisplayCard";
-import { RestartServerCard } from "./RestartServerCard";
+import { ServerPowerCard } from "./ServerPowerCard";
 import { SettingsLayout, type SettingsPane } from "./SettingsLayout";
 import type { UpdateState } from "./UpdatesPane";
 
@@ -92,7 +92,7 @@ export function SettingsTab({
               <OverloadProtection {...messages} />
             </ActionGate>
             <ActionGate>
-              <RestartServerCard
+              <ServerPowerCard
                 hostname={hostname}
                 hostAdminEnabled={
                   server.isMain ? keys.hostAdminEnabled : server.hostAdminEnabled === true

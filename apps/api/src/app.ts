@@ -77,6 +77,7 @@ import { registerStaticDashboard } from "./static-dashboard.js";
 import { registerTailscaleRoutes } from "./tailscale-routes.js";
 import { registerTaskRoutes } from "./task-routes.js";
 import { TelemetryCollector } from "./telemetry.js";
+import { ServerWaker } from "./server-waker.js";
 import { registerUpdateRoutes } from "./update-routes.js";
 
 export interface VpsAgentAppOptions {
@@ -387,6 +388,8 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
         offlineAfterMs: options.serverOfflineAlertMs,
         offlineRetryMs: options.serverOfflineAlertRetryMs,
       });
+  const serverWaker = new ServerWaker(store, relayHub, bridge);
+  if (!options.shared?.relayHub) serverWaker.watch();
   const screenViewers =
     options.shared?.screenViewers ?? new AgentScreenViewers(store, bridge, options.agentScreens);
   const createScreenRelay = () => {
@@ -954,6 +957,7 @@ export function createVpsAgentApp(options: VpsAgentAppOptions): {
     hub: relayHub,
     directory: serverDirectory,
     passSync,
+    waker: serverWaker,
     transportOptions,
     requireStepUp: requireStepUpOwnerAuth,
     handleFleetError,

@@ -548,6 +548,19 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
         )
         return {"scheduled": True, "delaySeconds": 10}
 
+    def shutdown_vps(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_host_admin("shutdown_vps")
+        if payload.keys() != {"confirm"} or payload["confirm"] is not True:
+            raise BridgeRequestError(400, "Confirm the VPS shutdown first.")
+        allow_wake_up()
+        self._run_cmd(
+            ["systemd-run", "--unit=vpsagent-shutdown-vps", "--on-active=10s",
+             "--timer-property=AccuracySec=1s", self.systemctl_bin, "poweroff"],
+            label="Schedule VPS shutdown",
+            timeout=5,
+        )
+        return {"scheduled": True, "delaySeconds": 10}
+
     def docker_cleanup(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._require_host_admin("docker_cleanup")
         prune_images = payload.get("pruneImages", True) is not False

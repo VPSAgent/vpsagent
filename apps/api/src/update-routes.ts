@@ -140,6 +140,30 @@ export function registerUpdateRoutes(
     }
   });
 
+  /** Asked by the main server, so that it can turn this server on again later. */
+  app.get("/api/system/wake-card", async (c) => {
+    c.header("Cache-Control", "no-store");
+    return c.json({ card: (await bridge.getWakeCard?.().catch(() => null)) ?? null });
+  });
+
+  app.post("/api/system/shutdown", async (c) => {
+    const csrfBlocked = assertSameOriginPost(c);
+    if (csrfBlocked) return csrfBlocked;
+    try {
+      if (!(await isHostAdminEnabled(bridge))) {
+        return c.json({ error: buildHostAdminDisabledError("shutdown_vps") }, 403);
+      }
+      const body = await c.req.json().catch(() => null);
+      return c.json(await executor.shutdownVps(body, "user"), 202);
+    } catch (err) {
+      if (err instanceof RuntimeBridgeError && err.statusCode === 404) {
+        return c.json({ error: "Update the Runtime Bridge before shutting down the VPS." }, 501);
+      }
+      const { status, error } = handleError(err);
+      return c.json({ error }, status);
+    }
+  });
+
   app.post("/api/system/update/apply", async (c) => {
     const csrfBlocked = assertSameOriginPost(c);
     if (csrfBlocked) {

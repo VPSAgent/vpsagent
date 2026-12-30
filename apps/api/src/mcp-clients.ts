@@ -137,8 +137,8 @@ export function buildServerInstructions(
   servers: string | null,
 ): string {
   const hostSuffix = hostAdminEnabled
-    ? `host-level admin tools (run_host_command, write_file, delete_file, manage_service changes, docker_cleanup, restart_vps) queue for human approval${dashboardUrl ? ` (${dashboardUrl})` : ""}.`
-    : "host-level admin tools (run_host_command, write_file, delete_file, manage_service changes, docker_cleanup, restart_vps) are turned OFF on this server and will be refused.";
+    ? `host-level admin tools (run_host_command, write_file, delete_file, manage_service changes, docker_cleanup, restart_vps, shutdown_vps) queue for human approval${dashboardUrl ? ` (${dashboardUrl})` : ""}.`
+    : "host-level admin tools (run_host_command, write_file, delete_file, manage_service changes, docker_cleanup, restart_vps, shutdown_vps) are turned OFF on this server and will be refused.";
   const scopeDesc =
     token.scope === "read-only"
       ? "LOOK-ONLY (read-only): you can inspect server health, apps, logs, allowed files, services, and history, but you cannot make changes or run commands."
@@ -150,11 +150,11 @@ export function buildServerInstructions(
             ? `TRUSTED AUTO-PASS (auto-approve): all isolated app actions run right away; ${hostSuffix}`
             : hostAdminEnabled
               ? "FULL SERVER ADMIN (host-admin): explicit root-level host administration access; both app and host tools run immediately and are logged in History."
-              : "FULL SERVER ADMIN (host-admin) — host administration is currently TURNED OFF on this server: all isolated app actions run immediately, while host-admin tools (run_host_command, write_file, delete_file, manage_service changes, docker_cleanup, restart_vps) are blocked by the host Runtime Bridge until the owner enables host administration over SSH.";
+              : "FULL SERVER ADMIN (host-admin) — host administration is currently TURNED OFF on this server: all isolated app actions run immediately, while host-admin tools (run_host_command, write_file, delete_file, manage_service changes, docker_cleanup, restart_vps, shutdown_vps) are blocked by the host Runtime Bridge until the owner enables host administration over SSH.";
 
   const hostBoundaryLine = hostAdminEnabled
     ? "Tool boundaries: structured file tools (list_files/read_file/write_file/delete_file) are restricted to explicitly allowed directories and block secret files (.env, private keys, VPSAgent DB); manage_service blocks stop/disable on critical host services (ssh/sshd, docker, containerd, tailscaled, ufw, networking, systemd-journald/networkd/resolved, vpsagent-runtime). Host administration is ENABLED on this server (run_host_command executes directly on the host with full shell privileges, gated by approval unless this pass has explicit host-admin scope)."
-    : "Tool boundaries: host administration is TURNED OFF on this server by default, so run_host_command, write_file, delete_file, docker_cleanup, restart_vps, and non-status manage_service actions are blocked by the host Runtime Bridge (read-only host inspection — list_files, read_file, list_services, and manage_service with action=\"status\" — remain available within your pass boundaries). Structured file tools are restricted to allowed directories and block secret files (.env, private keys, VPSAgent DB).";
+    : "Tool boundaries: host administration is TURNED OFF on this server by default, so run_host_command, write_file, delete_file, docker_cleanup, restart_vps, shutdown_vps, and non-status manage_service actions are blocked by the host Runtime Bridge (read-only host inspection — list_files, read_file, list_services, and manage_service with action=\"status\" — remain available within your pass boundaries). Structured file tools are restricted to allowed directories and block secret files (.env, private keys, VPSAgent DB).";
 
   return [
     `You are connected to VPSAgent as AI pass "${token.name}".`,
