@@ -44,14 +44,21 @@ function TurnOnServer({ server }: { server: DashboardServer }) {
 
   useEffect(() => {
     let cancelled = false;
-    mainApi
-      .getServerWake(server.id)
-      .then((res) => {
-        if (!cancelled) setCanWake(res.canWake);
-      })
-      .catch(() => {});
+    let timer: number | undefined;
+    const load = () => {
+      mainApi
+        .getServerWake(server.id)
+        .then((res) => {
+          if (!cancelled) setCanWake(res.canWake);
+        })
+        .catch(() => {
+          if (!cancelled) timer = window.setTimeout(load, 5_000);
+        });
+    };
+    load();
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [mainApi, server.id]);
 
