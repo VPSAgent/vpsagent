@@ -8,7 +8,7 @@
 - **VPSAgent** is the building manager at the front desk.
 - **Your AI** gets a visitor pass (look only, ask you first, or trusted auto-pass).
 
-*Last reviewed: 31 December 2026, against the code after version 0.3.1.*
+*Last reviewed: 31 December 2026, against the code of version 0.3.2.*
 
 ---
 
@@ -107,7 +107,7 @@ The theme: when something goes wrong (a dead server, a bad update, a full disk) 
   - **Why:** Many cheap servers come with Debian. Standard support for Ubuntu 22.04 ends in mid-2027. Systems and Docker change without us, so only a real install shows that it still works.
   - **Done when:** The robot also tests a one-click update and putting a backup back, and a release waits for it. The robot also tries Debian on ARM, and restarts ARM servers. Today it only installs on Ubuntu on ARM, and the rest was tried by hand. After that, decide about the Red Hat family (Rocky Linux, AlmaLinux, Fedora). It needs its own work, because its firewall and its built-in guard (SELinux) work differently.
 
-- [x] **14. Early-warning alerts.** *(Medium. Built, not in a release yet.)*
+- [x] **14. Early-warning alerts.** *(Medium. Released in 0.3.1.)*
   - **Why:** Alerts used to come only after something broke. Now you also get a message when a disk fills up, the server is short on memory for a long time, an `https://` certificate was not renewed, an update is waiting, the operating system needs a restart, or a server was blocked because it was copied.
   - **Done when:** Each warning has its own on/off switch, says what to do in plain English, and does not repeat itself.
 
@@ -139,7 +139,7 @@ Ideas, roughly in the order people are likely to need them. Pick by demand. None
 - [ ] **24. More sources and databases.** GitLab, Gitea and Bitbucket alongside GitHub. MySQL or MariaDB alongside Postgres and Redis.
 - [ ] **25. A report card for AI-friendliness.** A fixed set of everyday jobs ("launch this project", "find out why this app is down") run by real AI tools against a test server, so we can measure whether a change makes VPSAgent easier or harder for an AI to use.
 - [ ] **26. The road to 1.0.** An outside security review, a written promise about what will not change between versions, and a clean uninstall command.
-- [x] **28. Apps that sleep when nobody visits.** *(Medium. Built, not in a release yet.)* More apps fit on a small server, because an app without visitors gives its memory back and wakes by itself on the next visit.
+- [x] **28. Apps that sleep when nobody visits.** *(Medium. Released in 0.3.1.)* More apps fit on a small server, because an app without visitors gives its memory back and wakes by itself on the next visit.
   - **Done when:** You can turn it on per app, "asleep" is never mixed up with "stopped", nothing sent to a sleeping app is lost while it wakes, and a visit can only wake that one app. Automatic tests prove it.
   - **On real servers:** the robot of item 13 now lets an app fall asleep, opens its page, restarts the server while it sleeps and sends it a webhook. Look at its first green run before the next release.
 
