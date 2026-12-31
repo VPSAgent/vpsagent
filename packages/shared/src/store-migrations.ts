@@ -340,6 +340,8 @@ function ensureCoreColumns(db: DatabaseSync): void {
 /**
  * Ordered, append-only database schema migrations. Never renumber or remove an
  * existing entry; add a new higher-numbered entry for future schema changes.
+ * Only add things the previous release can ignore: a failed update goes back to
+ * the old version but keeps the upgraded database.
  */
 export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   {

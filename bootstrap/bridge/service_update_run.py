@@ -275,7 +275,6 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
         core_activated = False
         caddy_reloaded = False
         config_snapshots: list[tuple[str, bytes | None, bytes]] = []
-        db_snapshot_path: str | None = None
         try:
             env_file = os.path.join(self.vpsagent_root, ".env")
             if not os.path.isdir(repo_dir):
@@ -289,7 +288,7 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
                 message="Preparing updated server configuration...",
             )
             config_snapshots = self._sync_core_configs(repo_dir)
-            db_snapshot_path = self._snapshot_core_db()
+            self._snapshot_core_db()
 
             self._append_update_log(
                 "Rebuilding and restarting VPSAgent core container...",
@@ -355,9 +354,6 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
                 rollback_notes, was_active=(caddy_reloaded or core_activated)
             )
             if core_activated and os.path.isdir(repo_dir):
-                db_note = self._restore_core_db(db_snapshot_path)
-                if db_note:
-                    rollback_notes.append(db_note)
                 try:
                     self._run_core_compose_up(repo_dir, log_output=False, timeout=300)
                 except Exception:
@@ -386,7 +382,6 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
         caddy_reloaded = False
         source_persisted = False
         config_snapshots: list[tuple[str, bytes | None, bytes]] = []
-        db_snapshot_path: str | None = None
         tmp_dir: str | None = None
         staging_dir: str | None = None
         backup_release_dir: str | None = None
@@ -599,7 +594,7 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
                 message="Preparing updated server configuration...",
             )
             config_snapshots = self._sync_core_configs(final_release_dir)
-            db_snapshot_path = self._snapshot_core_db()
+            self._snapshot_core_db()
 
             # Step 5: Pull prebuilt image (digest-pinned when verified in SHA256SUMS)
             # or rebuild & restart vpsagent-core container. Preserve the previous image
@@ -735,10 +730,6 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
 
             stack_rolled_back = False
             if (core_activated or locals().get("core_touch_started")) and prev_repo_dir and os.path.isdir(prev_repo_dir):
-                if core_activated:
-                    db_note = self._restore_core_db(db_snapshot_path)
-                    if db_note:
-                        rollback_notes.append(db_note)
                 restored_from_tag = bool(
                     locals().get("has_rollback_image") and self._restore_core_rollback_image()
                 )
@@ -848,7 +839,6 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
         after_commit: str | None = None
         merged_new_commit = False
         config_snapshots: list[tuple[str, bytes | None, bytes]] = []
-        db_snapshot_path: str | None = None
         try:
             # Record current HEAD so we can roll back cleanly if Docker build fails
             prev_proc = self._run_repo_git(repo_dir, ["rev-parse", "HEAD"], timeout=10)
@@ -908,7 +898,7 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
                 message="Preparing updated server configuration...",
             )
             config_snapshots = self._sync_core_configs(repo_dir)
-            db_snapshot_path = self._snapshot_core_db()
+            self._snapshot_core_db()
 
             # Step 3: Rebuild and restart vpsagent-core stack
             self._append_update_log(
@@ -1018,9 +1008,6 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
                 except Exception:
                     pass
             if core_activated and rolled_back_git and os.path.isdir(repo_dir):
-                db_note = self._restore_core_db(db_snapshot_path)
-                if db_note:
-                    rollback_notes.append(db_note)
                 try:
                     self._run_core_compose_up(repo_dir, log_output=False, timeout=300)
                 except Exception:

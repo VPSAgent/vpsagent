@@ -115,17 +115,27 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
         """
         Saves a consistent SQLite snapshot of `data/registry.db` before a core update.
         Keeps at most the 3 newest snapshots so disk usage stays bounded.
+
+        The copy is for the owner to use by hand. A failed update never puts it back
+        by itself: the control panel is running by then, so swapping the file would
+        lose newer records and bring back AI passes revoked since the copy was made.
+        A failed migration is undone by the control panel (`store-migrations.ts`).
+
+        Snapshots live outside `data/`, which the core container can write to, so it
+        cannot plant a symlink where root is about to write.
         """
         data_dir = os.path.join(self.vpsagent_root, "data")
         db_path = os.path.join(data_dir, "registry.db")
         if os.path.islink(db_path) or not os.path.isfile(db_path):
             return None
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        snapshot_dir = os.path.join(self.vpsagent_root, "db-snapshots")
         snapshot_path = os.path.join(
-            data_dir, f"registry.db.pre-update-{stamp}-{os.getpid()}.bak"
+            snapshot_dir, f"registry.db.pre-update-{stamp}-{os.getpid()}.bak"
         )
         tmp_path = f"{snapshot_path}.tmp"
         try:
+            os.makedirs(snapshot_dir, mode=0o700, exist_ok=True)
             src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)
             try:
                 dst = sqlite3.connect(tmp_path, timeout=10.0)
@@ -137,7 +147,8 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
                 src.close()
             os.chmod(tmp_path, 0o600)
             os.replace(tmp_path, snapshot_path)
-            self._prune_old_db_snapshots(data_dir)
+            self._prune_old_db_snapshots(snapshot_dir)
+            self._append_update_log(f"Saved a database safety copy: {snapshot_path}")
             return snapshot_path
         except (OSError, sqlite3.Error) as exc:
             try:
@@ -151,12 +162,12 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
             return None
 
     @staticmethod
-    def _prune_old_db_snapshots(data_dir: str, keep: int = 3) -> None:
+    def _prune_old_db_snapshots(snapshot_dir: str, keep: int = 3) -> None:
         try:
             snaps: list[tuple[float, str]] = []
-            for name in os.listdir(data_dir):
+            for name in os.listdir(snapshot_dir):
                 if name.startswith("registry.db.pre-update-") and name.endswith(".bak"):
-                    full = os.path.join(data_dir, name)
+                    full = os.path.join(snapshot_dir, name)
                     if not os.path.islink(full) and os.path.isfile(full):
                         try:
                             snaps.append((os.stat(full).st_mtime, full))
@@ -170,34 +181,6 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
                     pass
         except OSError:
             pass
-
-    def _restore_core_db(self, snapshot_path: str | None) -> str | None:
-        """Restores `data/registry.db` from a pre-update snapshot during a failed update rollback."""
-        if not snapshot_path or os.path.islink(snapshot_path) or not os.path.isfile(snapshot_path):
-            return None
-        data_dir = os.path.join(self.vpsagent_root, "data")
-        db_path = os.path.join(data_dir, "registry.db")
-        if os.path.islink(db_path):
-            return None
-        tmp_restore = f"{db_path}.restore.{os.getpid()}"
-        try:
-            shutil.copyfile(snapshot_path, tmp_restore)
-            os.chmod(tmp_restore, 0o600)
-            for sidecar in (f"{db_path}-wal", f"{db_path}-shm"):
-                try:
-                    if os.path.lexists(sidecar) and not os.path.islink(sidecar):
-                        os.unlink(sidecar)
-                except OSError:
-                    pass
-            os.replace(tmp_restore, db_path)
-            return "Restored previous control-panel database snapshot."
-        except OSError as exc:
-            try:
-                if os.path.lexists(tmp_restore):
-                    os.unlink(tmp_restore)
-            except OSError:
-                pass
-            return f"Failed to restore control-panel database snapshot: {redact_secrets(str(exc))}"
 
     def _prune_old_releases(self, releases_dir: str, *, keep_dir: str) -> None:
         try:

@@ -3817,8 +3817,8 @@ sys.exit(0)
             cdn_srv.shutdown()
             cdn_srv.server_close()
 
-    def test_core_update_db_snapshot_and_restore_preserves_wal_data(self) -> None:
-        """Core updates save a WAL-consistent DB copy and restore it cleanly on rollback."""
+    def test_core_update_db_snapshot_is_complete_and_outside_the_container_folder(self) -> None:
+        """Core updates save a WAL-consistent, root-only DB copy the core container cannot reach."""
         vpsagent_root = os.path.join(self.tmp, "db-snap-root")
         data_dir = os.path.join(vpsagent_root, "data")
         apps_dir = os.path.join(vpsagent_root, "apps")
@@ -3848,23 +3848,27 @@ sys.exit(0)
             self.assertTrue(os.path.isfile(snap))
             self.assertEqual(stat.S_IMODE(os.stat(snap).st_mode), 0o600)
 
-            # Simulate a failed upgrade mutating the database after activation.
-            conn.execute("UPDATE notes SET v = 'corrupted' WHERE k = 'before';")
-            conn.commit()
+            snap_dir = os.path.join(vpsagent_root, "db-snapshots")
+            self.assertEqual(os.path.dirname(snap), snap_dir)
+            self.assertEqual(stat.S_IMODE(os.stat(snap_dir).st_mode), 0o700)
+
+            # The row was still only in the WAL file: the copy must hold it anyway.
+            self.assertGreater(os.path.getsize(f"{db_path}-wal"), 0)
+            copy = sqlite3.connect(snap)
+            try:
+                row = copy.execute("SELECT v FROM notes WHERE k = 'before';").fetchone()
+                self.assertEqual(row, ("safe",))
+            finally:
+                copy.close()
+
+            for n in range(5):
+                Path(snap_dir, f"registry.db.pre-update-old{n}.bak").write_text("", encoding="utf-8")
+                os.utime(os.path.join(snap_dir, f"registry.db.pre-update-old{n}.bak"), (n, n))
+            svc._prune_old_db_snapshots(snap_dir)
+            self.assertEqual(len(os.listdir(snap_dir)), 3)
+            self.assertTrue(os.path.isfile(snap))
         finally:
             conn.close()
-
-        note = svc._restore_core_db(snap)
-        self.assertEqual(note, "Restored previous control-panel database snapshot.")
-        self.assertFalse(os.path.exists(f"{db_path}-wal"))
-        self.assertFalse(os.path.exists(f"{db_path}-shm"))
-
-        reopened = sqlite3.connect(db_path)
-        try:
-            row = reopened.execute("SELECT v FROM notes WHERE k = 'before';").fetchone()
-            self.assertEqual(row, ("safe",))
-        finally:
-            reopened.close()
 
     def test_release_post_activation_bridge_failure_rollback_preserves_valid_source(self) -> None:
         import builtins
