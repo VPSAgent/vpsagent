@@ -284,7 +284,7 @@ async function startBridge(options: {
   };
 }
 
-describe("VPSAgent v2 End-to-End Flow (HTTPS Caddy reload, Security Boundaries, Streamable MCP, Approvals, Git + DB deploy)", () => {
+describe("VPSAgent End-to-End Flow (HTTPS Caddy reload, Security Boundaries, Streamable MCP, Approvals, Git + DB deploy)", () => {
   it("enforces HTTPS/Host/Origin, live Caddy HTTPS reload, sealed approvals, MCP version negotiation, 64KiB env caps, and full deploy flow", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-e2e-"));
     const appsRoot = path.join(tempDir, "apps");

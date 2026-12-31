@@ -67,7 +67,7 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
         if len(ids) > 1:
             asked = [self._io_pool.submit(self._read_container_log, i, reads) for i in ids]
             try:
-                logs = {i: future.result() for i, future in zip(ids, asked)}
+                logs = {i: future.result() for i, future in zip(ids, asked, strict=True)}
             finally:
                 for future in asked:
                     future.cancel()
@@ -105,7 +105,7 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
                 texts = _redact_log_lines([(text, was_cut) for _, text, was_cut in records[base:]])
                 # Sorting must not change the order within one container.
                 order = 0
-                for (time_ns, _, _), text in list(zip(records[base:], texts))[first - base:]:
+                for (time_ns, _, _), text in list(zip(records[base:], texts, strict=True))[first - base:]:
                     order = max(order, time_ns)
                     if text is not None and text.strip():
                         fresh.append((order, state["service"], text))

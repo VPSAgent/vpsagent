@@ -15,7 +15,6 @@ import os
 import shutil
 import sqlite3
 import stat
-import subprocess
 import sys
 import tarfile
 import tempfile
@@ -848,17 +847,31 @@ class FailingRestoreTests(BigBackupCase):
                 app_dir, before = self.prepared()
                 rename, saves, seen = os.rename, self.big._save, [0]
 
-                def fragile_rename(source: str, target: str, **kwargs: Any) -> None:
+                def fragile_rename(
+                    source: str,
+                    target: str,
+                    *,
+                    _rename: Callable[..., Any] = rename,
+                    _seen: list[int] = seen,
+                    _number: int = number,
+                    **kwargs: Any,
+                ) -> None:
                     if ".restoring-" in f"{source}{target}" and not str(source).endswith(".tmp"):
-                        seen[0] += 1
-                        if seen[0] == number and number < 3:
+                        _seen[0] += 1
+                        if _seen[0] == _number and _number < 3:
                             raise OSError(errno.EIO, "disk error")
-                    rename(source, target, **kwargs)
+                    _rename(source, target, **kwargs)
 
-                def fragile_save(staging: str, state: dict[str, Any]) -> None:
-                    if number == 3 and state["phase"] == "done":
+                def fragile_save(
+                    staging: str,
+                    state: dict[str, Any],
+                    *,
+                    _number: int = number,
+                    _saves: Callable[..., Any] = saves,
+                ) -> None:
+                    if _number == 3 and state["phase"] == "done":
                         raise OSError(errno.ENOSPC, "full")
-                    saves(staging, state)
+                    _saves(staging, state)
 
                 with mock.patch.object(rb.os, "rename", fragile_rename), \
                         mock.patch.object(self.big, "_save", fragile_save):
@@ -918,13 +931,21 @@ class FailingRestoreTests(BigBackupCase):
                 app_dir, before = self.prepared()
                 rename, seen = os.rename, [0]
 
-                def crashing(source: str, target: str, **kwargs: Any) -> None:
+                def crashing(
+                    source: str,
+                    target: str,
+                    *,
+                    _point: str = point,
+                    _rename: Callable[..., Any] = rename,
+                    _seen: list[int] = seen,
+                    **kwargs: Any,
+                ) -> None:
                     is_swap = ".restoring-" in f"{source}{target}" and not str(source).endswith(".tmp")
-                    if is_swap and point == "saved":
+                    if is_swap and _point == "saved":
                         raise Crash
-                    rename(source, target, **kwargs)
-                    seen[0] += is_swap
-                    if is_swap and seen[0] == {"first rename": 1, "second rename": 2}.get(point):
+                    _rename(source, target, **kwargs)
+                    _seen[0] += is_swap
+                    if is_swap and _seen[0] == {"first rename": 1, "second rename": 2}.get(_point):
                         raise Crash
 
                 patches = [mock.patch.object(rb.os, "rename", crashing)]
@@ -933,10 +954,15 @@ class FailingRestoreTests(BigBackupCase):
                 if point == "started":
                     save = self.big._save
 
-                    def crash_before_done(staging: str, state: dict[str, Any]) -> None:
+                    def crash_before_done(
+                        staging: str,
+                        state: dict[str, Any],
+                        *,
+                        _save: Callable[..., Any] = save,
+                    ) -> None:
                         if state["phase"] == "done":
                             raise Crash
-                        save(staging, state)
+                        _save(staging, state)
                     patches.append(mock.patch.object(self.big, "_save", crash_before_done))
                 for patch in patches:
                     patch.start()

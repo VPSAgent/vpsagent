@@ -144,7 +144,7 @@ async function setupAuthedNode(params: {
   return { store, keyStore, keyPath, dbPath, fleetService, app, authHeaders };
 }
 
-describe("PR 3: Fleet identity, pairing, signed closed-enum reports, backup scrubbing, and clone quarantine", () => {
+describe("Fleet identity, pairing, signed closed-enum reports, backup scrubbing, and clone quarantine", () => {
   it("pairs two isolated stores with matching SAS, exchanges signed reports, handles idempotent retries, rotates keys, and revokes", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-pr3-pair-"));
     let clockMs = Date.parse("2026-12-14T12:00:00.000Z");

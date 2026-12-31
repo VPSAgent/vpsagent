@@ -273,7 +273,7 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
             cpu: dict[str, tuple[int, int]] = {}
             rows: list[dict[str, Any]] = []
             failure: Exception | None = None
-            for container, future in zip(containers, asked):
+            for container, future in zip(containers, asked, strict=True):
                 try:
                     stats = future.result()
                 except (_DockerSocketError, BridgeRequestError) as exc:

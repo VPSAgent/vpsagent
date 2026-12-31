@@ -31,9 +31,10 @@ This runs:
 - `pnpm typecheck`, which type-checks the tests as well
 - `pnpm test`
 
-The Runtime Bridge and installer tests are separate:
+The Runtime Bridge and installer tests are separate (and [Ruff](https://docs.astral.sh/ruff/) checks the joined Python file and tests using [`ruff.toml`](ruff.toml)):
 
 ```bash
+ruff check
 python3 -m unittest discover -s bootstrap -p "test_*.py"
 ```
 
@@ -56,7 +57,7 @@ If a merge changed `runtime-bridge.py` but not the parts, make the same change i
 GitHub runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on Ubuntu for every pull request and every push to `main`:
 
 - `pnpm install --frozen-lockfile`, then `pnpm verify` (code checker, build, typecheck and the JavaScript tests)
-- the Python Runtime Bridge and installer tests, which also check that `runtime-bridge.py` matches its parts
+- Ruff (`ruff check`, rules in [`ruff.toml`](ruff.toml)) and the Python Runtime Bridge and installer tests, which also check that `runtime-bridge.py` matches its parts
 - [ShellCheck](https://www.shellcheck.net) on `bootstrap/install.sh`, `templates/t3-code/*.sh` and `scripts/fresh-servers/*.sh`
 
 The **All checks passed** job only succeeds when every check above passes. The release workflow runs the same checks on the exact commit being released and publishes nothing if any of them fail.

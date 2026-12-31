@@ -28,10 +28,8 @@ import argparse
 import base64
 from collections import deque
 from concurrent.futures import (
-    ALL_COMPLETED,
     ThreadPoolExecutor,
     TimeoutError as FuturesTimeoutError,
-    wait as wait_futures,
 )
 from contextlib import ExitStack, contextmanager
 import ctypes
@@ -3129,7 +3127,6 @@ class _PinnedGitConnectProxy:
                 client.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
                 return
 
-            last_err: OSError | None = None
             for ip in self.validated_ips:
                 try:
                     _assert_public_ip_address(ip, self.expected_host)
@@ -3137,8 +3134,7 @@ class _PinnedGitConnectProxy:
                         (ip, self.expected_port), timeout=self.connect_timeout
                     )
                     break
-                except (OSError, BridgeRequestError) as exc:
-                    last_err = exc if isinstance(exc, OSError) else OSError(str(exc))
+                except (OSError, BridgeRequestError):
                     upstream = None
             if upstream is None:
                 client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
@@ -5971,7 +5967,7 @@ def _resolve_existing_ancestor(target_path: str) -> str:
     return "/"
 
 
-def _resolve_verified_docker_root() -> Optional[str]:
+def _resolve_verified_docker_root() -> str | None:
     """Resolves the verified Docker storage root without falling back to an ancestor mount.
 
     Returns None when the Docker root cannot be verified so admission reports missing
@@ -6185,7 +6181,7 @@ def compare_versions(a: str | None, b: str | None) -> int | None:
         return 1
     if not pre_b:
         return -1
-    for item_a, item_b in zip(pre_a, pre_b):
+    for item_a, item_b in zip(pre_a, pre_b, strict=False):
         if item_a < item_b:
             return -1
         if item_a > item_b:
@@ -6570,20 +6566,21 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 #   again-db/PATH        the same for an SQLite database (its old side files must go)
 #   again-gone/PATH      a file that changed and was then deleted by the app
 #   summary.json         how many entries and bytes there were
-import errno
+# Repeated imports below are intentional: this block also runs standalone in a container.
+import errno  # noqa: F811
 import gzip
-import hashlib
-import json
+import hashlib  # noqa: F811
+import json  # noqa: F811
 import os
 import re
-import select
-import stat
-import struct
-import subprocess
-import sys
-import tarfile
-import threading
-import time
+import select  # noqa: F811
+import stat  # noqa: F811
+import struct  # noqa: F811
+import subprocess  # noqa: F811
+import sys  # noqa: F811
+import tarfile  # noqa: F811
+import threading  # noqa: F811
+import time  # noqa: F811
 import traceback
 import zlib
 from typing import Any
@@ -7340,46 +7337,46 @@ class BackupUnpacker(BackupWalker):
         os.close(self.write_file(self.staging, "postgres.dump", content, flags))
 
     def unpack(self, source: BackupSource) -> None:
-        data = gzip.GzipFile(fileobj=source, mode="rb")
-        archive = tarfile.open(
-            fileobj=data, mode="r|", bufsize=BW_CHUNK, tarinfo=BackupTarInfo,
-            encoding="utf-8", errors="surrogateescape",
-        )
-        summary: Any = None
-        is_first = True
-        while (member := archive.next()) is not None:
-            archive.members = []  # Otherwise a million files would all stay in memory.
-            if summary is not None or member.issparse() or member.size < 0:
-                raise BackupWorkerError(400, BW_INVALID)
-            content = archive.extractfile(member) if member.isreg() else None
-            if is_first or member.name == "summary.json":
-                if not member.isreg() or member.size > 65536:
-                    raise BackupWorkerError(400, BW_INVALID)
-                details = json.loads(content.read())
-                if is_first:
-                    expected = {key: self.job[key] for key in ("slug", "services", "folders")}
-                    if member.name != "manifest.json" or details != {"format": BIG_BACKUP_FORMAT, **expected}:
+        with gzip.GzipFile(fileobj=source, mode="rb") as data:
+            with tarfile.open(
+                fileobj=data, mode="r|", bufsize=BW_CHUNK, tarinfo=BackupTarInfo,
+                encoding="utf-8", errors="surrogateescape",
+            ) as archive:
+                summary: Any = None
+                is_first = True
+                while (member := archive.next()) is not None:
+                    archive.members = []  # Otherwise a million files would all stay in memory.
+                    if summary is not None or member.issparse() or member.size < 0:
                         raise BackupWorkerError(400, BW_INVALID)
-                    is_first = False
-                else:
-                    summary = details
-                continue
-            if not member.isreg() and member.size:
+                    content = archive.extractfile(member) if member.isreg() else None
+                    if is_first or member.name == "summary.json":
+                        if not member.isreg() or member.size > 65536:
+                            raise BackupWorkerError(400, BW_INVALID)
+                        details = json.loads(content.read())
+                        if is_first:
+                            expected = {key: self.job[key] for key in ("slug", "services", "folders")}
+                            if member.name != "manifest.json" or details != {"format": BIG_BACKUP_FORMAT, **expected}:
+                                raise BackupWorkerError(400, BW_INVALID)
+                            is_first = False
+                        else:
+                            summary = details
+                        continue
+                    if not member.isreg() and member.size:
+                        raise BackupWorkerError(400, BW_INVALID)
+                    self.count(member.size)
+                    if member.name.startswith("postgres.dump/"):
+                        self.add_dump(member, content)
+                    else:
+                        self.add(member, content)
+            if summary != {"entries": self.entries, "bytes": self.bytes}:
                 raise BackupWorkerError(400, BW_INVALID)
-            self.count(member.size)
-            if member.name.startswith("postgres.dump/"):
-                self.add_dump(member, content)
-            else:
-                self.add(member, content)
-        if summary != {"entries": self.entries, "bytes": self.bytes}:
-            raise BackupWorkerError(400, BW_INVALID)
-        if ("postgres" in self.job["services"]) != (self.dump_pieces > 0):
-            raise BackupWorkerError(400, BW_INVALID)
-        extra = 0
-        while chunk := data.read(BW_CHUNK):
-            extra += len(chunk)
-            if extra > 2 * 1024 * 1024:
+            if ("postgres" in self.job["services"]) != (self.dump_pieces > 0):
                 raise BackupWorkerError(400, BW_INVALID)
+            extra = 0
+            while chunk := data.read(BW_CHUNK):
+                extra += len(chunk)
+                if extra > 2 * 1024 * 1024:
+                    raise BackupWorkerError(400, BW_INVALID)
 
     # -- what backups leave out ------------------------------------------------------------------
 
@@ -7509,12 +7506,12 @@ class BackupUnpacker(BackupWalker):
                                     os.unlink(name, dir_fd=new)
                                     os.link(name, name, src_dir_fd=live, dst_dir_fd=new, follow_symlinks=False)
                                     kept += 1
-                    except FileNotFoundError:
+                    except FileNotFoundError as error:
                         if not refresh:
                             continue
                         raise BackupWorkerError(
                             500, f"Could not preserve excluded secret files during restore: {inner} vanished"
-                        )
+                        ) from error
                     except FileExistsError:
                         continue
                     except OSError as error:
@@ -8456,7 +8453,7 @@ class BigBackups:
 
     def _remove_leftovers(self) -> None:
         """Deletes unpacked restores that nobody will finish."""
-        for app_dir, staging, state in self._stagings():
+        for _app_dir, staging, state in self._stagings():
             transfer = os.path.basename(staging)[len(BIG_RESTORE_PREFIX):]
             is_live = self._outcomes.get(transfer, {}).get("state") in ("ready", "running")
             previous = os.path.join(staging, "previous")
@@ -8492,8 +8489,14 @@ class BigBackups:
             self._remember(transfer, "running", None)
             locked = threading.Event()
 
-            def undo(app_dir: str = app_dir, staging: str = staging, state: dict[str, Any] = state,
-                     slug: str = slug, transfer: str = transfer) -> None:
+            def undo(
+                app_dir: str = app_dir,
+                staging: str = staging,
+                state: dict[str, Any] = state,
+                slug: str = slug,
+                transfer: str = transfer,
+                locked: threading.Event = locked,
+            ) -> None:
                 svc = self.service
                 message = "The server restarted during the restore, so the app is back as it was."
                 with svc._lock_for(slug):
@@ -10132,7 +10135,7 @@ class RuntimeService:
             cpu: dict[str, tuple[int, int]] = {}
             rows: list[dict[str, Any]] = []
             failure: Exception | None = None
-            for container, future in zip(containers, asked):
+            for container, future in zip(containers, asked, strict=True):
                 try:
                     stats = future.result()
                 except (_DockerSocketError, BridgeRequestError) as exc:
@@ -11087,7 +11090,7 @@ class RuntimeService:
         if len(ids) > 1:
             asked = [self._io_pool.submit(self._read_container_log, i, reads) for i in ids]
             try:
-                logs = {i: future.result() for i, future in zip(ids, asked)}
+                logs = {i: future.result() for i, future in zip(ids, asked, strict=True)}
             finally:
                 for future in asked:
                     future.cancel()
@@ -11125,7 +11128,7 @@ class RuntimeService:
                 texts = _redact_log_lines([(text, was_cut) for _, text, was_cut in records[base:]])
                 # Sorting must not change the order within one container.
                 order = 0
-                for (time_ns, _, _), text in list(zip(records[base:], texts))[first - base:]:
+                for (time_ns, _, _), text in list(zip(records[base:], texts, strict=True))[first - base:]:
                     order = max(order, time_ns)
                     if text is not None and text.strip():
                         fresh.append((order, state["service"], text))
@@ -12223,6 +12226,7 @@ class RuntimeService:
                     app_dir,
                     slug,
                     prepare_volumes=True,
+                    recursive_chown=False,
                     require_gpu_if_requested=True,
                 ) as (compose_path, project_dir):
                     base = self._compose_cmd_base(slug, project_dir, compose_path)
@@ -14105,7 +14109,8 @@ class RuntimeService:
                     or lower_part.endswith(".sqlite-wal")
                     or lower_part.endswith(".sqlite-shm")
                     or lower_part == "registry.db"
-                    or lower_part.startswith("registry.db-")
+                    # Also its journal files and the copies made before an update.
+                    or lower_part.startswith(("registry.db-", "registry.db."))
                 ):
                     return True
         return False
@@ -17060,10 +17065,9 @@ class RuntimeService:
             if not repo_info.get("hasCoreEnv"):
                 can_update = False
                 unavailable_reason = f"Core .env file not found in {self.vpsagent_root}."
-            elif state.get("_releaseDownloadUrl"):
-                can_update = True
-                unavailable_reason = None
-            elif not repo_info.get("hasGit") and repo_info.get("hasLocalSource"):
+            elif state.get("_releaseDownloadUrl") or (
+                not repo_info.get("hasGit") and repo_info.get("hasLocalSource")
+            ):
                 can_update = True
                 unavailable_reason = None
             elif release_status in ("no_releases", "unavailable"):
@@ -17561,6 +17565,77 @@ class RuntimeService:
                 f"Restored previous configuration files: {', '.join(restored_files)}."
             )
         return rollback_notes
+
+    def _snapshot_core_db(self) -> str | None:
+        """
+        Saves a consistent SQLite snapshot of `data/registry.db` before a core update.
+        Keeps at most the 3 newest snapshots so disk usage stays bounded.
+
+        The copy is for the owner to use by hand. A failed update never puts it back
+        by itself: the control panel is running by then, so swapping the file would
+        lose newer records and bring back AI passes revoked since the copy was made.
+        A failed migration is undone by the control panel (`store-migrations.ts`).
+
+        Snapshots live outside `data/`, which the core container can write to, so it
+        cannot plant a symlink where root is about to write.
+        """
+        data_dir = os.path.join(self.vpsagent_root, "data")
+        db_path = os.path.join(data_dir, "registry.db")
+        if os.path.islink(db_path) or not os.path.isfile(db_path):
+            return None
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        snapshot_dir = os.path.join(self.vpsagent_root, "db-snapshots")
+        snapshot_path = os.path.join(
+            snapshot_dir, f"registry.db.pre-update-{stamp}-{os.getpid()}.bak"
+        )
+        tmp_path = f"{snapshot_path}.tmp"
+        try:
+            os.makedirs(snapshot_dir, mode=0o700, exist_ok=True)
+            src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)
+            try:
+                dst = sqlite3.connect(tmp_path, timeout=10.0)
+                try:
+                    src.backup(dst)
+                finally:
+                    dst.close()
+            finally:
+                src.close()
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, snapshot_path)
+            self._prune_old_db_snapshots(snapshot_dir)
+            self._append_update_log(f"Saved a database safety copy: {snapshot_path}")
+            return snapshot_path
+        except (OSError, sqlite3.Error) as exc:
+            try:
+                if os.path.lexists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            self._append_update_log(
+                f"Warning: could not snapshot registry.db before update: {redact_secrets(str(exc))}"
+            )
+            return None
+
+    @staticmethod
+    def _prune_old_db_snapshots(snapshot_dir: str, keep: int = 3) -> None:
+        try:
+            snaps: list[tuple[float, str]] = []
+            for name in os.listdir(snapshot_dir):
+                if name.startswith("registry.db.pre-update-") and name.endswith(".bak"):
+                    full = os.path.join(snapshot_dir, name)
+                    if not os.path.islink(full) and os.path.isfile(full):
+                        try:
+                            snaps.append((os.stat(full).st_mtime, full))
+                        except OSError:
+                            pass
+            snaps.sort(key=lambda item: item[0], reverse=True)
+            for _, old_path in snaps[keep:]:
+                try:
+                    os.unlink(old_path)
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
     def _prune_old_releases(self, releases_dir: str, *, keep_dir: str) -> None:
         try:
@@ -18230,6 +18305,7 @@ class RuntimeService:
                 message="Preparing updated server configuration...",
             )
             config_snapshots = self._sync_core_configs(repo_dir)
+            self._snapshot_core_db()
 
             self._append_update_log(
                 "Rebuilding and restarting VPSAgent core container...",
@@ -18535,6 +18611,7 @@ class RuntimeService:
                 message="Preparing updated server configuration...",
             )
             config_snapshots = self._sync_core_configs(final_release_dir)
+            self._snapshot_core_db()
 
             # Step 5: Pull prebuilt image (digest-pinned when verified in SHA256SUMS)
             # or rebuild & restart vpsagent-core container. Preserve the previous image
@@ -18838,6 +18915,7 @@ class RuntimeService:
                 message="Preparing updated server configuration...",
             )
             config_snapshots = self._sync_core_configs(repo_dir)
+            self._snapshot_core_db()
 
             # Step 3: Rebuild and restart vpsagent-core stack
             self._append_update_log(

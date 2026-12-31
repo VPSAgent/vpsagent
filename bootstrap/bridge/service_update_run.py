@@ -288,6 +288,7 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
                 message="Preparing updated server configuration...",
             )
             config_snapshots = self._sync_core_configs(repo_dir)
+            self._snapshot_core_db()
 
             self._append_update_log(
                 "Rebuilding and restarting VPSAgent core container...",
@@ -593,6 +594,7 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
                 message="Preparing updated server configuration...",
             )
             config_snapshots = self._sync_core_configs(final_release_dir)
+            self._snapshot_core_db()
 
             # Step 5: Pull prebuilt image (digest-pinned when verified in SHA256SUMS)
             # or rebuild & restart vpsagent-core container. Preserve the previous image
@@ -896,6 +898,7 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
                 message="Preparing updated server configuration...",
             )
             config_snapshots = self._sync_core_configs(repo_dir)
+            self._snapshot_core_db()
 
             # Step 3: Rebuild and restart vpsagent-core stack
             self._append_update_log(

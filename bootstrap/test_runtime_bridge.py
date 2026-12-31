@@ -25,7 +25,7 @@ import threading
 import unittest
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from unittest import mock
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -494,7 +494,7 @@ networks:
         """The compose file VPSAgent writes for the built-in t3-code template passes the bridge."""
         app_dir = os.path.join(self.apps_root, "t3")
         os.makedirs(app_dir, exist_ok=True)
-        compose = """# Managed by VPSAgent v2 \u2014 Locked Apartment Blueprint (t3)
+        compose = """# Managed by VPSAgent \u2014 Locked Apartment Blueprint (t3)
 services:
   app:
     image: "vpsagent-app-t3:latest"
@@ -3817,6 +3817,61 @@ sys.exit(0)
             cdn_srv.shutdown()
             cdn_srv.server_close()
 
+    def test_core_update_db_snapshot_is_complete_and_outside_the_container_folder(self) -> None:
+        """Core updates save a WAL-consistent, root-only DB copy the core container cannot reach."""
+        vpsagent_root = os.path.join(self.tmp, "db-snap-root")
+        data_dir = os.path.join(vpsagent_root, "data")
+        apps_dir = os.path.join(vpsagent_root, "apps")
+        caddy_dir = os.path.join(vpsagent_root, "caddy", "apps.d")
+        os.makedirs(data_dir, exist_ok=True)
+        os.makedirs(apps_dir, exist_ok=True)
+        os.makedirs(caddy_dir, exist_ok=True)
+        svc = rb.RuntimeService(
+            apps_root=apps_dir,
+            caddy_apps_dir=caddy_dir,
+            caddy_container="vpsagent-caddy",
+            vpsagent_root=vpsagent_root,
+            runtime_token="test-token-db-snapshot",
+        )
+        self.addCleanup(svc.close)
+
+        db_path = os.path.join(data_dir, "registry.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("CREATE TABLE notes (k TEXT PRIMARY KEY, v TEXT NOT NULL);")
+        conn.execute("INSERT INTO notes (k, v) VALUES ('before', 'safe');")
+        conn.commit()
+        try:
+            snap = svc._snapshot_core_db()
+            self.assertIsNotNone(snap)
+            assert snap is not None
+            self.assertTrue(os.path.isfile(snap))
+            self.assertEqual(stat.S_IMODE(os.stat(snap).st_mode), 0o600)
+
+            snap_dir = os.path.join(vpsagent_root, "db-snapshots")
+            self.assertEqual(os.path.dirname(snap), snap_dir)
+            self.assertEqual(stat.S_IMODE(os.stat(snap_dir).st_mode), 0o700)
+            # Nobody may read it through the file tools, whatever folders the owner opened up.
+            self.assertTrue(svc._is_secret_path(snap))
+
+            # The row was still only in the WAL file: the copy must hold it anyway.
+            self.assertGreater(os.path.getsize(f"{db_path}-wal"), 0)
+            copy = sqlite3.connect(snap)
+            try:
+                row = copy.execute("SELECT v FROM notes WHERE k = 'before';").fetchone()
+                self.assertEqual(row, ("safe",))
+            finally:
+                copy.close()
+
+            for n in range(5):
+                Path(snap_dir, f"registry.db.pre-update-old{n}.bak").write_text("", encoding="utf-8")
+                os.utime(os.path.join(snap_dir, f"registry.db.pre-update-old{n}.bak"), (n, n))
+            svc._prune_old_db_snapshots(snap_dir)
+            self.assertEqual(len(os.listdir(snap_dir)), 3)
+            self.assertTrue(os.path.isfile(snap))
+        finally:
+            conn.close()
+
     def test_release_post_activation_bridge_failure_rollback_preserves_valid_source(self) -> None:
         import builtins
         import hashlib
@@ -5132,7 +5187,7 @@ sys.exit(0)
             self.assertNotIn(leaked, str(root_cred_status))
 
 
-class TestReleaseAlpha2Features(unittest.TestCase):
+class TestCoreOperationsBridge(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp_dir = tempfile.mkdtemp(prefix="vpsagent-alpha2-py-")
         self.vpsagent_root = os.path.join(self.tmp_dir, "vpsagent")
@@ -5385,6 +5440,47 @@ sys.exit(0)
         Path(os.path.join(app_dir, "data", "hello.txt")).write_text(
             "persistent app data", encoding="utf-8"
         )
+
+    def test_start_and_rollback_skip_recursive_chown_for_existing_owned_volumes(self) -> None:
+        """Warm starts and rollbacks stay O(1) when the volume root already has the target owner."""
+        slug = "warm-rb"
+        self._write_minimal_app(slug)
+        app_dir = os.path.join(self.apps_root, slug)
+        data_dir = os.path.join(app_dir, "data")
+        os.makedirs(os.path.join(data_dir, "nested", "deep"), exist_ok=True)
+        Path(os.path.join(data_dir, "nested", "deep", "big.bin")).write_text(
+            "existing data", encoding="utf-8"
+        )
+        if os.geteuid() == 0:  # An app may not run as root, so its folder is not root's either.
+            os.chown(data_dir, 1000, 1000)
+        st = os.lstat(data_dir)
+        compose_path = os.path.join(app_dir, "docker-compose.yml")
+        compose_text = Path(compose_path).read_text(encoding="utf-8").replace(
+            '    restart: unless-stopped\n',
+            f'    restart: unless-stopped\n    user: "{st.st_uid}:{st.st_gid}"\n',
+            1,
+        )
+        Path(compose_path).write_text(compose_text, encoding="utf-8")
+
+        for _ in range(2):
+            self.svc.build_git(
+                {
+                    "slug": slug,
+                    "gitRepoUrl": f"https://github.com/acme/{slug}.git",
+                }
+            )
+
+        with mock.patch.object(rb.os, "geteuid", return_value=0, create=True), mock.patch.object(
+            rb, "_chown_tree_no_follow"
+        ) as walk_mock:
+            start_res = self.svc.lifecycle({"slug": slug, "action": "start"})
+            self.assertEqual(start_res["status"], "running")
+            walk_mock.assert_not_called()
+
+            rb_res = self.svc.rollback_app({"slug": slug})
+            self.assertTrue(rb_res["ok"])
+            self.assertEqual(rb_res["status"], "running")
+            walk_mock.assert_not_called()
 
     def test_build_git_rollback_and_protected_docker_cleanup(self) -> None:
         self._write_minimal_app("demo-rb")
@@ -8060,7 +8156,7 @@ sys.exit(0)
 class TestCaddyAppNetworkReconnect(unittest.TestCase):
     """Recreating Caddy via core `compose up` must re-attach every routed app network."""
 
-    ROUTED = {
+    ROUTED: ClassVar[dict[str, str]] = {
         "shop": "running",
         "blog": "already",
         "paused-app": "missing",

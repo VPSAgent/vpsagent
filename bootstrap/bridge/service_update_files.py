@@ -111,6 +111,77 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
             )
         return rollback_notes
 
+    def _snapshot_core_db(self) -> str | None:
+        """
+        Saves a consistent SQLite snapshot of `data/registry.db` before a core update.
+        Keeps at most the 3 newest snapshots so disk usage stays bounded.
+
+        The copy is for the owner to use by hand. A failed update never puts it back
+        by itself: the control panel is running by then, so swapping the file would
+        lose newer records and bring back AI passes revoked since the copy was made.
+        A failed migration is undone by the control panel (`store-migrations.ts`).
+
+        Snapshots live outside `data/`, which the core container can write to, so it
+        cannot plant a symlink where root is about to write.
+        """
+        data_dir = os.path.join(self.vpsagent_root, "data")
+        db_path = os.path.join(data_dir, "registry.db")
+        if os.path.islink(db_path) or not os.path.isfile(db_path):
+            return None
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        snapshot_dir = os.path.join(self.vpsagent_root, "db-snapshots")
+        snapshot_path = os.path.join(
+            snapshot_dir, f"registry.db.pre-update-{stamp}-{os.getpid()}.bak"
+        )
+        tmp_path = f"{snapshot_path}.tmp"
+        try:
+            os.makedirs(snapshot_dir, mode=0o700, exist_ok=True)
+            src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)
+            try:
+                dst = sqlite3.connect(tmp_path, timeout=10.0)
+                try:
+                    src.backup(dst)
+                finally:
+                    dst.close()
+            finally:
+                src.close()
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, snapshot_path)
+            self._prune_old_db_snapshots(snapshot_dir)
+            self._append_update_log(f"Saved a database safety copy: {snapshot_path}")
+            return snapshot_path
+        except (OSError, sqlite3.Error) as exc:
+            try:
+                if os.path.lexists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            self._append_update_log(
+                f"Warning: could not snapshot registry.db before update: {redact_secrets(str(exc))}"
+            )
+            return None
+
+    @staticmethod
+    def _prune_old_db_snapshots(snapshot_dir: str, keep: int = 3) -> None:
+        try:
+            snaps: list[tuple[float, str]] = []
+            for name in os.listdir(snapshot_dir):
+                if name.startswith("registry.db.pre-update-") and name.endswith(".bak"):
+                    full = os.path.join(snapshot_dir, name)
+                    if not os.path.islink(full) and os.path.isfile(full):
+                        try:
+                            snaps.append((os.stat(full).st_mtime, full))
+                        except OSError:
+                            pass
+            snaps.sort(key=lambda item: item[0], reverse=True)
+            for _, old_path in snaps[keep:]:
+                try:
+                    os.unlink(old_path)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
     def _prune_old_releases(self, releases_dir: str, *, keep_dir: str) -> None:
         try:
             real_releases = os.path.realpath(releases_dir)

@@ -20,6 +20,7 @@ export * from "./schedule.js";
 export * from "./self-healing.js";
 export * from "./sleeping-apps.js";
 export * from "./store.js";
+export * from "./store-migrations.js";
 export * from "./task-store.js";
 export * from "./tasks.js";
 export * from "./totp.js";

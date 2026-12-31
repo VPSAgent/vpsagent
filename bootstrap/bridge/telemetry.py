@@ -889,7 +889,7 @@ def _resolve_existing_ancestor(target_path: str) -> str:
     return "/"
 
 
-def _resolve_verified_docker_root() -> Optional[str]:
+def _resolve_verified_docker_root() -> str | None:
     """Resolves the verified Docker storage root without falling back to an ancestor mount.
 
     Returns None when the Docker root cannot be verified so admission reports missing

@@ -154,7 +154,7 @@ function createInProcessTransport(
   };
 }
 
-describe("PR 4: Servers overview, same-slug isolation, reconnect, placement advisor, and 50-reporter scale", () => {
+describe("Servers overview, same-slug isolation, reconnect, placement advisor, and 50-reporter scale", () => {
   it("tracks same-slug apps independently across servers, supports owner-local renames, stale/offline reconnect, and placement suggestions", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-pr4-servers-"));
     let clockMs = Date.parse("2026-12-14T12:00:00.000Z");

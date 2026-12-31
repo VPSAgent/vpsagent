@@ -8,7 +8,7 @@
 - **VPSAgent** is the building manager at the front desk.
 - **Your AI** gets a visitor pass (look only, ask you first, or trusted auto-pass).
 
-*Last reviewed: 29 December 2026, against the code after version 0.3.0.*
+*Last reviewed: 31 December 2026, against the code after version 0.3.1.*
 
 ---
 
@@ -22,7 +22,7 @@
 
 | Stage | Theme | Items |
 | :--- | :--- | :--- |
-| **Now** | Lock in what is built | 4 and 6 (1, 2, 3, 5 and 27 are done) |
+| **Now** | Lock in what is built | All done (1 to 6 and 27) |
 | **Next** | Be dependable on a bad day | 7 to 13, 15 and 16 (14 is done) |
 | **Later** | Do more | 17, 18 and 20 to 26 (19 and 28 are done) |
 
@@ -57,7 +57,7 @@ We built a lot in four weeks. Before adding more, make sure nothing already buil
   - **Why:** A safety product should have a clean bill of health, and hear about new problems by itself.
   - **Done when:** The switches are on, the dependency security check reports nothing, and update suggestions arrive by themselves every week.
 
-- [ ] **4. Stop big apps from starting slowly.** *(Small. Better since 0.3.0: files that already have the right owner are left alone. Every file is still looked at, and nobody has measured a big folder again.)* Every time an app starts, VPSAgent re-checks who owns every single file in the folders the app keeps.
+- [x] **4. Stop big apps from starting slowly.** *(Small. Done: routine starts and rollbacks check the folder's owner once and skip walking its files when it already matches.)* Every time an app starts, VPSAgent used to re-check who owned every single file in the folders the app keeps.
   - **Why:** With a 24 GB folder this took about 3 minutes out of a 4 minute limit before 0.3.0. With enough files an app could still fail to start.
   - **Done when:** Starting takes about the same time however big the folder is, and a test proves it.
 
@@ -65,7 +65,7 @@ We built a lot in four weeks. Before adding more, make sure nothing already buil
   - **Why:** The AI tool list is complete and checked by a test, and the dashboard guide now covers every page, including two-step login (2FA), temporary preview links, self-restarting apps, several servers, and the built-in Docs page. People and AIs cannot use, or trust, what is not written down.
   - **Done when:** Every dashboard page and every AI tool is described. An automatic check fails if the tool list in the guides and the code ever disagree (done).
 
-- [ ] **6. Small truth fixes.** *(Small.)* The AI doorway now reports its real version. The finished branches on GitHub are gone, and new ones are removed by themselves. A few places still say "v2", and some test files are named after old pull request numbers.
+- [x] **6. Small truth fixes.** *(Small.)* The AI doorway reports its real version, finished branches on GitHub are removed automatically, leftover "v2" labels are cleaned up, and test files use plain names instead of old pull request numbers.
   - **Why:** Small untruths add up to doubt, and they confuse the AIs that read them.
   - **Done when:** All of the above are corrected or removed.
 
@@ -95,9 +95,9 @@ The theme: when something goes wrong (a dead server, a bad update, a full disk) 
   - **Why:** Updates are checked against a fingerprint stored right next to the download, which catches a broken download but not a tampered release. The small install script itself still comes from the main copy.
   - **Done when:** A tampered download is refused even when its fingerprint file "matches", and a fresh install lands on the latest release.
 
-- [ ] **11. Safer database upgrades.** *(Medium.)*
-  - **Why:** The control panel's database changes shape as features are added. Today there is no numbered record of which changes have been applied, and no automatic safety copy before an update.
-  - **Done when:** Every update first saves a copy of the database and puts it back if the update fails. Each release is tested upgrading from every earlier release.
+- [ ] **11. Safer database upgrades.** *(Medium. Mostly built: numbered schema migrations, automatic pre-migration backups and rollback, and pre-update database snapshots are in place. Still to do: check that the new version really starts before calling an update a success, and automated upgrade tests across every historical release.)*
+  - **Why:** The control panel's database changes shape as features are added. Numbered migrations and automatic safety copies keep an update from damaging your records if something goes wrong.
+  - **Done when:** Every update first saves a copy of the database and puts it back if a database upgrade fails (done). Each release is tested upgrading from every earlier release.
 
 - [ ] **12. Speak the newest version of MCP.** *(Large.)* MCP is the standard language AI tools use to talk to servers.
   - **Why:** The standard had a big revision (dated 2026-07-28) that changes how an AI opens a conversation. VPSAgent speaks the three versions before it. Today's AI tools still accept those, but new tools will expect the new one, and the doorway is the product.
@@ -116,8 +116,8 @@ The theme: when something goes wrong (a dead server, a bad update, a full disk) 
   - **Done when:** Each pass only sees tools it can use, the instruction sheet is at least a third smaller, and the AI can see whether an update is waiting (it can already see VPSAgent's version).
 
 - [ ] **16. Split the giant files.** *(Large. Do it bit by bit: whenever an item above touches one of these files, carve that part out first.)*
-  - **Why:** People and AIs both make more mistakes in huge files, and reviews miss more. The handyman, the one piece with full control of the server, had grown to almost 20,000 lines. It is now edited as 31 smaller files, and servers still get the same single file. The dashboard, the AI doorway and the main web server file are split up too. Two files of over 4,000 lines and two of over 2,500 are left. An automatic mistake checker runs for the dashboard and server code, but not yet for the handyman.
-  - **Done when:** No file is longer than about 1,500 lines, nothing behaves differently (the same tests pass before and after), the commands you type on the server stay the same, and a style checker runs with the automatic checks, for the handyman too.
+  - **Why:** People and AIs both make more mistakes in huge files, and reviews miss more. The handyman, the one piece with full control of the server, had grown to almost 20,000 lines. It is now edited as 32 smaller files, and servers still get the same single file. The dashboard, the AI doorway and the main web server file are split up too. Two files of over 4,000 lines and two of over 2,500 are left. Automatic mistake checkers now run for the dashboard, server code, shell scripts and the handyman (Python).
+  - **Done when:** No file is longer than about 1,500 lines, nothing behaves differently (the same tests pass before and after), and the commands you type on the server stay the same.
 
 ---
 
@@ -180,23 +180,23 @@ Only if growing the number of users is a goal (see the questions below): screens
 - **1.** [Pull request #35](https://github.com/VPSAgent/vpsagent/pull/35).
 - **2.** `.github/workflows/ci.yml` runs on every pull request and push to `main`, and `release.yml` runs it before publishing. The ruleset "Protect main" requires a pull request and the check "All checks passed", and nobody can bypass it. CI runs `pnpm verify`, the Python tests in `bootstrap/` and ShellCheck. The suite assumes Linux: Unix sockets, `0600` file modes, symlinks and a `python3` command. On Windows a number of JavaScript tests fail for those reasons, and some time out.
 - **3.** Repository settings: secret scanning, push protection, Dependabot alerts, Dependabot security updates and `delete_branch_on_merge` are on. `pnpm audit` reports nothing since `vitest` 4 and `@hono/node-server` 2 (29 December 2026). `.github/dependabot.yml` asks for grouped weekly updates of the packages and of the GitHub Actions. Major versions behind: Hono 5 (Hono 4 gets security fixes only, until the end of April 2027), TypeScript 7, Vite 8, Vitest 5.
-- **4.** `_chown_tree_no_follow` in `bootstrap/runtime-bridge.py`. See "Known limit" in [pull request #34](https://github.com/VPSAgent/vpsagent/pull/34).
+- **4.** `_prepare_service_volume_dir(..., recursive_chown=False)` in `bootstrap/bridge/compose.py`, used by `lifecycle("start")` and `rollback_app()`. Tested in `bootstrap/test_runtime_bridge.py`.
 - **5.** `apps/api/src/mcp-tools.ts` defines 43 tools in `MCP_TOOLS` plus `list_servers` and `find_room` for passes that cover other servers. `mcp-docs.test.ts` compares them with `docs/05-mcp-reference.md`. No such test exists for the dashboard guide. Worth adding after testing it: steps for connecting from the Claude apps as a custom connector with an API key.
-- **6.** "VPSAgent v2" is still in `bootstrap/.env.example`, `store.ts`, `compose.ts` and `e2e.test.ts`. Tests named after pull requests: `fleet-pr3`, `fleet-pr4`, `admission-pr5` and `release-alpha2`.
+- **6.** Cleaned up leftover "VPSAgent v2" labels in `bootstrap/.env.example`, `store.ts`, `compose.ts`, `e2e.test.ts` and `test_runtime_bridge.py`, and renamed `fleet-pr3`, `fleet-pr4`, `admission-pr5` and `release-alpha2` tests to descriptive names.
 - **27.** `SessionManager.signOut` in `apps/api/src/auth.ts` stores a hash of the token in the `signed_out_sessions` table until it would have expired, and `verifySessionToken` refuses it.
 - **7.** `BigBackups` in `runtime-bridge.py` streams the data through a small worker program, up to `MAX_BIG_BACKUP_BYTES` (50 GB). `s3-client.ts` uploads in parts.
 - **8.** `BackupScheduler.runAllAppsBackup` only loops over apps. `recovery_points` rows live only in the local SQLite file and `s3-client.ts` has no list call, so a fresh server cannot find old backups. The server backup (`create_core_backup`) is download-only, and its `RESTORE.txt` lists the contents but no steps. `.env` is excluded on purpose, so the recovery sheet must cover `VPSAGENT_ENCRYPTION_SECRET`.
 - **9.** See the "Rollout" note in [pull request #35](https://github.com/VPSAgent/vpsagent/pull/35).
 - **10.** `choose_repo_ref` in `bootstrap/install.sh` picks the latest release, and `ensure_repo_checkout` hands over to that release's own installer. The README one-liner still fetches `main/bootstrap/install.sh`. The updater (`_run_core_update_release_worker`) checks `SHA256SUMS` or the GitHub asset digest, and applies an update that has no checksum without verifying it. `templateBranch` in `apps/api/src/template-apps.ts` picks the release tag for Git templates; `VPSAGENT_TEMPLATE_REPO_BRANCH` (`"main"`) is the fallback. Image tags float: `node:24-alpine`, `caddy:2-alpine`, `postgres:16-alpine`, `redis:7-alpine`. GitHub artifact attestations are one way to sign.
-- **11.** `RegistryStore.migrate()` in `packages/shared/src/store.ts` uses `CREATE TABLE IF NOT EXISTS` plus ad-hoc table rebuilds and has no schema version. The update worker snapshots Compose and Caddy files, not `registry.db`.
+- **11.** `packages/shared/src/store-migrations.ts` tracks numbered migrations in `schema_migrations`, takes a WAL-safe `VACUUM INTO` safety copy before applying pending migrations to an existing database, and restores it automatically on failure. The bridge updater (`service_update_files.py` / `service_update_run.py`) also snapshots `data/registry.db` into `db-snapshots/` (root only, newest 3) before core updates. It never restores that copy by itself, because that would drop newer records and revive revoked passes, so migrations must stay readable by the previous release. `docker compose up -d` returning 0 is all the updater checks today; it does not wait for `/api/health`.
 - **12.** `mcp-gateway.ts` accepts `2025-11-25`, `2025-06-18` and `2025-03-26`. Revision `2026-07-28` removes the `initialize` handshake and `Mcp-Session-Id`, adds a required `server/discover` call and a required `resultType` on results, requires `Mcp-Method` / `Mcp-Name` headers, and adds `ttlMs` / `cacheScope` to list results.
 - **13.** `require_supported_os` in `install.sh`, `scripts/fresh-servers/`, `.github/workflows/fresh-servers.yml` (virtual servers on x86, GitHub's `*-arm` runners directly on arm64). Debian 13 and Ubuntu 26.04 mount `/tmp` as tmpfs, so the bridge uses `/var/lib/vpsagent/.bridge-tmp` there and empties it at every start (`keep_temp_files_on_disk`). An owner's own `TMPDIR` is used as it is and never emptied. Red Hat family: `dnf`, `firewalld` instead of `ufw`, and SELinux labels for the bind mounts and `runtime.sock` in `docker-compose.core.yml` and in every app's Compose file.
 - **14.** `apps/api/src/early-warnings.ts` holds the limits and remembers what the owner was told in the setting `early_warnings`.
 - **15.** `tools/list` returns all of `MCP_TOOLS` to every pass (plus two tools and a `server` option, about 34 KB in total, for passes that cover several servers). That is about 28 KB of compact JSON, and 21 of the 43 tools are marked read-only. Keep the order stable, which the `2026-07-28` revision also asks for.
-- **16.** `bootstrap/runtime-bridge.py` (19,891 lines) is now joined from 31 parts in `bootstrap/bridge/` (the longest has 1,232 lines) by `bootstrap/build_bridge.py`; `bootstrap/test_build_bridge.py` fails when they differ. It must stay one committed file: installed servers update by copying exactly that file to `/var/lib/vpsagent/runtime-bridge.py`, which owner commands call directly. Left in the bridge: `RuntimeService` is still one class of about 10,100 lines, spread over the 15 `service_*.py` parts. Next, move one subject at a time into its own class that gets what it needs, as `BigBackups` does; Tailscale and the updater are good first ones. Other line counts: `apps/api/src/executor.ts` 4,620; `packages/shared/src/store.ts` 4,220; `packages/shared/src/runtime-bridge.ts` 2,884; `apps/api/src/fleet-service.ts` 2,565; `apps/api/src/app.ts` is down to 1,045. `bootstrap/test_runtime_bridge.py` has 10,448 lines and `bootstrap/test_install_sh.py` 2,294. Oxlint (`tools/lint`, rules in `.oxlintrc.json`) runs in `pnpm verify` and CI for JavaScript and TypeScript. Nothing checks Python; a checker should read the joined file, because the parts share one set of names.
+- **16.** `bootstrap/runtime-bridge.py` (about 20,000 lines) is now joined from 32 parts in `bootstrap/bridge/` (the longest has 1,232 lines) by `bootstrap/build_bridge.py`; `bootstrap/test_build_bridge.py` fails when they differ. It must stay one committed file: installed servers update by copying exactly that file to `/var/lib/vpsagent/runtime-bridge.py`, which owner commands call directly. Left in the bridge: `RuntimeService` is still one class of about 10,100 lines, spread over the 15 `service_*.py` parts. Next, move one subject at a time into its own class that gets what it needs, as `BigBackups` does; Tailscale and the updater are good first ones. Other line counts: `apps/api/src/executor.ts` 3,963 (down from 4,640); `packages/shared/src/store.ts` 3,198 (down from 4,220); `packages/shared/src/runtime-bridge.ts` 2,920; `apps/api/src/fleet-service.ts` 2,565; `apps/api/src/app.ts` is down to 1,049. `bootstrap/test_runtime_bridge.py` has ~10,600 lines and `bootstrap/test_install_sh.py` 2,299. Oxlint (`tools/lint`, rules in `.oxlintrc.json`) runs in `pnpm verify` and CI for JavaScript and TypeScript. Ruff (rules in `ruff.toml`) runs in CI for Python, checking the joined `bootstrap/runtime-bridge.py`, tests, and helper scripts.
 - **17.** Auto-detection lives in `runtime-bridge.py`. Image launches have no private-registry sign-in.
 - **20.** `isRelayAllowed` (`relay-policy.ts`) refuses backup downloads because the relay does not carry streamed files. The member link stores `hubOrigin` once, at joining. `fleet-link.key` is left out of backups.
 - **22.** Nothing stops an app container from reaching `169.254.169.254`. The generated Compose file (`packages/shared/src/compose.ts`) has no `read_only` setting and no disk quota.
-- **23.** Telemetry keeps 24 hours (`DEFAULT_RETENTION_MS` in `apps/api/src/telemetry.ts`). The dashboard is dark-only, and its 88 tests cover helper functions, not pages.
+- **23.** Telemetry keeps 24 hours (`DEFAULT_RETENTION_MS` in `apps/api/src/telemetry.ts`). The dashboard is dark-only; `apps/web/tests/ui-render.test.ts` now renders key React components and screens through Vite, while full browser click-through tests remain to do.
 
 </details>
