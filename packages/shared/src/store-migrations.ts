@@ -758,7 +758,9 @@ export function runSchemaMigrations(
   }
 
   const recordMigration = ctx.db.prepare(
-    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+    // Another process may have done the same step meanwhile. That is no failure, and must
+    // not put the older copy back over its changes.
+    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
   );
   const appliedVersions: number[] = [];
 

@@ -3851,6 +3851,8 @@ sys.exit(0)
             snap_dir = os.path.join(vpsagent_root, "db-snapshots")
             self.assertEqual(os.path.dirname(snap), snap_dir)
             self.assertEqual(stat.S_IMODE(os.stat(snap_dir).st_mode), 0o700)
+            # Nobody may read it through the file tools, whatever folders the owner opened up.
+            self.assertTrue(svc._is_secret_path(snap))
 
             # The row was still only in the WAL file: the copy must hold it anyway.
             self.assertGreater(os.path.getsize(f"{db_path}-wal"), 0)
@@ -5449,6 +5451,8 @@ sys.exit(0)
         Path(os.path.join(data_dir, "nested", "deep", "big.bin")).write_text(
             "existing data", encoding="utf-8"
         )
+        if os.geteuid() == 0:  # An app may not run as root, so its folder is not root's either.
+            os.chown(data_dir, 1000, 1000)
         st = os.lstat(data_dir)
         compose_path = os.path.join(app_dir, "docker-compose.yml")
         compose_text = Path(compose_path).read_text(encoding="utf-8").replace(
