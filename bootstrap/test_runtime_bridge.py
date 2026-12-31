@@ -121,6 +121,17 @@ sys.exit(0)
     return git_sh, docker_sh
 
 
+def setUpModule() -> None:
+    """These tests have no real control panel to answer after an update (see test_update_check.py)."""
+    for target, name, value in (
+        (rb, "CORE_START_POLL_S", 0),
+        (rb.RuntimeService, "_core_answers", lambda _self: True),
+    ):
+        patcher = mock.patch.object(target, name, value)
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
+
+
 class TestRuntimeBridgeSecurityAndFeatures(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.mkdtemp(prefix="vpsagent-py-test-")

@@ -72,6 +72,12 @@ After this step the server keeps a copy of the release at `/opt/vpsagent`, just 
 
 Don't use a dashboard **local rebuild** in the middle of this move: rebuilding from the old alpha source copies the old bridge back. If that happens, re-run the installer.
 
+### When an Update Does Not Work
+
+After an update from the dashboard, VPSAgent waits up to 3 minutes until the new version answers. If it crashes or stays silent, the previous version is put back by itself, and **Settings → Updates** shows what went wrong. Your apps keep running meanwhile. The installer does not go back by itself: it only warns you.
+
+A copy of the control panel's database from before each update is kept in `/var/lib/vpsagent/db-snapshots/` (the newest 3, readable by root only).
+
 ### Check from Server Shell
 
 ```bash
