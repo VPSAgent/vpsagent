@@ -14109,7 +14109,8 @@ class RuntimeService:
                     or lower_part.endswith(".sqlite-wal")
                     or lower_part.endswith(".sqlite-shm")
                     or lower_part == "registry.db"
-                    or lower_part.startswith("registry.db-")
+                    # Also its journal files and the copies made before an update.
+                    or lower_part.startswith(("registry.db-", "registry.db."))
                 ):
                     return True
         return False

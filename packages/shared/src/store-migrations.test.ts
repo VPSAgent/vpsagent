@@ -123,4 +123,50 @@ describe("Numbered schema migrations and pre-upgrade safety backups", () => {
       tmp.cleanup();
     }
   });
+
+  it("keeps what another process saved when both upgrade at the same time", () => {
+    const tmp = makeTempDb();
+    try {
+      new RegistryStore(tmp.dbPath).close();
+      const db = new DatabaseSync(tmp.dbPath);
+      const other = new DatabaseSync(tmp.dbPath);
+      const version = LATEST_SCHEMA_VERSION + 1;
+      const now = "2026-12-31T00:00:00.000Z";
+      const result = runSchemaMigrations(
+        {
+          db,
+          encryptionKey: null,
+          decryptValue: (s) => s,
+          hashExecutionPayload: (s) => s,
+          hashLegacyExecutionPayload: (s) => s,
+          timingSafeHexMatch: (a, b) => a === b,
+          migrateBackups: () => {},
+        },
+        tmp.dbPath,
+        [
+          ...SCHEMA_MIGRATIONS,
+          {
+            version,
+            name: "slow",
+            up: () => {
+              other
+                .prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)")
+                .run(version, "slow", now);
+              other
+                .prepare("INSERT INTO system_settings (key, value_json, updated_at) VALUES (?, ?, ?)")
+                .run("saved_meanwhile", "true", now);
+            },
+          },
+        ],
+      );
+      expect(result.appliedVersions).toEqual([version]);
+      other.close();
+      db.close();
+      const store = new RegistryStore(tmp.dbPath);
+      expect(store.getSetting("saved_meanwhile")).toBe(true);
+      store.close();
+    } finally {
+      tmp.cleanup();
+    }
+  });
 });
