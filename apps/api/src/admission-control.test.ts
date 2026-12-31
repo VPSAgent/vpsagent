@@ -122,7 +122,7 @@ function createMockBridge(options: {
   return { bridge, startedSlugs };
 }
 
-describe("PR 5: Target-local admission, disk revision retry, heavy-work coordination, and crash reconciliation", () => {
+describe("Target-local admission, disk revision retry, heavy-work coordination, and crash reconciliation", () => {
   it("races two different slugs for one last RAM slot — only one acquires and starts", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpsagent-pr5-race-"));
     const store = new RegistryStore(path.join(tmp, "registry.db"), {

@@ -25,7 +25,7 @@ import threading
 import unittest
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from unittest import mock
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -494,7 +494,7 @@ networks:
         """The compose file VPSAgent writes for the built-in t3-code template passes the bridge."""
         app_dir = os.path.join(self.apps_root, "t3")
         os.makedirs(app_dir, exist_ok=True)
-        compose = """# Managed by VPSAgent v2 \u2014 Locked Apartment Blueprint (t3)
+        compose = """# Managed by VPSAgent \u2014 Locked Apartment Blueprint (t3)
 services:
   app:
     image: "vpsagent-app-t3:latest"
@@ -5132,7 +5132,7 @@ sys.exit(0)
             self.assertNotIn(leaked, str(root_cred_status))
 
 
-class TestReleaseAlpha2Features(unittest.TestCase):
+class TestCoreOperationsBridge(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp_dir = tempfile.mkdtemp(prefix="vpsagent-alpha2-py-")
         self.vpsagent_root = os.path.join(self.tmp_dir, "vpsagent")
@@ -5385,6 +5385,45 @@ sys.exit(0)
         Path(os.path.join(app_dir, "data", "hello.txt")).write_text(
             "persistent app data", encoding="utf-8"
         )
+
+    def test_start_and_rollback_skip_recursive_chown_for_existing_owned_volumes(self) -> None:
+        """Warm starts and rollbacks stay O(1) when the volume root already has the target owner."""
+        slug = "warm-rb"
+        self._write_minimal_app(slug)
+        app_dir = os.path.join(self.apps_root, slug)
+        data_dir = os.path.join(app_dir, "data")
+        os.makedirs(os.path.join(data_dir, "nested", "deep"), exist_ok=True)
+        Path(os.path.join(data_dir, "nested", "deep", "big.bin")).write_text(
+            "existing data", encoding="utf-8"
+        )
+        st = os.lstat(data_dir)
+        compose_path = os.path.join(app_dir, "docker-compose.yml")
+        compose_text = Path(compose_path).read_text(encoding="utf-8").replace(
+            '    restart: unless-stopped\n',
+            f'    restart: unless-stopped\n    user: "{st.st_uid}:{st.st_gid}"\n',
+            1,
+        )
+        Path(compose_path).write_text(compose_text, encoding="utf-8")
+
+        for _ in range(2):
+            self.svc.build_git(
+                {
+                    "slug": slug,
+                    "gitRepoUrl": f"https://github.com/acme/{slug}.git",
+                }
+            )
+
+        with mock.patch.object(rb.os, "geteuid", return_value=0, create=True), mock.patch.object(
+            rb, "_chown_tree_no_follow"
+        ) as walk_mock:
+            start_res = self.svc.lifecycle({"slug": slug, "action": "start"})
+            self.assertEqual(start_res["status"], "running")
+            walk_mock.assert_not_called()
+
+            rb_res = self.svc.rollback_app({"slug": slug})
+            self.assertTrue(rb_res["ok"])
+            self.assertEqual(rb_res["status"], "running")
+            walk_mock.assert_not_called()
 
     def test_build_git_rollback_and_protected_docker_cleanup(self) -> None:
         self._write_minimal_app("demo-rb")
@@ -8060,7 +8099,7 @@ sys.exit(0)
 class TestCaddyAppNetworkReconnect(unittest.TestCase):
     """Recreating Caddy via core `compose up` must re-attach every routed app network."""
 
-    ROUTED = {
+    ROUTED: ClassVar[dict[str, str]] = {
         "shop": "running",
         "blog": "already",
         "paused-app": "missing",

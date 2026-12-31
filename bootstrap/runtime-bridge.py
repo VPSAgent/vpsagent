@@ -28,10 +28,8 @@ import argparse
 import base64
 from collections import deque
 from concurrent.futures import (
-    ALL_COMPLETED,
     ThreadPoolExecutor,
     TimeoutError as FuturesTimeoutError,
-    wait as wait_futures,
 )
 from contextlib import ExitStack, contextmanager
 import ctypes
@@ -3129,7 +3127,6 @@ class _PinnedGitConnectProxy:
                 client.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
                 return
 
-            last_err: OSError | None = None
             for ip in self.validated_ips:
                 try:
                     _assert_public_ip_address(ip, self.expected_host)
@@ -3137,8 +3134,7 @@ class _PinnedGitConnectProxy:
                         (ip, self.expected_port), timeout=self.connect_timeout
                     )
                     break
-                except (OSError, BridgeRequestError) as exc:
-                    last_err = exc if isinstance(exc, OSError) else OSError(str(exc))
+                except (OSError, BridgeRequestError):
                     upstream = None
             if upstream is None:
                 client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
@@ -5971,7 +5967,7 @@ def _resolve_existing_ancestor(target_path: str) -> str:
     return "/"
 
 
-def _resolve_verified_docker_root() -> Optional[str]:
+def _resolve_verified_docker_root() -> str | None:
     """Resolves the verified Docker storage root without falling back to an ancestor mount.
 
     Returns None when the Docker root cannot be verified so admission reports missing
@@ -6185,7 +6181,7 @@ def compare_versions(a: str | None, b: str | None) -> int | None:
         return 1
     if not pre_b:
         return -1
-    for item_a, item_b in zip(pre_a, pre_b):
+    for item_a, item_b in zip(pre_a, pre_b, strict=False):
         if item_a < item_b:
             return -1
         if item_a > item_b:
@@ -6570,20 +6566,21 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 #   again-db/PATH        the same for an SQLite database (its old side files must go)
 #   again-gone/PATH      a file that changed and was then deleted by the app
 #   summary.json         how many entries and bytes there were
-import errno
+# Repeated imports below are intentional: this block also runs standalone in a container.
+import errno  # noqa: F811
 import gzip
-import hashlib
-import json
+import hashlib  # noqa: F811
+import json  # noqa: F811
 import os
 import re
-import select
-import stat
-import struct
-import subprocess
-import sys
-import tarfile
-import threading
-import time
+import select  # noqa: F811
+import stat  # noqa: F811
+import struct  # noqa: F811
+import subprocess  # noqa: F811
+import sys  # noqa: F811
+import tarfile  # noqa: F811
+import threading  # noqa: F811
+import time  # noqa: F811
 import traceback
 import zlib
 from typing import Any
@@ -7340,46 +7337,46 @@ class BackupUnpacker(BackupWalker):
         os.close(self.write_file(self.staging, "postgres.dump", content, flags))
 
     def unpack(self, source: BackupSource) -> None:
-        data = gzip.GzipFile(fileobj=source, mode="rb")
-        archive = tarfile.open(
-            fileobj=data, mode="r|", bufsize=BW_CHUNK, tarinfo=BackupTarInfo,
-            encoding="utf-8", errors="surrogateescape",
-        )
-        summary: Any = None
-        is_first = True
-        while (member := archive.next()) is not None:
-            archive.members = []  # Otherwise a million files would all stay in memory.
-            if summary is not None or member.issparse() or member.size < 0:
-                raise BackupWorkerError(400, BW_INVALID)
-            content = archive.extractfile(member) if member.isreg() else None
-            if is_first or member.name == "summary.json":
-                if not member.isreg() or member.size > 65536:
-                    raise BackupWorkerError(400, BW_INVALID)
-                details = json.loads(content.read())
-                if is_first:
-                    expected = {key: self.job[key] for key in ("slug", "services", "folders")}
-                    if member.name != "manifest.json" or details != {"format": BIG_BACKUP_FORMAT, **expected}:
+        with gzip.GzipFile(fileobj=source, mode="rb") as data:
+            with tarfile.open(
+                fileobj=data, mode="r|", bufsize=BW_CHUNK, tarinfo=BackupTarInfo,
+                encoding="utf-8", errors="surrogateescape",
+            ) as archive:
+                summary: Any = None
+                is_first = True
+                while (member := archive.next()) is not None:
+                    archive.members = []  # Otherwise a million files would all stay in memory.
+                    if summary is not None or member.issparse() or member.size < 0:
                         raise BackupWorkerError(400, BW_INVALID)
-                    is_first = False
-                else:
-                    summary = details
-                continue
-            if not member.isreg() and member.size:
+                    content = archive.extractfile(member) if member.isreg() else None
+                    if is_first or member.name == "summary.json":
+                        if not member.isreg() or member.size > 65536:
+                            raise BackupWorkerError(400, BW_INVALID)
+                        details = json.loads(content.read())
+                        if is_first:
+                            expected = {key: self.job[key] for key in ("slug", "services", "folders")}
+                            if member.name != "manifest.json" or details != {"format": BIG_BACKUP_FORMAT, **expected}:
+                                raise BackupWorkerError(400, BW_INVALID)
+                            is_first = False
+                        else:
+                            summary = details
+                        continue
+                    if not member.isreg() and member.size:
+                        raise BackupWorkerError(400, BW_INVALID)
+                    self.count(member.size)
+                    if member.name.startswith("postgres.dump/"):
+                        self.add_dump(member, content)
+                    else:
+                        self.add(member, content)
+            if summary != {"entries": self.entries, "bytes": self.bytes}:
                 raise BackupWorkerError(400, BW_INVALID)
-            self.count(member.size)
-            if member.name.startswith("postgres.dump/"):
-                self.add_dump(member, content)
-            else:
-                self.add(member, content)
-        if summary != {"entries": self.entries, "bytes": self.bytes}:
-            raise BackupWorkerError(400, BW_INVALID)
-        if ("postgres" in self.job["services"]) != (self.dump_pieces > 0):
-            raise BackupWorkerError(400, BW_INVALID)
-        extra = 0
-        while chunk := data.read(BW_CHUNK):
-            extra += len(chunk)
-            if extra > 2 * 1024 * 1024:
+            if ("postgres" in self.job["services"]) != (self.dump_pieces > 0):
                 raise BackupWorkerError(400, BW_INVALID)
+            extra = 0
+            while chunk := data.read(BW_CHUNK):
+                extra += len(chunk)
+                if extra > 2 * 1024 * 1024:
+                    raise BackupWorkerError(400, BW_INVALID)
 
     # -- what backups leave out ------------------------------------------------------------------
 
@@ -7509,12 +7506,12 @@ class BackupUnpacker(BackupWalker):
                                     os.unlink(name, dir_fd=new)
                                     os.link(name, name, src_dir_fd=live, dst_dir_fd=new, follow_symlinks=False)
                                     kept += 1
-                    except FileNotFoundError:
+                    except FileNotFoundError as error:
                         if not refresh:
                             continue
                         raise BackupWorkerError(
                             500, f"Could not preserve excluded secret files during restore: {inner} vanished"
-                        )
+                        ) from error
                     except FileExistsError:
                         continue
                     except OSError as error:
@@ -8456,7 +8453,7 @@ class BigBackups:
 
     def _remove_leftovers(self) -> None:
         """Deletes unpacked restores that nobody will finish."""
-        for app_dir, staging, state in self._stagings():
+        for _app_dir, staging, state in self._stagings():
             transfer = os.path.basename(staging)[len(BIG_RESTORE_PREFIX):]
             is_live = self._outcomes.get(transfer, {}).get("state") in ("ready", "running")
             previous = os.path.join(staging, "previous")
@@ -8492,8 +8489,14 @@ class BigBackups:
             self._remember(transfer, "running", None)
             locked = threading.Event()
 
-            def undo(app_dir: str = app_dir, staging: str = staging, state: dict[str, Any] = state,
-                     slug: str = slug, transfer: str = transfer) -> None:
+            def undo(
+                app_dir: str = app_dir,
+                staging: str = staging,
+                state: dict[str, Any] = state,
+                slug: str = slug,
+                transfer: str = transfer,
+                locked: threading.Event = locked,
+            ) -> None:
                 svc = self.service
                 message = "The server restarted during the restore, so the app is back as it was."
                 with svc._lock_for(slug):
@@ -10132,7 +10135,7 @@ class RuntimeService:
             cpu: dict[str, tuple[int, int]] = {}
             rows: list[dict[str, Any]] = []
             failure: Exception | None = None
-            for container, future in zip(containers, asked):
+            for container, future in zip(containers, asked, strict=True):
                 try:
                     stats = future.result()
                 except (_DockerSocketError, BridgeRequestError) as exc:
@@ -11087,7 +11090,7 @@ class RuntimeService:
         if len(ids) > 1:
             asked = [self._io_pool.submit(self._read_container_log, i, reads) for i in ids]
             try:
-                logs = {i: future.result() for i, future in zip(ids, asked)}
+                logs = {i: future.result() for i, future in zip(ids, asked, strict=True)}
             finally:
                 for future in asked:
                     future.cancel()
@@ -11125,7 +11128,7 @@ class RuntimeService:
                 texts = _redact_log_lines([(text, was_cut) for _, text, was_cut in records[base:]])
                 # Sorting must not change the order within one container.
                 order = 0
-                for (time_ns, _, _), text in list(zip(records[base:], texts))[first - base:]:
+                for (time_ns, _, _), text in list(zip(records[base:], texts, strict=True))[first - base:]:
                     order = max(order, time_ns)
                     if text is not None and text.strip():
                         fresh.append((order, state["service"], text))
@@ -12223,6 +12226,7 @@ class RuntimeService:
                     app_dir,
                     slug,
                     prepare_volumes=True,
+                    recursive_chown=False,
                     require_gpu_if_requested=True,
                 ) as (compose_path, project_dir):
                     base = self._compose_cmd_base(slug, project_dir, compose_path)
@@ -17060,10 +17064,9 @@ class RuntimeService:
             if not repo_info.get("hasCoreEnv"):
                 can_update = False
                 unavailable_reason = f"Core .env file not found in {self.vpsagent_root}."
-            elif state.get("_releaseDownloadUrl"):
-                can_update = True
-                unavailable_reason = None
-            elif not repo_info.get("hasGit") and repo_info.get("hasLocalSource"):
+            elif state.get("_releaseDownloadUrl") or (
+                not repo_info.get("hasGit") and repo_info.get("hasLocalSource")
+            ):
                 can_update = True
                 unavailable_reason = None
             elif release_status in ("no_releases", "unavailable"):

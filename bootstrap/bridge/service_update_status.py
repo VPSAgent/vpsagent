@@ -842,10 +842,9 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
             if not repo_info.get("hasCoreEnv"):
                 can_update = False
                 unavailable_reason = f"Core .env file not found in {self.vpsagent_root}."
-            elif state.get("_releaseDownloadUrl"):
-                can_update = True
-                unavailable_reason = None
-            elif not repo_info.get("hasGit") and repo_info.get("hasLocalSource"):
+            elif state.get("_releaseDownloadUrl") or (
+                not repo_info.get("hasGit") and repo_info.get("hasLocalSource")
+            ):
                 can_update = True
                 unavailable_reason = None
             elif release_status in ("no_releases", "unavailable"):

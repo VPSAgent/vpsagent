@@ -416,7 +416,7 @@ function maskEnvValue(plaintext: string, isSecret: boolean): string {
 export type StoreChange = "apps" | "approvals";
 
 /**
- * SQLite WAL-backed Registry Store for VPSAgent v2.
+ * SQLite WAL-backed Registry Store for VPSAgent.
  * Uses Node.js built-in `node:sqlite` with WAL mode and foreign keys enabled.
  */
 export class RegistryStore {

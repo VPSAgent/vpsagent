@@ -242,7 +242,6 @@ class _PinnedGitConnectProxy:
                 client.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
                 return
 
-            last_err: OSError | None = None
             for ip in self.validated_ips:
                 try:
                     _assert_public_ip_address(ip, self.expected_host)
@@ -250,8 +249,7 @@ class _PinnedGitConnectProxy:
                         (ip, self.expected_port), timeout=self.connect_timeout
                     )
                     break
-                except (OSError, BridgeRequestError) as exc:
-                    last_err = exc if isinstance(exc, OSError) else OSError(str(exc))
+                except (OSError, BridgeRequestError):
                     upstream = None
             if upstream is None:
                 client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")

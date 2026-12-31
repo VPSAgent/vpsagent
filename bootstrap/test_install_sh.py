@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from typing import ClassVar
 import unittest
 from unittest import mock
 
@@ -1197,7 +1198,7 @@ prepare_state_and_secrets
 
 
 class TestInstallScriptSupportedSystems(unittest.TestCase):
-    TESTED = {
+    TESTED: ClassVar[dict[str, str]] = {
         "ubuntu-22.04": "jammy",
         "ubuntu-24.04": "noble",
         "ubuntu-26.04": "resolute",

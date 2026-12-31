@@ -11,20 +11,21 @@
 #   again-db/PATH        the same for an SQLite database (its old side files must go)
 #   again-gone/PATH      a file that changed and was then deleted by the app
 #   summary.json         how many entries and bytes there were
-import errno
+# Repeated imports below are intentional: this block also runs standalone in a container.
+import errno  # noqa: F811
 import gzip
-import hashlib
-import json
+import hashlib  # noqa: F811
+import json  # noqa: F811
 import os
 import re
-import select
-import stat
-import struct
-import subprocess
-import sys
-import tarfile
-import threading
-import time
+import select  # noqa: F811
+import stat  # noqa: F811
+import struct  # noqa: F811
+import subprocess  # noqa: F811
+import sys  # noqa: F811
+import tarfile  # noqa: F811
+import threading  # noqa: F811
+import time  # noqa: F811
 import traceback
 import zlib
 from typing import Any
@@ -781,46 +782,46 @@ class BackupUnpacker(BackupWalker):
         os.close(self.write_file(self.staging, "postgres.dump", content, flags))
 
     def unpack(self, source: BackupSource) -> None:
-        data = gzip.GzipFile(fileobj=source, mode="rb")
-        archive = tarfile.open(
-            fileobj=data, mode="r|", bufsize=BW_CHUNK, tarinfo=BackupTarInfo,
-            encoding="utf-8", errors="surrogateescape",
-        )
-        summary: Any = None
-        is_first = True
-        while (member := archive.next()) is not None:
-            archive.members = []  # Otherwise a million files would all stay in memory.
-            if summary is not None or member.issparse() or member.size < 0:
-                raise BackupWorkerError(400, BW_INVALID)
-            content = archive.extractfile(member) if member.isreg() else None
-            if is_first or member.name == "summary.json":
-                if not member.isreg() or member.size > 65536:
-                    raise BackupWorkerError(400, BW_INVALID)
-                details = json.loads(content.read())
-                if is_first:
-                    expected = {key: self.job[key] for key in ("slug", "services", "folders")}
-                    if member.name != "manifest.json" or details != {"format": BIG_BACKUP_FORMAT, **expected}:
+        with gzip.GzipFile(fileobj=source, mode="rb") as data:
+            with tarfile.open(
+                fileobj=data, mode="r|", bufsize=BW_CHUNK, tarinfo=BackupTarInfo,
+                encoding="utf-8", errors="surrogateescape",
+            ) as archive:
+                summary: Any = None
+                is_first = True
+                while (member := archive.next()) is not None:
+                    archive.members = []  # Otherwise a million files would all stay in memory.
+                    if summary is not None or member.issparse() or member.size < 0:
                         raise BackupWorkerError(400, BW_INVALID)
-                    is_first = False
-                else:
-                    summary = details
-                continue
-            if not member.isreg() and member.size:
+                    content = archive.extractfile(member) if member.isreg() else None
+                    if is_first or member.name == "summary.json":
+                        if not member.isreg() or member.size > 65536:
+                            raise BackupWorkerError(400, BW_INVALID)
+                        details = json.loads(content.read())
+                        if is_first:
+                            expected = {key: self.job[key] for key in ("slug", "services", "folders")}
+                            if member.name != "manifest.json" or details != {"format": BIG_BACKUP_FORMAT, **expected}:
+                                raise BackupWorkerError(400, BW_INVALID)
+                            is_first = False
+                        else:
+                            summary = details
+                        continue
+                    if not member.isreg() and member.size:
+                        raise BackupWorkerError(400, BW_INVALID)
+                    self.count(member.size)
+                    if member.name.startswith("postgres.dump/"):
+                        self.add_dump(member, content)
+                    else:
+                        self.add(member, content)
+            if summary != {"entries": self.entries, "bytes": self.bytes}:
                 raise BackupWorkerError(400, BW_INVALID)
-            self.count(member.size)
-            if member.name.startswith("postgres.dump/"):
-                self.add_dump(member, content)
-            else:
-                self.add(member, content)
-        if summary != {"entries": self.entries, "bytes": self.bytes}:
-            raise BackupWorkerError(400, BW_INVALID)
-        if ("postgres" in self.job["services"]) != (self.dump_pieces > 0):
-            raise BackupWorkerError(400, BW_INVALID)
-        extra = 0
-        while chunk := data.read(BW_CHUNK):
-            extra += len(chunk)
-            if extra > 2 * 1024 * 1024:
+            if ("postgres" in self.job["services"]) != (self.dump_pieces > 0):
                 raise BackupWorkerError(400, BW_INVALID)
+            extra = 0
+            while chunk := data.read(BW_CHUNK):
+                extra += len(chunk)
+                if extra > 2 * 1024 * 1024:
+                    raise BackupWorkerError(400, BW_INVALID)
 
     # -- what backups leave out ------------------------------------------------------------------
 
@@ -950,12 +951,12 @@ class BackupUnpacker(BackupWalker):
                                     os.unlink(name, dir_fd=new)
                                     os.link(name, name, src_dir_fd=live, dst_dir_fd=new, follow_symlinks=False)
                                     kept += 1
-                    except FileNotFoundError:
+                    except FileNotFoundError as error:
                         if not refresh:
                             continue
                         raise BackupWorkerError(
                             500, f"Could not preserve excluded secret files during restore: {inner} vanished"
-                        )
+                        ) from error
                     except FileExistsError:
                         continue
                     except OSError as error:

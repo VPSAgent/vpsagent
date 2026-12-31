@@ -128,6 +128,7 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
                     app_dir,
                     slug,
                     prepare_volumes=True,
+                    recursive_chown=False,
                     require_gpu_if_requested=True,
                 ) as (compose_path, project_dir):
                     base = self._compose_cmd_base(slug, project_dir, compose_path)

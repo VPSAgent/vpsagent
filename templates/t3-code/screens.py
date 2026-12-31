@@ -374,7 +374,7 @@ class Control:
         if self.turn:
             return ""
         try:
-            turn = open(f"{self.home}/control.lock", "a")
+            turn = open(f"{self.home}/control.lock", "a")  # noqa: SIM115 -- kept open in self.turn until release()
         except OSError:
             return "closed"
         deadline = time.monotonic() + 0.5  # lock_free() also holds the lock, but only for a moment

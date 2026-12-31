@@ -1,0 +1,21 @@
+# Python bug and correctness checker for the Runtime Bridge, its tests, and helper scripts.
+# The parts in bootstrap/bridge/ share one namespace, so Ruff checks the joined
+# bootstrap/runtime-bridge.py file instead (test_build_bridge.py verifies they match).
+
+target-version = "py312"
+
+extend-exclude = [
+  "bootstrap/bridge",
+  "bootstrap/test-fixtures",
+]
+
+[lint]
+select = [
+  "F",      # Pyflakes: undefined names, unused imports/variables, redefined names
+  "B",      # flake8-bugbear: likely bugs (loop closures, strict zip, exception chaining)
+  "E71",    # None/bool/type comparisons (is None, not in, etc.)
+  "E72",    # Bare except / invalid exception handling
+  "SIM114", # Identical if/elif branches
+  "SIM115", # Files opened without a context manager
+  "RUF012", # Mutable class attributes without ClassVar
+]

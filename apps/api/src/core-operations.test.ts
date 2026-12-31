@@ -316,8 +316,8 @@ function parseTarEntryNames(tarBuffer: Buffer): string[] {
   return names;
 }
 
-describe("Release v2.0.0-alpha.2 features (CSRF, Auth/CLI reset, App settings, Rollback, Webhooks, Backups, Alerts)", () => {
-  it("covers all alpha.2 features end-to-end with strict security boundaries", async () => {
+describe("Core operations (CSRF, Auth/CLI reset, App settings, Rollback, Webhooks, Backups, Alerts)", () => {
+  it("covers core operations end-to-end with strict security boundaries", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "va2-"));
     const vpsagentRoot = path.join(tempDir, "vpsagent");
     const appsRoot = path.join(vpsagentRoot, "apps");

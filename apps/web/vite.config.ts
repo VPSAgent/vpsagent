@@ -172,7 +172,6 @@ export default defineConfig({
       output: {
         // Tiny files cost more to ask for than to send, so they join a neighbour.
         experimentalMinChunkSize: 12_000,
-        onlyExplicitManualChunks: true,
         manualChunks(id) {
           const normalized = id.replace(/\\/g, "/");
           if (

@@ -121,7 +121,7 @@ def compare_versions(a: str | None, b: str | None) -> int | None:
         return 1
     if not pre_b:
         return -1
-    for item_a, item_b in zip(pre_a, pre_b):
+    for item_a, item_b in zip(pre_a, pre_b, strict=False):
         if item_a < item_b:
             return -1
         if item_a > item_b:

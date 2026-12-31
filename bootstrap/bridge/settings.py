@@ -28,10 +28,8 @@ import argparse
 import base64
 from collections import deque
 from concurrent.futures import (
-    ALL_COMPLETED,
     ThreadPoolExecutor,
     TimeoutError as FuturesTimeoutError,
-    wait as wait_futures,
 )
 from contextlib import ExitStack, contextmanager
 import ctypes

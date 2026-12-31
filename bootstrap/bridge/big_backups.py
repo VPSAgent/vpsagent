@@ -865,7 +865,7 @@ class BigBackups:
 
     def _remove_leftovers(self) -> None:
         """Deletes unpacked restores that nobody will finish."""
-        for app_dir, staging, state in self._stagings():
+        for _app_dir, staging, state in self._stagings():
             transfer = os.path.basename(staging)[len(BIG_RESTORE_PREFIX):]
             is_live = self._outcomes.get(transfer, {}).get("state") in ("ready", "running")
             previous = os.path.join(staging, "previous")
@@ -901,8 +901,14 @@ class BigBackups:
             self._remember(transfer, "running", None)
             locked = threading.Event()
 
-            def undo(app_dir: str = app_dir, staging: str = staging, state: dict[str, Any] = state,
-                     slug: str = slug, transfer: str = transfer) -> None:
+            def undo(
+                app_dir: str = app_dir,
+                staging: str = staging,
+                state: dict[str, Any] = state,
+                slug: str = slug,
+                transfer: str = transfer,
+                locked: threading.Event = locked,
+            ) -> None:
                 svc = self.service
                 message = "The server restarted during the restore, so the app is back as it was."
                 with svc._lock_for(slug):

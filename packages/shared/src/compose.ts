@@ -441,7 +441,7 @@ export function generateApartmentBlueprint(
   }
 
   const lines: string[] = [
-    `# Managed by VPSAgent v2 — Locked Apartment Blueprint (${slug})`,
+    `# Managed by VPSAgent — Locked Apartment Blueprint (${slug})`,
     "services:",
     "  app:",
     `    image: ${yamlQuote(imageRef)}`,
