@@ -120,20 +120,29 @@ service.close()
 PY
 }
 
+# The program that really runs. Docker's own image number can differ for the same contents.
+running_program() { docker exec vpsagent-core sha256sum /srv/vpsagent/apps/api/dist/server.mjs; }
+show_images() {
+  echo "$1: runs $(docker inspect -f '{{.Image}}' vpsagent-core), next start $(docker image inspect -f '{{.Id}}' vpsagent/core:local)"
+}
+
 update_and_survive_a_broken_one() {
-  local source entry saved image
+  local source entry saved program
   source="$(cd "${HERE}/../.." && pwd)"
   entry="${source}/apps/api/src/index.ts"
   saved="$(mktemp)"
   cp "${entry}" "${saved}"
 
   step "Update to a version that crashes: the previous one must come back"
-  image="$(docker inspect -f '{{.Image}}' vpsagent-core)"
+  program="$(running_program)"
+  [[ -n "${program}" ]] || fail "the running program could not be read"
+  show_images "Before"
   printf '\nthrow new Error("broken on purpose");\n' >> "${entry}"
   [[ "$(update_core "${source}")" == "failed" ]] || fail "a broken update was called a success"
   cat "${saved}" > "${entry}"
   rm -f "${saved}"
-  [[ "$(docker inspect -f '{{.Image}}' vpsagent-core)" == "${image}" ]] || fail "the previous version did not come back"
+  show_images "After"
+  [[ "$(running_program)" == "${program}" ]] || fail "the previous version did not come back"
   check_running
   api GET "/api/apps/${SLUG}" >/dev/null || fail "the broken update lost the app or the password"
 
