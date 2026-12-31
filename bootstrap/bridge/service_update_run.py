@@ -273,6 +273,8 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
         bridge_written = False
         old_bridge_bytes: bytes | None = None
         core_activated = False
+        old_core_image_id: str | None = None
+        has_rollback_image = False
         caddy_reloaded = False
         config_snapshots: list[tuple[str, bytes | None, bytes]] = []
         try:
@@ -295,12 +297,15 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
                 phase="building",
                 message="Rebuilding VPSAgent (this usually takes 1-2 minutes)...",
             )
-            compose_proc = self._run_core_compose_up(repo_dir)
+            old_core_image_id = self._inspect_core_image_id()
+            has_rollback_image = bool(old_core_image_id and self._tag_core_rollback_image())
+            compose_proc = self._run_core_compose_up(repo_dir, cleanup_old_image=False)
             if compose_proc.returncode != 0:
                 raise RuntimeError(
                     f"Docker rebuild failed (exit {compose_proc.returncode})."
                 )
             core_activated = True
+            self._require_core_start()
 
             if self._caddyfile_changed_in_snapshots(config_snapshots):
                 self._append_update_log("Validating and reloading Caddy configuration...")
@@ -312,6 +317,7 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
                 repo_dir
             )
             bridge_written = bridge_changed
+            self._forget_previous_core(old_core_image_id, has_rollback_image)
 
             new_info = self._inspect_core_repo()
             label = (
@@ -354,10 +360,13 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
                 rollback_notes, was_active=(caddy_reloaded or core_activated)
             )
             if core_activated and os.path.isdir(repo_dir):
-                try:
-                    self._run_core_compose_up(repo_dir, log_output=False, timeout=300)
-                except Exception:
-                    pass
+                _, restore_notes = self._restore_previous_core(
+                    repo_dir, has_rollback_image=has_rollback_image
+                )
+                rollback_notes.extend(restore_notes)
+                err_text = f"{err_text} {restore_notes[-1]}"
+            if has_rollback_image:
+                self._remove_image_ref_best_effort("vpsagent/core:rollback")
             finished_iso = datetime.now(timezone.utc).isoformat()
             with self._update_lock:
                 extra_logs = [f"ERROR: {err_text}", *rollback_notes]
@@ -379,6 +388,8 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
         bridge_written = False
         old_bridge_bytes: bytes | None = None
         core_activated = False
+        old_core_image_id: str | None = None
+        has_rollback_image = False
         caddy_reloaded = False
         source_persisted = False
         config_snapshots: list[tuple[str, bytes | None, bytes]] = []
@@ -626,6 +637,7 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
                     f"Docker rebuild failed (exit {compose_proc.returncode})."
                 )
             core_activated = True
+            self._require_core_start()
 
             # Step 5b: Validate and reload Caddy if Caddyfile changed
             if self._caddyfile_changed_in_snapshots(config_snapshots):
@@ -651,12 +663,7 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
             source_persisted = True
 
             # Safe to drop rollback tag and superseded image only after the update is committed.
-            if has_rollback_image:
-                self._remove_image_ref_best_effort("vpsagent/core:rollback")
-            if old_core_image_id:
-                new_core_image_id = self._inspect_core_image_id()
-                if new_core_image_id and new_core_image_id != old_core_image_id:
-                    self._remove_image_ref_best_effort(old_core_image_id)
+            self._forget_previous_core(old_core_image_id, has_rollback_image)
 
             if backup_release_dir and os.path.isdir(backup_release_dir):
                 shutil.rmtree(backup_release_dir, ignore_errors=True)
@@ -730,41 +737,12 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
 
             stack_rolled_back = False
             if (core_activated or locals().get("core_touch_started")) and prev_repo_dir and os.path.isdir(prev_repo_dir):
-                restored_from_tag = bool(
-                    locals().get("has_rollback_image") and self._restore_core_rollback_image()
+                stack_rolled_back, restore_notes = self._restore_previous_core(
+                    prev_repo_dir, has_rollback_image=has_rollback_image
                 )
-                try:
-                    rb_proc = self._run_core_compose_up(
-                        prev_repo_dir,
-                        log_output=False,
-                        timeout=120 if restored_from_tag else 300,
-                        no_build=restored_from_tag,
-                        cleanup_old_image=False,
-                    )
-                    if rb_proc.returncode == 0:
-                        stack_rolled_back = True
-                        rollback_notes.append(
-                            "Restored previous core container image."
-                            if restored_from_tag
-                            else "Rebuilt core container back to previous source."
-                        )
-                    elif restored_from_tag:
-                        rb_proc2 = self._run_core_compose_up(
-                            prev_repo_dir,
-                            log_output=False,
-                            timeout=300,
-                            cleanup_old_image=False,
-                        )
-                        if rb_proc2.returncode == 0:
-                            stack_rolled_back = True
-                            rollback_notes.append(
-                                "Rebuilt core container back to previous source."
-                            )
-                except Exception as rb_exc:
-                    rollback_notes.append(
-                        f"Could not restore previous core container: {redact_secrets(str(rb_exc))}"
-                    )
-            if locals().get("has_rollback_image"):
+                rollback_notes.extend(restore_notes)
+                err_text = f"{err_text} {restore_notes[-1]}"
+            if has_rollback_image:
                 self._remove_image_ref_best_effort("vpsagent/core:rollback")
             if locals().get("prebuilt_image"):
                 self._remove_image_ref_best_effort(locals()["prebuilt_image"])
@@ -834,6 +812,8 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
         bridge_written = False
         old_bridge_bytes: bytes | None = None
         core_activated = False
+        old_core_image_id: str | None = None
+        has_rollback_image = False
         caddy_reloaded = False
         prev_commit: str | None = None
         after_commit: str | None = None
@@ -906,12 +886,15 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
                 phase="building",
                 message="Rebuilding VPSAgent (this usually takes 1-2 minutes)...",
             )
-            compose_proc = self._run_core_compose_up(repo_dir)
+            old_core_image_id = self._inspect_core_image_id()
+            has_rollback_image = bool(old_core_image_id and self._tag_core_rollback_image())
+            compose_proc = self._run_core_compose_up(repo_dir, cleanup_old_image=False)
             if compose_proc.returncode != 0:
                 raise RuntimeError(
                     f"Docker rebuild failed (exit {compose_proc.returncode})."
                 )
             core_activated = True
+            self._require_core_start()
 
             # Step 3b: Validate and reload Caddy if Caddyfile changed
             if self._caddyfile_changed_in_snapshots(config_snapshots):
@@ -925,6 +908,7 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
                 repo_dir
             )
             bridge_written = bridge_changed
+            self._forget_previous_core(old_core_image_id, has_rollback_image)
 
             # Record success BEFORE restarting runtime-bridge.service so status survives restart
             new_info = self._inspect_core_repo()
@@ -1007,11 +991,16 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
                         )
                 except Exception:
                     pass
-            if core_activated and rolled_back_git and os.path.isdir(repo_dir):
-                try:
-                    self._run_core_compose_up(repo_dir, log_output=False, timeout=300)
-                except Exception:
-                    pass
+            if core_activated and os.path.isdir(repo_dir):
+                _, restore_notes = self._restore_previous_core(
+                    repo_dir,
+                    has_rollback_image=has_rollback_image,
+                    can_rebuild=rolled_back_git or not merged_new_commit,
+                )
+                rollback_notes.extend(restore_notes)
+                err_text = f"{err_text} {restore_notes[-1]}"
+            if has_rollback_image:
+                self._remove_image_ref_best_effort("vpsagent/core:rollback")
             finished_iso = datetime.now(timezone.utc).isoformat()
             with self._update_lock:
                 extra_logs = [f"ERROR: {err_text}", *rollback_notes]

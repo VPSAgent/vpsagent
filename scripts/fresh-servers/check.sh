@@ -3,7 +3,7 @@
 # Never run it on a server you use: it installs VPSAgent and sets a random password.
 #
 #   check.sh install        install, set a password, launch an app, back it up, install again,
-#                           wake a sleeping app by opening its page, and leave it asleep
+#                           go through a broken and a good update, wake a sleeping app by opening its page, and leave it asleep
 #   check.sh after-restart  check that everything came back by itself and the sleeping app still
 #                           sleeps, then do the same as webhook
 #   check.sh webhook        send the sleeping app a message, then stop it for good
@@ -93,6 +93,53 @@ PY
     wait_for 60 "the Runtime Bridge answering" bridge_healthy
     [[ ! -e "${folder}/left-by-a-crash" ]] || fail "a file of an interrupted job stays on the disk"
   fi
+}
+
+# update_core <source folder>: rebuilds VPSAgent like the update button, and prints how it ended.
+update_core() {
+  python3 -I - "${ROOT}" "$1" <<'PY'
+import importlib.util, sys
+root, source = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("bridge", f"{root}/runtime-bridge.py")
+bridge = importlib.util.module_from_spec(spec)
+sys.modules["bridge"] = bridge
+spec.loader.exec_module(bridge)
+service = bridge.RuntimeService(
+    apps_root=f"{root}/apps",
+    caddy_apps_dir=f"{root}/caddy/apps.d",
+    caddy_core_dir=f"{root}/caddy/core.d",
+    caddy_container="vpsagent-caddy",
+    vpsagent_root=root,
+    repo_dir=source,
+    allow_unauthenticated=True,
+)
+service._run_core_rebuild_local_worker(source)
+print("\n".join(service._update_state["logs"]), file=sys.stderr)
+print(service._update_state["state"])
+service.close()
+PY
+}
+
+update_and_survive_a_broken_one() {
+  local source entry saved image
+  source="$(cd "${HERE}/../.." && pwd)"
+  entry="${source}/apps/api/src/index.ts"
+  saved="$(mktemp)"
+  cp "${entry}" "${saved}"
+
+  step "Update to a version that crashes: the previous one must come back"
+  image="$(docker inspect -f '{{.Image}}' vpsagent-core)"
+  printf '\nthrow new Error("broken on purpose");\n' >> "${entry}"
+  [[ "$(update_core "${source}")" == "failed" ]] || fail "a broken update was called a success"
+  cat "${saved}" > "${entry}"
+  rm -f "${saved}"
+  [[ "$(docker inspect -f '{{.Image}}' vpsagent-core)" == "${image}" ]] || fail "the previous version did not come back"
+  check_running
+  api GET "/api/apps/${SLUG}" >/dev/null || fail "the broken update lost the app or the password"
+
+  step "Update to a version that works"
+  [[ "$(update_core "${source}")" == "succeeded" ]] || fail "a good update was called a failure"
+  check_running
 }
 
 # api <method> <path> [json]
@@ -219,6 +266,8 @@ install_and_use() {
   check_running
   api GET "/api/apps/${SLUG}" >/dev/null || fail "installing again lost the app or the password"
   wait_for 60 "the app answering after installing again" app_answers
+
+  update_and_survive_a_broken_one
 
   sleep_and_open
 }

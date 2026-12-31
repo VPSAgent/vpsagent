@@ -272,11 +272,142 @@ class RuntimeService:  # continued (build_bridge.py leaves this line out)
         except (BridgeRequestError, OSError, subprocess.SubprocessError):
             return False
 
+    def _core_answers(self) -> bool:
+        """Whether the control panel answers on its own port of this server."""
+        conn = http.client.HTTPConnection("127.0.0.1", CORE_HEALTH_PORT, timeout=10)
+        try:
+            conn.request("GET", "/api/health")
+            response = conn.getresponse()
+            answer = json.loads(response.read(MAX_BODY_BYTES))
+            return (
+                response.status == 200
+                and isinstance(answer, dict)
+                and answer.get("ok") is True
+                and answer.get("service") == "vpsagent-api"
+            )
+        except (OSError, http.client.HTTPException, ValueError):
+            return False
+        finally:
+            conn.close()
+
+    def _core_run(self) -> tuple[int, str] | None:
+        """How often Docker restarted the control panel, and since when it runs now."""
+        try:
+            proc = self._run_docker(
+                ["inspect", "--format", "{{.RestartCount}} {{.State.StartedAt}}", "vpsagent-core"],
+                timeout=15,
+                check=False,
+            )
+            restarts, _, started_at = (proc.stdout or "").strip().partition(" ")
+            return (int(restarts), started_at) if proc.returncode == 0 else None
+        except (BridgeRequestError, OSError, ValueError, subprocess.SubprocessError):
+            return None
+
+    def _wait_for_core_start(self, timeout_s: float = CORE_START_TIMEOUT_S) -> str | None:
+        """
+        Waits until the control panel answers twice in the same run, a moment apart: one that
+        crashes over and over can answer in between. Returns what is wrong, or None.
+        """
+        deadline = time.monotonic() + timeout_s
+        first_restarts: int | None = None
+        answered_in: tuple[tuple[int, str] | None] | None = None
+        while True:
+            run = self._core_run()
+            if run is not None:
+                if first_restarts is None:
+                    first_restarts = run[0]
+                elif run[0] - first_restarts >= CORE_START_MAX_CRASHES:
+                    return "it keeps stopping right after it starts"
+            if not self._core_answers():
+                answered_in = None
+            elif answered_in == (run,):
+                return None
+            else:
+                answered_in = (run,)
+            if time.monotonic() >= deadline:
+                return f"it did not answer within {timeout_s:.0f} seconds"
+            time.sleep(CORE_START_POLL_S)
+
+    def _require_core_start(self) -> None:
+        """Ends the update when the new version does not work, with its last words in the log."""
+        self._append_update_log(
+            "Checking that the new version works...",
+            phase="restarting",
+            message="Checking that the new version works...",
+        )
+        problem = self._wait_for_core_start()
+        if problem is None:
+            self._append_update_log("The new version is up and answering.")
+            return
+        try:
+            proc = self._run_docker(
+                ["logs", "--tail", "15", "vpsagent-core"], timeout=15, check=False
+            )
+            for line in f"{proc.stdout or ''}\n{proc.stderr or ''}".splitlines():
+                # The link for the first setup works like a password.
+                if line.strip() and "claim=" not in line:
+                    self._append_update_log(redact_secrets(line)[:500])
+        except (BridgeRequestError, OSError, subprocess.SubprocessError):
+            pass  # Only the explanation is missing.
+        raise RuntimeError(f"The new version did not work: {problem}.")
+
+    def _restore_previous_core(
+        self, source_dir: str, *, has_rollback_image: bool, can_rebuild: bool = True
+    ) -> tuple[bool, list[str]]:
+        """
+        Starts the previous control panel again after a failed update: from its saved image, or
+        else built from `source_dir` when that still holds the previous version.
+        """
+        notes: list[str] = []
+        attempts: list[tuple[bool, int, str]] = []
+        if has_rollback_image and self._restore_core_rollback_image():
+            attempts.append((True, 120, "Restored previous core container image."))
+        if can_rebuild:
+            attempts.append((False, 300, "Rebuilt core container back to previous source."))
+        for no_build, timeout, done in attempts:
+            try:
+                proc = self._run_core_compose_up(
+                    source_dir,
+                    log_output=False,
+                    timeout=timeout,
+                    no_build=no_build,
+                    cleanup_old_image=False,
+                )
+            except Exception as exc:
+                notes.append(
+                    f"Could not restore previous core container: {redact_secrets(str(exc))}"
+                )
+                continue
+            if proc.returncode != 0:
+                continue
+            notes.append(done)
+            problem = self._wait_for_core_start()
+            notes.append(
+                "The previous version is running again."
+                if problem is None
+                else f"Warning: the previous version does not work either: {problem}. "
+                "To see why, run: sudo docker logs --tail 50 vpsagent-core"
+            )
+            return True, notes
+        notes.append("Warning: the previous version could not be started again.")
+        return False, notes
+
     def _remove_image_ref_best_effort(self, image_ref: str) -> None:
         try:
             self._run_docker(["image", "rm", image_ref], timeout=30, check=False)
         except (BridgeRequestError, OSError, subprocess.SubprocessError):
             pass
+
+    def _forget_previous_core(
+        self, old_image_id: str | None, has_rollback_image: bool
+    ) -> None:
+        """After an update that worked, the previous image only takes up disk space."""
+        if has_rollback_image:
+            self._remove_image_ref_best_effort("vpsagent/core:rollback")
+        if old_image_id:
+            new_image_id = self._inspect_core_image_id()
+            if new_image_id and new_image_id != old_image_id:
+                self._remove_image_ref_best_effort(old_image_id)
 
     def _try_pull_prebuilt_core_image(
         self, image_ref: str, *, log_output: bool = True

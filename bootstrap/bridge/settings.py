@@ -485,3 +485,9 @@ TAILSCALE_LOGIN_URL_RE = re.compile(
     r"https://login\.tailscale\.com/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+"
 )
 DEFAULT_TAILSCALE_TARGET_URL = "http://127.0.0.1:3001"
+
+# After an update. A small server can need a minute, more when the database is upgraded too.
+CORE_HEALTH_PORT = 3001
+CORE_START_TIMEOUT_S = 180.0
+CORE_START_POLL_S = 3.0
+CORE_START_MAX_CRASHES = 3
