@@ -25,11 +25,13 @@ from typing import Any
 BOOTSTRAP_DIR = Path(__file__).resolve().parent
 
 
-def _discover_classes(start_dir: str, pattern: str) -> list[tuple[str, int]]:
+def _discover_classes(start_dir: str, pattern: str) -> tuple[list[tuple[str, int]], list[str]]:
     if start_dir not in sys.path:
         sys.path.insert(0, start_dir)
     loader = unittest.TestLoader()
     suite = loader.discover(start_dir, pattern=pattern)
+    if loader.errors:
+        return [], list(loader.errors)
     counts: dict[str, int] = {}
 
     def walk(node: unittest.TestSuite | unittest.TestCase) -> None:
@@ -42,7 +44,7 @@ def _discover_classes(start_dir: str, pattern: str) -> list[tuple[str, int]]:
 
     walk(suite)
     # Schedule the largest test classes first (LPT) to minimize tail latency.
-    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    return sorted(counts.items(), key=lambda item: (-item[1], item[0])), []
 
 
 def _run_class(args: tuple[str, str]) -> dict[str, Any]:
@@ -82,7 +84,16 @@ def main() -> int:
     options = parser.parse_args()
 
     start_dir = str(BOOTSTRAP_DIR)
-    classes = _discover_classes(start_dir, options.pattern)
+    classes, discovery_errors = _discover_classes(start_dir, options.pattern)
+    if discovery_errors:
+        for err in discovery_errors:
+            print("=" * 70, file=sys.stderr)
+            print(err, file=sys.stderr)
+        print(
+            f"FAILED (discovery_errors={len(discovery_errors)})",
+            file=sys.stderr,
+        )
+        return 1
     if not classes:
         print("No tests discovered.", file=sys.stderr)
         return 1

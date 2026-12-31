@@ -103,11 +103,27 @@ jobs:
           sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils genisoimage
           sudo chmod 666 /dev/kvm
 
+      - name: Check latest official cloud image checksum
+        id: image-checksum
+        env:
+          SYSTEM: ${{ matrix.system }}
+        run: |
+          set -euo pipefail
+          case "${SYSTEM}" in
+            ubuntu-22.04) base="https://cloud-images.ubuntu.com/releases/jammy/release"; img="${SYSTEM}-server-cloudimg-amd64.img"; sums="SHA256SUMS" ;;
+            ubuntu-24.04) base="https://cloud-images.ubuntu.com/releases/noble/release"; img="${SYSTEM}-server-cloudimg-amd64.img"; sums="SHA256SUMS" ;;
+            ubuntu-26.04) base="https://cloud-images.ubuntu.com/releases/resolute/release"; img="${SYSTEM}-server-cloudimg-amd64.img"; sums="SHA256SUMS" ;;
+            debian-12) base="https://cloud.debian.org/images/cloud/bookworm/latest"; img="${SYSTEM}-generic-amd64.qcow2"; sums="SHA512SUMS" ;;
+            debian-13) base="https://cloud.debian.org/images/cloud/trixie/latest"; img="${SYSTEM}-generic-amd64.qcow2"; sums="SHA512SUMS" ;;
+          esac
+          hash="$(curl -fsSL --retry 3 "${base}/${sums}" | tr -d '*' | awk -v name="${img}" '$2 == name { print substr($1, 1, 16); exit }')"
+          echo "hash=${hash:-fallback}" >> "$GITHUB_OUTPUT"
+
       - name: Cache official cloud image
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/vpsagent-cloud-images
-          key: cloud-image-v1-${{ matrix.system }}
+          key: cloud-image-${{ matrix.system }}-${{ steps.image-checksum.outputs.hash }}
 
       - name: Install, use, restart and check
         env:

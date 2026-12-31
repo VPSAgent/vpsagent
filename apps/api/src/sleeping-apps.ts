@@ -13,6 +13,9 @@ import type { NotificationService } from "./notifications.js";
 
 /** The shortest nap is an hour away, so looking now and then is enough. */
 const CHECK_MS = 5 * 60_000;
+const MIN_CHECK_MS = 1_000;
+/** Node's setInterval overflows values above 2^31 - 1 to 1 ms. */
+const MAX_CHECK_MS = 2_147_483_647;
 const HOUR_MS = 60 * 60_000;
 /** No nap when a scheduled task would end it this soon. */
 const TASK_SOON_MS = 15 * 60_000;
@@ -75,10 +78,12 @@ export class SleepingApps {
     this.bridge = options.bridge;
     this.now = options.now ?? Date.now;
     this.pause = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
-    const envCheckMs = Number(process.env.VPSAGENT_SLEEP_CHECK_INTERVAL_MS);
-    const defaultCheckMs =
-      Number.isFinite(envCheckMs) && envCheckMs >= 1_000 ? Math.floor(envCheckMs) : CHECK_MS;
-    this.checkIntervalMs = options.checkIntervalMs ?? defaultCheckMs;
+    const validCheckMs = (value: number | undefined): number | null =>
+      value !== undefined && Number.isFinite(value) && value >= MIN_CHECK_MS && value <= MAX_CHECK_MS
+        ? Math.floor(value)
+        : null;
+    const envCheckMs = validCheckMs(Number(process.env.VPSAGENT_SLEEP_CHECK_INTERVAL_MS));
+    this.checkIntervalMs = validCheckMs(options.checkIntervalMs) ?? envCheckMs ?? CHECK_MS;
   }
 
   start(): void {
