@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import importlib.util
 import json
 import os
@@ -26,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -210,6 +212,13 @@ def main() -> int:
     parser.add_argument("names", nargs="*", help="a sample, or the start of its name such as php")
     parser.add_argument("--small-server", action="store_true", help="build with 512 MB and half a CPU")
     parser.add_argument("--write-recipes", action="store_true", help="write the expected recipes and stop")
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=1,
+        help="number of language families to build and test in parallel (default: 1)",
+    )
     options = parser.parse_args()
     if options.write_recipes:
         RECIPES_FILE.write_text(all_recipes(), encoding="utf-8")
@@ -222,14 +231,36 @@ def main() -> int:
         parser.error("run it with sudo, see the top of this file")
     if not SHARED_DIST.exists():
         parser.error("build packages/shared first, see the top of this file")
-    failed = []
+
+    # Group by language family (e.g. php, ruby, go) so samples in the same family share pulled
+    # base image layers sequentially while independent families run in parallel.
+    families: dict[str, list[str]] = {}
     for name in chosen:
-        try:
-            check(name, small_server=options.small_server)
-        except Exception as exc:  # noqa: BLE001 - one broken sample must not hide the others
-            failed.append(name)
-            print(f"FAIL  {name}: {rb.redact_secrets(str(exc))}", flush=True)
-            print("\n".join(getattr(exc, "build_log_tail", [])[-60:]), flush=True)
+        family = name.split("-", 1)[0]
+        families.setdefault(family, []).append(name)
+    ordered_families = sorted(families.values(), key=lambda items: (-len(items), items[0]))
+
+    failed: list[str] = []
+    lock = threading.Lock()
+
+    def run_family(names: list[str]) -> None:
+        for name in names:
+            try:
+                check(name, small_server=options.small_server)
+            except Exception as exc:  # noqa: BLE001 - one broken sample must not hide the others
+                with lock:
+                    failed.append(name)
+                    print(f"FAIL  {name}: {rb.redact_secrets(str(exc))}", flush=True)
+                    print("\n".join(getattr(exc, "build_log_tail", [])[-60:]), flush=True)
+
+    workers = max(1, min(options.jobs, len(ordered_families)))
+    if workers == 1:
+        for group in ordered_families:
+            run_family(group)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(run_family, ordered_families))
+
     print(f"{len(chosen) - len(failed)} of {len(chosen)} samples work." + (f" Broken: {', '.join(failed)}" if failed else ""))
     return 1 if failed else 0
 

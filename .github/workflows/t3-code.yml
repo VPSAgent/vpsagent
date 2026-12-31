@@ -40,8 +40,20 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
       - name: Build the image
-        run: docker build -f templates/t3-code/Dockerfile -t t3-code-check .
+        env:
+          CACHE_SCOPE: t3-code-${{ matrix.chip == 'ARM' && 'arm64' || 'amd64' }}
+        run: |
+          docker buildx build \
+            -f templates/t3-code/Dockerfile \
+            --load \
+            --cache-from "type=gha,scope=${CACHE_SCOPE}" \
+            --cache-to "type=gha,mode=max,scope=${CACHE_SCOPE}" \
+            -t t3-code-check \
+            .
 
       - name: Start T3 and wait for it
         run: |

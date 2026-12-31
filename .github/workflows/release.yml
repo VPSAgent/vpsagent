@@ -189,6 +189,8 @@ jobs:
           docker buildx build \
             --file bootstrap/Dockerfile \
             --target runtime \
+            --cache-from "type=gha,scope=vpsagent-core-amd64" \
+            --cache-to "type=gha,mode=max,scope=vpsagent-core-amd64" \
             --load \
             --tag vpsagent-smoke:test \
             .
@@ -265,6 +267,8 @@ jobs:
           docker buildx build \
             --file bootstrap/Dockerfile \
             --target runtime \
+            --cache-from "type=gha,scope=vpsagent-core-arm64" \
+            --cache-to "type=gha,mode=max,scope=vpsagent-core-arm64" \
             --load \
             --tag vpsagent-smoke:test \
             .

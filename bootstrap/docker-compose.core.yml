@@ -69,6 +69,7 @@ services:
       - VPSAGENT_CLAIM_TOKEN=${VPSAGENT_CLAIM_TOKEN:-}
       - VPSAGENT_PUBLIC_IP=${VPSAGENT_PUBLIC_IP:-}
       - VPSAGENT_TRUST_PROXY=true
+      - VPSAGENT_SLEEP_CHECK_INTERVAL_MS=${VPSAGENT_SLEEP_CHECK_INTERVAL_MS:-}
     volumes:
       - ./data:/var/lib/vpsagent/data
       - ./config:/var/lib/vpsagent/config

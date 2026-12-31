@@ -31,6 +31,7 @@ process.on("exit", () => {
 
 export default defineConfig({
   test: {
+    pool: "threads",
     env: { TMPDIR: tempRoot, VPSAGENT_TEST_PROGRAMS: programsRoot },
     // Many tests run several full servers. The default of 5 s is too tight on a busy machine.
     testTimeout: 30_000,

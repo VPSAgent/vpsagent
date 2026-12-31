@@ -98,7 +98,7 @@ jobs:
           python-version: "3.12"
 
       - name: Run Python tests
-        run: python3 -m unittest discover -s bootstrap -p "test_*.py" -v
+        run: python3 bootstrap/run_tests.py
 
   shellcheck:
     name: ShellCheck (installer, template and test scripts)

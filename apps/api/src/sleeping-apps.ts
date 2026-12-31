@@ -48,6 +48,8 @@ export interface SleepingAppsOptions {
   now?: (() => number) | undefined;
   sleep?: ((ms: number) => Promise<void>) | undefined;
   readinessPollIntervalMs?: number | undefined;
+  /** How often to check whether idle apps can fall asleep (defaults to 5 minutes). */
+  checkIntervalMs?: number | undefined;
 }
 
 /** Puts apps without visitors to sleep and wakes them again. */
@@ -56,6 +58,7 @@ export class SleepingApps {
   private readonly bridge: RuntimeBridge;
   private readonly now: () => number;
   private readonly pause: (ms: number) => Promise<void>;
+  private readonly checkIntervalMs: number;
   private readonly waking = new Map<string, Promise<WakeResult>>();
   private readonly awakeSince = new Map<string, number>();
   /** Until when the visits of an app are known. */
@@ -72,11 +75,15 @@ export class SleepingApps {
     this.bridge = options.bridge;
     this.now = options.now ?? Date.now;
     this.pause = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    const envCheckMs = Number(process.env.VPSAGENT_SLEEP_CHECK_INTERVAL_MS);
+    const defaultCheckMs =
+      Number.isFinite(envCheckMs) && envCheckMs >= 1_000 ? Math.floor(envCheckMs) : CHECK_MS;
+    this.checkIntervalMs = options.checkIntervalMs ?? defaultCheckMs;
   }
 
   start(): void {
     if (this.timer) return;
-    this.timer = setInterval(() => void this.check(), CHECK_MS);
+    this.timer = setInterval(() => void this.check(), this.checkIntervalMs);
     this.timer.unref();
   }
 
@@ -185,7 +192,7 @@ export class SleepingApps {
       row !== null &&
       row.afterHours !== null &&
       now - row.activeAt >= row.afterHours * HOUR_MS &&
-      now - (this.awakeSince.get(slug) ?? 0) >= CHECK_MS / 2 &&
+      now - (this.awakeSince.get(slug) ?? 0) >= this.checkIntervalMs / 2 &&
       !this.waking.has(slug) &&
       !this.options.isBusy(slug) &&
       !this.store.tasks.keepsAppAwake(slug, now, now + TASK_SOON_MS)

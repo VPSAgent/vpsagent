@@ -103,7 +103,15 @@ jobs:
           sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils genisoimage
           sudo chmod 666 /dev/kvm
 
+      - name: Cache official cloud image
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/vpsagent-cloud-images
+          key: cloud-image-v1-${{ matrix.system }}
+
       - name: Install, use, restart and check
         env:
           SYSTEM: ${{ matrix.system }}
-        run: scripts/fresh-servers/run.sh "${SYSTEM}"
+        run: |
+          mkdir -p ~/.cache/vpsagent-cloud-images
+          IMAGE_DIR=~/.cache/vpsagent-cloud-images scripts/fresh-servers/run.sh "${SYSTEM}"
