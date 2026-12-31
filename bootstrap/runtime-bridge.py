@@ -17565,6 +17565,94 @@ class RuntimeService:
             )
         return rollback_notes
 
+    def _snapshot_core_db(self) -> str | None:
+        """
+        Saves a consistent SQLite snapshot of `data/registry.db` before a core update.
+        Keeps at most the 3 newest snapshots so disk usage stays bounded.
+        """
+        data_dir = os.path.join(self.vpsagent_root, "data")
+        db_path = os.path.join(data_dir, "registry.db")
+        if os.path.islink(db_path) or not os.path.isfile(db_path):
+            return None
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        snapshot_path = os.path.join(
+            data_dir, f"registry.db.pre-update-{stamp}-{os.getpid()}.bak"
+        )
+        tmp_path = f"{snapshot_path}.tmp"
+        try:
+            src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)
+            try:
+                dst = sqlite3.connect(tmp_path, timeout=10.0)
+                try:
+                    src.backup(dst)
+                finally:
+                    dst.close()
+            finally:
+                src.close()
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, snapshot_path)
+            self._prune_old_db_snapshots(data_dir)
+            return snapshot_path
+        except (OSError, sqlite3.Error) as exc:
+            try:
+                if os.path.lexists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            self._append_update_log(
+                f"Warning: could not snapshot registry.db before update: {redact_secrets(str(exc))}"
+            )
+            return None
+
+    @staticmethod
+    def _prune_old_db_snapshots(data_dir: str, keep: int = 3) -> None:
+        try:
+            snaps: list[tuple[float, str]] = []
+            for name in os.listdir(data_dir):
+                if name.startswith("registry.db.pre-update-") and name.endswith(".bak"):
+                    full = os.path.join(data_dir, name)
+                    if not os.path.islink(full) and os.path.isfile(full):
+                        try:
+                            snaps.append((os.stat(full).st_mtime, full))
+                        except OSError:
+                            pass
+            snaps.sort(key=lambda item: item[0], reverse=True)
+            for _, old_path in snaps[keep:]:
+                try:
+                    os.unlink(old_path)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    def _restore_core_db(self, snapshot_path: str | None) -> str | None:
+        """Restores `data/registry.db` from a pre-update snapshot during a failed update rollback."""
+        if not snapshot_path or os.path.islink(snapshot_path) or not os.path.isfile(snapshot_path):
+            return None
+        data_dir = os.path.join(self.vpsagent_root, "data")
+        db_path = os.path.join(data_dir, "registry.db")
+        if os.path.islink(db_path):
+            return None
+        tmp_restore = f"{db_path}.restore.{os.getpid()}"
+        try:
+            shutil.copyfile(snapshot_path, tmp_restore)
+            os.chmod(tmp_restore, 0o600)
+            for sidecar in (f"{db_path}-wal", f"{db_path}-shm"):
+                try:
+                    if os.path.lexists(sidecar) and not os.path.islink(sidecar):
+                        os.unlink(sidecar)
+                except OSError:
+                    pass
+            os.replace(tmp_restore, db_path)
+            return "Restored previous control-panel database snapshot."
+        except OSError as exc:
+            try:
+                if os.path.lexists(tmp_restore):
+                    os.unlink(tmp_restore)
+            except OSError:
+                pass
+            return f"Failed to restore control-panel database snapshot: {redact_secrets(str(exc))}"
+
     def _prune_old_releases(self, releases_dir: str, *, keep_dir: str) -> None:
         try:
             real_releases = os.path.realpath(releases_dir)
@@ -18220,6 +18308,7 @@ class RuntimeService:
         core_activated = False
         caddy_reloaded = False
         config_snapshots: list[tuple[str, bytes | None, bytes]] = []
+        db_snapshot_path: str | None = None
         try:
             env_file = os.path.join(self.vpsagent_root, ".env")
             if not os.path.isdir(repo_dir):
@@ -18233,6 +18322,7 @@ class RuntimeService:
                 message="Preparing updated server configuration...",
             )
             config_snapshots = self._sync_core_configs(repo_dir)
+            db_snapshot_path = self._snapshot_core_db()
 
             self._append_update_log(
                 "Rebuilding and restarting VPSAgent core container...",
@@ -18298,6 +18388,9 @@ class RuntimeService:
                 rollback_notes, was_active=(caddy_reloaded or core_activated)
             )
             if core_activated and os.path.isdir(repo_dir):
+                db_note = self._restore_core_db(db_snapshot_path)
+                if db_note:
+                    rollback_notes.append(db_note)
                 try:
                     self._run_core_compose_up(repo_dir, log_output=False, timeout=300)
                 except Exception:
@@ -18326,6 +18419,7 @@ class RuntimeService:
         caddy_reloaded = False
         source_persisted = False
         config_snapshots: list[tuple[str, bytes | None, bytes]] = []
+        db_snapshot_path: str | None = None
         tmp_dir: str | None = None
         staging_dir: str | None = None
         backup_release_dir: str | None = None
@@ -18538,6 +18632,7 @@ class RuntimeService:
                 message="Preparing updated server configuration...",
             )
             config_snapshots = self._sync_core_configs(final_release_dir)
+            db_snapshot_path = self._snapshot_core_db()
 
             # Step 5: Pull prebuilt image (digest-pinned when verified in SHA256SUMS)
             # or rebuild & restart vpsagent-core container. Preserve the previous image
@@ -18673,6 +18768,10 @@ class RuntimeService:
 
             stack_rolled_back = False
             if (core_activated or locals().get("core_touch_started")) and prev_repo_dir and os.path.isdir(prev_repo_dir):
+                if core_activated:
+                    db_note = self._restore_core_db(db_snapshot_path)
+                    if db_note:
+                        rollback_notes.append(db_note)
                 restored_from_tag = bool(
                     locals().get("has_rollback_image") and self._restore_core_rollback_image()
                 )
@@ -18782,6 +18881,7 @@ class RuntimeService:
         after_commit: str | None = None
         merged_new_commit = False
         config_snapshots: list[tuple[str, bytes | None, bytes]] = []
+        db_snapshot_path: str | None = None
         try:
             # Record current HEAD so we can roll back cleanly if Docker build fails
             prev_proc = self._run_repo_git(repo_dir, ["rev-parse", "HEAD"], timeout=10)
@@ -18841,6 +18941,7 @@ class RuntimeService:
                 message="Preparing updated server configuration...",
             )
             config_snapshots = self._sync_core_configs(repo_dir)
+            db_snapshot_path = self._snapshot_core_db()
 
             # Step 3: Rebuild and restart vpsagent-core stack
             self._append_update_log(
@@ -18950,6 +19051,9 @@ class RuntimeService:
                 except Exception:
                     pass
             if core_activated and rolled_back_git and os.path.isdir(repo_dir):
+                db_note = self._restore_core_db(db_snapshot_path)
+                if db_note:
+                    rollback_notes.append(db_note)
                 try:
                     self._run_core_compose_up(repo_dir, log_output=False, timeout=300)
                 except Exception:

@@ -3817,6 +3817,55 @@ sys.exit(0)
             cdn_srv.shutdown()
             cdn_srv.server_close()
 
+    def test_core_update_db_snapshot_and_restore_preserves_wal_data(self) -> None:
+        """Core updates save a WAL-consistent DB copy and restore it cleanly on rollback."""
+        vpsagent_root = os.path.join(self.tmp, "db-snap-root")
+        data_dir = os.path.join(vpsagent_root, "data")
+        apps_dir = os.path.join(vpsagent_root, "apps")
+        caddy_dir = os.path.join(vpsagent_root, "caddy", "apps.d")
+        os.makedirs(data_dir, exist_ok=True)
+        os.makedirs(apps_dir, exist_ok=True)
+        os.makedirs(caddy_dir, exist_ok=True)
+        svc = rb.RuntimeService(
+            apps_root=apps_dir,
+            caddy_apps_dir=caddy_dir,
+            caddy_container="vpsagent-caddy",
+            vpsagent_root=vpsagent_root,
+            runtime_token="test-token-db-snapshot",
+        )
+        self.addCleanup(svc.close)
+
+        db_path = os.path.join(data_dir, "registry.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("CREATE TABLE notes (k TEXT PRIMARY KEY, v TEXT NOT NULL);")
+        conn.execute("INSERT INTO notes (k, v) VALUES ('before', 'safe');")
+        conn.commit()
+        try:
+            snap = svc._snapshot_core_db()
+            self.assertIsNotNone(snap)
+            assert snap is not None
+            self.assertTrue(os.path.isfile(snap))
+            self.assertEqual(stat.S_IMODE(os.stat(snap).st_mode), 0o600)
+
+            # Simulate a failed upgrade mutating the database after activation.
+            conn.execute("UPDATE notes SET v = 'corrupted' WHERE k = 'before';")
+            conn.commit()
+        finally:
+            conn.close()
+
+        note = svc._restore_core_db(snap)
+        self.assertEqual(note, "Restored previous control-panel database snapshot.")
+        self.assertFalse(os.path.exists(f"{db_path}-wal"))
+        self.assertFalse(os.path.exists(f"{db_path}-shm"))
+
+        reopened = sqlite3.connect(db_path)
+        try:
+            row = reopened.execute("SELECT v FROM notes WHERE k = 'before';").fetchone()
+            self.assertEqual(row, ("safe",))
+        finally:
+            reopened.close()
+
     def test_release_post_activation_bridge_failure_rollback_preserves_valid_source(self) -> None:
         import builtins
         import hashlib

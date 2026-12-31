@@ -1,16 +1,11 @@
-import { z } from "zod";
 import {
   isAsleep,
   type Actor,
   type AppRecord,
   type AppRuntimeOptions,
-  AppSourceTypeSchema,
-  AppTemplateIdSchema,
   type CompanionService,
-  CompanionServiceSchema,
   type DeploymentRecord,
   type ExtraDomain,
-  ExtraDomainsSchema,
   type GithubRepoSummary,
   type HostLookupFn,
   type RegistryStore,
@@ -21,9 +16,7 @@ import {
   type RuntimeDeleteFileResult,
   type RuntimeDockerCleanupResult,
   type RuntimeManageServiceResult,
-  RuntimeServiceActionSchema,
   type RuntimeWriteFileResult,
-  applyAppTemplate,
   blueprintRuntimeFields,
   buildPreviewSlug,
   clampPreviewTtlHours,
@@ -62,13 +55,32 @@ import {
 import { routeApp } from "./app-access.js";
 import { describeExtraDomains } from "./app-addresses.js";
 import { AppChangeLog, type AppChangeKind } from "./app-changes.js";
-import {
-  AppTasks,
-  type SaveTaskPayload,
-  type TaskActionPayload,
-  type TaskRequester,
-} from "./app-tasks.js";
+import { AppTasks } from "./app-tasks.js";
 import { snapshotBlueprintFiles } from "./blueprint-files.js";
+import { runApprovedRequest } from "./executor-approvals.js";
+import { HostAdminExecutor } from "./executor-host-admin.js";
+import {
+  type CreatePreviewInput,
+  CreatePreviewInputSchema,
+  type DeleteHostFileInput,
+  type DeployAppInput,
+  DeployAppInputSchema,
+  type DockerCleanupInput,
+  type ExecInAppInput,
+  ExecInAppInputSchema,
+  type InspectGitInput,
+  InspectGitInputSchema,
+  type ManageHostServiceInput,
+  type RunHostCommandInput,
+  type StartDeploymentResult,
+  type UpdateAppEnvInput,
+  UpdateAppEnvInputSchema,
+  type UpdateAppSettingsInput,
+  UpdateAppSettingsInputSchema,
+  type WriteHostFileInput,
+  recipeMatchesTemplate,
+  resolveDeployRuntimeOptions,
+} from "./executor-schemas.js";
 import { listGithubReposForToken } from "./github.js";
 import type { NotificationService } from "./notifications.js";
 import { previousRuntimeOf, startWaitSeconds } from "./project-kinds.js";
@@ -82,12 +94,13 @@ import {
   firstPublicationAdminTemplate,
   hasConfirmedHostPassword,
   rebuildBranch,
-  runsTemplateImage,
   syncTemplateAddress,
   templateBranch,
   templateSecretKeySet,
   templateSettingsConflict,
 } from "./template-apps.js";
+
+export * from "./executor-schemas.js";
 
 const BASE_COMPANION_CREDENTIAL_KEYS = [
   "DATABASE_URL",
@@ -147,263 +160,6 @@ function extractBuildArgsOr400(
     );
   }
 }
-
-export const CreatePreviewInputSchema = z.object({
-  parentSlug: z.string().trim().min(2).max(48),
-  branch: z.string().trim().min(1).max(120),
-  ttlHours: z.number().int().min(1).max(168).optional(),
-  domain: z.string().trim().min(1).max(253).nullable().optional(),
-  copyEnv: z.boolean().optional().default(true),
-  env: z
-    .array(
-      z.object({
-        key: z.string().min(1).max(128),
-        value: z.string().max(16384),
-        isSecret: z.boolean().optional(),
-      }),
-    )
-    .max(50)
-    .optional(),
-});
-export type CreatePreviewInput = z.input<typeof CreatePreviewInputSchema>;
-
-export const ExtendPreviewInputSchema = z.object({
-  slug: z.string().trim().min(2).max(48),
-  ttlHours: z.number().int().min(1).max(168).default(24),
-});
-export type ExtendPreviewInput = z.input<typeof ExtendPreviewInputSchema>;
-
-export const PromotePreviewInputSchema = z.object({
-  slug: z.string().trim().min(2).max(48),
-  deletePreviewAfter: z.boolean().optional().default(false),
-});
-export type PromotePreviewInput = z.input<typeof PromotePreviewInputSchema>;
-
-const DeployAppBaseSchema = z.object({
-  /** Built-in preset (e.g. "t3-code"); fills in a full Git or image deploy recipe. */
-  template: AppTemplateIdSchema.optional(),
-  /** Ready-made apps only: the owner agreed to a big version step. */
-  allowMajorUpdate: z.boolean().optional(),
-  slug: z.string().min(2).max(48),
-  name: z.string().trim().min(1).max(100),
-  sourceType: AppSourceTypeSchema,
-  image: z.string().min(1).max(255).nullable().optional(),
-  gitRepoUrl: z.string().min(1).max(500).nullable().optional(),
-  gitBranch: z.string().min(1).max(120).nullable().optional(),
-  gitCredentialId: z.string().trim().min(1).max(64).nullable().optional(),
-  dockerfilePath: z.string().min(1).max(200).optional(),
-  domain: z.string().min(1).max(253).nullable().optional(),
-  noDomain: z.boolean().optional(),
-  internalPort: z.number().int().min(1).max(65535).optional(),
-  probeHttp: z.boolean().default(true),
-  probePath: z.string().min(1).max(128).default("/"),
-  cpuLimit: z.string().min(1).max(16).default("0.5"),
-  memoryLimitMb: z.number().int().min(64).max(131072).default(512),
-  companions: z.array(CompanionServiceSchema).default([]),
-  envVars: z.record(z.string(), z.string()).default({}),
-  envSecretFlags: z.record(z.string(), z.boolean()).optional(),
-  createOnly: z.boolean().optional(),
-  /** Numeric non-root "uid" or "uid:gid" the app runs as (e.g. "1000:1000"). */
-  runAsUser: z.string().min(1).max(23).nullable().optional(),
-  /** Where the kept ./data folder is mounted: /app/data (default), /data or /home/<name>. */
-  dataMountTarget: z.string().min(1).max(64).nullable().optional(),
-  /** Also keep a ./workspace folder mounted at /workspace. */
-  mountWorkspace: z.boolean().optional(),
-  /** Max processes in the app container (64-4096, default 512). */
-  pidsLimit: z.number().int().nullable().optional(),
-  /** Shared memory (/dev/shm) in MB for e.g. headless Chrome (16-1024, default Docker's 64). */
-  shmSizeMb: z.number().int().nullable().optional(),
-  /** Give the app container access to the server's NVIDIA GPU (CUDA, utility, video/NVENC). */
-  gpu: z.boolean().optional(),
-});
-
-/** Deploy input; `{ template, slug }` is expanded into a full Git or image recipe first. */
-export const DeployAppInputSchema = z.preprocess((raw, ctx) => {
-  try {
-    return applyAppTemplate(raw);
-  } catch (err) {
-    ctx.addIssue({
-      code: "custom",
-      path: ["template"],
-      message: err instanceof Error ? err.message : String(err),
-    });
-    return raw;
-  }
-}, DeployAppBaseSchema);
-export type DeployAppInput = Omit<
-  z.input<typeof DeployAppBaseSchema>,
-  "sourceType" | "name"
-> & {
-  sourceType?: z.input<typeof DeployAppBaseSchema>["sourceType"];
-  name?: string;
-};
-
-/**
- * Combines runtime options passed on a deploy with the ones an existing app already has.
- * Fields left out keep their previous value, so re-deploying never silently moves a kept
- * home folder or drops a non-root user.
- */
-/**
- * True when an app's recipe (source, repo, Dockerfile, port) is still exactly the template's,
- * so it may keep carrying that template's label.
- */
-export function recipeMatchesTemplate(
-  template: AppRuntimeOptions["template"],
-  recipe: Pick<
-    AppRecord,
-    "sourceType" | "image" | "gitRepoUrl" | "dockerfilePath" | "internalPort"
-  >,
-): boolean {
-  if (!template) return false;
-  const t = getAppTemplate(template);
-  if (t.source.type === "image") return runsTemplateImage(t, recipe);
-  return (
-    recipe.sourceType === "git" &&
-    recipe.gitRepoUrl === t.source.repoUrl &&
-    recipe.dockerfilePath === t.source.dockerfilePath &&
-    recipe.internalPort === t.internalPort
-  );
-}
-
-export function resolveDeployRuntimeOptions(
-  input: z.output<typeof DeployAppBaseSchema>,
-  previous: AppRuntimeOptions | null,
-): AppRuntimeOptions {
-  const template = input.template ?? null;
-  const templateDefaults = template
-    ? getAppTemplate(template).runtimeOptions
-    : null;
-  // Saved values (including explicit null resets) win over template defaults unless the
-  // app is being switched onto a different template for the first time.
-  const keepSaved =
-    previous !== null && (template === null || previous.template === template);
-  const pick = <K extends keyof AppRuntimeOptions>(
-    key: K,
-    value: AppRuntimeOptions[K] | undefined,
-  ): AppRuntimeOptions[K] | null => {
-    if (value !== undefined) return value;
-    if (keepSaved) return previous[key] ?? null;
-    if (templateDefaults) return templateDefaults[key] ?? null;
-    return previous?.[key] ?? null;
-  };
-  return normalizeAppRuntimeOptions({
-    // Redeploying a template app as an ordinary app drops the template label, because
-    // the template's fixed fields are no longer guaranteed.
-    template,
-    runAsUser: pick("runAsUser", input.runAsUser),
-    dataMountTarget: pick("dataMountTarget", input.dataMountTarget),
-    mountWorkspace: pick("mountWorkspace", input.mountWorkspace) ?? false,
-    pidsLimit: pick("pidsLimit", input.pidsLimit),
-    shmSizeMb: pick("shmSizeMb", input.shmSizeMb),
-    gpu: pick("gpu", input.gpu) ?? false,
-  });
-}
-
-export const InspectGitInputSchema = z.object({
-  gitRepoUrl: z.string().min(1).max(500),
-  gitBranch: z.string().min(1).max(120).nullable().optional(),
-  gitCredentialId: z.string().trim().min(1).max(64).nullable().optional(),
-  dockerfilePath: z.string().min(1).max(200).optional(),
-});
-export type InspectGitInput = z.input<typeof InspectGitInputSchema>;
-
-export const UpdateAppEnvInputSchema = z.object({
-  vars: z
-    .array(
-      z.object({
-        key: z.string().min(1).max(128),
-        value: z.string(),
-        isSecret: z.boolean().optional(),
-      }),
-    )
-    .default([]),
-  deleteKeys: z.array(z.string().min(1).max(128)).default([]),
-});
-export type UpdateAppEnvInput = z.input<typeof UpdateAppEnvInputSchema>;
-
-export const UpdateAppSettingsInputSchema = z.object({
-  name: z.string().trim().min(1).max(100).optional(),
-  cpuLimit: z.string().min(1).max(16).optional(),
-  memoryLimitMb: z.number().int().min(64).max(131072).optional(),
-  internalPort: z.number().int().min(1).max(65535).optional(),
-  probeHttp: z.boolean().optional(),
-  probePath: z.string().min(1).max(128).optional(),
-  image: z.string().min(1).max(255).optional(),
-  gitBranch: z.string().min(1).max(120).nullable().optional(),
-  dockerfilePath: z.string().min(1).max(200).optional(),
-  gitCredentialId: z.string().trim().min(1).max(64).nullable().optional(),
-  companions: z.array(CompanionServiceSchema).optional(),
-  /** Max processes (64-4096); null resets to the default 512. */
-  pidsLimit: z.number().int().nullable().optional(),
-  /** Shared memory in MB (16-1024); null resets to Docker's default. */
-  shmSizeMb: z.number().int().nullable().optional(),
-  /** Turn NVIDIA GPU access on or off for this app (CUDA, utility, video/NVENC). */
-  gpu: z.boolean().optional(),
-  /** Hours without visitors before the app falls asleep; null means never. */
-  sleepAfterHours: z.number().int().nullable().optional(),
-});
-export type UpdateAppSettingsInput = z.input<typeof UpdateAppSettingsInputSchema>;
-
-export interface StartDeploymentResult {
-  done: boolean;
-  deployment: DeploymentRecord;
-  app: AppRecord | null;
-  readinessAttempts?: number | undefined;
-  missingEnvKeys: string[];
-}
-
-export const ExecInAppInputSchema = z.object({
-  slug: z.string().min(2).max(48),
-  command: z.string().trim().min(1).max(8000),
-  service: z
-    .string()
-    .regex(/^[a-z0-9][a-z0-9_-]{0,47}$/)
-    .optional(),
-  timeoutSeconds: z.number().int().min(1).max(180).optional(),
-});
-export type ExecInAppInput = z.input<typeof ExecInAppInputSchema>;
-
-export const RunHostCommandInputSchema = z.object({
-  command: z.string().trim().min(1).max(8000),
-  cwd: z.string().trim().min(1).max(512).optional(),
-  timeoutSeconds: z.number().int().min(1).max(180).optional(),
-});
-export type RunHostCommandInput = z.input<typeof RunHostCommandInputSchema>;
-
-export const WriteHostFileInputSchema = z.object({
-  path: z.string().trim().min(1).max(1024),
-  content: z.string().max(262144),
-  append: z.boolean().default(false),
-  createDirs: z.boolean().default(false),
-});
-export type WriteHostFileInput = z.input<typeof WriteHostFileInputSchema>;
-
-export const DeleteHostFileInputSchema = z.object({
-  path: z.string().trim().min(1).max(1024),
-  recursive: z.boolean().default(false),
-});
-export type DeleteHostFileInput = z.input<typeof DeleteHostFileInputSchema>;
-
-export const ManageHostServiceInputSchema = z.object({
-  service: z
-    .string()
-    .trim()
-    .regex(/^[A-Za-z0-9@._-]{1,128}$/),
-  action: RuntimeServiceActionSchema,
-});
-export type ManageHostServiceInput = z.input<
-  typeof ManageHostServiceInputSchema
->;
-
-export const RestartVpsInputSchema = z.object({ confirm: z.literal(true) }).strict();
-export const ShutdownVpsInputSchema = RestartVpsInputSchema;
-
-export const DockerCleanupInputSchema = z.object({
-  pruneImages: z.boolean().default(true),
-  pruneBuildCache: z.boolean().default(true),
-  pruneVolumes: z.boolean().default(false),
-});
-export type DockerCleanupInput = z.input<typeof DockerCleanupInputSchema>;
 
 export interface AppExecutorOptions {
   store: RegistryStore;
@@ -475,15 +231,6 @@ function raceWithGrace<T>(
 /** Longest readiness wait the Runtime Bridge accepts; used for built-in templates. */
 const TEMPLATE_READINESS_TIMEOUT_SECONDS = 60;
 
-function approvedBy(approval: { tokenId: string | null; requestedBy: string }): TaskRequester {
-  return {
-    actor: "agent",
-    tokenId: approval.tokenId,
-    name: approval.requestedBy,
-    isApproved: true,
-  };
-}
-
 export class AppBusyError extends RuntimeBridgeError {
   constructor(slug: string) {
     super(
@@ -498,6 +245,7 @@ export class AppExecutor {
   readonly restartRecovery: RestartRecovery;
   readonly tasks: AppTasks;
   readonly sleeping: SleepingApps;
+  private readonly hostAdmin: HostAdminExecutor;
   private readonly appChanges = new AppChangeLog();
   private readonly store: RegistryStore;
   private readonly bridge: RuntimeBridge;
@@ -520,6 +268,11 @@ export class AppExecutor {
 
   constructor(options: AppExecutorOptions) {
     this.restartRecovery = new RestartRecovery(options.store, options.bridge);
+    this.hostAdmin = new HostAdminExecutor(
+      options.store,
+      options.bridge,
+      this.restartRecovery,
+    );
     this.store = options.store;
     this.bridge = options.bridge;
     this.appsRoot = options.appsRoot;
@@ -4107,22 +3860,7 @@ export class AppExecutor {
     actor: Actor,
     actorTokenId?: string | null,
   ): Promise<RuntimeCommandResult> {
-    const input = RunHostCommandInputSchema.parse(rawInput);
-    const result = await this.bridge.runHostCommand({
-      command: input.command,
-      cwd: input.cwd,
-      timeoutSeconds: input.timeoutSeconds,
-    });
-    const cmdPreview = redactSecrets(input.command).slice(0, 140);
-    this.store.recordAudit({
-      actor,
-      actorTokenId: actorTokenId ?? null,
-      action: "run_host_command",
-      targetSlug: null,
-      summary: `Ran host command (exit ${result.exitCode}): ${cmdPreview}`,
-      riskLevel: "high",
-    });
-    return result;
+    return this.hostAdmin.runHostCommand(rawInput, actor, actorTokenId);
   }
 
   async writeHostFile(
@@ -4130,17 +3868,7 @@ export class AppExecutor {
     actor: Actor,
     actorTokenId?: string | null,
   ): Promise<RuntimeWriteFileResult> {
-    const input = WriteHostFileInputSchema.parse(rawInput);
-    const result = await this.bridge.writeHostFile(input);
-    this.store.recordAudit({
-      actor,
-      actorTokenId: actorTokenId ?? null,
-      action: "write_file",
-      targetSlug: null,
-      summary: `${result.appended ? "Appended to" : "Wrote"} ${result.path} (${result.bytesWritten} bytes)`,
-      riskLevel: "high",
-    });
-    return result;
+    return this.hostAdmin.writeHostFile(rawInput, actor, actorTokenId);
   }
 
   async deleteHostFile(
@@ -4148,17 +3876,7 @@ export class AppExecutor {
     actor: Actor,
     actorTokenId?: string | null,
   ): Promise<RuntimeDeleteFileResult> {
-    const input = DeleteHostFileInputSchema.parse(rawInput);
-    const result = await this.bridge.deleteHostFile(input);
-    this.store.recordAudit({
-      actor,
-      actorTokenId: actorTokenId ?? null,
-      action: "delete_file",
-      targetSlug: null,
-      summary: `Deleted ${result.deletedType} ${result.path}`,
-      riskLevel: "high",
-    });
-    return result;
+    return this.hostAdmin.deleteHostFile(rawInput, actor, actorTokenId);
   }
 
   async manageHostService(
@@ -4166,47 +3884,15 @@ export class AppExecutor {
     actor: Actor,
     actorTokenId?: string | null,
   ): Promise<RuntimeManageServiceResult> {
-    const input = ManageHostServiceInputSchema.parse(rawInput);
-    const result = await this.bridge.manageHostService(input);
-    this.store.recordAudit({
-      actor,
-      actorTokenId: actorTokenId ?? null,
-      action: "manage_service",
-      targetSlug: null,
-      summary: `Ran systemctl ${input.action} on ${input.service} (state: ${result.activeState})`,
-      riskLevel: input.action === "status" ? "low" : "high",
-    });
-    return result;
+    return this.hostAdmin.manageHostService(rawInput, actor, actorTokenId);
   }
 
   async restartVps(rawInput: unknown, actor: Actor, actorTokenId?: string | null) {
-    RestartVpsInputSchema.parse(rawInput);
-    const result = await this.restartRecovery.schedule();
-    const summary = `VPS restart scheduled in ${result.delaySeconds} seconds. All apps, the dashboard and MCP will go offline temporarily.`;
-    this.store.recordAudit({
-      actor,
-      actorTokenId: actorTokenId ?? null,
-      action: "restart_vps",
-      targetSlug: null,
-      summary,
-      riskLevel: "high",
-    });
-    return { ...result, summary };
+    return this.hostAdmin.restartVps(rawInput, actor, actorTokenId);
   }
 
   async shutdownVps(rawInput: unknown, actor: Actor, actorTokenId?: string | null) {
-    ShutdownVpsInputSchema.parse(rawInput);
-    const result = await this.restartRecovery.schedule("shutdown");
-    const summary = `VPS shutdown scheduled in ${result.delaySeconds} seconds. All apps, the dashboard and MCP stay offline until someone turns the server on again from outside, such as in the hosting provider's control panel.`;
-    this.store.recordAudit({
-      actor,
-      actorTokenId: actorTokenId ?? null,
-      action: "shutdown_vps",
-      targetSlug: null,
-      summary,
-      riskLevel: "high",
-    });
-    return { ...result, summary };
+    return this.hostAdmin.shutdownVps(rawInput, actor, actorTokenId);
   }
 
   async dockerCleanup(
@@ -4214,17 +3900,7 @@ export class AppExecutor {
     actor: Actor,
     actorTokenId?: string | null,
   ): Promise<RuntimeDockerCleanupResult> {
-    const input = DockerCleanupInputSchema.parse(rawInput);
-    const result = await this.bridge.dockerCleanup(input);
-    this.store.recordAudit({
-      actor,
-      actorTokenId: actorTokenId ?? null,
-      action: "docker_cleanup",
-      targetSlug: null,
-      summary: `Docker cleanup: ${result.reclaimedSummary.slice(0, 200)}`,
-      riskLevel: "medium",
-    });
-    return result;
+    return this.hostAdmin.dockerCleanup(rawInput, actor, actorTokenId);
   }
 
   /**
@@ -4240,361 +3916,7 @@ export class AppExecutor {
     data?: unknown;
     deployment?: DeploymentRecord;
   }> {
-    const claimed = this.store.claimApprovalForExecution(
-      approvalId,
-      `executor-${Date.now()}`,
-    );
-    if (!claimed) {
-      throw new RuntimeBridgeError(
-        409,
-        `Approval "${approvalId}" could not be claimed for execution.`,
-      );
-    }
-
-    let execPayload: Record<string, unknown> | null = null;
-    try {
-      execPayload = this.store.consumeApprovalExecutionPayload(approvalId, {
-        expectedSha256: options?.expectedPayloadSha256 ?? null,
-      });
-    } catch (err) {
-      const msg = redactSecrets(
-        err instanceof Error && err.name === "ApprovalPayloadMismatchError"
-          ? err.message
-          : `Sealed execution payload could not be decrypted; refusing to execute from redacted preview (${err instanceof Error ? err.message : String(err)}).`,
-      );
-      this.store.completeApprovalExecution(approvalId, "failed", msg);
-      return { ok: false, summary: msg };
-    }
-
-    if (!execPayload) {
-      const msg =
-        "Sealed execution payload is missing; refusing to execute from redacted preview.";
-      this.store.completeApprovalExecution(approvalId, "failed", msg);
-      return { ok: false, summary: msg };
-    }
-
-    const tokenId = claimed.tokenId;
-
-    try {
-      let data: unknown;
-      let summary: string;
-      let deployment: DeploymentRecord | undefined;
-
-      switch (claimed.action) {
-        case "deploy_app": {
-          if (options?.asyncDeploy) {
-            const started = await this.startDeployApp(
-              execPayload as DeployAppInput,
-              "agent",
-              { actorTokenId: tokenId, waitMs: 0, ownerApproved: true },
-            );
-            deployment = started.deployment;
-            data = started;
-            summary = `Started deployment ${started.deployment.id} for "${started.deployment.slug}"`;
-          } else {
-            const res = await this.deployApp(
-              execPayload as DeployAppInput,
-              "agent",
-              tokenId,
-              { ownerApproved: true },
-            );
-            deployment = res.deployment;
-            data = res.app;
-            summary = `Deployed "${res.app.slug}" (${res.app.status})`;
-          }
-          break;
-        }
-        case "rebuild_app": {
-          const slug = String(execPayload.slug ?? claimed.targetSlug ?? "");
-          if (options?.asyncDeploy) {
-            const started = await this.startRebuildApp(slug, "agent", {
-              actorTokenId: tokenId,
-              waitMs: 0,
-            });
-            deployment = started.deployment;
-            data = started;
-            summary = `Started rebuild ${started.deployment.id} for "${slug}"`;
-          } else {
-            const app = await this.rebuildApp(slug, "agent", tokenId);
-            data = app;
-            summary = `Rebuilt "${app.slug}" (${app.status})`;
-          }
-          break;
-        }
-        case "update_env": {
-          const slug = String(execPayload.slug ?? claimed.targetSlug ?? "");
-          const app = await this.updateAppEnv(
-            slug,
-            {
-              vars: (execPayload.vars as UpdateAppEnvInput["vars"]) ?? [],
-              deleteKeys: (execPayload.deleteKeys as string[]) ?? [],
-            },
-            "agent",
-            tokenId,
-          );
-          data = app;
-          summary = `Updated environment settings for "${app.slug}"`;
-          break;
-        }
-        case "update_app_settings": {
-          const slug = String(execPayload.slug ?? claimed.targetSlug ?? "");
-          const { slug: _ignored, ...settingsPatch } = execPayload;
-          const res = await this.updateAppSettings(
-            slug,
-            settingsPatch as UpdateAppSettingsInput,
-            "agent",
-            tokenId,
-            { ownerApproved: true },
-          );
-          data = res;
-          summary = `Updated app settings for "${res.app.slug}"${res.needsRebuild ? " (rebuild needed)" : ""}`;
-          break;
-        }
-        case "rollback_app": {
-          const slug = String(execPayload.slug ?? claimed.targetSlug ?? "");
-          const res = await this.rollbackApp(slug, "agent", tokenId, {
-            ownerApproved: true,
-          });
-          deployment = res.deployment;
-          data = res;
-          summary = `Rolled back "${res.app.slug}" (${res.app.status})`;
-          break;
-        }
-        case "set_domain": {
-          const slug = String(execPayload.slug ?? claimed.targetSlug ?? "");
-          const domain =
-            execPayload.domain === null || execPayload.domain === undefined
-              ? null
-              : String(execPayload.domain);
-          const extraDomains = ExtraDomainsSchema.optional().parse(execPayload.extraDomains);
-          const app = await this.setAppDomain(
-            slug,
-            { domain, extraDomains },
-            "agent",
-            tokenId,
-            { ownerApproved: true },
-          );
-          data = app;
-          summary = domain
-            ? `Bound domain ${domain} to "${app.slug}"`
-            : `Removed domain from "${app.slug}"`;
-          break;
-        }
-        case "start_app": {
-          const slug = String(execPayload.slug ?? claimed.targetSlug ?? "");
-          const app = await this.lifecycleApp(slug, "start", "agent", tokenId);
-          data = app;
-          summary = `Started "${app.slug}" (${app.status})`;
-          break;
-        }
-        case "restart_app": {
-          const slug = String(execPayload.slug ?? claimed.targetSlug ?? "");
-          const app = await this.lifecycleApp(slug, "restart", "agent", tokenId);
-          data = app;
-          summary = `Restarted "${app.slug}" (${app.status})`;
-          break;
-        }
-        case "stop_app": {
-          const slug = String(execPayload.slug ?? claimed.targetSlug ?? "");
-          const app = await this.lifecycleApp(slug, "stop", "agent", tokenId);
-          data = app;
-          summary = `Stopped "${app.slug}" (${app.status})`;
-          break;
-        }
-        case "delete_app": {
-          const slug = String(execPayload.slug ?? claimed.targetSlug ?? "");
-          const removeFiles = execPayload.removeFiles !== false;
-          const res = await this.deleteApp(slug, removeFiles, "agent", tokenId);
-          data = res;
-          summary = `Deleted "${slug}"`;
-          break;
-        }
-        case "create_preview": {
-          const res = await this.createPreview(
-            execPayload as CreatePreviewInput,
-            "agent",
-            tokenId,
-          );
-          deployment = res.deployment;
-          data = res.app;
-          summary = `Created preview "${res.app.slug}" for "${res.app.previewOfSlug}" (${res.app.previewBranch})${res.app.domain ? ` at https://${res.app.domain}` : ""}`;
-          break;
-        }
-        case "extend_preview": {
-          const slug = String(execPayload.slug ?? claimed.targetSlug ?? "");
-          const ttlHours =
-            typeof execPayload.ttlHours === "number" ? execPayload.ttlHours : 24;
-          const app = this.extendPreview(slug, ttlHours, "agent", tokenId);
-          data = app;
-          summary = `Extended preview "${app.slug}" expiry to ${app.previewExpiresAt}`;
-          break;
-        }
-        case "delete_preview": {
-          const slug = String(execPayload.slug ?? claimed.targetSlug ?? "");
-          const res = await this.deletePreview(slug, "agent", tokenId);
-          data = res;
-          summary = `Deleted preview "${slug}"`;
-          break;
-        }
-        case "promote_preview": {
-          const slug = String(execPayload.slug ?? claimed.targetSlug ?? "");
-          const deletePreviewAfter = execPayload.deletePreviewAfter === true;
-          const res = await this.promotePreview(
-            slug,
-            { deletePreviewAfter },
-            "agent",
-            tokenId,
-          );
-          data = res;
-          summary = `Promoted preview "${slug}" (${res.branch}) to "${res.parentApp.slug}"`;
-          break;
-        }
-        case "exec_in_app": {
-          const res = await this.execInApp(
-            execPayload as ExecInAppInput,
-            "agent",
-            tokenId,
-          );
-          data = res;
-          const slug = String(execPayload.slug ?? claimed.targetSlug ?? "");
-          if (res.exitCode !== 0) {
-            const detail = redactSecrets(
-              (res.stderr || res.stdout || "").trim(),
-            ).slice(0, 300);
-            throw new Error(
-              `Command in "${slug}" failed (exit ${res.exitCode})${detail ? `: ${detail}` : ""}`,
-            );
-          }
-          const outSnippet = redactSecrets(res.stdout.trim()).slice(0, 200);
-          summary = `Ran command in "${slug}" (exit 0)${outSnippet ? `: ${outSnippet}` : ""}`;
-          break;
-        }
-        case "save_task": {
-          const task = this.tasks.save(execPayload as SaveTaskPayload, approvedBy(claimed));
-          data = task;
-          summary = `Saved the scheduled task "${task.name}" of "${task.slug}": ${task.scheduleText}`;
-          break;
-        }
-        case "delete_task": {
-          const payload = execPayload as TaskActionPayload;
-          this.tasks.delete(payload, approvedBy(claimed));
-          summary = `Deleted the scheduled task "${payload.name}" of "${payload.slug}"`;
-          break;
-        }
-        case "run_task": {
-          const payload = execPayload as TaskActionPayload;
-          const res = await this.tasks.runForAgent(payload, approvedBy(claimed), 10_000);
-          data = res;
-          if (!res.ok) {
-            throw new Error(`The task "${res.name}" did not succeed. ${res.run.detail ?? ""}`);
-          }
-          summary =
-            res.run.status === "succeeded"
-              ? `Ran the task "${payload.name}" of "${payload.slug}"`
-              : `Started the task "${payload.name}" of "${payload.slug}"; its result will be in the task's history`;
-          break;
-        }
-        case "run_host_command": {
-          const res = await this.runHostCommand(
-            execPayload as RunHostCommandInput,
-            "agent",
-            tokenId,
-          );
-          data = res;
-          if (res.exitCode !== 0) {
-            const detail = redactSecrets(
-              (res.stderr || res.stdout || "").trim(),
-            ).slice(0, 300);
-            throw new Error(
-              `Host command failed (exit ${res.exitCode})${detail ? `: ${detail}` : ""}`,
-            );
-          }
-          const outSnippet = redactSecrets(res.stdout.trim()).slice(0, 200);
-          summary = `Ran host command (exit 0)${outSnippet ? `: ${outSnippet}` : ""}`;
-          break;
-        }
-        case "write_file": {
-          const res = await this.writeHostFile(
-            execPayload as WriteHostFileInput,
-            "agent",
-            tokenId,
-          );
-          data = res;
-          summary = `${res.appended ? "Appended to" : "Wrote"} ${res.path} (${res.bytesWritten} bytes)`;
-          break;
-        }
-        case "delete_file": {
-          const res = await this.deleteHostFile(
-            execPayload as DeleteHostFileInput,
-            "agent",
-            tokenId,
-          );
-          data = res;
-          summary = `Deleted ${res.deletedType} ${res.path}`;
-          break;
-        }
-        case "manage_service": {
-          const res = await this.manageHostService(
-            execPayload as ManageHostServiceInput,
-            "agent",
-            tokenId,
-          );
-          data = res;
-          if (!res.ok) {
-            const detail = redactSecrets(res.output.trim()).slice(0, 300);
-            throw new Error(
-              `Service action ${res.action} on ${res.service} failed (state: ${res.activeState})${detail ? `: ${detail}` : ""}`,
-            );
-          }
-          summary = `Ran ${res.action} on ${res.service} (state: ${res.activeState})`;
-          break;
-        }
-        case "restart_vps": {
-          const result = await this.restartVps(execPayload, "agent", tokenId);
-          data = result;
-          summary = result.summary;
-          break;
-        }
-        case "shutdown_vps": {
-          const result = await this.shutdownVps(execPayload, "agent", tokenId);
-          data = result;
-          summary = result.summary;
-          break;
-        }
-        case "docker_cleanup": {
-          const res = await this.dockerCleanup(
-            execPayload as DockerCleanupInput,
-            "agent",
-            tokenId,
-          );
-          data = res;
-          if (!res.ok) {
-            throw new Error(res.reclaimedSummary || "Docker cleanup failed.");
-          }
-          summary = res.reclaimedSummary;
-          break;
-        }
-        default: {
-          throw new Error(
-            `Unsupported approval action "${String(claimed.action)}".`,
-          );
-        }
-      }
-
-      this.store.completeApprovalExecution(approvalId, "executed", summary);
-      return {
-        ok: true,
-        summary,
-        data,
-        ...(deployment ? { deployment } : {}),
-      };
-    } catch (err) {
-      const msg = redactSecrets(
-        err instanceof Error ? err.message : String(err),
-      );
-      this.store.completeApprovalExecution(approvalId, "failed", msg);
-      return { ok: false, summary: msg };
-    }
+    return runApprovedRequest(this, this.store, this.tasks, approvalId, options);
   }
 }
 

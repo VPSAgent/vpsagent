@@ -161,6 +161,9 @@ export default defineConfig({
   },
   optimizeDeps: {
     include: ["react", "react-dom"],
+    esbuildOptions: {
+      target: "es2022",
+    },
   },
   build: {
     outDir: "dist",

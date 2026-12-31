@@ -13,12 +13,10 @@ import type {
 import type { PendingMultipartUpload, RecoveryPointDetails } from "./big-backups.js";
 import { AdmissionStore } from "./admission-store.js";
 import { BackupStore } from "./backup-store.js";
-import {
-  type EarlyWarningSwitches,
-  type EarlyWarningSwitchesInput,
-  earlyWarningSwitches,
-} from "./early-warnings.js";
+import type { EarlyWarningSwitchesInput } from "./early-warnings.js";
 import { FleetStore } from "./fleet-store.js";
+import { GitCredentialStore } from "./git-credential-store.js";
+import { NotificationStore } from "./notification-store.js";
 import { AppPasswordStore } from "./app-passwords.js";
 import { parseRuntimeOptionsJson, runtimeOptionsToJson } from "./runtime-options-json.js";
 import { SelfHealingStore } from "./self-healing.js";
@@ -26,11 +24,17 @@ import { SleepingAppStore } from "./sleeping-apps.js";
 import {
   type StatementCache,
   createStatementCache,
-  ensureColumn,
   runInImmediateTransaction,
 } from "./sqlite-helpers.js";
+import {
+  type SchemaMigrationRecord,
+  getSchemaVersion,
+  listSchemaMigrations,
+  runSchemaMigrations,
+} from "./store-migrations.js";
 import { TaskStore } from "./task-store.js";
 import { TelemetryStore } from "./telemetry-store.js";
+import { TwoFactorStore } from "./two-factor-store.js";
 import {
   type CreateMcpTokenInput,
   type McpTokenRecord,
@@ -44,7 +48,6 @@ import {
 import { MAIN_SERVER_ID, type RelayPass } from "./relay.js";
 import {
   collectScrubbableSecretValues,
-  formatGitTokenHint,
   isBuildTimePublicEnvKey,
   isForbiddenAppEnvKey,
   redactSecrets,
@@ -55,9 +58,7 @@ import {
   validateDomain,
   validateEnvKey,
   validateExtraDomains,
-  validateGitAccessToken,
 } from "./safety.js";
-import { verifyRecoveryCode, verifyTotpCode } from "./totp.js";
 import {
   type Actor,
   type AppEnvEntry,
@@ -83,10 +84,8 @@ import {
   type GitCredentialRecord,
   type GitProvider,
   type NotificationChannel,
-  NotificationChannelSchema,
   type NotificationRuntimeConfig,
   type NotificationSettings,
-  NotificationSettingsSchema,
   type RequestedEnvKey,
   type RiskLevel,
   type SetupState,
@@ -144,19 +143,6 @@ interface AppRow {
   created_at: string;
   updated_at: string;
   password_user?: string | null;
-}
-
-interface GitCredentialRow {
-  id: string;
-  provider: GitProvider;
-  label: string;
-  account_login: string | null;
-  token_enc: string;
-  token_hint: string;
-  is_default: number;
-  created_at: string;
-  updated_at: string;
-  last_used_at: string | null;
 }
 
 interface DeploymentRow {
@@ -428,7 +414,11 @@ export class RegistryStore {
   readonly tasks: TaskStore;
   private readonly telemetry: TelemetryStore;
   private readonly backups: BackupStore;
+  private readonly gitCredentials: GitCredentialStore;
+  private readonly notifications: NotificationStore;
+  private readonly twoFactor: TwoFactorStore;
   private readonly db: DatabaseSync;
+  private readonly dbPath: string;
   private readonly encryptionKey: Buffer | null;
   private readonly stmt: StatementCache;
   private setupStateCache: { dataVersion: number; value: SetupState } | null =
@@ -451,6 +441,7 @@ export class RegistryStore {
   private readonly approvalTtlMs: number;
 
   constructor(dbPath: string, options?: RegistryStoreOptions) {
+    this.dbPath = dbPath;
     if (dbPath !== ":memory:") {
       fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
     }
@@ -485,13 +476,17 @@ export class RegistryStore {
       encrypt: (value: string) => encryptValue(value, this.encryptionKey),
       decrypt: (stored: string) => decryptValue(stored, this.encryptionKey),
     };
+    const settings = {
+      get: <T = unknown>(key: string) => this.getSetting<T>(key),
+      set: (key: string, value: unknown) => this.setSetting(key, value),
+    };
     this.telemetry = new TelemetryStore(this.db);
     // Before `migrate`, which brings the backup tables up to date through it.
-    this.backups = new BackupStore(this.db, cipher, {
-      get: (key) => this.getSetting(key),
-      set: (key, value) => this.setSetting(key, value),
-    });
+    this.backups = new BackupStore(this.db, cipher, settings);
     this.migrate();
+    this.gitCredentials = new GitCredentialStore(this.db, this.stmt, cipher);
+    this.notifications = new NotificationStore(cipher, settings);
+    this.twoFactor = new TwoFactorStore(this.db, cipher, settings);
     this.selfHealing = new SelfHealingStore(this.db);
     this.appPasswords = new AppPasswordStore(this.db, () => this.emitDataChanged("apps"));
     this.sleeping = new SleepingAppStore(this.db, () => this.emitDataChanged("apps"));
@@ -520,543 +515,26 @@ export class RegistryStore {
   }
 
   private migrate(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS apps (
-        slug TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        source_type TEXT NOT NULL CHECK (source_type IN ('image', 'git')),
-        image TEXT,
-        git_repo_url TEXT,
-        git_branch TEXT,
-        dockerfile_path TEXT NOT NULL DEFAULT 'Dockerfile',
-        domain TEXT,
-        extra_domains_json TEXT NOT NULL DEFAULT '[]',
-        folder_path TEXT NOT NULL,
-        internal_port INTEGER NOT NULL,
-        probe_http INTEGER NOT NULL DEFAULT 1,
-        probe_path TEXT NOT NULL DEFAULT '/',
-        status TEXT NOT NULL CHECK (status IN ('provisioning', 'building', 'running', 'stopped', 'error')),
-        cpu_limit TEXT NOT NULL,
-        memory_limit_mb INTEGER NOT NULL,
-        companions_json TEXT NOT NULL DEFAULT '[]',
-        last_commit_sha TEXT,
-        detected_runtime TEXT,
-        env_example_keys_json TEXT NOT NULL DEFAULT '[]',
-        git_credential_id TEXT,
-        webhook_enabled INTEGER NOT NULL DEFAULT 0,
-        webhook_secret_enc TEXT,
-        webhook_last_triggered_at TEXT,
-        previous_commit_sha TEXT,
-        previous_image TEXT,
-        rollback_available INTEGER NOT NULL DEFAULT 0,
-        preview_of_slug TEXT,
-        preview_branch TEXT,
-        preview_expires_at TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS app_env_vars (
-        app_slug TEXT NOT NULL REFERENCES apps(slug) ON DELETE CASCADE,
-        key TEXT NOT NULL,
-        value_enc TEXT NOT NULL,
-        is_secret INTEGER NOT NULL DEFAULT 1,
-        updated_at TEXT NOT NULL,
-        PRIMARY KEY (app_slug, key)
-      );
-
-      CREATE TABLE IF NOT EXISTS app_env_requests (
-        app_slug TEXT PRIMARY KEY REFERENCES apps(slug) ON DELETE CASCADE,
-        note TEXT,
-        keys_json TEXT NOT NULL,
-        rebuild_after_save INTEGER NOT NULL DEFAULT 0,
-        requested_by TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS deployments (
-        id TEXT PRIMARY KEY,
-        slug TEXT NOT NULL,
-        action TEXT NOT NULL CHECK (action IN ('deploy_app', 'rebuild_app', 'rollback_app')),
-        status TEXT NOT NULL CHECK (status IN ('queued', 'cloning', 'building', 'starting', 'verifying', 'succeeded', 'failed')),
-        actor TEXT NOT NULL CHECK (actor IN ('user', 'agent', 'system')),
-        actor_token_id TEXT,
-        source_type TEXT NOT NULL CHECK (source_type IN ('image', 'git')),
-        git_repo_url TEXT,
-        git_branch TEXT,
-        commit_sha TEXT,
-        detected_runtime TEXT,
-        used_auto_dockerfile INTEGER NOT NULL DEFAULT 0,
-        domain TEXT,
-        phase_detail TEXT,
-        build_logs_json TEXT NOT NULL DEFAULT '[]',
-        error_message TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        finished_at TEXT
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_deployments_slug_created
-        ON deployments (slug, created_at DESC);
-
-      CREATE INDEX IF NOT EXISTS idx_deployments_created
-        ON deployments (created_at DESC);
-
-      CREATE TABLE IF NOT EXISTS approval_requests (
-        id TEXT PRIMARY KEY,
-        action TEXT NOT NULL,
-        target_slug TEXT,
-        summary TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        requested_by TEXT NOT NULL,
-        token_id TEXT,
-        token_scope TEXT NOT NULL CHECK (token_scope IN ('read-only', 'approval-required', 'safe-auto-deploy', 'auto-approve', 'host-admin')),
-        status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'executed', 'failed')),
-        risk_level TEXT NOT NULL CHECK (risk_level IN ('low', 'medium', 'high')),
-        decided_by TEXT,
-        decision_note TEXT,
-        result_summary TEXT,
-        created_at TEXT NOT NULL,
-        decided_at TEXT,
-        executed_at TEXT,
-        execution_owner TEXT,
-        execution_payload_sha256 TEXT
-      );
-
-      CREATE TABLE IF NOT EXISTS approval_execution_payloads (
-        approval_id TEXT PRIMARY KEY REFERENCES approval_requests(id) ON DELETE CASCADE,
-        payload_enc TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_approvals_status_created
-        ON approval_requests (status, created_at DESC);
-
-      CREATE INDEX IF NOT EXISTS idx_approvals_created
-        ON approval_requests (created_at DESC);
-
-      CREATE TABLE IF NOT EXISTS audit_events (
-        id TEXT PRIMARY KEY,
-        actor TEXT NOT NULL CHECK (actor IN ('user', 'agent', 'system')),
-        actor_token_id TEXT,
-        action TEXT NOT NULL,
-        target_slug TEXT,
-        summary TEXT NOT NULL,
-        risk_level TEXT NOT NULL CHECK (risk_level IN ('low', 'medium', 'high')),
-        created_at TEXT NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_audit_created_at
-        ON audit_events (created_at DESC);
-
-      CREATE INDEX IF NOT EXISTS idx_audit_target_created
-        ON audit_events (target_slug, created_at DESC);
-
-      CREATE TABLE IF NOT EXISTS mcp_tokens (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        scope TEXT NOT NULL CHECK (scope IN ('read-only', 'approval-required', 'safe-auto-deploy', 'auto-approve', 'host-admin')),
-        allowed_slugs_json TEXT NOT NULL DEFAULT '[]',
-        token_hash TEXT NOT NULL UNIQUE,
-        token_prefix TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        expires_at TEXT,
-        last_used_at TEXT,
-        revoked_at TEXT
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_mcp_tokens_created
-        ON mcp_tokens (created_at DESC);
-
-      CREATE TABLE IF NOT EXISTS system_settings (
-        key TEXT PRIMARY KEY,
-        value_json TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS backup_runs (
-        id TEXT PRIMARY KEY,
-        trigger TEXT NOT NULL CHECK (trigger IN ('scheduled', 'manual')),
-        status TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'partial', 'failed')),
-        started_at TEXT NOT NULL,
-        finished_at TEXT,
-        apps_attempted INTEGER NOT NULL DEFAULT 0,
-        apps_succeeded INTEGER NOT NULL DEFAULT 0,
-        apps_failed INTEGER NOT NULL DEFAULT 0,
-        summary TEXT
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_backup_runs_started
-        ON backup_runs (started_at DESC);
-
-      CREATE TABLE IF NOT EXISTS git_credentials (
-        id TEXT PRIMARY KEY,
-        provider TEXT NOT NULL CHECK (provider IN ('github')),
-        label TEXT NOT NULL,
-        account_login TEXT,
-        token_enc TEXT NOT NULL,
-        token_hint TEXT NOT NULL,
-        is_default INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        last_used_at TEXT
-      );
-
-      CREATE TABLE IF NOT EXISTS telemetry_samples (
-        collected_at TEXT PRIMARY KEY,
-        cpu_percent REAL NOT NULL,
-        cpu_user_percent REAL,
-        cpu_system_percent REAL,
-        cpu_iowait_percent REAL,
-        cpu_steal_percent REAL,
-        load_1m REAL NOT NULL,
-        load_5m REAL,
-        load_15m REAL,
-        memory_used_mb REAL NOT NULL,
-        memory_total_mb REAL NOT NULL,
-        memory_percent REAL NOT NULL,
-        swap_used_mb REAL,
-        swap_total_mb REAL,
-        swap_percent REAL,
-        disk_used_gb REAL NOT NULL,
-        disk_total_gb REAL NOT NULL,
-        disk_percent REAL NOT NULL,
-        disk_read_kbps REAL,
-        disk_write_kbps REAL,
-        net_rx_kbps REAL,
-        net_tx_kbps REAL,
-        psi_cpu_some10 REAL,
-        psi_memory_some10 REAL,
-        psi_io_some10 REAL
-      );
-
-      DROP INDEX IF EXISTS idx_telemetry_collected_at;
-
-      CREATE TABLE IF NOT EXISTS app_passwords (
-        slug TEXT PRIMARY KEY,
-        username TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS signed_out_sessions (
-        token_hash TEXT PRIMARY KEY,
-        expires_at INTEGER NOT NULL
-      );
-    `);
-    this.backups.migrate();
-    ensureColumn(this.db, "apps", "probe_http", "INTEGER NOT NULL DEFAULT 1");
-    ensureColumn(this.db, "apps", "probe_path", "TEXT NOT NULL DEFAULT '/'");
-    ensureColumn(this.db, "apps", "last_commit_sha", "TEXT");
-    ensureColumn(this.db, "apps", "detected_runtime", "TEXT");
-    ensureColumn(
-      this.db,
-      "apps",
-      "env_example_keys_json",
-      "TEXT NOT NULL DEFAULT '[]'",
+    runSchemaMigrations(
+      {
+        db: this.db,
+        encryptionKey: this.encryptionKey,
+        decryptValue,
+        hashExecutionPayload,
+        hashLegacyExecutionPayload,
+        timingSafeHexMatch,
+        migrateBackups: () => this.backups.migrate(),
+      },
+      this.dbPath,
     );
-    ensureColumn(this.db, "apps", "git_credential_id", "TEXT");
-    ensureColumn(this.db, "apps", "webhook_enabled", "INTEGER NOT NULL DEFAULT 0");
-    ensureColumn(this.db, "apps", "webhook_secret_enc", "TEXT");
-    ensureColumn(this.db, "apps", "webhook_last_triggered_at", "TEXT");
-    ensureColumn(this.db, "apps", "previous_commit_sha", "TEXT");
-    ensureColumn(this.db, "apps", "previous_image", "TEXT");
-    ensureColumn(this.db, "apps", "rollback_available", "INTEGER NOT NULL DEFAULT 0");
-    ensureColumn(this.db, "apps", "preview_of_slug", "TEXT");
-    ensureColumn(this.db, "apps", "preview_branch", "TEXT");
-    ensureColumn(this.db, "apps", "preview_expires_at", "TEXT");
-    ensureColumn(this.db, "apps", "runtime_options_json", "TEXT");
-    ensureColumn(this.db, "apps", "extra_domains_json", "TEXT NOT NULL DEFAULT '[]'");
-    ensureColumn(this.db, "approval_requests", "token_id", "TEXT");
-    ensureColumn(this.db, "audit_events", "actor_token_id", "TEXT");
-    ensureColumn(
-      this.db,
-      "mcp_tokens",
-      "allowed_slugs_json",
-      "TEXT NOT NULL DEFAULT '[]'",
-    );
-    this.migrateScopeCheckConstraints();
-    ensureColumn(this.db, "mcp_tokens", "expires_at", "TEXT");
-    ensureColumn(this.db, "mcp_tokens", "server_access_json", `TEXT NOT NULL DEFAULT '"main"'`);
-    // NULL: created here and usable for sign-in. Otherwise a mirrored pass.
-    ensureColumn(this.db, "mcp_tokens", "origin", "TEXT");
-    ensureColumn(
-      this.db,
-      "approval_requests",
-      "execution_payload_sha256",
-      "TEXT",
-    );
-    this.backfillApprovalPayloadChecksums();
-    this.migrateDeploymentActionConstraint();
-    this.db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_mcp_tokens_created
-        ON mcp_tokens (created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_apps_previews
-        ON apps (preview_of_slug, preview_expires_at)
-        WHERE preview_of_slug IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS idx_recovery_points_created
-        ON recovery_points (created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_recovery_points_object_key
-        ON recovery_points (object_key);
-      CREATE INDEX IF NOT EXISTS idx_backup_multipart_dest_created
-        ON backup_multipart_uploads (destination_id, created_at ASC);
-    `);
   }
 
-  private static readonly APPROVAL_HMAC_MIGRATION_KEY =
-    "migration.approval_payload_hmac_v1";
-
-  private backfillApprovalPayloadChecksums(): void {
-    const BATCH_SIZE = 16;
-    const update = this.db.prepare(
-      "UPDATE approval_requests SET execution_payload_sha256 = ? WHERE id = ?",
-    );
-
-    // 1. Backfill any rows missing a checksum in bounded cursor batches so
-    //    startup memory stays bounded regardless of queue size.
-    const selectMissing = this.db.prepare(
-      `SELECT a.id, p.payload_enc
-       FROM approval_requests a
-       JOIN approval_execution_payloads p ON p.approval_id = a.id
-       WHERE a.execution_payload_sha256 IS NULL AND a.id > ?
-       ORDER BY a.id ASC
-       LIMIT ?`,
-    );
-    let lastMissingId = "";
-    for (;;) {
-      const batch = selectMissing.all(lastMissingId, BATCH_SIZE) as Array<{
-        id: string;
-        payload_enc: string;
-      }>;
-      if (batch.length === 0) {
-        break;
-      }
-      runInImmediateTransaction(this.db, () => {
-        for (const row of batch) {
-          lastMissingId = row.id;
-          try {
-            const serialized = decryptValue(row.payload_enc, this.encryptionKey);
-            update.run(hashExecutionPayload(serialized, this.encryptionKey), row.id);
-          } catch {
-            // Leave NULL so execution refuses to run an undecryptable legacy payload.
-          }
-        }
-      });
-    }
-
-    // 2. One-time upgrade from legacy unkeyed SHA-256 to keyed HMAC-SHA256
-    //    when an encryption key is configured. Processes rows in bounded cursor
-    //    batches and records completion so later startups never reload payloads
-    //    that already use keyed checksums.
-    if (!this.encryptionKey) {
-      return;
-    }
-    const migrationDone = this.db
-      .prepare("SELECT value_json FROM system_settings WHERE key = ?")
-      .get(RegistryStore.APPROVAL_HMAC_MIGRATION_KEY) as
-      | { value_json: string }
-      | undefined;
-    if (migrationDone) {
-      return;
-    }
-
-    const selectLegacy = this.db.prepare(
-      `SELECT a.id, a.execution_payload_sha256, p.payload_enc
-       FROM approval_requests a
-       JOIN approval_execution_payloads p ON p.approval_id = a.id
-       WHERE a.execution_payload_sha256 IS NOT NULL AND a.id > ?
-       ORDER BY a.id ASC
-       LIMIT ?`,
-    );
-    let lastLegacyId = "";
-    for (;;) {
-      const batch = selectLegacy.all(lastLegacyId, BATCH_SIZE) as Array<{
-        id: string;
-        execution_payload_sha256: string;
-        payload_enc: string;
-      }>;
-      if (batch.length === 0) {
-        break;
-      }
-      runInImmediateTransaction(this.db, () => {
-        for (const row of batch) {
-          lastLegacyId = row.id;
-          try {
-            const serialized = decryptValue(row.payload_enc, this.encryptionKey);
-            const currentMac = hashExecutionPayload(serialized, this.encryptionKey);
-            if (
-              !timingSafeHexMatch(row.execution_payload_sha256, currentMac) &&
-              timingSafeHexMatch(
-                row.execution_payload_sha256,
-                hashLegacyExecutionPayload(serialized),
-              )
-            ) {
-              update.run(currentMac, row.id);
-            }
-          } catch {
-            // Leave row untouched so undecryptable/tampered payloads remain rejected.
-          }
-        }
-      });
-    }
-
-    this.db
-      .prepare(
-        `INSERT INTO system_settings (key, value_json, updated_at)
-         VALUES (?, ?, ?)
-         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-      )
-      .run(
-        RegistryStore.APPROVAL_HMAC_MIGRATION_KEY,
-        JSON.stringify({ completed: true }),
-        new Date().toISOString(),
-      );
+  getSchemaVersion(): number {
+    return getSchemaVersion(this.db);
   }
 
-  private migrateDeploymentActionConstraint(): void {
-    const depTable = this.db
-      .prepare(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'deployments'",
-      )
-      .get() as { sql?: string } | undefined;
-    if (depTable?.sql && !depTable.sql.includes("rollback_app")) {
-      this.db.exec("PRAGMA foreign_keys = OFF;");
-      try {
-        this.db.exec(`
-          BEGIN;
-          CREATE TABLE deployments_new (
-            id TEXT PRIMARY KEY,
-            slug TEXT NOT NULL,
-            action TEXT NOT NULL CHECK (action IN ('deploy_app', 'rebuild_app', 'rollback_app')),
-            status TEXT NOT NULL CHECK (status IN ('queued', 'cloning', 'building', 'starting', 'verifying', 'succeeded', 'failed')),
-            actor TEXT NOT NULL CHECK (actor IN ('user', 'agent', 'system')),
-            actor_token_id TEXT,
-            source_type TEXT NOT NULL CHECK (source_type IN ('image', 'git')),
-            git_repo_url TEXT,
-            git_branch TEXT,
-            commit_sha TEXT,
-            detected_runtime TEXT,
-            used_auto_dockerfile INTEGER NOT NULL DEFAULT 0,
-            domain TEXT,
-            phase_detail TEXT,
-            build_logs_json TEXT NOT NULL DEFAULT '[]',
-            error_message TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            finished_at TEXT
-          );
-          INSERT INTO deployments_new (
-            id, slug, action, status, actor, actor_token_id, source_type,
-            git_repo_url, git_branch, commit_sha, detected_runtime,
-            used_auto_dockerfile, domain, phase_detail, build_logs_json,
-            error_message, created_at, updated_at, finished_at
-          )
-            SELECT
-              id, slug, action, status, actor, actor_token_id, source_type,
-              git_repo_url, git_branch, commit_sha, detected_runtime,
-              used_auto_dockerfile, domain, phase_detail, build_logs_json,
-              error_message, created_at, updated_at, finished_at
-            FROM deployments;
-          DROP TABLE deployments;
-          ALTER TABLE deployments_new RENAME TO deployments;
-          CREATE INDEX IF NOT EXISTS idx_deployments_slug_created
-            ON deployments (slug, created_at DESC);
-          CREATE INDEX IF NOT EXISTS idx_deployments_created
-            ON deployments (created_at DESC);
-          COMMIT;
-        `);
-      } catch (err) {
-        this.db.exec("ROLLBACK;");
-        throw err;
-      } finally {
-        this.db.exec("PRAGMA foreign_keys = ON;");
-      }
-    }
-  }
-
-  private migrateScopeCheckConstraints(): void {
-    const tokenTable = this.db
-      .prepare(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'mcp_tokens'",
-      )
-      .get() as { sql?: string } | undefined;
-    if (tokenTable?.sql && !tokenTable.sql.includes("host-admin")) {
-      this.db.exec("PRAGMA foreign_keys = OFF;");
-      try {
-        this.db.exec(`
-          BEGIN;
-          CREATE TABLE mcp_tokens_new (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            scope TEXT NOT NULL CHECK (scope IN ('read-only', 'approval-required', 'safe-auto-deploy', 'auto-approve', 'host-admin')),
-            allowed_slugs_json TEXT NOT NULL DEFAULT '[]',
-            token_hash TEXT NOT NULL UNIQUE,
-            token_prefix TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            last_used_at TEXT,
-            revoked_at TEXT
-          );
-          INSERT INTO mcp_tokens_new (id, name, scope, allowed_slugs_json, token_hash, token_prefix, created_at, last_used_at, revoked_at)
-            SELECT id, name, scope, COALESCE(allowed_slugs_json, '[]'), token_hash, token_prefix, created_at, last_used_at, revoked_at FROM mcp_tokens;
-          DROP TABLE mcp_tokens;
-          ALTER TABLE mcp_tokens_new RENAME TO mcp_tokens;
-          CREATE INDEX IF NOT EXISTS idx_mcp_tokens_created
-            ON mcp_tokens (created_at DESC);
-          COMMIT;
-        `);
-      } catch (err) {
-        this.db.exec("ROLLBACK;");
-        throw err;
-      } finally {
-        this.db.exec("PRAGMA foreign_keys = ON;");
-      }
-    }
-
-    const approvalTable = this.db
-      .prepare(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'approval_requests'",
-      )
-      .get() as { sql?: string } | undefined;
-    if (approvalTable?.sql && !approvalTable.sql.includes("host-admin")) {
-      this.db.exec("PRAGMA foreign_keys = OFF;");
-      try {
-        this.db.exec(`
-          BEGIN;
-          CREATE TABLE approval_requests_new (
-            id TEXT PRIMARY KEY,
-            action TEXT NOT NULL,
-            target_slug TEXT,
-            summary TEXT NOT NULL,
-            payload_json TEXT NOT NULL,
-            requested_by TEXT NOT NULL,
-            token_id TEXT,
-            token_scope TEXT NOT NULL CHECK (token_scope IN ('read-only', 'approval-required', 'safe-auto-deploy', 'auto-approve', 'host-admin')),
-            status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'executed', 'failed')),
-            risk_level TEXT NOT NULL CHECK (risk_level IN ('low', 'medium', 'high')),
-            decided_by TEXT,
-            decision_note TEXT,
-            result_summary TEXT,
-            created_at TEXT NOT NULL,
-            decided_at TEXT,
-            executed_at TEXT,
-            execution_owner TEXT
-          );
-          INSERT INTO approval_requests_new (id, action, target_slug, summary, payload_json, requested_by, token_id, token_scope, status, risk_level, decided_by, decision_note, result_summary, created_at, decided_at, executed_at, execution_owner)
-            SELECT id, action, target_slug, summary, payload_json, requested_by, token_id, token_scope, status, risk_level, decided_by, decision_note, result_summary, created_at, decided_at, executed_at, execution_owner FROM approval_requests;
-          DROP TABLE approval_requests;
-          ALTER TABLE approval_requests_new RENAME TO approval_requests;
-          CREATE INDEX IF NOT EXISTS idx_approvals_status_created
-            ON approval_requests (status, created_at DESC);
-          CREATE INDEX IF NOT EXISTS idx_approvals_created
-            ON approval_requests (created_at DESC);
-          COMMIT;
-        `);
-      } catch (err) {
-        this.db.exec("ROLLBACK;");
-        throw err;
-      } finally {
-        this.db.exec("PRAGMA foreign_keys = ON;");
-      }
-    }
+  listSchemaMigrations(): SchemaMigrationRecord[] {
+    return listSchemaMigrations(this.db);
   }
 
   close(): void {
@@ -3246,24 +2724,9 @@ export class RegistryStore {
   }
 
   // ---------------------------------------------------------------------------
-  // Private GitHub Credentials (encrypted at rest, never returned to callers)
+  // Private GitHub Credentials (git-credential-store.ts)
   // ---------------------------------------------------------------------------
 
-  private mapGitCredentialRow(row: GitCredentialRow): GitCredentialRecord {
-    return {
-      id: row.id,
-      provider: row.provider,
-      label: row.label,
-      accountLogin: row.account_login ?? null,
-      tokenHint: row.token_hint,
-      isDefault: row.is_default !== 0,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-      lastUsedAt: row.last_used_at ?? null,
-    };
-  }
-
-  /** Saves a GitHub token. A token that is already saved is updated instead of added twice. */
   createGitCredential(input: {
     provider?: GitProvider | undefined;
     label: string;
@@ -3271,208 +2734,48 @@ export class RegistryStore {
     accountLogin?: string | null | undefined;
     isDefault?: boolean | undefined;
   }): GitCredentialRecord {
-    const provider: GitProvider = input.provider ?? "github";
-    const safeToken = validateGitAccessToken(input.token);
-    const label = input.label.trim().slice(0, 80);
-    if (!label) {
-      throw new Error("GitHub credential label cannot be empty.");
-    }
-    const accountLogin = input.accountLogin?.trim()
-      ? input.accountLogin.trim().slice(0, 100)
-      : null;
-    const saved = this.findGitCredentialByToken(safeToken);
-    if (saved) {
-      this.updateGitCredentialMeta(saved.id, {
-        label,
-        ...(accountLogin ? { accountLogin } : {}),
-      });
-      return input.isDefault === true
-        ? this.setDefaultGitCredential(saved.id)!
-        : this.getGitCredential(saved.id)!;
-    }
-    const id = `ghc_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
-    const now = new Date().toISOString();
-    const tokenEnc = encryptValue(safeToken, this.encryptionKey);
-    const tokenHint = formatGitTokenHint(safeToken);
-
-    runInImmediateTransaction(this.db, () => {
-      const existingCountRow = this.db
-        .prepare("SELECT COUNT(*) AS cnt FROM git_credentials")
-        .get() as { cnt: number };
-      const shouldBeDefault =
-        Number(existingCountRow.cnt) === 0 || input.isDefault === true;
-      if (shouldBeDefault) {
-        this.db.prepare("UPDATE git_credentials SET is_default = 0").run();
-      }
-      this.db
-        .prepare(
-          `INSERT INTO git_credentials (
-            id, provider, label, account_login, token_enc, token_hint,
-            is_default, created_at, updated_at, last_used_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
-        )
-        .run(
-          id,
-          provider,
-          label,
-          accountLogin,
-          tokenEnc,
-          tokenHint,
-          shouldBeDefault ? 1 : 0,
-          now,
-          now,
-        );
-    });
-
-    return this.getGitCredential(id)!;
-  }
-
-  private findGitCredentialByToken(token: string): GitCredentialRecord | null {
-    // The hint narrows it down, so normally at most one token is decrypted.
-    const rows = this.stmt("SELECT * FROM git_credentials WHERE token_hint = ?").all(
-      formatGitTokenHint(token),
-    ) as unknown as GitCredentialRow[];
-    const row = rows.find((r) => {
-      try {
-        return decryptValue(r.token_enc, this.encryptionKey) === token;
-      } catch {
-        return false; // Unreadable after a key change; it must not block saving the token again.
-      }
-    });
-    return row ? this.mapGitCredentialRow(row) : null;
+    return this.gitCredentials.create(input);
   }
 
   hasGitCredentials(): boolean {
-    const row = this.stmt("SELECT 1 AS ok FROM git_credentials LIMIT 1").get() as
-      | { ok: number }
-      | undefined;
-    return row !== undefined;
+    return this.gitCredentials.hasAny();
   }
 
   listGitCredentials(): GitCredentialRecord[] {
-    const rows = this.stmt(
-      "SELECT * FROM git_credentials ORDER BY is_default DESC, created_at DESC",
-    ).all() as unknown as GitCredentialRow[];
-    return rows.map((row) => this.mapGitCredentialRow(row));
+    return this.gitCredentials.list();
   }
 
   getGitCredential(id: string): GitCredentialRecord | null {
-    const row = this.stmt("SELECT * FROM git_credentials WHERE id = ?").get(
-      id,
-    ) as GitCredentialRow | undefined;
-    return row ? this.mapGitCredentialRow(row) : null;
+    return this.gitCredentials.get(id);
   }
 
   getDefaultGitCredential(): GitCredentialRecord | null {
-    const row = this.db
-      .prepare(
-        "SELECT * FROM git_credentials ORDER BY is_default DESC, created_at DESC LIMIT 1",
-      )
-      .get() as GitCredentialRow | undefined;
-    return row ? this.mapGitCredentialRow(row) : null;
+    return this.gitCredentials.getDefault();
   }
 
-  /** Internal runtime helper: decrypts a saved GitHub token strictly for bridge/API requests. */
   getGitCredentialSecretForRuntime(
     id: string,
   ): { record: GitCredentialRecord; token: string } | null {
-    const row = this.db
-      .prepare("SELECT * FROM git_credentials WHERE id = ?")
-      .get(id) as GitCredentialRow | undefined;
-    if (!row) {
-      return null;
-    }
-    return {
-      record: this.mapGitCredentialRow(row),
-      token: decryptValue(row.token_enc, this.encryptionKey),
-    };
+    return this.gitCredentials.getSecretForRuntime(id);
   }
 
   touchGitCredentialLastUsed(id: string): void {
-    const now = new Date().toISOString();
-    this.db
-      .prepare(
-        "UPDATE git_credentials SET last_used_at = ?, updated_at = ? WHERE id = ?",
-      )
-      .run(now, now, id);
+    this.gitCredentials.touchLastUsed(id);
   }
 
   setDefaultGitCredential(id: string): GitCredentialRecord | null {
-    const now = new Date().toISOString();
-    const found = runInImmediateTransaction(this.db, () => {
-      const existing = this.db
-        .prepare("SELECT id FROM git_credentials WHERE id = ?")
-        .get(id) as { id: string } | undefined;
-      if (!existing) return false;
-      this.db.prepare("UPDATE git_credentials SET is_default = 0").run();
-      this.db
-        .prepare(
-          "UPDATE git_credentials SET is_default = 1, updated_at = ? WHERE id = ?",
-        )
-        .run(now, id);
-      return true;
-    });
-    return found ? this.getGitCredential(id) : null;
+    return this.gitCredentials.setDefault(id);
   }
 
   updateGitCredentialMeta(
     id: string,
     patch: { label?: string | undefined; accountLogin?: string | null | undefined },
   ): GitCredentialRecord | null {
-    const existing = this.getGitCredential(id);
-    if (!existing) {
-      return null;
-    }
-    const now = new Date().toISOString();
-    const nextLabel =
-      patch.label !== undefined
-        ? patch.label.trim().slice(0, 80) || existing.label
-        : existing.label;
-    const nextAccountLogin =
-      patch.accountLogin !== undefined
-        ? patch.accountLogin?.trim()
-          ? patch.accountLogin.trim().slice(0, 100)
-          : null
-        : existing.accountLogin;
-    this.db
-      .prepare(
-        "UPDATE git_credentials SET label = ?, account_login = ?, updated_at = ? WHERE id = ?",
-      )
-      .run(nextLabel, nextAccountLogin, now, id);
-    return this.getGitCredential(id);
+    return this.gitCredentials.updateMeta(id, patch);
   }
 
   deleteGitCredential(id: string): boolean {
-    return runInImmediateTransaction(this.db, () => {
-      const existing = this.db
-        .prepare("SELECT is_default FROM git_credentials WHERE id = ?")
-        .get(id) as { is_default: number } | undefined;
-      if (!existing) return false;
-      const res = this.db
-        .prepare("DELETE FROM git_credentials WHERE id = ?")
-        .run(id);
-      const deleted = Number(res.changes) > 0;
-      this.db
-        .prepare(
-          "UPDATE apps SET git_credential_id = NULL WHERE git_credential_id = ?",
-        )
-        .run(id);
-      if (deleted && existing.is_default !== 0) {
-        const nextRow = this.db
-          .prepare(
-            "SELECT id FROM git_credentials ORDER BY created_at DESC LIMIT 1",
-          )
-          .get() as { id: string } | undefined;
-        if (nextRow) {
-          this.db
-            .prepare(
-              "UPDATE git_credentials SET is_default = 1, updated_at = ? WHERE id = ?",
-            )
-            .run(new Date().toISOString(), nextRow.id);
-        }
-      }
-      return deleted;
-    });
+    return this.gitCredentials.delete(id);
   }
 
   // ---------------------------------------------------------------------------
@@ -3536,84 +2839,23 @@ export class RegistryStore {
   }
 
   // ---------------------------------------------------------------------------
-  // Two-Factor Authentication (TOTP + One-Time Recovery Codes)
+  // Two-Factor Authentication (two-factor-store.ts)
   // ---------------------------------------------------------------------------
-
-  private readRawTwoFactorRecord(): {
-    enabled: boolean;
-    secretEnc: string | null;
-    recoveryCodeHashes: string[];
-    lastUsedStep: number | null;
-    enabledAt: string | null;
-    pendingSecretEnc: string | null;
-    pendingCreatedAt: string | null;
-  } {
-    const raw = this.getSetting<{
-      enabled?: unknown;
-      secretEnc?: unknown;
-      recoveryCodeHashes?: unknown;
-      lastUsedStep?: unknown;
-      enabledAt?: unknown;
-      pendingSecretEnc?: unknown;
-      pendingCreatedAt?: unknown;
-    }>("owner_totp_v1");
-    return {
-      enabled: raw?.enabled === true && typeof raw.secretEnc === "string" && raw.secretEnc.length > 0,
-      secretEnc: typeof raw?.secretEnc === "string" ? raw.secretEnc : null,
-      recoveryCodeHashes: Array.isArray(raw?.recoveryCodeHashes)
-        ? raw.recoveryCodeHashes.filter((v): v is string => typeof v === "string")
-        : [],
-      lastUsedStep:
-        typeof raw?.lastUsedStep === "number" && Number.isInteger(raw.lastUsedStep)
-          ? raw.lastUsedStep
-          : null,
-      enabledAt: typeof raw?.enabledAt === "string" ? raw.enabledAt : null,
-      pendingSecretEnc:
-        typeof raw?.pendingSecretEnc === "string" ? raw.pendingSecretEnc : null,
-      pendingCreatedAt:
-        typeof raw?.pendingCreatedAt === "string" ? raw.pendingCreatedAt : null,
-    };
-  }
 
   getTwoFactorStatus(): {
     enabled: boolean;
     enabledAt: string | null;
     recoveryCodesRemaining: number;
   } {
-    const rec = this.readRawTwoFactorRecord();
-    return {
-      enabled: rec.enabled,
-      enabledAt: rec.enabled ? rec.enabledAt : null,
-      recoveryCodesRemaining: rec.enabled ? rec.recoveryCodeHashes.length : 0,
-    };
+    return this.twoFactor.getStatus();
   }
 
   beginTwoFactorSetup(secretBase32: string): void {
-    const rec = this.readRawTwoFactorRecord();
-    if (rec.enabled) {
-      throw new Error("Two-factor authentication is already enabled.");
-    }
-    this.setSetting("owner_totp_v1", {
-      enabled: false,
-      secretEnc: null,
-      recoveryCodeHashes: [],
-      lastUsedStep: null,
-      enabledAt: null,
-      pendingSecretEnc: encryptValue(secretBase32, this.encryptionKey),
-      pendingCreatedAt: new Date().toISOString(),
-    });
+    this.twoFactor.beginSetup(secretBase32);
   }
 
   getPendingTwoFactorSecret(maxAgeMs = 30 * 60 * 1000): string | null {
-    const rec = this.readRawTwoFactorRecord();
-    if (rec.enabled || !rec.pendingSecretEnc || !rec.pendingCreatedAt) {
-      return null;
-    }
-    const createdMs = Date.parse(rec.pendingCreatedAt);
-    if (!Number.isFinite(createdMs) || Date.now() - createdMs > maxAgeMs) {
-      return null;
-    }
-    return decryptValue(rec.pendingSecretEnc, this.encryptionKey);
+    return this.twoFactor.getPendingSecret(maxAgeMs);
   }
 
   enableTwoFactor(
@@ -3621,21 +2863,7 @@ export class RegistryStore {
     recoveryCodeHashes: string[],
     initialStep: number,
   ): { enabled: boolean; enabledAt: string | null; recoveryCodesRemaining: number } {
-    const now = new Date().toISOString();
-    this.setSetting("owner_totp_v1", {
-      enabled: true,
-      secretEnc: encryptValue(secretBase32, this.encryptionKey),
-      recoveryCodeHashes,
-      lastUsedStep: initialStep,
-      enabledAt: now,
-      pendingSecretEnc: null,
-      pendingCreatedAt: null,
-    });
-    return {
-      enabled: true,
-      enabledAt: now,
-      recoveryCodesRemaining: recoveryCodeHashes.length,
-    };
+    return this.twoFactor.enable(secretBase32, recoveryCodeHashes, initialStep);
   }
 
   verifyTwoFactorCode(
@@ -3646,48 +2874,7 @@ export class RegistryStore {
     usedRecoveryCode: boolean;
     recoveryCodesRemaining: number;
   } {
-    const rec = this.readRawTwoFactorRecord();
-    if (!rec.enabled || !rec.secretEnc) {
-      return { valid: false, usedRecoveryCode: false, recoveryCodesRemaining: 0 };
-    }
-    const secret = decryptValue(rec.secretEnc, this.encryptionKey);
-    const totpCheck = verifyTotpCode(secret, rawCode, {
-      timestampMs: options?.timestampMs,
-      lastUsedStep: rec.lastUsedStep,
-    });
-    if (totpCheck.valid && totpCheck.matchedStep !== null) {
-      this.setSetting("owner_totp_v1", {
-        ...rec,
-        lastUsedStep: totpCheck.matchedStep,
-      });
-      return {
-        valid: true,
-        usedRecoveryCode: false,
-        recoveryCodesRemaining: rec.recoveryCodeHashes.length,
-      };
-    }
-
-    if (options?.allowRecoveryCode !== false) {
-      const matchedIdx = verifyRecoveryCode(rawCode, rec.recoveryCodeHashes);
-      if (matchedIdx !== -1) {
-        const remaining = rec.recoveryCodeHashes.filter((_, idx) => idx !== matchedIdx);
-        this.setSetting("owner_totp_v1", {
-          ...rec,
-          recoveryCodeHashes: remaining,
-        });
-        return {
-          valid: true,
-          usedRecoveryCode: true,
-          recoveryCodesRemaining: remaining.length,
-        };
-      }
-    }
-
-    return {
-      valid: false,
-      usedRecoveryCode: false,
-      recoveryCodesRemaining: rec.recoveryCodeHashes.length,
-    };
+    return this.twoFactor.verifyCode(rawCode, options);
   }
 
   replaceTwoFactorRecoveryCodes(recoveryCodeHashes: string[]): {
@@ -3695,23 +2882,11 @@ export class RegistryStore {
     enabledAt: string | null;
     recoveryCodesRemaining: number;
   } {
-    const rec = this.readRawTwoFactorRecord();
-    if (!rec.enabled || !rec.secretEnc) {
-      throw new Error("Two-factor authentication is not enabled.");
-    }
-    this.setSetting("owner_totp_v1", {
-      ...rec,
-      recoveryCodeHashes,
-    });
-    return {
-      enabled: true,
-      enabledAt: rec.enabledAt,
-      recoveryCodesRemaining: recoveryCodeHashes.length,
-    };
+    return this.twoFactor.replaceRecoveryCodes(recoveryCodeHashes);
   }
 
   disableTwoFactor(): void {
-    this.db.prepare("DELETE FROM system_settings WHERE key = 'owner_totp_v1'").run();
+    this.twoFactor.disable();
   }
 
   // ---------------------------------------------------------------------------
@@ -3822,233 +2997,36 @@ export class RegistryStore {
   }
 
   // ---------------------------------------------------------------------------
-  // Encrypted Alert / Notification Settings
+  // Encrypted Alert / Notification Settings (notification-store.ts)
   // ---------------------------------------------------------------------------
 
-  private readStoredNotificationSettings(): EarlyWarningSwitches & {
-    enabled: boolean;
-    channel: NotificationChannel;
-    webhookUrlEnc: string | null;
-    webhookHint: string | null;
-    telegramBotTokenEnc: string | null;
-    telegramHint: string | null;
-    telegramChatId: string | null;
-    notifyOnApproval: boolean;
-    notifyOnAppDown: boolean;
-    notifyOnDeployFailure: boolean;
-    notifyOnTaskFailure: boolean;
-    notifyOnSignIn: boolean;
-    lastSentAt: string | null;
-    lastError: string | null;
-  } {
-    const raw = this.getSetting<Record<string, unknown>>("notification_settings");
-    if (!raw || typeof raw !== "object") {
-      return {
-        enabled: false,
-        channel: "none",
-        webhookUrlEnc: null,
-        webhookHint: null,
-        telegramBotTokenEnc: null,
-        telegramHint: null,
-        telegramChatId: null,
-        notifyOnApproval: true,
-        notifyOnAppDown: true,
-        notifyOnDeployFailure: true,
-        notifyOnTaskFailure: true,
-        notifyOnSignIn: true,
-        ...earlyWarningSwitches({}),
-        lastSentAt: null,
-        lastError: null,
-      };
-    }
-    const channelParsed = NotificationChannelSchema.safeParse(raw.channel);
-    return {
-      enabled: Boolean(raw.enabled),
-      channel: channelParsed.success ? channelParsed.data : "none",
-      webhookUrlEnc:
-        typeof raw.webhookUrlEnc === "string" ? raw.webhookUrlEnc : null,
-      webhookHint: typeof raw.webhookHint === "string" ? raw.webhookHint : null,
-      telegramBotTokenEnc:
-        typeof raw.telegramBotTokenEnc === "string"
-          ? raw.telegramBotTokenEnc
-          : null,
-      telegramHint:
-        typeof raw.telegramHint === "string" ? raw.telegramHint : null,
-      telegramChatId:
-        typeof raw.telegramChatId === "string" ? raw.telegramChatId : null,
-      notifyOnApproval:
-        typeof raw.notifyOnApproval === "boolean" ? raw.notifyOnApproval : true,
-      notifyOnAppDown:
-        typeof raw.notifyOnAppDown === "boolean" ? raw.notifyOnAppDown : true,
-      notifyOnDeployFailure:
-        typeof raw.notifyOnDeployFailure === "boolean"
-          ? raw.notifyOnDeployFailure
-          : true,
-      notifyOnTaskFailure:
-        typeof raw.notifyOnTaskFailure === "boolean"
-          ? raw.notifyOnTaskFailure
-          : true,
-      notifyOnSignIn:
-        typeof raw.notifyOnSignIn === "boolean" ? raw.notifyOnSignIn : true,
-      ...earlyWarningSwitches(raw),
-      lastSentAt: typeof raw.lastSentAt === "string" ? raw.lastSentAt : null,
-      lastError: typeof raw.lastError === "string" ? raw.lastError : null,
-    };
-  }
-
-  private formatWebhookHint(url: string): string {
-    try {
-      const u = new URL(url);
-      const tail = u.pathname.replace(/\/+$/, "").slice(-4);
-      return `${u.origin}/...••••${tail || ""}`;
-    } catch {
-      return "https://...••••";
-    }
-  }
-
-  private formatTelegramTokenHint(token: string): string {
-    const last4 = token.trim().slice(-4);
-    return `bot••••${last4}`;
-  }
-
   getNotificationSettings(): NotificationSettings {
-    const stored = this.readStoredNotificationSettings();
-    const isTelegram = stored.channel === "telegram";
-    const isWebhook =
-      stored.channel === "discord" ||
-      stored.channel === "slack" ||
-      stored.channel === "webhook";
-    const hasTargetSecret = isTelegram
-      ? Boolean(stored.telegramBotTokenEnc && stored.telegramChatId)
-      : isWebhook
-        ? Boolean(stored.webhookUrlEnc)
-        : false;
-    const targetHint = isTelegram
-      ? stored.telegramHint
-      : isWebhook
-        ? stored.webhookHint
-        : null;
-    return NotificationSettingsSchema.parse({
-      enabled: stored.enabled,
-      channel: stored.channel,
-      hasTargetSecret,
-      targetHint,
-      telegramChatId: stored.telegramChatId,
-      notifyOnApproval: stored.notifyOnApproval,
-      notifyOnAppDown: stored.notifyOnAppDown,
-      notifyOnDeployFailure: stored.notifyOnDeployFailure,
-      notifyOnTaskFailure: stored.notifyOnTaskFailure,
-      notifyOnSignIn: stored.notifyOnSignIn,
-      ...earlyWarningSwitches({ ...stored }),
-      lastSentAt: stored.lastSentAt,
-      lastError: stored.lastError,
-    });
+    return this.notifications.getSettings();
   }
 
-  /** Internal runtime helper: decrypts webhook URL or Telegram bot token for outbound delivery. */
   getNotificationConfigForRuntime(): NotificationRuntimeConfig {
-    const stored = this.readStoredNotificationSettings();
-    return {
-      enabled: stored.enabled,
-      channel: stored.channel,
-      webhookUrl: stored.webhookUrlEnc
-        ? decryptValue(stored.webhookUrlEnc, this.encryptionKey)
-        : null,
-      telegramBotToken: stored.telegramBotTokenEnc
-        ? decryptValue(stored.telegramBotTokenEnc, this.encryptionKey)
-        : null,
-      telegramChatId: stored.telegramChatId,
-      notifyOnApproval: stored.notifyOnApproval,
-      notifyOnAppDown: stored.notifyOnAppDown,
-      notifyOnDeployFailure: stored.notifyOnDeployFailure,
-      notifyOnTaskFailure: stored.notifyOnTaskFailure,
-      notifyOnSignIn: stored.notifyOnSignIn,
-      ...earlyWarningSwitches({ ...stored }),
-    };
+    return this.notifications.getConfigForRuntime();
   }
 
-  updateNotificationSettings(input: {
-    enabled?: boolean;
-    channel?: NotificationChannel;
-    webhookUrl?: string | null;
-    telegramBotToken?: string | null;
-    telegramChatId?: string | null;
-    notifyOnApproval?: boolean;
-    notifyOnAppDown?: boolean;
-    notifyOnDeployFailure?: boolean;
-    notifyOnTaskFailure?: boolean;
-    notifyOnSignIn?: boolean;
-  } & EarlyWarningSwitchesInput): NotificationSettings {
-    const current = this.readStoredNotificationSettings();
-    const nextChannel = input.channel ?? current.channel;
-    const nextEnabled =
-      nextChannel === "none" ? false : (input.enabled ?? current.enabled);
-
-    let nextWebhookUrlEnc = current.webhookUrlEnc;
-    let nextWebhookHint = current.webhookHint;
-    if (input.webhookUrl !== undefined) {
-      const cleaned = input.webhookUrl?.trim() ?? "";
-      if (!cleaned) {
-        nextWebhookUrlEnc = null;
-        nextWebhookHint = null;
-      } else {
-        nextWebhookUrlEnc = encryptValue(cleaned, this.encryptionKey);
-        nextWebhookHint = this.formatWebhookHint(cleaned);
-      }
-    }
-
-    let nextTelegramBotTokenEnc = current.telegramBotTokenEnc;
-    let nextTelegramHint = current.telegramHint;
-    if (input.telegramBotToken !== undefined) {
-      const cleaned = input.telegramBotToken?.trim() ?? "";
-      if (!cleaned) {
-        nextTelegramBotTokenEnc = null;
-        nextTelegramHint = null;
-      } else {
-        nextTelegramBotTokenEnc = encryptValue(cleaned, this.encryptionKey);
-        nextTelegramHint = this.formatTelegramTokenHint(cleaned);
-      }
-    }
-
-    const nextTelegramChatId =
-      input.telegramChatId === undefined
-        ? current.telegramChatId
-        : input.telegramChatId?.trim() || null;
-
-    this.setSetting("notification_settings", {
-      enabled: nextEnabled,
-      channel: nextChannel,
-      webhookUrlEnc: nextWebhookUrlEnc,
-      webhookHint: nextWebhookHint,
-      telegramBotTokenEnc: nextTelegramBotTokenEnc,
-      telegramHint: nextTelegramHint,
-      telegramChatId: nextTelegramChatId,
-      notifyOnApproval: input.notifyOnApproval ?? current.notifyOnApproval,
-      notifyOnAppDown: input.notifyOnAppDown ?? current.notifyOnAppDown,
-      notifyOnDeployFailure:
-        input.notifyOnDeployFailure ?? current.notifyOnDeployFailure,
-      notifyOnTaskFailure:
-        input.notifyOnTaskFailure ?? current.notifyOnTaskFailure,
-      notifyOnSignIn: input.notifyOnSignIn ?? current.notifyOnSignIn,
-      ...earlyWarningSwitches({ ...input }, current),
-      lastSentAt: current.lastSentAt,
-      lastError: null,
-    });
-    return this.getNotificationSettings();
+  updateNotificationSettings(
+    input: {
+      enabled?: boolean;
+      channel?: NotificationChannel;
+      webhookUrl?: string | null;
+      telegramBotToken?: string | null;
+      telegramChatId?: string | null;
+      notifyOnApproval?: boolean;
+      notifyOnAppDown?: boolean;
+      notifyOnDeployFailure?: boolean;
+      notifyOnTaskFailure?: boolean;
+      notifyOnSignIn?: boolean;
+    } & EarlyWarningSwitchesInput,
+  ): NotificationSettings {
+    return this.notifications.updateSettings(input);
   }
 
   recordNotificationDelivery(ok: boolean, error?: string | null): void {
-    const current = this.readStoredNotificationSettings();
-    const now = new Date().toISOString();
-    this.setSetting("notification_settings", {
-      ...current,
-      lastSentAt: ok ? now : current.lastSentAt,
-      lastError: ok
-        ? null
-        : error
-          ? redactSecrets(error).slice(0, 300)
-          : "Notification delivery failed.",
-    });
+    this.notifications.recordDelivery(ok, error);
   }
 
   // ---------------------------------------------------------------------------
