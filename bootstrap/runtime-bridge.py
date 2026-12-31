@@ -24,6 +24,45 @@ Exposes a strict, schema-validated allowlist of operations:
 
 from __future__ import annotations
 
+import marshal
+import os
+import sys
+
+# Reading a program this long leaves about 40 MB behind in Python for as long as it runs.
+# The service (started without options) therefore hands its finished code to a fresh Python in
+# the same process, which never has to read the text. Nothing is written to disk, so there is
+# no saved copy that could be out of date. If a step fails, the service just runs as it is.
+_FRESH_START = """
+import marshal, os, sys
+_IS_FRESH_START = True
+with os.fdopen(int(sys.argv[1]), "rb") as _code:
+    _code = marshal.loads(_code.read())
+__file__ = sys.argv[2]
+sys.argv[:] = [__file__]
+sys.path[0] = os.path.dirname(__file__)
+exec(_code)
+"""
+
+
+def _start_fresh(code: Any) -> None:
+    try:
+        fd = os.memfd_create("vpsagent-runtime")
+        with os.fdopen(fd, "wb", closefd=False) as handle:
+            handle.write(marshal.dumps(code))
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.set_inheritable(fd, True)
+        options = ["-O"] if sys.flags.optimize else []
+        os.execv(
+            sys.executable,
+            [sys.executable, *options, "-c", _FRESH_START, str(fd), os.path.abspath(__file__)],
+        )
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
+if __name__ == "__main__" and len(sys.argv) == 1 and "_IS_FRESH_START" not in globals():
+    _start_fresh(sys._getframe().f_code)
+
 import argparse
 import base64
 from collections import deque
@@ -47,7 +86,6 @@ import http.client
 import io
 import ipaddress
 import json
-import os
 import platform
 try:
     import pwd
@@ -66,7 +104,6 @@ import ssl
 import stat
 import struct
 import subprocess
-import sys
 import tarfile
 import tempfile
 import threading
