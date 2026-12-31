@@ -183,12 +183,15 @@ jobs:
         run: |
           set -euo pipefail
           IMAGE="ghcr.io/${REPO_OWNER,,}/vpsagent-core"
+          CACHE_REF="${IMAGE}:buildcache-amd64"
+          printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
           # The default builder cannot push by digest. One builder for both builds also
           # means the pushed image reuses the layers that were just tested.
           docker buildx create --name vpsagent-release --driver docker-container --use
           docker buildx build \
             --file bootstrap/Dockerfile \
             --target runtime \
+            --cache-from "type=registry,ref=${CACHE_REF}" \
             --load \
             --tag vpsagent-smoke:test \
             .
@@ -218,10 +221,11 @@ jobs:
           fi
           docker rm -f "${cid}" >/dev/null 2>&1 || true
           trap - EXIT
-          printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
           docker buildx build \
             --file bootstrap/Dockerfile \
             --target runtime \
+            --cache-from "type=registry,ref=${CACHE_REF}" \
+            --cache-to "type=registry,ref=${CACHE_REF},mode=max" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${{ needs.resolve.outputs.commit }}" \
             --label "org.opencontainers.image.version=${TAG}" \
@@ -259,12 +263,15 @@ jobs:
         run: |
           set -euo pipefail
           IMAGE="ghcr.io/${REPO_OWNER,,}/vpsagent-core"
+          CACHE_REF="${IMAGE}:buildcache-arm64"
+          printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
           # The default builder cannot push by digest. One builder for both builds also
           # means the pushed image reuses the layers that were just tested.
           docker buildx create --name vpsagent-release --driver docker-container --use
           docker buildx build \
             --file bootstrap/Dockerfile \
             --target runtime \
+            --cache-from "type=registry,ref=${CACHE_REF}" \
             --load \
             --tag vpsagent-smoke:test \
             .
@@ -294,10 +301,11 @@ jobs:
           fi
           docker rm -f "${cid}" >/dev/null 2>&1 || true
           trap - EXIT
-          printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
           docker buildx build \
             --file bootstrap/Dockerfile \
             --target runtime \
+            --cache-from "type=registry,ref=${CACHE_REF}" \
+            --cache-to "type=registry,ref=${CACHE_REF},mode=max" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${{ needs.resolve.outputs.commit }}" \
             --label "org.opencontainers.image.version=${TAG}" \

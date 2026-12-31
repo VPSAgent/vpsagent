@@ -50,12 +50,16 @@ say() { printf '\n[run] %s: %s\n' "${SYSTEM}" "$1"; }
 
 say "Get the official image"
 mkdir -p "${IMAGE_DIR}"
+curl -fsSL --retry 3 "${BASE_URL}/${SUMS}" | tr -d '*' | awk -v name="${IMAGE}" '$2 == name' > "${WORK}/sums"
+[[ -s "${WORK}/sums" ]] || { echo "No checksum is published for ${IMAGE}." >&2; exit 1; }
+if [[ -f "${IMAGE_DIR}/${IMAGE}" ]] && ! (cd "${IMAGE_DIR}" && "${SUM_TOOL}" --check --strict "${WORK}/sums" >/dev/null 2>&1); then
+  say "Cached image is outdated; downloading the latest one"
+  rm -f "${IMAGE_DIR}/${IMAGE}"
+fi
 if [[ ! -f "${IMAGE_DIR}/${IMAGE}" ]]; then
   curl -fsSL --retry 3 -o "${IMAGE_DIR}/${IMAGE}.part" "${BASE_URL}/${IMAGE}"
   mv "${IMAGE_DIR}/${IMAGE}.part" "${IMAGE_DIR}/${IMAGE}"
 fi
-curl -fsSL --retry 3 "${BASE_URL}/${SUMS}" | tr -d '*' | awk -v name="${IMAGE}" '$2 == name' > "${WORK}/sums"
-[[ -s "${WORK}/sums" ]] || { echo "No checksum is published for ${IMAGE}." >&2; exit 1; }
 (cd "${IMAGE_DIR}" && "${SUM_TOOL}" --check --strict "${WORK}/sums")
 
 say "Start the server"

@@ -25,6 +25,8 @@ NAP_IMAGE="mendhak/http-https-echo:37@sha256:f55000d9196bd3c853d384af7315f509d21
 NAP_DOMAIN="napper.internal"
 # Kept, so that the check after the restart is still signed in. The server is thrown away.
 COOKIES="/root/vpsagent-check-cookies"
+# Check idle apps every 2s instead of 5m so the test does not sit idle for ~10 minutes.
+export VPSAGENT_SLEEP_CHECK_INTERVAL_MS=2000
 
 # What uses the two web ports, which VPSAgent needs for itself.
 web_ports() { ss -tanp '( sport = :80 or sport = :443 )' || true; }
@@ -181,7 +183,8 @@ caddy_answers() { visit /.well-known/vpsagent-check/ready; }
 
 # The shortest nap starts after an hour without visitors, which is too long to wait here. So this
 # moves the last visit two hours back, in VPSAgent's database and in Caddy's notes about visits.
-# VPSAgent then finds out by itself: it looks every 5 minutes, but not right after a wake-up.
+# VPSAgent then finds out by itself on its next sleep-check tick (every 2s here via
+# VPSAGENT_SLEEP_CHECK_INTERVAL_MS, 5 minutes on real servers).
 fall_asleep() {
   sleep 2 # Caddy writes a visit down when it is over.
   # shellcheck disable=SC2016 # The container fills in $1.

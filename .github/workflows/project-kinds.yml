@@ -54,4 +54,4 @@ jobs:
           pnpm --filter @vpsagent/shared build
 
       - name: Build and run every sample project
-        run: sudo env "PATH=$PATH" python3 bootstrap/check_project_kinds.py
+        run: sudo env "PATH=$PATH" python3 bootstrap/check_project_kinds.py --jobs 4
